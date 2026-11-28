@@ -302,6 +302,8 @@ int wmain(int argc, wchar_t** argv) {
             uint64_t accepted = 0;
             uint64_t written = 0;
             uint64_t discarded = 0;
+            uint64_t video_written = 0;
+            uint64_t audio_written = 0;
             while (std::getline(diagnostics, line)) {
                 if (line.find("writer_drain_timed_out=1") != std::string::npos) {
                     drain_timeout_seen = true;
@@ -309,19 +311,27 @@ int wmain(int argc, wchar_t** argv) {
                 if (line.find("event=writer_final") != std::string::npos) {
                     final_event_seen = parse_unsigned_field(line, "accepted", accepted) &&
                         parse_unsigned_field(line, "written", written) &&
-                        parse_unsigned_field(line, "discarded", discarded);
+                        parse_unsigned_field(line, "discarded", discarded) &&
+                        parse_unsigned_field(line, "video_written", video_written) &&
+                        parse_unsigned_field(line, "audio_written", audio_written);
                 }
             }
             const bool reconciled = final_event_seen && written <= accepted &&
-                discarded == accepted - written;
+                discarded == accepted - written &&
+                video_written <= (std::numeric_limits<uint64_t>::max)() - audio_written &&
+                written == video_written + audio_written && video_written > 0;
             if (!drain_timeout_seen || !reconciled) {
                 std::fwprintf(stderr,
-                    L"FAIL: expected writer drain timeout and exact accepted=written+discarded "
-                    L"accounting in %ls (accepted=%llu written=%llu discarded=%llu)\n",
+                    L"FAIL: expected writer drain timeout and exact packet accounting "
+                    L"accepted=written+discarded, written=video+audio, video_written>0 "
+                    L"in %ls (accepted=%llu written=%llu discarded=%llu "
+                    L"video_written=%llu audio_written=%llu)\n",
                     diagnostics_path.c_str(),
                     static_cast<unsigned long long>(accepted),
                     static_cast<unsigned long long>(written),
-                    static_cast<unsigned long long>(discarded));
+                    static_cast<unsigned long long>(discarded),
+                    static_cast<unsigned long long>(video_written),
+                    static_cast<unsigned long long>(audio_written));
                 result = 13;
             }
 

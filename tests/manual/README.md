@@ -57,7 +57,7 @@ running it:
 ```powershell
 $env:SR_PROBE_STALL_AUDIO = '1'
 $env:SR_PROBE_STALL_AUDIO_MS = '18000' # optional; 1–120000 ms, default 18000
-$env:SR_PROBE_STALL_AUDIO_AFTER_WRITES = '1' # optional; default first audio write
+$env:SR_PROBE_STALL_AUDIO_AFTER_WRITES = '20' # let initial media reach the sink first
 .\build\Release\recording_probe.exe $probeOutput 60
 Remove-Item Env:SR_PROBE_STALL_AUDIO
 Remove-Item Env:SR_PROBE_STALL_AUDIO_MS -ErrorAction SilentlyContinue
@@ -87,7 +87,7 @@ and FFmpeg. Ensure both executables are on `PATH` before this test:
 ```powershell
 $env:SR_PROBE_STALL_AUDIO = '1'
 $env:SR_PROBE_STALL_AUDIO_MS = '30000'
-$env:SR_PROBE_STALL_AUDIO_AFTER_WRITES = '1'
+$env:SR_PROBE_STALL_AUDIO_AFTER_WRITES = '20'
 .\build\Release\recording_probe.exe $probeOutput 60 --fps 30 --expect-drain-timeout
 Remove-Item Env:SR_PROBE_STALL_AUDIO
 Remove-Item Env:SR_PROBE_STALL_AUDIO_MS
