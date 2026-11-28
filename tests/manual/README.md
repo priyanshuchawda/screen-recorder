@@ -74,3 +74,23 @@ bounded capture queue is expected to report the frames it could not retain).
 A normal run must report `complete`.
 A permanently blocked operating-system call cannot be safely
 interrupted by this watchdog; the partial file may still require recovery.
+
+To exercise the writer's 15-second queued-media drain deadline separately,
+use disposable probe content and a 30-second injected delay. The probe expects
+`failed_partial_kept`, checks for `writer_drain_timed_out=1`, and requires the
+diagnostics to account for accepted, written and discarded packets:
+
+```powershell
+$env:SR_PROBE_STALL_AUDIO = '1'
+$env:SR_PROBE_STALL_AUDIO_MS = '30000'
+$env:SR_PROBE_STALL_AUDIO_AFTER_WRITES = '1'
+.\build\Release\recording_probe.exe $probeOutput 60 --fps 30 --expect-drain-timeout
+Remove-Item Env:SR_PROBE_STALL_AUDIO
+Remove-Item Env:SR_PROBE_STALL_AUDIO_MS
+Remove-Item Env:SR_PROBE_STALL_AUDIO_AFTER_WRITES
+```
+
+This verifies the queue-drain timeout and best-effort finalization path after
+the injected active write returns. It does not test safely interrupting a
+permanently hung operating-system or vendor-driver call; the worker remains
+joined and retains its COM resources until that call returns.

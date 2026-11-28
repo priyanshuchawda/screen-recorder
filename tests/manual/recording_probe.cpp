@@ -5,9 +5,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <atomic>
+#include <filesystem>
+#include <fstream>
 #include "controller/session_controller.h"
 #include "storage/storage_manager.h"
 #include "storage/probe_fault_injection.h"
+#include "utils/session_diagnostics.h"
 
 static LRESULT CALLBACK probe_window(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
     switch (message) {
@@ -38,11 +41,11 @@ static LRESULT CALLBACK probe_window(HWND window, UINT message, WPARAM wparam, L
 }
 
 int wmain(int argc, wchar_t** argv) {
-    if (argc < 3 || argc > 9) {
+    if (argc < 3 || argc > 10) {
         std::fwprintf(stderr,
             L"Usage: recording_probe OUTPUT_DIRECTORY SECONDS [15] "
             L"[--pause-resume|--stop-paused] [--fps 30|60] "
-            L"[--startup-delay-ms 1..5000]\n");
+            L"[--startup-delay-ms 1..1000] [--expect-drain-timeout]\n");
         return 2;
     }
     const int seconds = _wtoi(argv[2]);
@@ -51,6 +54,7 @@ int wmain(int argc, wchar_t** argv) {
     bool pause_resume_test = false;
     bool stop_paused_test = false;
     bool fps_override = false;
+    bool expect_drain_timeout = false;
     uint32_t requested_fps = 60;
     uint32_t startup_delay_ms = 0;
     for (int i = 3; i < argc; ++i) {
@@ -68,12 +72,15 @@ int wmain(int argc, wchar_t** argv) {
         } else if (wcscmp(argv[i], L"--startup-delay-ms") == 0 &&
                    startup_delay_ms == 0 && i + 1 < argc) {
             const long delay = _wtol(argv[++i]);
-            if (delay < 1 || delay > 5'000) return 2;
+            if (delay < 1 || delay > 1'000) return 2;
             startup_delay_ms = static_cast<uint32_t>(delay);
             wchar_t delay_text[16]{};
             swprintf_s(delay_text, L"%u", startup_delay_ms);
             if (!SetEnvironmentVariableW(
                     L"SR_PROBE_STARTUP_CONVERSION_DELAY_MS", delay_text)) return 2;
+        } else if (wcscmp(argv[i], L"--expect-drain-timeout") == 0 &&
+                   !expect_drain_timeout) {
+            expect_drain_timeout = true;
         } else {
             std::fwprintf(stderr, L"Invalid or repeated probe option: %ls\n", argv[i]);
             return 2;
@@ -89,6 +96,12 @@ int wmain(int argc, wchar_t** argv) {
 #else
     const bool stall_requested = false;
 #endif
+    if (expect_drain_timeout &&
+        (!stall_requested || sr::probe_audio_stall_duration_ms() < 25'000)) {
+        std::fwprintf(stderr,
+            L"--expect-drain-timeout requires probe audio stall injection of at least 25000 ms.\n");
+        return 2;
+    }
     const bool startup_delay_requested = startup_delay_ms != 0;
     if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) return 3;
     WNDCLASSW cls{};
@@ -167,9 +180,10 @@ int wmain(int argc, wchar_t** argv) {
         }
         if (!controller.stop()) result = 8;
         const auto outcome = controller.last_recording_outcome();
-        const auto expected = stall_requested
-            ? sr::RecordingOutcome::Incomplete
-            : sr::RecordingOutcome::Complete;
+        const auto expected = expect_drain_timeout
+            ? sr::RecordingOutcome::FailedPartialKept
+            : stall_requested ? sr::RecordingOutcome::Incomplete
+                              : sr::RecordingOutcome::Complete;
         if (outcome != expected) {
             std::fwprintf(stderr, L"FAIL: expected recording outcome %ls, got %ls.\n",
                           sr::recording_outcome_name(expected),
@@ -185,12 +199,39 @@ int wmain(int argc, wchar_t** argv) {
             std::fwprintf(stderr, L"FAIL: requested startup conversion delay was not triggered.\n");
             result = 12;
         }
+        if (expect_drain_timeout) {
+            const auto diagnostics_path = sr::SessionDiagnostics::path_for_output(
+                controller.output_path());
+            std::wifstream diagnostics{std::filesystem::path(diagnostics_path)};
+            std::wstring line;
+            bool drain_timeout_seen = false;
+            bool final_accounting_seen = false;
+            while (std::getline(diagnostics, line)) {
+                if (line.find(L"writer_drain_timed_out=1") != std::wstring::npos) {
+                    drain_timeout_seen = true;
+                }
+                if (line.find(L"event=writer_final") != std::wstring::npos &&
+                    line.find(L"accepted=") != std::wstring::npos &&
+                    line.find(L"written=") != std::wstring::npos &&
+                    line.find(L"discarded=") != std::wstring::npos) {
+                    final_accounting_seen = true;
+                }
+            }
+            if (!drain_timeout_seen || !final_accounting_seen) {
+                std::fwprintf(stderr,
+                    L"FAIL: expected writer timeout and accepted/written/discarded reconciliation in %ls\n",
+                    diagnostics_path.c_str());
+                result = 13;
+            }
+        }
         std::fwprintf(stdout,
                       L"Stopped; outcome=%ls startup_delay_ms=%u startup_delay_triggered=%u "
+                      L"expected_drain_timeout=%u "
                       L"captured=%u encoded=%u dropped=%u audio_packets=%u\n",
                       sr::recording_outcome_name(outcome),
                       startup_delay_ms,
                       sr::probe_startup_conversion_delay_was_triggered() ? 1u : 0u,
+                      expect_drain_timeout ? 1u : 0u,
                       controller.frames_captured(), controller.frames_encoded(),
                       controller.frames_dropped(), controller.audio_packets_written());
     }

@@ -45,6 +45,7 @@ public:
         uint64_t audio_sink_write_failures = 0;
         uint64_t writer_discarded_packets = 0;
         uint64_t writer_invalid_sample_rejections = 0;
+        uint32_t terminal_pipeline_failures = 0;
         bool writer_drain_timed_out = false;
         uint32_t audio_source_start_failures = 0;
         uint64_t audio_mixer_dropped_packets = 0;

@@ -27,6 +27,7 @@ struct RecordingOutcomeInputs {
     uint64_t audio_write_failures = 0;
     uint64_t audio_queue_rejections = 0;
     uint64_t writer_invalid_sample_rejections = 0;
+    uint64_t terminal_pipeline_failures = 0;
     uint64_t audio_source_start_failures = 0;
     uint64_t audio_mixer_dropped_packets = 0;
     uint64_t audio_mixer_rejected_packets = 0;
@@ -53,6 +54,7 @@ inline bool has_only_scheduled_video_deadline_misses(
         input.audio_queue_drops == 0 && input.audio_resampler_failures == 0 &&
         input.audio_write_failures == 0 && input.audio_queue_rejections == 0 &&
         input.writer_invalid_sample_rejections == 0 &&
+        input.terminal_pipeline_failures == 0 &&
         input.audio_source_start_failures == 0 &&
         input.audio_mixer_dropped_packets == 0 && input.audio_mixer_rejected_packets == 0 &&
         input.encoder_inputs_not_accepted == 0 && input.encoder_input_errors == 0 &&
@@ -79,6 +81,7 @@ inline RecordingOutcome classify_recording_outcome(
         input.audio_write_failures != 0 ||
         input.audio_queue_rejections != 0 ||
         input.writer_invalid_sample_rejections != 0 ||
+        input.terminal_pipeline_failures != 0 ||
         input.audio_source_start_failures != 0 ||
         input.audio_mixer_dropped_packets != 0 ||
         input.audio_mixer_rejected_packets != 0 ||

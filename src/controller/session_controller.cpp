@@ -402,15 +402,9 @@ bool SessionController::start() {
     capture_->set_device_lost_callback([this]() {
         SR_LOG_ERROR(L"[T039] Device-lost event received — auto-stopping recording");
         diagnostics_.write_event(L"event=device_lost stop_requested=1");
-        notify_error(L"\u26A0 Graphics device was reset or removed. Recording stopped.");
         // Do not tear down WGC from inside its FrameArrived callback. Ask the
         // UI thread to start the normal stop worker after this callback exits.
-        if (on_stop_requested_) {
-            on_stop_requested_();
-        } else {
-            SR_LOG_ERROR(L"No stop-request dispatcher is registered; WGC teardown deferred");
-            diagnostics_.write_event(L"event=device_lost stop_dispatcher=missing");
-        }
+        report_recording_loss(L"device_lost", L"graphics_device_removed=1");
     });
 
     encode_running_.store(true, std::memory_order_release);
@@ -449,8 +443,7 @@ bool SessionController::start() {
             storage_->startDiskSpacePolling([this]() {
                 if (!machine_.is_idle()) {
                     SR_LOG_WARN(L"Auto-stopping: disk space critically low");
-                    notify_error(L"\u26A0 Disk space critically low! Recording auto-stopped.");
-                    stop();
+                    report_recording_loss(L"disk_space_low", L"free_space_below_500_mb=1");
                 }
             });
         }
@@ -742,6 +735,8 @@ bool SessionController::stop() {
     diagnostics_stop.writer_discarded_packets = writer_final.queue.discarded_packets;
     diagnostics_stop.writer_invalid_sample_rejections = writer_final.invalid_sample_rejections;
     diagnostics_stop.writer_drain_timed_out = writer_final.writer_drain_timed_out;
+    diagnostics_stop.terminal_pipeline_failures =
+        output_failure_reported_.load(std::memory_order_acquire) ? 1u : 0u;
     diagnostics_stop.audio_source_start_failures = audio_source_start_failures_.load();
     diagnostics_stop.audio_mixer_dropped_packets = audio_mixer_stats_.dropped_packets;
     diagnostics_stop.audio_mixer_rejected_packets = audio_mixer_stats_.rejected_packets;
@@ -815,6 +810,7 @@ bool SessionController::stop() {
     outcome_input.audio_write_failures = diagnostics_stop.audio_write_failures;
     outcome_input.audio_queue_rejections = diagnostics_stop.audio_queue_rejections;
     outcome_input.writer_invalid_sample_rejections = diagnostics_stop.writer_invalid_sample_rejections;
+    outcome_input.terminal_pipeline_failures = diagnostics_stop.terminal_pipeline_failures;
     outcome_input.audio_source_start_failures = diagnostics_stop.audio_source_start_failures;
     outcome_input.audio_mixer_dropped_packets = diagnostics_stop.audio_mixer_dropped_packets;
     outcome_input.audio_mixer_rejected_packets = diagnostics_stop.audio_mixer_rejected_packets;
@@ -1190,29 +1186,34 @@ void SessionController::diagnostics_monitor_loop() {
                                       callback_age >= 20'000;
         const uint32_t current_audio_drops = (audio_ ? audio_->queue_drops() : 0) +
                                              (loopback_audio_ ? loopback_audio_->queue_drops() : 0);
-        const bool audio_lost = recording && current_audio_drops > last_audio_drops;
+        const uint32_t audio_drop_delta = current_audio_drops > last_audio_drops
+            ? current_audio_drops - last_audio_drops : 0;
+        const bool audio_lost = recording && audio_drop_delta != 0;
         last_audio_drops = current_audio_drops;
         if (!write_stall_reported && recording && (write_blocked || video_stalled || callback_stalled || audio_lost)) {
             write_stall_reported = true;
             pipeline_stall_events_.fetch_add(1, std::memory_order_relaxed);
+            const wchar_t* failure_stage = L"watchdog_video_stall";
+            std::wstring failure_detail;
             if (audio_lost) {
-                diagnostics_.write_event(L"event=audio_queue_loss_stop audio_drops=" +
-                                         std::to_wstring(current_audio_drops));
+                failure_stage = L"watchdog_audio_queue_loss";
+                failure_detail = L"audio_drops=" + std::to_wstring(current_audio_drops) +
+                    L" audio_drop_delta=" + std::to_wstring(audio_drop_delta);
             } else if (write_blocked) {
-                diagnostics_.write_event(L"event=mux_write_stalled elapsed_ms=" +
-                                         std::to_wstring(now_ms - write_started));
+                failure_stage = L"watchdog_mux_write_stall";
+                failure_detail = L"active_write_elapsed_ms=" +
+                    std::to_wstring(now_ms - write_started);
             } else if (callback_stalled) {
-                diagnostics_.write_event(L"event=capture_callback_stalled stage=" +
+                failure_stage = L"watchdog_capture_callback_stall";
+                failure_detail = L"capture_stage=" +
                     std::wstring(capture_stage_label(callback_stage)) + L" elapsed_ms=" +
-                    std::to_wstring(callback_age));
+                    std::to_wstring(callback_age);
             } else {
-                diagnostics_.write_event(L"event=video_output_stalled elapsed_ms=" +
-                                         std::to_wstring(now_ms - last_video_progress_ms));
+                failure_stage = L"watchdog_video_output_stall";
+                failure_detail = L"no_video_progress_ms=" +
+                    std::to_wstring(now_ms - last_video_progress_ms);
             }
-            notify_error(audio_lost
-                ? L"Audio was lost because the recorder could not keep up. Stopping to save the remaining recording."
-                : L"Recording output stopped progressing. Stopping to protect the recording; saving may take time.");
-            if (on_stop_requested_) on_stop_requested_();
+            report_recording_loss(failure_stage, failure_detail);
         }
         const auto monitor_now = std::chrono::steady_clock::now();
         if (monitor_now - last_heartbeat < kHeartbeatInterval) {
@@ -1671,6 +1672,8 @@ void SessionController::encode_loop() {
                     L" hold_duration_us=" + std::to_wstring(startup_hold_100ns / 10) +
                     L" startup_backfilled_slots=" +
                     std::to_wstring(pacer_.startup_backfilled_slots()) +
+                    L" startup_backfill_limit_slots=" +
+                    std::to_wstring(pacer_.startup_backfill_limit_slots()) +
                     L" fps=" + std::to_wstring(pacer_.fps()));
             }
             const auto skipped_slots = pacer_.last_skipped_slots();
@@ -1897,9 +1900,10 @@ void SessionController::notify_warning(const std::wstring& msg) {
     if (on_warning_) on_warning_(msg);
 }
 
-void SessionController::report_recording_loss(const wchar_t* stage) {
+void SessionController::report_recording_loss(const wchar_t* stage, const std::wstring& detail) {
     if (output_failure_reported_.exchange(true, std::memory_order_acq_rel)) return;
-    diagnostics_.write_event(L"event=recording_loss stage=" + std::wstring(stage));
+    diagnostics_.write_event(L"event=recording_loss stage=" + std::wstring(stage) +
+                             (detail.empty() ? L"" : L" detail=" + detail));
     // Do not show a modal dialog while the recoverable queue is being drained.
     // The final stop result reports the actual saved/partial path exactly once.
     notify_status(L"Media loss detected. Stopping and saving the recoverable recording...");
@@ -1907,6 +1911,8 @@ void SessionController::report_recording_loss(const wchar_t* stage) {
     pipeline_wake_->notify(PipelineWakeSource::Lifecycle);
     if ((machine_.is_recording() || machine_.is_paused()) && on_stop_requested_) {
         on_stop_requested_();
+    } else if (machine_.is_recording() || machine_.is_paused()) {
+        diagnostics_.write_event(L"event=recording_loss stop_dispatcher=missing");
     }
 }
 

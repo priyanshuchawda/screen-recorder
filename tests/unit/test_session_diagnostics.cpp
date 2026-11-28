@@ -71,6 +71,7 @@ TEST(SessionDiagnosticsTest, StopSummaryMarksIncompleteEncoderDrain) {
     info.audio_queue_rejections = 3;
     info.video_queue_rejections = 2;
     info.writer_drain_timed_out = true;
+    info.terminal_pipeline_failures = 1;
     info.audio_source_start_failures = 2;
     info.diagnostic_log_dropped = 2;
 
@@ -99,6 +100,7 @@ TEST(SessionDiagnosticsTest, StopSummaryMarksIncompleteEncoderDrain) {
     EXPECT_NE(summary.find(L"audio_queue_rejections=3"), std::wstring::npos);
     EXPECT_NE(summary.find(L"video_queue_rejections=2"), std::wstring::npos);
     EXPECT_NE(summary.find(L"writer_drain_timed_out=1"), std::wstring::npos);
+    EXPECT_NE(summary.find(L"terminal_pipeline_failures=1"), std::wstring::npos);
     EXPECT_NE(summary.find(L"audio_source_start_failures=2"), std::wstring::npos);
     EXPECT_NE(summary.find(L"diagnostic_log_dropped=2"), std::wstring::npos);
 }

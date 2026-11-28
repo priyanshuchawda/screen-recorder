@@ -56,6 +56,7 @@ public:
     bool started() const { return started_; }
     bool startup_bootstrap_active() const { return startup_bootstrap_active_; }
     uint64_t startup_backfilled_slots() const { return startup_backfilled_slots_; }
+    uint64_t startup_backfill_limit_slots() const { return fps_; }
     int64_t next_deadline() const {
         return started_ ? deadline_for_slot(next_slot_) : (std::numeric_limits<int64_t>::max)();
     }
@@ -81,12 +82,17 @@ public:
             (remainder * fps_ + fps_ - 1) / kTicksPerSecond;
 
         if (startup_bootstrap_active_) {
-            if (next_slot_ > 0) ++startup_backfilled_slots_;
-            const int64_t output_pts = emit_current_slot(has_new_frame);
-            // Stop backfilling as soon as the next slot is in the future.
-            // Misses after that point use the normal strict accounting path.
-            startup_bootstrap_active_ = output_due(now_pts);
-            return output_pts;
+            // Startup grace is capped at one second of CFR slots. If the
+            // encoder still cannot catch up after that budget, abandon the
+            // stale opening slots and resume strict missed-slot accounting.
+            if (next_slot_ < startup_backfill_limit_slots()) {
+                if (next_slot_ > 0) ++startup_backfilled_slots_;
+                const int64_t output_pts = emit_current_slot(has_new_frame);
+                startup_bootstrap_active_ = next_slot_ < startup_backfill_limit_slots() &&
+                                            output_due(now_pts);
+                return output_pts;
+            }
+            startup_bootstrap_active_ = false;
         }
 
         if (due_slot > next_slot_) {

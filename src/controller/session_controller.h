@@ -258,7 +258,7 @@ private:
     void notify_status(const std::wstring& msg);
     void notify_error (const std::wstring& msg);
     void notify_warning(const std::wstring& msg);
-    void report_recording_loss(const wchar_t* stage);
+    void report_recording_loss(const wchar_t* stage, const std::wstring& detail = {});
 };
 
 } // namespace sr

@@ -119,7 +119,10 @@ target_compile_definitions(recording_probe PRIVATE SR_LOCAL_RECORDING_PROBE)
 add_library(screen_recorder_probe_core STATIC EXCLUDE_FROM_ALL ${SCREEN_RECORDER_CORE_SOURCES})
 target_include_directories(screen_recorder_probe_core PUBLIC ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(screen_recorder_probe_core PUBLIC ${WIN_LIBS})
-target_compile_definitions(screen_recorder_probe_core PRIVATE SR_LOCAL_RECORDING_PROBE)
+target_compile_definitions(screen_recorder_probe_core PRIVATE
+    SR_BUILD_COMMIT=L"${SCREEN_RECORDER_BUILD_COMMIT}"
+    SR_LOCAL_RECORDING_PROBE
+)
 target_link_libraries(recording_probe PRIVATE screen_recorder_probe_core psapi)
 
 # Packaging

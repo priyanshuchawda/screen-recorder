@@ -45,7 +45,7 @@ std::wstring SessionDiagnostics::format_stop_summary(const StopInfo& info) {
                  L"video_sink_write_failures=%llu audio_queue_drops=%u "
                  L"audio_resampler_failures=%u audio_write_failures=%u audio_sample_preparation_failures=%llu audio_samples_not_written=%llu "
                  L"audio_queue_rejections=%llu audio_sink_write_failures=%llu "
-                 L"writer_discarded_packets=%llu writer_invalid_sample_rejections=%llu writer_drain_timed_out=%u "
+                 L"writer_discarded_packets=%llu writer_invalid_sample_rejections=%llu writer_drain_timed_out=%u terminal_pipeline_failures=%u "
                  L"audio_source_start_failures=%u audio_mixer_dropped_packets=%llu "
                  L"audio_mixer_rejected_packets=%llu audio_mixer_high_water_packets=%llu "
                  L"audio_mixer_high_water_bytes=%llu audio_mixer_high_water_duration_100ns=%llu "
@@ -89,6 +89,7 @@ std::wstring SessionDiagnostics::format_stop_summary(const StopInfo& info) {
                  static_cast<unsigned long long>(info.writer_discarded_packets),
                  static_cast<unsigned long long>(info.writer_invalid_sample_rejections),
                  info.writer_drain_timed_out ? 1u : 0u,
+                 info.terminal_pipeline_failures,
                  info.audio_source_start_failures,
                  static_cast<unsigned long long>(info.audio_mixer_dropped_packets),
                  static_cast<unsigned long long>(info.audio_mixer_rejected_packets),

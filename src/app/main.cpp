@@ -6,10 +6,12 @@
 #include <windows.h>
 #include <processthreadsapi.h>
 #include <commctrl.h>
+#include <shellapi.h>
 #include <dwmapi.h>
 #include <string>
 #include <cstdio>
 #include <iterator>
+#include <new>
 #include <thread>
 #include "utils/logging.h"
 #include "utils/qpc_clock.h"
@@ -77,6 +79,7 @@ static HWND g_lbl_path      = nullptr;
 static HWND g_lbl_dropped   = nullptr;
 static HWND g_lbl_profile   = nullptr;
 static HWND g_lbl_title     = nullptr;
+static HWND g_tooltip       = nullptr;
 
 static HBRUSH g_brush_bg    = nullptr;
 static HBRUSH g_brush_header = nullptr;
@@ -88,6 +91,39 @@ static HWND   g_hot_button  = nullptr;
 static bool   g_motion_enabled = true;
 static sr::SessionState g_last_ui_state = sr::SessionState::Idle;
 static bool g_saved_with_warnings = false;
+static std::wstring g_saved_warning_message;
+static std::wstring g_saved_diagnostics_path;
+static std::wstring g_status_tooltip_text;
+static std::wstring g_path_tooltip_text;
+
+static void RemoveTooltipFor(HWND control) {
+    if (!g_tooltip || !control || !g_hwnd) return;
+    TOOLINFOW tool{};
+    tool.cbSize = sizeof(tool);
+    tool.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+    tool.hwnd = g_hwnd;
+    tool.uId = reinterpret_cast<UINT_PTR>(control);
+    SendMessageW(g_tooltip, TTM_DELTOOLW, 0, reinterpret_cast<LPARAM>(&tool));
+}
+
+static void SetTooltipFor(HWND control, std::wstring& storage, const std::wstring& text) {
+    if (!control || !g_hwnd || text.empty()) return;
+    if (!g_tooltip) {
+        g_tooltip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
+            WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX, CW_USEDEFAULT, CW_USEDEFAULT,
+            CW_USEDEFAULT, CW_USEDEFAULT, g_hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (!g_tooltip) return;
+    }
+    TOOLINFOW tool{};
+    tool.cbSize = sizeof(tool);
+    tool.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+    tool.hwnd = g_hwnd;
+    tool.uId = reinterpret_cast<UINT_PTR>(control);
+    RemoveTooltipFor(control);
+    storage = text;
+    tool.lpszText = storage.data();
+    SendMessageW(g_tooltip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&tool));
+}
 
 static constexpr COLORREF kBgColor     = sr::ui::kWindowBackground;
 static constexpr COLORREF kTextColor   = sr::ui::kText;
@@ -260,7 +296,7 @@ void UpdateUI()
     switch (display_state) {
         case sr::SessionState::Idle:
             SetWindowTextW(g_lbl_status, g_saved_with_warnings
-                ? L"Saved with warnings · view diagnostics" : L"Idle");
+                ? L"Saved with warnings · click for details" : L"Idle");
             break;
         case sr::SessionState::Recording: SetWindowTextW(g_lbl_status, L"Recording"); break;
         case sr::SessionState::Paused:    SetWindowTextW(g_lbl_status, L"Paused");    break;
@@ -548,8 +584,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         y += 30;
         CreateWindowW(L"STATIC", L"Status:", WS_VISIBLE | WS_CHILD,
                       12, y, 60, 20, hwnd, nullptr, nullptr, nullptr);
-        g_lbl_status = CreateWindowW(L"STATIC", L"Idle", WS_VISIBLE | WS_CHILD,
-                       78, y, 230, 20, hwnd, (HMENU)ID_LABEL_STATUS, nullptr, nullptr);
+        g_lbl_status = CreateWindowW(L"STATIC", L"Idle", WS_VISIBLE | WS_CHILD | SS_NOTIFY,
+                       78, y, 350, 20, hwnd, (HMENU)ID_LABEL_STATUS, nullptr, nullptr);
 
         y += 30;
         CreateWindowW(L"STATIC", L"Time:", WS_VISIBLE | WS_CHILD,
@@ -569,7 +605,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
         y += 30;
         g_lbl_path = CreateWindowW(L"STATIC", g_storage.outputDirectory().c_str(),
-                     WS_VISIBLE | WS_CHILD | SS_PATHELLIPSIS,
+                     WS_VISIBLE | WS_CHILD | SS_PATHELLIPSIS | SS_NOTIFY,
                      12, y, 700, 20, hwnd, (HMENU)ID_LABEL_PATH, nullptr, nullptr);
 
         y += 38;
@@ -746,8 +782,20 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         break;
     }
     case WM_SR_WARNING: {
+        auto* message = reinterpret_cast<wchar_t*>(lParam);
+        g_saved_warning_message = message ? message : L"Recording saved with warnings.";
+        delete[] message;
+        constexpr wchar_t diagnostics_marker[] = L"Diagnostics: ";
+        const auto diagnostics_pos = g_saved_warning_message.find(diagnostics_marker);
+        g_saved_diagnostics_path = diagnostics_pos == std::wstring::npos
+            ? std::wstring{}
+            : g_saved_warning_message.substr(diagnostics_pos + std::size(diagnostics_marker) - 1);
         g_saved_with_warnings = true;
         UpdateUI();
+        SetTooltipFor(g_lbl_status, g_status_tooltip_text, g_saved_warning_message);
+        const auto output_path = g_controller.output_path();
+        SetTooltipFor(g_lbl_path, g_path_tooltip_text,
+            L"Click to open the saved recording or folder: " + output_path);
         break;
     }
     case WM_SR_STOP_COMPLETE: {
@@ -769,9 +817,34 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     case WM_COMMAND:
         switch (LOWORD(wParam)) {
 
+        case ID_LABEL_STATUS:
+            if (HIWORD(wParam) == STN_CLICKED && !g_saved_diagnostics_path.empty()) {
+                ShellExecuteW(hwnd, L"open", g_saved_diagnostics_path.c_str(),
+                              nullptr, nullptr, SW_SHOWNORMAL);
+            }
+            break;
+
+        case ID_LABEL_PATH:
+            if (HIWORD(wParam) == STN_CLICKED && g_lbl_path) {
+                const int length = GetWindowTextLengthW(g_lbl_path);
+                if (length > 0) {
+                    std::wstring path(static_cast<size_t>(length) + 1, L'\0');
+                    GetWindowTextW(g_lbl_path, path.data(), length + 1);
+                    path.resize(static_cast<size_t>(length));
+                    ShellExecuteW(hwnd, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                }
+            }
+            break;
+
         case ID_BTN_START:
             if (g_controller.start()) {
+                RemoveTooltipFor(g_lbl_status);
+                RemoveTooltipFor(g_lbl_path);
                 g_saved_with_warnings = false;
+                g_saved_warning_message.clear();
+                g_saved_diagnostics_path.clear();
+                g_status_tooltip_text.clear();
+                g_path_tooltip_text.clear();
                 g_record_start_ms = static_cast<int64_t>(sr::QPCClock::instance().now_ms());
                 g_paused_total_ms = 0;
                 SR_LOG_INFO(L"Recording started");
@@ -928,6 +1001,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 // ----------------------------------------------------------------------------
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow)
 {
+    INITCOMMONCONTROLSEX common_controls{};
+    common_controls.dwSize = sizeof(common_controls);
+    common_controls.dwICC = ICC_WIN95_CLASSES;
+    InitCommonControlsEx(&common_controls);
+
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 
     if (!g_brush_bg) {
@@ -979,8 +1057,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow)
         []() {
             if (g_hwnd) PostMessageW(g_hwnd, WM_SR_STOP_REQUEST, 0, 0);
         },
-        [](const std::wstring&) {
-            if (g_hwnd) PostMessageW(g_hwnd, WM_SR_WARNING, 0, 0);
+        [](const std::wstring& warning) {
+            if (!g_hwnd) return;
+            auto* copy = new (std::nothrow) wchar_t[warning.size() + 1];
+            if (!copy) return;
+            wcscpy_s(copy, warning.size() + 1, warning.c_str());
+            if (!PostMessageW(g_hwnd, WM_SR_WARNING, 0, reinterpret_cast<LPARAM>(copy))) {
+                delete[] copy;
+            }
         }
     );
 

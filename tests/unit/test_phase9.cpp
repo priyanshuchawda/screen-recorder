@@ -292,6 +292,26 @@ TEST(M4FixedFramePacer, PauseResumeReanchorDoesNotReenableStartupBootstrap) {
     EXPECT_FALSE(pacer.startup_bootstrap_active());
 }
 
+TEST(M4FixedFramePacer, StartupBackfillStopsAfterOneSecondAndCountsLaterMisses) {
+    for (const uint32_t fps : {30u, 60u}) {
+        sr::FixedFramePacer pacer(fps);
+        pacer.begin_startup(0);
+        const int64_t delayed_ready_pts = 3 * 10'000'000LL;
+
+        for (uint32_t slot = 0; slot < fps; ++slot) {
+            ASSERT_TRUE(pacer.output_due(delayed_ready_pts));
+            const int64_t pts = pacer.emit_due(delayed_ready_pts, slot == 0);
+            EXPECT_EQ(pts, static_cast<int64_t>(slot * 10'000'000ULL / fps));
+        }
+
+        EXPECT_FALSE(pacer.startup_bootstrap_active());
+        EXPECT_EQ(pacer.startup_backfilled_slots(), fps - 1);
+        ASSERT_TRUE(pacer.output_due(delayed_ready_pts));
+        EXPECT_EQ(pacer.emit_due(delayed_ready_pts, true), delayed_ready_pts);
+        EXPECT_EQ(pacer.skipped_slots(), 2u * fps);
+    }
+}
+
 TEST(M4FixedFramePacer, DoesNotExceedRequestedRateDuringIrregularArrivals) {
     sr::FixedFramePacer pacer(30);
     pacer.begin(0);

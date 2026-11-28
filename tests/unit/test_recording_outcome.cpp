@@ -38,6 +38,15 @@ TEST(RecordingOutcomeTest, InvalidWriterSampleIsMediaLoss) {
     EXPECT_EQ(sr::classify_recording_outcome(input), sr::RecordingOutcome::Incomplete);
 }
 
+TEST(RecordingOutcomeTest, TerminalPipelineFailureIsIncompleteEvenIfCountersReconcile) {
+    sr::RecordingOutcomeInputs input;
+    input.finalized = true;
+    input.encoder_drain_complete = true;
+    input.terminal_pipeline_failures = 1;
+    EXPECT_EQ(sr::classify_recording_outcome(input), sr::RecordingOutcome::Incomplete);
+    EXPECT_FALSE(sr::has_only_scheduled_video_deadline_misses(input));
+}
+
 TEST(RecordingOutcomeTest, MissedFixedFrameSlotsMakeFinalizedRecordingIncomplete) {
     sr::RecordingOutcomeInputs input;
     input.finalized = true;
