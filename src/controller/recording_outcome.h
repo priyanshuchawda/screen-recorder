@@ -21,9 +21,12 @@ struct RecordingOutcomeInputs {
     uint64_t capture_resize_failures = 0;
     uint64_t capture_texture_acquisition_failures = 0;
     uint64_t video_write_failures = 0;
+    uint64_t video_queue_rejections = 0;
     uint64_t audio_queue_drops = 0;
     uint64_t audio_resampler_failures = 0;
     uint64_t audio_write_failures = 0;
+    uint64_t audio_queue_rejections = 0;
+    uint64_t writer_invalid_sample_rejections = 0;
     uint64_t audio_source_start_failures = 0;
     uint64_t audio_mixer_dropped_packets = 0;
     uint64_t audio_mixer_rejected_packets = 0;
@@ -46,8 +49,11 @@ inline bool has_only_scheduled_video_deadline_misses(
         input.video_scheduled_frame_drops != 0 && input.frame_drops == 0 &&
         input.video_unsubmitted_frames == 0 && input.capture_resize_failures == 0 &&
         input.capture_texture_acquisition_failures == 0 && input.video_write_failures == 0 &&
+        input.video_queue_rejections == 0 &&
         input.audio_queue_drops == 0 && input.audio_resampler_failures == 0 &&
-        input.audio_write_failures == 0 && input.audio_source_start_failures == 0 &&
+        input.audio_write_failures == 0 && input.audio_queue_rejections == 0 &&
+        input.writer_invalid_sample_rejections == 0 &&
+        input.audio_source_start_failures == 0 &&
         input.audio_mixer_dropped_packets == 0 && input.audio_mixer_rejected_packets == 0 &&
         input.encoder_inputs_not_accepted == 0 && input.encoder_input_errors == 0 &&
         input.encoder_inputs_abandoned == 0 && input.encoder_timestamp_errors == 0 &&
@@ -67,9 +73,12 @@ inline RecordingOutcome classify_recording_outcome(
         input.capture_resize_failures != 0 ||
         input.capture_texture_acquisition_failures != 0 ||
         input.video_write_failures != 0 ||
+        input.video_queue_rejections != 0 ||
         input.audio_queue_drops != 0 ||
         input.audio_resampler_failures != 0 ||
         input.audio_write_failures != 0 ||
+        input.audio_queue_rejections != 0 ||
+        input.writer_invalid_sample_rejections != 0 ||
         input.audio_source_start_failures != 0 ||
         input.audio_mixer_dropped_packets != 0 ||
         input.audio_mixer_rejected_packets != 0 ||

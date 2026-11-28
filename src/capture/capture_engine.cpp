@@ -16,6 +16,7 @@
 #include "encoder/async_mft_limits.h"
 #include "sync/sync_manager.h"
 #include "capture/capture_cadence.h"
+#include "storage/probe_fault_injection.h"
 #include "utils/logging.h"
 
 #include <d3d11_1.h>
@@ -388,6 +389,12 @@ struct CaptureEngineImpl {
         std::shared_ptr<TextureSurfaceLease> surface_lease;
         parent->set_frame_callback_stage(CaptureEngine::FrameCallbackStage::ConvertGpu);
         const auto conversion_started = std::chrono::steady_clock::now();
+        uint32_t probe_startup_delay_ms = 0;
+        if (try_trigger_probe_startup_conversion_delay(probe_startup_delay_ms)) {
+            SR_LOG_WARN(L"[ProbeFault] Delaying first video conversion by %u ms",
+                        probe_startup_delay_ms);
+            Sleep(probe_startup_delay_ms);
+        }
         if (!convert_bgra_to_nv12(bgra_tex.get(), out_idx, surface_lease)) {
             const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - conversion_started).count();

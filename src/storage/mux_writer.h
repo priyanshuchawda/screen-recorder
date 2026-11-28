@@ -72,6 +72,10 @@ public:
         uint64_t audio_samples_enqueued = 0;
         uint64_t video_samples_written = 0;
         uint64_t audio_samples_written = 0;
+        uint64_t video_queue_rejections = 0;
+        uint64_t audio_queue_rejections = 0;
+        uint64_t video_sink_write_failures = 0;
+        uint64_t audio_sink_write_failures = 0;
         uint64_t write_failures = 0;
         uint64_t invalid_sample_rejections = 0;
         uint64_t bytes_written = 0;
@@ -79,6 +83,7 @@ public:
         uint64_t write_total_us = 0;
         uint64_t write_max_us = 0;
         uint64_t writer_drain_ms = 0;
+        bool writer_drain_timed_out = false;
         uint64_t sink_finalize_ms = 0;
         LatencyHistogram::Snapshot write_latency{};
         uint64_t active_sample_bytes = 0;
@@ -126,6 +131,10 @@ private:
     std::atomic<uint64_t> audio_samples_written_{0};
     std::atomic<uint64_t> video_samples_enqueued_{0};
     std::atomic<uint64_t> audio_samples_enqueued_{0};
+    std::atomic<uint64_t> video_queue_rejections_{0};
+    std::atomic<uint64_t> audio_queue_rejections_{0};
+    std::atomic<uint64_t> video_sink_write_failures_{0};
+    std::atomic<uint64_t> audio_sink_write_failures_{0};
     std::atomic<uint64_t> write_total_us_{0};
     std::atomic<uint64_t> write_max_us_{0};
     LatencyHistogram write_latency_;

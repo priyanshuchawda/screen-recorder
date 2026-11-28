@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <deque>
 #include <limits>
+#include <iterator>
 #include <mutex>
 #include <optional>
 #include <utility>
@@ -243,8 +244,20 @@ private:
 
     std::optional<MediaPacket<Payload>> pop_locked(bool track_active = false) {
         if (queue_.empty()) return std::nullopt;
-        MediaPacket<Payload> packet = std::move(queue_.front());
-        queue_.pop_front();
+        // Preserve presentation-time interleaving across streams. Sink writers
+        // can stall one stream while waiting for the other; draining a burst of
+        // audio by arrival order can leave earlier video samples behind it.
+        auto earliest = queue_.begin();
+        bool saw_video = false;
+        bool saw_audio = false;
+        for (auto it = queue_.begin(); it != queue_.end(); ++it) {
+            bool& saw_stream = it->stream == MediaStream::Video ? saw_video : saw_audio;
+            if (saw_stream) continue;
+            saw_stream = true;
+            if (it->pts_100ns < earliest->pts_100ns) earliest = it;
+        }
+        MediaPacket<Payload> packet = std::move(*earliest);
+        queue_.erase(earliest);
         queued_bytes_ -= packet.bytes;
         const uint64_t allocated = packet.allocated_bytes ? packet.allocated_bytes : packet.bytes;
         queued_allocated_bytes_ -= allocated;

@@ -559,6 +559,10 @@ bool SessionController::stop() {
                                  L" elapsed_ms=" + std::to_wstring(encoder_drain_ms));
         SR_LOG_INFO(L"Encoder flush produced %zu samples", leftover.size());
         for (auto& output : leftover) {
+            if (output_failure_reported_.load(std::memory_order_acquire)) {
+                video_unsubmitted_frames_.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
             const auto mux_write_started = std::chrono::steady_clock::now();
             if (muxer_->write_video(output.sample.Get())) {
                 frames_encoded_.fetch_add(1, std::memory_order_relaxed);
@@ -600,9 +604,6 @@ bool SessionController::stop() {
     diagnostics_.write_event(finalized
         ? L"event=stop_stage stage=finalize_mp4 state=complete"
         : L"event=stop_stage stage=finalize_mp4 state=failed");
-    if (!finalized) {
-        notify_error(L"Failed to finalize recording file. Partial file kept.");
-    }
     const auto writer_final = muxer_->snapshot();
     const int64_t first_video_pts = first_scheduled_video_pts_.load(std::memory_order_relaxed);
     const int64_t last_video_pts = last_scheduled_video_pts_.load(std::memory_order_relaxed);
@@ -638,6 +639,11 @@ bool SessionController::stop() {
         std::to_wstring(writer_final.queue.stream_span_high_watermark_100ns) +
         L" rejected=" + std::to_wstring(writer_final.queue.rejected_packets) +
         L" discarded=" + std::to_wstring(writer_final.queue.discarded_packets) +
+        L" video_queue_rejections=" + std::to_wstring(writer_final.video_queue_rejections) +
+        L" audio_queue_rejections=" + std::to_wstring(writer_final.audio_queue_rejections) +
+        L" video_sink_write_failures=" + std::to_wstring(writer_final.video_sink_write_failures) +
+        L" audio_sink_write_failures=" + std::to_wstring(writer_final.audio_sink_write_failures) +
+        L" drain_timed_out=" + std::to_wstring(writer_final.writer_drain_timed_out ? 1 : 0) +
         L" write_failures=" + std::to_wstring(writer_final.write_failures) +
         L" invalid_samples=" + std::to_wstring(writer_final.invalid_sample_rejections) +
         L" write_total_us=" + std::to_wstring(writer_final.write_total_us) +
@@ -707,21 +713,35 @@ bool SessionController::stop() {
     const uint64_t video_not_written =
         writer_final.video_samples_enqueued > writer_final.video_samples_written
             ? writer_final.video_samples_enqueued - writer_final.video_samples_written : 0;
+    diagnostics_stop.video_samples_not_written = video_not_written;
     const auto saturating_failure_count = [](uint32_t base, uint64_t additional) {
         return static_cast<uint32_t>((std::min<uint64_t>)(
             static_cast<uint64_t>(base) + additional,
             (std::numeric_limits<uint32_t>::max)()));
     };
-    diagnostics_stop.video_write_failures =
-        saturating_failure_count(video_write_failures_.load(), video_not_written);
+    diagnostics_stop.video_queue_rejections = writer_final.video_queue_rejections;
+    diagnostics_stop.video_sink_write_failures = writer_final.video_sink_write_failures;
+    const uint64_t non_queue_video_rejections =
+        video_write_failures_.load() > writer_final.video_queue_rejections
+            ? video_write_failures_.load() - writer_final.video_queue_rejections : 0;
+    diagnostics_stop.video_write_failures = saturating_failure_count(
+        static_cast<uint32_t>((std::min<uint64_t>)(non_queue_video_rejections,
+            (std::numeric_limits<uint32_t>::max)())), video_not_written);
     diagnostics_stop.audio_queue_drops = audio_->queue_drops() + loopback_audio_->queue_drops();
     diagnostics_stop.audio_resampler_failures =
         audio_->resampler_failures() + loopback_audio_->resampler_failures();
     const uint64_t audio_not_written =
         writer_final.audio_samples_enqueued > writer_final.audio_samples_written
             ? writer_final.audio_samples_enqueued - writer_final.audio_samples_written : 0;
+    diagnostics_stop.audio_samples_not_written = audio_not_written;
     diagnostics_stop.audio_write_failures =
         saturating_failure_count(audio_write_failures_.load(), audio_not_written);
+    diagnostics_stop.audio_sample_preparation_failures = audio_write_failures_.load();
+    diagnostics_stop.audio_queue_rejections = writer_final.audio_queue_rejections;
+    diagnostics_stop.audio_sink_write_failures = writer_final.audio_sink_write_failures;
+    diagnostics_stop.writer_discarded_packets = writer_final.queue.discarded_packets;
+    diagnostics_stop.writer_invalid_sample_rejections = writer_final.invalid_sample_rejections;
+    diagnostics_stop.writer_drain_timed_out = writer_final.writer_drain_timed_out;
     diagnostics_stop.audio_source_start_failures = audio_source_start_failures_.load();
     diagnostics_stop.audio_mixer_dropped_packets = audio_mixer_stats_.dropped_packets;
     diagnostics_stop.audio_mixer_rejected_packets = audio_mixer_stats_.rejected_packets;
@@ -789,9 +809,12 @@ bool SessionController::stop() {
     outcome_input.capture_resize_failures = diagnostics_stop.capture_resize_failures;
     outcome_input.capture_texture_acquisition_failures = diagnostics_stop.capture_texture_acquisition_failures;
     outcome_input.video_write_failures = diagnostics_stop.video_write_failures;
+    outcome_input.video_queue_rejections = diagnostics_stop.video_queue_rejections;
     outcome_input.audio_queue_drops = diagnostics_stop.audio_queue_drops;
     outcome_input.audio_resampler_failures = diagnostics_stop.audio_resampler_failures;
     outcome_input.audio_write_failures = diagnostics_stop.audio_write_failures;
+    outcome_input.audio_queue_rejections = diagnostics_stop.audio_queue_rejections;
+    outcome_input.writer_invalid_sample_rejections = diagnostics_stop.writer_invalid_sample_rejections;
     outcome_input.audio_source_start_failures = diagnostics_stop.audio_source_start_failures;
     outcome_input.audio_mixer_dropped_packets = diagnostics_stop.audio_mixer_dropped_packets;
     outcome_input.audio_mixer_rejected_packets = diagnostics_stop.audio_mixer_rejected_packets;
@@ -811,15 +834,20 @@ bool SessionController::stop() {
     last_recording_outcome_.store(outcome, std::memory_order_release);
     diagnostics_stop.status = recording_outcome_name(outcome);
     if (outcome == RecordingOutcome::Incomplete) {
-        if (has_only_scheduled_video_deadline_misses(outcome_input)) {
+        if (finalized && has_only_scheduled_video_deadline_misses(outcome_input)) {
             const uint64_t missed = diagnostics_stop.video_scheduled_frame_drops;
             notify_warning(L"The MP4 was saved, but " + std::to_wstring(missed) +
                 (missed == 1 ? L" scheduled video frame deadline was missed. "
                              : L" scheduled video frame deadlines were missed. ") +
-                L"Review the diagnostics file for timing details.");
-        } else {
-            notify_error(L"The MP4 was finalized, but diagnostics found possible missing or invalid media. Review its diagnostics file before relying on it.");
+                L"File: " + current_output_path_ + L" Diagnostics: " + diagnostics_.path());
         }
+        else if (finalized) {
+            notify_warning(L"Recording saved with media loss; review before relying on it. File: " +
+                current_output_path_ + L" Diagnostics: " + diagnostics_.path());
+        }
+    } else if (outcome == RecordingOutcome::FailedPartialKept) {
+        notify_error(L"Recording could not be fully finalized. Recoverable partial file: " +
+            current_partial_path_ + L" Diagnostics: " + diagnostics_.path());
     }
 
     diagnostics_.write_stop(diagnostics_stop);
@@ -1390,6 +1418,7 @@ void SessionController::encode_loop() {
     };
     auto account_video_write = [this, &write_video_timed](IMFSample* sample, bool synthetic,
                                                            uint64_t frame_id = 0) {
+        if (output_failure_reported_.load(std::memory_order_acquire)) return false;
         if (!sample) return false;
         if (write_video_timed(sample)) {
             frames_encoded_.fetch_add(1, std::memory_order_relaxed);
@@ -1415,6 +1444,10 @@ void SessionController::encode_loop() {
                                &async_writer_failure_reported]() {
         VideoEncoder::AsyncEncodedOutput output;
         while (encoder_->try_pop_async_output(output)) {
+            if (output_failure_reported_.load(std::memory_order_acquire)) {
+                video_unsubmitted_frames_.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
             account_video_write(output.sample.Get(), output.synthetic, output.frame_id);
         }
         if (encoder_->async_worker_failed() && !async_encoder_failure_reported) {
@@ -1470,43 +1503,49 @@ void SessionController::encode_loop() {
 
     auto write_mixed_audio = [this, &acquire_audio_sample, &write_audio_timed](
                                  const MixedAudioBlock& mixed) {
+        if (output_failure_reported_.load(std::memory_order_acquire)) return false;
+        const auto preparation_failed = [this] {
+            audio_write_failures_.fetch_add(1, std::memory_order_relaxed);
+            report_recording_loss(L"audio_sample_preparation");
+            return false;
+        };
         if (mixed.stereo.size() > MAXDWORD / sizeof(float)) {
             SR_LOG_ERROR(L"Mixed audio block is too large: %zu samples", mixed.stereo.size());
-            return false;
+            return preparation_failed();
         }
         ComPtr<IMFSample> sample;
         ComPtr<IMFMediaBuffer> buffer;
         const DWORD bytes = static_cast<DWORD>(mixed.stereo.size() * sizeof(float));
-        if (!acquire_audio_sample(bytes, sample, buffer)) return false;
+        if (!acquire_audio_sample(bytes, sample, buffer)) return preparation_failed();
 
         BYTE* data = nullptr;
         HRESULT hr = buffer->Lock(&data, nullptr, nullptr);
         if (FAILED(hr) || !data) {
             SR_LOG_ERROR(L"Mixed audio buffer lock failed: 0x%08X", hr);
-            return false;
+            return preparation_failed();
         }
         std::memcpy(data, mixed.stereo.data(), bytes);
         hr = buffer->Unlock();
         if (FAILED(hr)) {
             SR_LOG_ERROR(L"Mixed audio buffer unlock failed: 0x%08X", hr);
-            return false;
+            return preparation_failed();
         }
         hr = buffer->SetCurrentLength(bytes);
         if (FAILED(hr)) {
             SR_LOG_ERROR(L"Mixed audio SetCurrentLength failed: 0x%08X", hr);
-            return false;
+            return preparation_failed();
         }
         hr = sample->SetSampleTime(mixed.pts);
         if (FAILED(hr)) {
             SR_LOG_ERROR(L"Mixed audio SetSampleTime failed: 0x%08X", hr);
-            return false;
+            return preparation_failed();
         }
         hr = sample->SetSampleDuration(
             static_cast<int64_t>(mixed.frames) * 10'000'000LL /
             static_cast<int64_t>(kAudioOutputRate));
         if (FAILED(hr)) {
             SR_LOG_ERROR(L"Mixed audio SetSampleDuration failed: 0x%08X", hr);
-            return false;
+            return preparation_failed();
         }
 
         diagnostics_stage_.store(DiagnosticsStage::MuxingAudio, std::memory_order_relaxed);
@@ -1515,19 +1554,20 @@ void SessionController::encode_loop() {
             telemetry_.on_audio_written();
             return true;
         }
-        audio_write_failures_.fetch_add(1, std::memory_order_relaxed);
         report_recording_loss(L"audio_mux");
         return false;
     };
 
     // Interleave video and audio. Captures only update the pending image;
     // FixedFramePacer is the sole authority for video sample cadence.
-    while (encode_running_.load(std::memory_order_acquire) ||
+    while (!output_failure_reported_.load(std::memory_order_acquire) &&
+           (encode_running_.load(std::memory_order_acquire) ||
            !frame_queue_->empty() || !audio_queue_->empty() || !loopback_queue_->empty() ||
-           pending_video_frame.has_value())
+           pending_video_frame.has_value()))
     {
         const uint64_t observed_wake_generation = pipeline_wake_->generation();
         drain_async_outputs();
+        if (output_failure_reported_.load(std::memory_order_acquire)) break;
         if (pacer_reset_requested_.exchange(false, std::memory_order_acq_rel)) {
             if (encoder_backpressure_metrics_.waiting()) {
                 encoder_backpressure_metrics_.resolve(
@@ -1748,9 +1788,7 @@ void SessionController::encode_loop() {
             for (unsigned blocks = 0; blocks < 200; ++blocks) {
                 auto mixed = audio_mixer.take();
                 if (!mixed) break;
-                if (!write_mixed_audio(*mixed)) {
-                    audio_write_failures_.fetch_add(1, std::memory_order_relaxed);
-                }
+                if (!write_mixed_audio(*mixed)) break;
                 if (!continue_audio_pass(blocks + 1, mixed->pts,
                                          last_paced_pts, have_last_frame)) break;
             }
@@ -1838,9 +1876,9 @@ void SessionController::encode_loop() {
 
     // Capture is stopped before this thread is joined; flush the mixer reorder
     // window so the final microphone/system audio samples reach the MP4.
-    while (auto mixed = audio_mixer.take(true)) {
-        if (!write_mixed_audio(*mixed)) {
-            audio_write_failures_.fetch_add(1, std::memory_order_relaxed);
+    if (!output_failure_reported_.load(std::memory_order_acquire)) {
+        while (auto mixed = audio_mixer.take(true)) {
+            if (!write_mixed_audio(*mixed)) break;
         }
     }
     audio_mixer_stats_ = audio_mixer.stats();
@@ -1862,7 +1900,11 @@ void SessionController::notify_warning(const std::wstring& msg) {
 void SessionController::report_recording_loss(const wchar_t* stage) {
     if (output_failure_reported_.exchange(true, std::memory_order_acq_rel)) return;
     diagnostics_.write_event(L"event=recording_loss stage=" + std::wstring(stage));
-    notify_error(L"Recording detected unrecoverable media loss. Stopping; review the saved file and diagnostics.");
+    // Do not show a modal dialog while the recoverable queue is being drained.
+    // The final stop result reports the actual saved/partial path exactly once.
+    notify_status(L"Media loss detected. Stopping and saving the recoverable recording...");
+    encode_running_.store(false, std::memory_order_release);
+    pipeline_wake_->notify(PipelineWakeSource::Lifecycle);
     if ((machine_.is_recording() || machine_.is_paused()) && on_stop_requested_) {
         on_stop_requested_();
     }

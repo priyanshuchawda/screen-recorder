@@ -121,6 +121,25 @@ TEST(BoundedMediaQueueTest, CloseAllowsDrainThenWakesEmptyWaiter) {
     EXPECT_FALSE(queue.wait_pop().has_value());
 }
 
+TEST(BoundedMediaQueueTest, DrainsAcceptedStreamsInPresentationTimestampOrder) {
+    Queue queue({8, 100, 50'000'000});
+    ASSERT_EQ(queue.try_push(packet(sr::MediaStream::Audio, 3, 10, 20'000'000, 1'000'000)),
+              sr::MediaQueueResult::Accepted);
+    ASSERT_EQ(queue.try_push(packet(sr::MediaStream::Video, 1, 10, 10'000'000, 3'333'333)),
+              sr::MediaQueueResult::Accepted);
+    ASSERT_EQ(queue.try_push(packet(sr::MediaStream::Audio, 4, 10, 30'000'000, 1'000'000)),
+              sr::MediaQueueResult::Accepted);
+    ASSERT_EQ(queue.try_push(packet(sr::MediaStream::Video, 2, 10, 25'000'000, 3'333'333)),
+              sr::MediaQueueResult::Accepted);
+
+    const std::vector<int> expected{1, 3, 2, 4};
+    for (const int value : expected) {
+        auto item = queue.try_pop();
+        ASSERT_TRUE(item.has_value());
+        EXPECT_EQ(item->payload, value);
+    }
+}
+
 TEST(BoundedMediaQueueTest, DiscardOnFailureIsExplicitAndWakesWaiter) {
     Queue queue({4, 100, 50'000'000});
     ASSERT_EQ(queue.try_push(packet(sr::MediaStream::Audio, 1, 20, 0, 10'000'000)),

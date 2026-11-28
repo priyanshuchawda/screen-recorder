@@ -19,6 +19,25 @@ TEST(RecordingOutcomeTest, FinalizedContainerWithKnownMediaLossIsIncomplete) {
     EXPECT_EQ(sr::classify_recording_outcome(input), sr::RecordingOutcome::Incomplete);
 }
 
+TEST(RecordingOutcomeTest, StreamSpecificWriterQueueRejectionIsMediaLoss) {
+    sr::RecordingOutcomeInputs input;
+    input.finalized = true;
+    input.encoder_drain_complete = true;
+    input.audio_queue_rejections = 1;
+    EXPECT_EQ(sr::classify_recording_outcome(input), sr::RecordingOutcome::Incomplete);
+    input.audio_queue_rejections = 0;
+    input.video_queue_rejections = 1;
+    EXPECT_EQ(sr::classify_recording_outcome(input), sr::RecordingOutcome::Incomplete);
+}
+
+TEST(RecordingOutcomeTest, InvalidWriterSampleIsMediaLoss) {
+    sr::RecordingOutcomeInputs input;
+    input.finalized = true;
+    input.encoder_drain_complete = true;
+    input.writer_invalid_sample_rejections = 1;
+    EXPECT_EQ(sr::classify_recording_outcome(input), sr::RecordingOutcome::Incomplete);
+}
+
 TEST(RecordingOutcomeTest, MissedFixedFrameSlotsMakeFinalizedRecordingIncomplete) {
     sr::RecordingOutcomeInputs input;
     input.finalized = true;

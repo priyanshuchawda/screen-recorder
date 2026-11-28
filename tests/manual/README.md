@@ -25,6 +25,23 @@ six seconds for either scenario; the probe requires a `complete` result.
 .\build\Release\recording_probe.exe $probeOutput 30 15 --stop-paused
 ```
 
+To validate the one-time slow-start CFR bootstrap with real hardware encoding and
+an MP4, request a delay before the first GPU conversion. The delay is compiled
+only into the opt-in probe core. These runs record the desktop and microphone;
+use a private disposable output directory. Test 30 and 60 FPS separately:
+
+```powershell
+.\build\Release\recording_probe.exe $probeOutput 20 --fps 30 --startup-delay-ms 70
+.\build\Release\recording_probe.exe $probeOutput 20 --fps 60 --startup-delay-ms 500
+```
+
+The probe fails if the delay was not triggered or if the recording outcome is
+not `complete`. Check the diagnostics for `video_timeline_started` and
+`video_startup_hold_completed`, then use FFprobe to confirm consecutive video
+packet timestamps and nominal frame durations, with audio remaining on the
+shared session clock. Repeat with 70 ms at 60 FPS and 500 ms at 30 FPS if the
+first two runs pass.
+
 Keep the animated window visible and wait for the process to stop. The output
 path and counters are printed to the console; the diagnostics file is under
 `_diagnostics` in the supplied output directory. Check the entire video for

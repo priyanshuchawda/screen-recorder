@@ -41,8 +41,11 @@ std::wstring SessionDiagnostics::format_stop_summary(const StopInfo& info) {
                  L"frames_captured=%u frames_encoded=%u frames_dropped=%u "
                  L"video_scheduled_frame_drops=%llu video_unsubmitted_frames=%llu "
                  L"capture_resize_failures=%u capture_texture_acquisition_failures=%u "
-                 L"queue_drops=%u video_write_failures=%u audio_queue_drops=%u "
-                 L"audio_resampler_failures=%u audio_write_failures=%u "
+                 L"queue_drops=%u video_write_failures=%u video_samples_not_written=%llu video_queue_rejections=%llu "
+                 L"video_sink_write_failures=%llu audio_queue_drops=%u "
+                 L"audio_resampler_failures=%u audio_write_failures=%u audio_sample_preparation_failures=%llu audio_samples_not_written=%llu "
+                 L"audio_queue_rejections=%llu audio_sink_write_failures=%llu "
+                 L"writer_discarded_packets=%llu writer_invalid_sample_rejections=%llu writer_drain_timed_out=%u "
                  L"audio_source_start_failures=%u audio_mixer_dropped_packets=%llu "
                  L"audio_mixer_rejected_packets=%llu audio_mixer_high_water_packets=%llu "
                  L"audio_mixer_high_water_bytes=%llu audio_mixer_high_water_duration_100ns=%llu "
@@ -73,9 +76,19 @@ std::wstring SessionDiagnostics::format_stop_summary(const StopInfo& info) {
                  info.capture_texture_acquisition_failures,
                  info.queue_drops,
                  info.video_write_failures,
+                 static_cast<unsigned long long>(info.video_samples_not_written),
+                 static_cast<unsigned long long>(info.video_queue_rejections),
+                 static_cast<unsigned long long>(info.video_sink_write_failures),
                  info.audio_queue_drops,
                  info.audio_resampler_failures,
                  info.audio_write_failures,
+                 static_cast<unsigned long long>(info.audio_sample_preparation_failures),
+                 static_cast<unsigned long long>(info.audio_samples_not_written),
+                 static_cast<unsigned long long>(info.audio_queue_rejections),
+                 static_cast<unsigned long long>(info.audio_sink_write_failures),
+                 static_cast<unsigned long long>(info.writer_discarded_packets),
+                 static_cast<unsigned long long>(info.writer_invalid_sample_rejections),
+                 info.writer_drain_timed_out ? 1u : 0u,
                  info.audio_source_start_failures,
                  static_cast<unsigned long long>(info.audio_mixer_dropped_packets),
                  static_cast<unsigned long long>(info.audio_mixer_rejected_packets),

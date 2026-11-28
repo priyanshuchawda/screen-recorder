@@ -47,6 +47,10 @@ bool MuxWriter::initialize(const std::wstring& partial_path,
     audio_samples_written_.store(0, std::memory_order_relaxed);
     video_samples_enqueued_.store(0, std::memory_order_relaxed);
     audio_samples_enqueued_.store(0, std::memory_order_relaxed);
+    video_queue_rejections_.store(0, std::memory_order_relaxed);
+    audio_queue_rejections_.store(0, std::memory_order_relaxed);
+    video_sink_write_failures_.store(0, std::memory_order_relaxed);
+    audio_sink_write_failures_.store(0, std::memory_order_relaxed);
     write_total_us_.store(0, std::memory_order_relaxed);
     write_max_us_.store(0, std::memory_order_relaxed);
     write_latency_.reset();
@@ -290,6 +294,11 @@ bool MuxWriter::enqueue_sample(MediaStream stream, IMFSample* sample) {
     } else if (result != MediaQueueResult::Closed) {
         last_error_.store(HRESULT_FROM_WIN32(ERROR_BUFFER_OVERFLOW), std::memory_order_release);
     }
+    if (stream == MediaStream::Video) {
+        video_queue_rejections_.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        audio_queue_rejections_.fetch_add(1, std::memory_order_relaxed);
+    }
     SR_LOG_ERROR(L"Media writer queue rejected %s packet (bytes=%u pts_100ns=%lld reason=%u)",
         stream == MediaStream::Video ? L"video" : L"audio", bytes, pts,
         static_cast<unsigned>(result));
@@ -327,11 +336,30 @@ bool MuxWriter::write_sample(AsyncWriter::Packet& packet) {
                previous, elapsed_us, std::memory_order_relaxed)) {}
 
     if (elapsed_ms >= 250) {
-        SR_LOG_WARN(L"Slow %s WriteSample: elapsed_ms=%llu pts_100ns=%lld last_video_pts_100ns=%lld last_audio_pts_100ns=%lld hr=0x%08X",
-            packet.stream == MediaStream::Video ? L"video" : L"audio", elapsed_ms, pts,
-            last_video_pts(), last_audio_pts(), hr);
+        MF_SINK_WRITER_STATISTICS sink_stats{};
+        sink_stats.cb = sizeof(sink_stats);
+        const HRESULT stats_hr = worker_sink_writer_->GetStatistics(stream_index, &sink_stats);
+        const int64_t other_stream_pts = packet.stream == MediaStream::Video
+            ? last_audio_pts() : last_video_pts();
+        const int64_t stream_skew_100ns = other_stream_pts >= 0 ? pts - other_stream_pts : 0;
+        if (SUCCEEDED(stats_hr)) {
+            SR_LOG_WARN(L"Slow %s WriteSample: elapsed_ms=%llu pts_100ns=%lld last_video_pts_100ns=%lld last_audio_pts_100ns=%lld other_stream_skew_100ns=%lld sink_last_received_100ns=%lld sink_last_processed_100ns=%lld sink_queued_bytes=%u sink_outstanding_requests=%u hr=0x%08X",
+                packet.stream == MediaStream::Video ? L"video" : L"audio", elapsed_ms, pts,
+                last_video_pts(), last_audio_pts(), stream_skew_100ns,
+                sink_stats.llLastTimestampReceived, sink_stats.llLastTimestampProcessed,
+                sink_stats.dwByteCountQueued, sink_stats.dwNumOutstandingSinkSampleRequests, hr);
+        } else {
+            SR_LOG_WARN(L"Slow %s WriteSample: elapsed_ms=%llu pts_100ns=%lld last_video_pts_100ns=%lld last_audio_pts_100ns=%lld other_stream_skew_100ns=%lld statistics_hr=0x%08X write_hr=0x%08X",
+                packet.stream == MediaStream::Video ? L"video" : L"audio", elapsed_ms, pts,
+                last_video_pts(), last_audio_pts(), stream_skew_100ns, stats_hr, hr);
+        }
     }
     if (FAILED(hr)) {
+        if (packet.stream == MediaStream::Video) {
+            video_sink_write_failures_.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            audio_sink_write_failures_.fetch_add(1, std::memory_order_relaxed);
+        }
         last_error_.store(hr, std::memory_order_release);
         SR_LOG_ERROR(L"WriteSample (%s) failed: 0x%08X",
             packet.stream == MediaStream::Video ? L"video" : L"audio", hr);
@@ -356,6 +384,10 @@ MuxWriter::StatsSnapshot MuxWriter::snapshot() const {
             audio_samples_enqueued_.load(std::memory_order_relaxed),
             video_samples_written_.load(std::memory_order_relaxed),
             audio_samples_written_.load(std::memory_order_relaxed),
+            video_queue_rejections_.load(std::memory_order_relaxed),
+            audio_queue_rejections_.load(std::memory_order_relaxed),
+            video_sink_write_failures_.load(std::memory_order_relaxed),
+            audio_sink_write_failures_.load(std::memory_order_relaxed),
             state.write_failures,
             invalid_sample_rejections_.load(std::memory_order_relaxed),
             bytes_written_.load(std::memory_order_relaxed),
@@ -363,6 +395,7 @@ MuxWriter::StatsSnapshot MuxWriter::snapshot() const {
             write_total_us_.load(std::memory_order_relaxed),
             write_max_us_.load(std::memory_order_relaxed),
             writer_drain_ms_.load(std::memory_order_relaxed),
+            state.drain_timed_out,
             sink_finalize_ms_.load(std::memory_order_relaxed),
             write_latency_.snapshot(),
             active_sample_bytes_.load(std::memory_order_acquire),
@@ -377,17 +410,28 @@ bool MuxWriter::finalize() {
     initialized_.store(false, std::memory_order_release);
     finalize_requested_.store(true, std::memory_order_release);
 
-    const bool packets_drained = writer_.finish();
+    const bool packets_drained = writer_.finish(std::chrono::seconds(15),
+        [this](uint64_t written, uint64_t accepted) {
+            const auto state = writer_.snapshot();
+            const ULONGLONG active_started = active_write_started_ms_.load(std::memory_order_acquire);
+            const uint64_t active_age_ms = active_started == 0 ? 0 : GetTickCount64() - active_started;
+            SR_LOG_WARN(L"Media writer drain progress: written=%llu accepted=%llu queued=%zu active_write_age_ms=%llu",
+                static_cast<unsigned long long>(written),
+                static_cast<unsigned long long>(accepted), state.queue.packet_count,
+                static_cast<unsigned long long>(active_age_ms));
+        });
     writer_drain_ms_.store(writer_.snapshot().drain_ms, std::memory_order_relaxed);
     const auto writer_state = snapshot();
 
     const HRESULT hr = sink_finalize_result_.load(std::memory_order_acquire);
 
     if (!packets_drained || FAILED(hr)) {
+        const auto async_state = writer_.snapshot();
         if (!packets_drained) {
-            SR_LOG_ERROR(L"Media writer did not drain all accepted samples: accepted=%llu written=%llu discarded=%llu",
+            SR_LOG_ERROR(L"Media writer did not drain all accepted samples: accepted=%llu written=%llu discarded=%llu drain_timeout=%u partial='%s'",
                 writer_state.samples_enqueued, writer_state.samples_written,
-                writer_state.queue.discarded_packets);
+                writer_state.queue.discarded_packets, async_state.drain_timed_out ? 1u : 0u,
+                partial_path_.c_str());
         }
         if (FAILED(hr)) SR_LOG_ERROR(L"SinkWriter::Finalize failed: 0x%08X", hr);
         SR_LOG_WARN(L"Keeping partial file (not renaming to .mp4): %s", partial_path_.c_str());

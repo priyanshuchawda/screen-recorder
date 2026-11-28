@@ -16,6 +16,35 @@ inline std::atomic<bool>& probe_audio_stall_triggered_state() noexcept {
     return triggered;
 }
 
+inline std::atomic<bool>& probe_startup_conversion_delay_triggered_state() noexcept {
+    static std::atomic<bool> triggered{false};
+    return triggered;
+}
+
+inline uint32_t probe_startup_conversion_delay_config_ms() noexcept {
+    wchar_t value[32]{};
+    const DWORD length = GetEnvironmentVariableW(
+        L"SR_PROBE_STARTUP_CONVERSION_DELAY_MS", value,
+        static_cast<DWORD>(sizeof(value) / sizeof(value[0])));
+    if (length == 0 || length >= sizeof(value) / sizeof(value[0])) return 0;
+    wchar_t* end = nullptr;
+    const unsigned long parsed = wcstoul(value, &end, 10);
+    if (!end || *end != L'\0' || parsed == 0) return 0;
+    return static_cast<uint32_t>((parsed > 5'000UL) ? 5'000UL : parsed);
+}
+
+inline bool try_trigger_probe_startup_conversion_delay(uint32_t& delay_ms) noexcept {
+    delay_ms = probe_startup_conversion_delay_config_ms();
+    if (delay_ms == 0) return false;
+    bool expected = false;
+    return probe_startup_conversion_delay_triggered_state().compare_exchange_strong(
+        expected, true, std::memory_order_acq_rel);
+}
+
+inline bool probe_startup_conversion_delay_was_triggered() noexcept {
+    return probe_startup_conversion_delay_triggered_state().load(std::memory_order_acquire);
+}
+
 inline uint64_t probe_audio_stall_after_writes() noexcept {
     wchar_t value[32]{};
     const DWORD length = GetEnvironmentVariableW(L"SR_PROBE_STALL_AUDIO_AFTER_WRITES", value,
@@ -55,6 +84,9 @@ inline bool probe_audio_stall_was_triggered() noexcept {
 inline bool try_trigger_probe_audio_stall(uint64_t) noexcept { return false; }
 inline bool probe_audio_stall_was_triggered() noexcept { return false; }
 inline uint32_t probe_audio_stall_duration_ms() noexcept { return 0; }
+inline uint32_t probe_startup_conversion_delay_config_ms() noexcept { return 0; }
+inline bool try_trigger_probe_startup_conversion_delay(uint32_t&) noexcept { return false; }
+inline bool probe_startup_conversion_delay_was_triggered() noexcept { return false; }
 #endif
 
 } // namespace sr

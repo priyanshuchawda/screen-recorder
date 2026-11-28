@@ -38,8 +38,11 @@ static LRESULT CALLBACK probe_window(HWND window, UINT message, WPARAM wparam, L
 }
 
 int wmain(int argc, wchar_t** argv) {
-    if (argc < 3 || argc > 5) {
-        std::fwprintf(stderr, L"Usage: recording_probe OUTPUT_DIRECTORY SECONDS [15] [--pause-resume|--stop-paused]\n");
+    if (argc < 3 || argc > 9) {
+        std::fwprintf(stderr,
+            L"Usage: recording_probe OUTPUT_DIRECTORY SECONDS [15] "
+            L"[--pause-resume|--stop-paused] [--fps 30|60] "
+            L"[--startup-delay-ms 1..5000]\n");
         return 2;
     }
     const int seconds = _wtoi(argv[2]);
@@ -47,6 +50,9 @@ int wmain(int argc, wchar_t** argv) {
     bool low_rate = false;
     bool pause_resume_test = false;
     bool stop_paused_test = false;
+    bool fps_override = false;
+    uint32_t requested_fps = 60;
+    uint32_t startup_delay_ms = 0;
     for (int i = 3; i < argc; ++i) {
         if (wcscmp(argv[i], L"15") == 0 && !low_rate) {
             low_rate = true;
@@ -54,12 +60,26 @@ int wmain(int argc, wchar_t** argv) {
             pause_resume_test = true;
         } else if (wcscmp(argv[i], L"--stop-paused") == 0 && !stop_paused_test) {
             stop_paused_test = true;
+        } else if (wcscmp(argv[i], L"--fps") == 0 && !fps_override && i + 1 < argc) {
+            const long fps = _wtol(argv[++i]);
+            if (fps != 30 && fps != 60) return 2;
+            requested_fps = static_cast<uint32_t>(fps);
+            fps_override = true;
+        } else if (wcscmp(argv[i], L"--startup-delay-ms") == 0 &&
+                   startup_delay_ms == 0 && i + 1 < argc) {
+            const long delay = _wtol(argv[++i]);
+            if (delay < 1 || delay > 5'000) return 2;
+            startup_delay_ms = static_cast<uint32_t>(delay);
+            wchar_t delay_text[16]{};
+            swprintf_s(delay_text, L"%u", startup_delay_ms);
+            if (!SetEnvironmentVariableW(
+                    L"SR_PROBE_STARTUP_CONVERSION_DELAY_MS", delay_text)) return 2;
         } else {
             std::fwprintf(stderr, L"Invalid or repeated probe option: %ls\n", argv[i]);
             return 2;
         }
     }
-    if ((pause_resume_test && stop_paused_test) ||
+    if ((low_rate && fps_override) || (pause_resume_test && stop_paused_test) ||
         ((pause_resume_test || stop_paused_test) && seconds < 6)) return 2;
 #ifdef SR_LOCAL_RECORDING_PROBE
     wchar_t stall_value[2]{};
@@ -69,6 +89,7 @@ int wmain(int argc, wchar_t** argv) {
 #else
     const bool stall_requested = false;
 #endif
+    const bool startup_delay_requested = startup_delay_ms != 0;
     if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) return 3;
     WNDCLASSW cls{};
     cls.lpfnWndProc = probe_window;
@@ -93,7 +114,7 @@ int wmain(int argc, wchar_t** argv) {
                 [&stop_requested]() { stop_requested.store(true); })) return 6;
         sr::EncoderProfile profile{};
         profile.width = 1920; profile.height = 1080;
-        profile.fps = 60; profile.bitrate_bps = 10'000'000;
+        profile.fps = requested_fps; profile.bitrate_bps = 10'000'000;
         if (low_rate) {
             profile.width = 640; profile.height = 360;
             profile.fps = 15; profile.bitrate_bps = 1'000'000;
@@ -159,8 +180,17 @@ int wmain(int argc, wchar_t** argv) {
             std::fwprintf(stderr, L"FAIL: requested audio writer stall was not triggered.\n");
             result = 9;
         }
-        std::fwprintf(stdout, L"Stopped; outcome=%ls captured=%u encoded=%u dropped=%u audio_packets=%u\n",
+        if (startup_delay_requested &&
+            !sr::probe_startup_conversion_delay_was_triggered()) {
+            std::fwprintf(stderr, L"FAIL: requested startup conversion delay was not triggered.\n");
+            result = 12;
+        }
+        std::fwprintf(stdout,
+                      L"Stopped; outcome=%ls startup_delay_ms=%u startup_delay_triggered=%u "
+                      L"captured=%u encoded=%u dropped=%u audio_packets=%u\n",
                       sr::recording_outcome_name(outcome),
+                      startup_delay_ms,
+                      sr::probe_startup_conversion_delay_was_triggered() ? 1u : 0u,
                       controller.frames_captured(), controller.frames_encoded(),
                       controller.frames_dropped(), controller.audio_packets_written());
     }
