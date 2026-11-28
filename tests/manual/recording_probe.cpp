@@ -5,12 +5,105 @@
 #include <cstdio>
 #include <cstdlib>
 #include <atomic>
+#include <charconv>
+#include <cctype>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <limits>
+#include <string>
+#include <vector>
 #include "controller/session_controller.h"
 #include "storage/storage_manager.h"
 #include "storage/probe_fault_injection.h"
 #include "utils/session_diagnostics.h"
+
+static bool parse_unsigned_field(const std::string& line, const char* name,
+                                 uint64_t& value) {
+    const std::string field = std::string(name) + '=';
+    size_t position = 0;
+    while ((position = line.find(field, position)) != std::string::npos) {
+        if (position != 0 &&
+            (std::isalnum(static_cast<unsigned char>(line[position - 1])) ||
+             line[position - 1] == '_')) {
+            position += field.size();
+            continue;
+        }
+        const size_t begin = position + field.size();
+        size_t end = begin;
+        while (end < line.size() && line[end] >= '0' && line[end] <= '9') ++end;
+        if (end == begin || (end < line.size() && !std::isspace(
+                static_cast<unsigned char>(line[end])))) return false;
+        const auto parsed = std::from_chars(line.data() + begin, line.data() + end, value);
+        return parsed.ec == std::errc{} && parsed.ptr == line.data() + end;
+    }
+    return false;
+}
+
+static bool run_media_tool(const wchar_t* tool_name, const std::wstring& arguments,
+                           DWORD& exit_code) {
+    std::vector<wchar_t> executable(32768);
+    const DWORD executable_length = SearchPathW(nullptr, tool_name, nullptr,
+        static_cast<DWORD>(executable.size()), executable.data(), nullptr);
+    if (executable_length == 0 || executable_length >= executable.size()) return false;
+
+    std::wstring command = L"\"" + std::wstring(executable.data()) + L"\" " + arguments;
+    std::vector<wchar_t> mutable_command(command.begin(), command.end());
+    mutable_command.push_back(L'\0');
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(executable.data(), mutable_command.data(), nullptr, nullptr,
+                        FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process)) {
+        return false;
+    }
+    const DWORD wait_result = WaitForSingleObject(process.hProcess, 120'000);
+    if (wait_result != WAIT_OBJECT_0) {
+        TerminateProcess(process.hProcess, ERROR_TIMEOUT);
+        WaitForSingleObject(process.hProcess, INFINITE);
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+        return false;
+    }
+    const bool got_exit_code = GetExitCodeProcess(process.hProcess, &exit_code) != FALSE;
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    return got_exit_code && exit_code == 0;
+}
+
+static bool verify_partial_media(const std::wstring& partial_path) {
+    std::error_code error;
+    const auto size = std::filesystem::file_size(std::filesystem::path(partial_path), error);
+    if (error || size == 0) {
+        std::fwprintf(stderr, L"FAIL: expected nonempty retained partial file: %ls\n",
+                      partial_path.c_str());
+        return false;
+    }
+
+    const std::wstring quoted_path = L"\"" + partial_path + L"\"";
+    DWORD ffprobe_exit = (std::numeric_limits<DWORD>::max)();
+    if (!run_media_tool(L"ffprobe.exe",
+            L"-v error -select_streams v:0 -count_packets "
+            L"-show_entries stream=codec_name,nb_read_packets "
+            L"-of default=noprint_wrappers=1 " + quoted_path, ffprobe_exit)) {
+        std::fwprintf(stderr,
+            L"FAIL: FFprobe could not inspect the retained partial file (exit=%lu). "
+            L"Install FFmpeg and ensure ffprobe.exe is on PATH.\n", ffprobe_exit);
+        return false;
+    }
+
+    DWORD ffmpeg_exit = (std::numeric_limits<DWORD>::max)();
+    if (!run_media_tool(L"ffmpeg.exe",
+            L"-v error -xerror -i " + quoted_path + L" -f null NUL", ffmpeg_exit)) {
+        std::fwprintf(stderr,
+            L"FAIL: FFmpeg could not fully decode the retained partial file (exit=%lu). "
+            L"Install FFmpeg and ensure ffmpeg.exe is on PATH.\n", ffmpeg_exit);
+        return false;
+    }
+    std::fwprintf(stdout, L"Partial media verified: %llu bytes; FFprobe and full FFmpeg decode passed.\n",
+                  static_cast<unsigned long long>(size));
+    return true;
+}
 
 static LRESULT CALLBACK probe_window(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
     switch (message) {
@@ -202,26 +295,48 @@ int wmain(int argc, wchar_t** argv) {
         if (expect_drain_timeout) {
             const auto diagnostics_path = sr::SessionDiagnostics::path_for_output(
                 controller.output_path());
-            std::wifstream diagnostics{std::filesystem::path(diagnostics_path)};
-            std::wstring line;
+            std::ifstream diagnostics{std::filesystem::path(diagnostics_path), std::ios::binary};
+            std::string line;
             bool drain_timeout_seen = false;
-            bool final_accounting_seen = false;
+            bool final_event_seen = false;
+            uint64_t accepted = 0;
+            uint64_t written = 0;
+            uint64_t discarded = 0;
             while (std::getline(diagnostics, line)) {
-                if (line.find(L"writer_drain_timed_out=1") != std::wstring::npos) {
+                if (line.find("writer_drain_timed_out=1") != std::string::npos) {
                     drain_timeout_seen = true;
                 }
-                if (line.find(L"event=writer_final") != std::wstring::npos &&
-                    line.find(L"accepted=") != std::wstring::npos &&
-                    line.find(L"written=") != std::wstring::npos &&
-                    line.find(L"discarded=") != std::wstring::npos) {
-                    final_accounting_seen = true;
+                if (line.find("event=writer_final") != std::string::npos) {
+                    final_event_seen = parse_unsigned_field(line, "accepted", accepted) &&
+                        parse_unsigned_field(line, "written", written) &&
+                        parse_unsigned_field(line, "discarded", discarded);
                 }
             }
-            if (!drain_timeout_seen || !final_accounting_seen) {
+            const bool reconciled = final_event_seen && written <= accepted &&
+                discarded == accepted - written;
+            if (!drain_timeout_seen || !reconciled) {
                 std::fwprintf(stderr,
-                    L"FAIL: expected writer timeout and accepted/written/discarded reconciliation in %ls\n",
-                    diagnostics_path.c_str());
+                    L"FAIL: expected writer drain timeout and exact accepted=written+discarded "
+                    L"accounting in %ls (accepted=%llu written=%llu discarded=%llu)\n",
+                    diagnostics_path.c_str(),
+                    static_cast<unsigned long long>(accepted),
+                    static_cast<unsigned long long>(written),
+                    static_cast<unsigned long long>(discarded));
                 result = 13;
+            }
+
+            std::wstring partial_path = controller.output_path();
+            constexpr wchar_t final_extension[] = L".mp4";
+            const size_t extension_position = partial_path.rfind(final_extension);
+            if (extension_position == std::wstring::npos ||
+                extension_position + std::size(final_extension) - 1 != partial_path.size()) {
+                std::fwprintf(stderr, L"FAIL: could not derive partial media path from %ls\n",
+                              controller.output_path().c_str());
+                result = 14;
+            } else {
+                partial_path.replace(extension_position, std::size(final_extension) - 1,
+                                     L".partial.mp4");
+                if (!verify_partial_media(partial_path)) result = 15;
             }
         }
         std::fwprintf(stdout,

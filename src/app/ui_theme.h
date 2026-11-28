@@ -69,7 +69,7 @@ struct StatusVisual {
     COLORREF fill;
     COLORREF border;
     COLORREF text;
-    bool animated;
+    bool animated = false;
 };
 
 constexpr ButtonVisual button_visual(ButtonRole role,

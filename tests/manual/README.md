@@ -65,8 +65,10 @@ Remove-Item Env:SR_PROBE_STALL_AUDIO_AFTER_WRITES -ErrorAction SilentlyContinue
 ```
 
 Pass `15` as the optional third argument to use the 360p/15 fps profile;
-omit it to use 1080p/60 fps. The watchdog should report `event=mux_write_stalled`, request a stop, and
-finalize after the injected delay returns. The delay is compiled only into a
+omit it to use 1080p/60 fps. If the active-write watchdog fires, diagnostics
+should report `event=recording_loss stage=watchdog_mux_write_stall`; a queue
+rejection can instead latch terminal loss before the watchdog fires. The probe
+should request a stop and finalize after the injected delay returns. The delay is compiled only into a
 separate probe-only copy of the recording core, never the production app. The
 probe exits with a failure if the requested injection was not actually triggered
 or if the finalized outcome is not `incomplete` for the injected stall (the
@@ -78,7 +80,9 @@ interrupted by this watchdog; the partial file may still require recovery.
 To exercise the writer's 15-second queued-media drain deadline separately,
 use disposable probe content and a 30-second injected delay. The probe expects
 `failed_partial_kept`, checks for `writer_drain_timed_out=1`, and requires the
-diagnostics to account for accepted, written and discarded packets:
+diagnostics to satisfy `accepted = written + discarded`. It also requires a
+nonempty retained `.partial.mp4`, then probes and fully decodes it with FFprobe
+and FFmpeg. Ensure both executables are on `PATH` before this test:
 
 ```powershell
 $env:SR_PROBE_STALL_AUDIO = '1'
@@ -90,7 +94,7 @@ Remove-Item Env:SR_PROBE_STALL_AUDIO_MS
 Remove-Item Env:SR_PROBE_STALL_AUDIO_AFTER_WRITES
 ```
 
-This verifies the queue-drain timeout and best-effort finalization path after
-the injected active write returns. It does not test safely interrupting a
+This verifies the queue-drain timeout, packet accounting, and best-effort
+partial-file recovery after the injected active write returns. It does not test safely interrupting a
 permanently hung operating-system or vendor-driver call; the worker remains
 joined and retains its COM resources until that call returns.
