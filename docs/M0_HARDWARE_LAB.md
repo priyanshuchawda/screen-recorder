@@ -554,7 +554,7 @@ Full Debug and Release builds and CTest each passed 303/303.
 
 | Area | Evidence/status |
 | --- | --- |
-| Integrated Debug and Release suites | 303/303 passed in each configuration after startup-frame retention and timeout coverage; the current probe-only fault addition is pending the rerun below |
+| Integrated Debug and Release suites | 303/303 passed in each configuration on commit `821fce2`; the subsequent benchmark-only script correction passed the focused PowerShell integrity suite and all 303 Release CTests |
 | Hardware encoder | Intel Quick Sync MFT activated and produced decodable H.264 output; adapter association at production selection is unknown |
 | CPU trace | Loss-free short trace analyzed with xperf; WPA function-level analysis blocked by incomplete toolkit installation and private symbols |
 | GPU trace | Loss-free trace inspected in GPUView and partially analyzed with TraceProcessing; Render-type DMA activity observed, but Video Encode utilization not established |
@@ -562,7 +562,7 @@ Full Debug and Release builds and CTest each passed 303/303.
 | Active loopback | Prior loopback-only tone capture verified; in the no-video startup run both sources started and loopback packets accumulated to 2,008 queued; no recorded media was expected |
 | Quiet-audio reliability | Clock-watermarked silence prevents reproduced writer stalls in five post-fix AC probes; 15/30/60 FPS shared-origin probes passed, while a 1 s injected delay correctly exceeded bounded CFR startup grace |
 | Digital A/V synchronization | Not calibrated; media tracks now share the first usable video frame as origin, but no flash/tone marker correlation has been run |
-| Repeated uninstrumented baseline | Not collected; laptop is currently on battery, so present probes are exploratory only |
+| Repeated uninstrumented baseline | Six 30-second runs passed at 360p15 and 720p30 on battery/Power Saver; exploratory only, not an official matched AC baseline |
 | Battery energy, thermal state, CPU package power | Not measured in this campaign |
 
 The present measurements do not justify an optimization claim. The next useful
@@ -570,3 +570,70 @@ work is to repair or reinstall the Windows Performance Toolkit components
 needed by WPA, collect a sustained motion trace that visibly exercises the
 encoder, and establish short matched idle/workload/recording measurements
 before optimizing the pipeline.
+
+### Battery exploratory benchmark campaign (2026-11-30)
+
+The user requested proceeding without the charger. These runs therefore used
+battery power and the existing Windows Power Saver plan; they are exploratory
+measurements, not official AC baselines and not an A/B optimization comparison.
+Battery percentage is recorded only as a coarse state indicator, not as an
+energy measurement. Battery Saver itself was reported off. No system power
+settings were changed.
+
+| Profile / workload | Run | Media duration | Recorder CPU | CPU time | Peak private / working set | Written video frames | Missed slots | Writer queue high-water | Write latency p95 / max | Encode accepted-to-output p95 | Video file size | Verification |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 640x360@15 static | `static-01-c190a918` | 30.533 s | 0.922% | 3.594 s | 148.9 / 130.3 MiB | 458 | 0 | 7 packets | 128 / 246 us | 4,096 us | 4,428,272 B | Pass |
+| 640x360@15 static | `static-02-11dd2c0e` | 30.600 s | 1.059% | 4.125 s | 149.1 / 130.2 MiB | 459 | 0 | 7 packets | 128 / 388 us | 4,096 us | 4,438,141 B | Pass |
+| 640x360@15 static | `static-03-29469640` | 30.600 s | 1.075% | 4.188 s | 149.1 / 130.1 MiB | 459 | 0 | 7 packets | 128 / 316 us | 4,096 us | 4,438,141 B | Pass |
+| 1280x720@30 scrolling | `scrolling-01-6efb165f` | 30.467 s | 1.309% | 5.094 s | 182.1 / 178.7 MiB | 914 | 0 | 4 packets | 256 / 726 us | 8,192 us | 19,149,181 B | Pass |
+| 1280x720@30 scrolling | `scrolling-02-32846e58` | 30.600 s | 1.547% | 6.016 s | 182.5 / 179.1 MiB | 918 | 0 | 4 packets | 256 / 1,123 us | 8,192 us | 19,235,877 B | Pass |
+| 1280x720@30 scrolling | `scrolling-03-044cb460` | 30.600 s | 1.666% | 6.469 s | 182.2 / 178.9 MiB | 918 | 0 | 4 packets | 256 / 879 us | 8,192 us | 19,235,877 B | Pass |
+
+All six recordings had complete outcomes, zero missed CFR slots, zero capture
+drops, zero writer rejections/discards/write failures, reconciled accepted and
+written packets, and passed FFprobe assertions plus full FFmpeg decoding. The
+360p median normalized CPU was 1.059%; the 720p median was 1.547% (range
+1.309–1.666%). These normalized process CPU figures divide process CPU time by
+wall time and 12 logical processors. They do not measure whole-system energy.
+At 360p the fixed-frame scheduler encoded 458–459 frames while capture supplied
+one initial image; at 720p it wrote 914–918 frames from 759–798 captured frames.
+This is expected CFR repetition/coalescing behavior, not a count of unique
+image changes. The synthetic scrolling workload reported 900/900 requested
+updates generated in each final 720p repetition; its GDI paint completions are
+not compositor-present timestamps.
+
+The 360p campaign battery snapshot went from 32% to 31%; the final 720p campaign
+went from 23% to 22%. Power source remained Battery and the active plan remained
+Power Saver. These percentage changes cannot be converted into watts or Wh.
+The 360p campaign used clean Release binaries from commit
+`66dc921126e22c6bb4f823319571c833b89374d6`; recording-probe SHA-256
+`7ed7c60f4db93340209cec78188d52122af2f48e81c32c66b87ca5c3dc2a081a`, workload
+SHA-256 `0b45f9f65553952798c238c342f898af940743357d4d8b94820ce471a5e34e6c`.
+The final 720p campaign used clean Release binaries from commit
+`821fce26a59e7c92d423f5697e2e7cf715e4046d`; recording-probe SHA-256
+`ca119f3ec23d1d8b3e78189a9a1779c3dbf59a8c2310ba4e4ded86f9729cb99c`, workload
+SHA-256 `6aa113187471c0b274717a981f1209f15505370b8972ba823bbece0da61da1bb`.
+Both used MSVC 19.52.37029.0, Windows SDK 10.0.26100.0, x64 Release, Windows
+build 26300 and Intel graphics driver 32.0.101.7088. FFmpeg/FFprobe 9.1
+executable hashes and every per-file media SHA-256 are in the local JSON run
+manifests. Raw MP4s, diagnostics, inventories and manifests remain outside Git.
+
+Two earlier 720p campaign attempts are retained as failed evidence. The first
+three runs expected 50 seconds of workload updates while the recording lasted
+30 seconds; this exposed the runner's `DurationSeconds + 20` mismatch. After
+that one-line correction, another three media-valid runs still failed eligibility
+because the recording probe embedded the preceding commit SHA. The probe was
+rebuilt explicitly; the final three runs above then passed all expectations.
+The first static campaign was independently valid because its workload has no
+periodic update cadence. The runner correction is commit `821fce2`.
+
+### Remaining M0 measurements
+
+The new battery data establishes short exploratory CPU and memory observations
+at two profiles. It does not establish AC performance, incremental recording
+energy, long-duration stability, or controlled relative performance. No
+1080p60 run was started at 22% battery. A/V marker synchronization, same-process
+controller recovery after a startup failure, cancellation before the first
+frame, immediate pause/resume, and a sustained GPU trace also remain pending.
+No calibrated flash/tone marker generator or independent content-sync result
+exists yet. Keep M0 open; resume the AC campaigns when the charger is available.

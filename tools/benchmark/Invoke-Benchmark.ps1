@@ -577,7 +577,7 @@ for ($runIndex = 1; $runIndex -le $Repetitions; $runIndex++) {
             duration_seconds = if($verification){$verification.video.stream_duration_seconds}else{$null}
             video_presentation_fps = if($verification){$verification.video.presentation_fps}else{$null}
             verification_success = [bool]($verification -and $verification.validation_success); verifier_exit_code = $verifyExit } } else { $null }
-        limitations = @('M0-only probe is not the authoritative M0+M4.1 product baseline.',
+        limitations = @('A run is exploratory unless it satisfies the matched environment and repetition requirements for an official campaign.',
             'Recorder and workload process CPU/memory are reported separately; this runner does not attribute DWM or driver work to either process.',
             'GPU engine utilization, battery energy, thermal state and physical disk latency require paired ETW/sensor traces.',
             'A generated flash/tone synchronization workload is not implemented yet.')
