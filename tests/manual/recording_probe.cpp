@@ -190,9 +190,9 @@ int wmain(int argc, wchar_t** argv) {
     const bool stall_requested = false;
 #endif
     if (expect_drain_timeout &&
-        (!stall_requested || sr::probe_audio_stall_duration_ms() < 25'000)) {
+        (!stall_requested || sr::probe_audio_stall_duration_ms() < 18'000)) {
         std::fwprintf(stderr,
-            L"--expect-drain-timeout requires probe audio stall injection of at least 25000 ms.\n");
+            L"--expect-drain-timeout requires probe audio stall injection of at least 18000 ms.\n");
         return 2;
     }
     const bool startup_delay_requested = startup_delay_ms != 0;

@@ -50,15 +50,18 @@ durations and packet timestamps with `ffprobe`. Check logs for stalled writes,
 queue drops, and the stop/finalize summary. A run without audible input does
 not establish microphone intelligibility or loopback quality.
 
-To exercise the watchdog with an injected audio-write delay, build
-the same probe and set the following variable only in the test shell before
-running it:
+To exercise audio-writer stall handling with an injected delay, build
+the same probe and set the following variables only in the test shell before
+running it. An 18-second stall is longer than the writer's 15-second queued-media
+drain deadline; expect a retained partial MP4 and use `--expect-drain-timeout`.
+Shorter injected stalls can be used to exercise the watchdog without asserting a
+drain timeout, but queue saturation can still trigger terminal media loss first.
 
 ```powershell
 $env:SR_PROBE_STALL_AUDIO = '1'
 $env:SR_PROBE_STALL_AUDIO_MS = '18000' # optional; 1–120000 ms, default 18000
 $env:SR_PROBE_STALL_AUDIO_AFTER_WRITES = '20' # let initial media reach the sink first
-.\build\Release\recording_probe.exe $probeOutput 60
+.\build\Release\recording_probe.exe $probeOutput 60 --expect-drain-timeout
 Remove-Item Env:SR_PROBE_STALL_AUDIO
 Remove-Item Env:SR_PROBE_STALL_AUDIO_MS -ErrorAction SilentlyContinue
 Remove-Item Env:SR_PROBE_STALL_AUDIO_AFTER_WRITES -ErrorAction SilentlyContinue
@@ -71,14 +74,16 @@ rejection can instead latch terminal loss before the watchdog fires. The probe
 should request a stop and finalize after the injected delay returns. The delay is compiled only into a
 separate probe-only copy of the recording core, never the production app. The
 probe exits with a failure if the requested injection was not actually triggered
-or if the finalized outcome is not `incomplete` for the injected stall (the
-bounded capture queue is expected to report the frames it could not retain).
-A normal run must report `complete`.
+or if its expected outcome is not observed. With `--expect-drain-timeout`, it
+requires `failed_partial_kept`, exact packet reconciliation and a decodable
+partial. Without that flag, it expects `incomplete`; queue saturation may still
+cause a drain timeout if the active write outlasts the drain deadline. A normal
+run must report `complete`.
 A permanently blocked operating-system call cannot be safely
 interrupted by this watchdog; the partial file may still require recovery.
 
-To exercise the writer's 15-second queued-media drain deadline separately,
-use disposable probe content and a 30-second injected delay. The probe expects
+To exercise the writer's 15-second queued-media drain deadline, use disposable
+probe content and an injected delay of at least 18 seconds. The probe expects
 `failed_partial_kept`, checks for `writer_drain_timed_out=1`, and requires the
 diagnostics to satisfy `accepted = written + discarded`. It also requires a
 nonempty retained `.partial.mp4`, then probes and fully decodes it with FFprobe
@@ -86,7 +91,7 @@ and FFmpeg. Ensure both executables are on `PATH` before this test:
 
 ```powershell
 $env:SR_PROBE_STALL_AUDIO = '1'
-$env:SR_PROBE_STALL_AUDIO_MS = '30000'
+$env:SR_PROBE_STALL_AUDIO_MS = '18000'
 $env:SR_PROBE_STALL_AUDIO_AFTER_WRITES = '20'
 .\build\Release\recording_probe.exe $probeOutput 60 --fps 30 --expect-drain-timeout
 Remove-Item Env:SR_PROBE_STALL_AUDIO
