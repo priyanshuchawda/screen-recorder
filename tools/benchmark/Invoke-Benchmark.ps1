@@ -27,6 +27,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$accountingModule = Join-Path $PSScriptRoot 'WriterAccounting.psm1'
+Import-Module $accountingModule -Force
 $script:benchmarkChildProcesses = [System.Collections.Generic.List[Diagnostics.Process]]::new()
 function Register-BenchmarkChild([Diagnostics.Process] $child) { $script:benchmarkChildProcesses.Add($child) }
 function Unregister-BenchmarkChild([Diagnostics.Process] $child) { [void]$script:benchmarkChildProcesses.Remove($child) }
@@ -401,16 +403,28 @@ for ($runIndex = 1; $runIndex -le $Repetitions; $runIndex++) {
     if ($inventoryBuildEvent -match '(?:^|\s)commit=(\S+)') { $inventoryCommit = $Matches[1] }
     if ($inventoryBuildEvent -match '(?:^|\s)working_tree=(\S+)') { $inventoryTree = $Matches[1] }
     if ($inventoryBuildEvent -match '(?:^|\s)configuration=(\S+)') { $inventoryConfig = $Matches[1] }
-    $writerAccountingValid = ($null -ne $writerAccepted -and $null -ne $writerWritten -and $null -ne $writerDiscarded -and
-        $writerAccepted -eq ($writerWritten + $writerDiscarded))
     $videoAccepted = Get-DiagnosticNumber $writerFinalLine 'video_accepted'
-    $videoDiscarded = if ($null -ne $videoAccepted -and $null -ne $writerVideoWritten) { $videoAccepted - $writerVideoWritten } else { $null }
+    $videoDiscarded = Get-DiagnosticNumber $writerFinalLine 'video_discarded'
+    $videoSinkWriteFailures = Get-DiagnosticNumber $writerFinalLine 'video_sink_write_failures'
+    $videoQueueRejections = Get-DiagnosticNumber $writerFinalLine 'video_queue_rejections'
     $audioAccepted = Get-DiagnosticNumber $writerFinalLine 'audio_accepted'
     $audioWritten = Get-DiagnosticNumber $writerFinalLine 'audio_written'
-    $audioDiscarded = if ($null -ne $audioAccepted -and $null -ne $audioWritten) { $audioAccepted - $audioWritten } else { $null }
-    $streamAccountingValid = ($null -ne $videoAccepted -and $null -ne $writerVideoWritten -and $null -ne $videoDiscarded -and
-        $null -ne $audioAccepted -and $null -ne $audioWritten -and $null -ne $audioDiscarded -and
-        $videoAccepted -eq ($writerVideoWritten + $videoDiscarded) -and $audioAccepted -eq ($audioWritten + $audioDiscarded))
+    $audioDiscarded = Get-DiagnosticNumber $writerFinalLine 'audio_discarded'
+    $audioSinkWriteFailures = Get-DiagnosticNumber $writerFinalLine 'audio_sink_write_failures'
+    $audioQueueRejections = Get-DiagnosticNumber $writerFinalLine 'audio_queue_rejections'
+    $writerAccounting = Test-WriterPacketAccounting -Counters @{
+        accepted=$writerAccepted; written=$writerWritten; discarded=$writerDiscarded
+        rejected=(Get-DiagnosticNumber $writerFinalLine 'rejected')
+        write_failures=(Get-DiagnosticNumber $writerFinalLine 'write_failures')
+        invalid_samples=(Get-DiagnosticNumber $writerFinalLine 'invalid_samples')
+        drain_timed_out=(Get-DiagnosticNumber $writerFinalLine 'drain_timed_out')
+        video_accepted=$videoAccepted; video_written=$writerVideoWritten; video_discarded=$videoDiscarded
+        video_queue_rejections=$videoQueueRejections; video_sink_write_failures=$videoSinkWriteFailures
+        audio_accepted=$audioAccepted; audio_written=$audioWritten; audio_discarded=$audioDiscarded
+        audio_queue_rejections=$audioQueueRejections; audio_sink_write_failures=$audioSinkWriteFailures
+    }
+    $writerAccountingValid = [bool]$writerAccounting.valid
+    $streamAccountingValid = [bool]$writerAccounting.valid
     $mandatoryCountersPresent = ($null -ne $sessionStopLine -and $null -ne $writerFinalLine -and
         $null -ne (Get-DiagnosticNumber $sessionStopLine 'frames_captured') -and
         $null -ne (Get-DiagnosticNumber $sessionStopLine 'frames_encoded') -and
@@ -419,10 +433,14 @@ for ($runIndex = 1; $runIndex -le $Repetitions; $runIndex++) {
         $null -ne (Get-DiagnosticNumber $sessionStopLine 'video_write_failures') -and
         $null -ne (Get-DiagnosticNumber $sessionStopLine 'audio_write_failures') -and
         $null -ne $writerAccepted -and $null -ne $writerWritten -and $null -ne $writerDiscarded -and $null -ne $videoAccepted -and
-        $null -ne $audioAccepted -and $null -ne $audioWritten -and $null -ne (Get-DiagnosticNumber $writerFinalLine 'rejected') -and
-        $null -ne (Get-DiagnosticNumber $writerFinalLine 'write_failures'))
-    $writerLossFree = ($writerAccountingValid -and $streamAccountingValid -and $writerDiscarded -eq 0 -and
-        (Get-DiagnosticNumber $writerFinalLine 'rejected') -eq 0 -and (Get-DiagnosticNumber $writerFinalLine 'write_failures') -eq 0)
+        $null -ne $audioAccepted -and $null -ne $audioWritten -and $null -ne $videoDiscarded -and $null -ne $audioDiscarded -and
+        $null -ne $videoSinkWriteFailures -and $null -ne $audioSinkWriteFailures -and
+        $null -ne $videoQueueRejections -and $null -ne $audioQueueRejections -and
+        $null -ne (Get-DiagnosticNumber $writerFinalLine 'rejected') -and
+        $null -ne (Get-DiagnosticNumber $writerFinalLine 'write_failures') -and
+        $null -ne (Get-DiagnosticNumber $writerFinalLine 'invalid_samples') -and
+        $null -ne (Get-DiagnosticNumber $writerFinalLine 'drain_timed_out'))
+    $writerLossFree = ($writerAccounting.total_loss_free -and $writerAccountingValid)
     $sessionLossFree = ((Get-DiagnosticNumber $sessionStopLine 'queue_drops') -eq 0 -and
         (Get-DiagnosticNumber $sessionStopLine 'video_write_failures') -eq 0 -and
         (Get-DiagnosticNumber $sessionStopLine 'audio_write_failures') -eq 0 -and
@@ -544,7 +562,12 @@ for ($runIndex = 1; $runIndex -le $Repetitions; $runIndex++) {
             queue_drops = Get-DiagnosticNumber $sessionStopLine 'queue_drops'
             video_write_failures = Get-DiagnosticNumber $sessionStopLine 'video_write_failures'
             audio_write_failures = Get-DiagnosticNumber $sessionStopLine 'audio_write_failures'
-            writer_accepted = $writerAccepted; writer_written = $writerWritten; writer_discarded = $writerDiscarded }
+            writer_accepted = $writerAccepted; writer_written = $writerWritten; writer_discarded = $writerDiscarded
+            video_accepted = $videoAccepted; video_written = $writerVideoWritten; video_discarded = $videoDiscarded
+            video_queue_rejections = $videoQueueRejections; video_sink_write_failures = $videoSinkWriteFailures
+            audio_accepted = $audioAccepted; audio_written = $audioWritten; audio_discarded = $audioDiscarded
+            audio_queue_rejections = $audioQueueRejections; audio_sink_write_failures = $audioSinkWriteFailures
+            writer_accounting_errors = @($writerAccounting.errors) }
         media = if ($media) { [ordered]@{ path = $media.FullName; diagnostics_path = $diag; verification_path = $verificationPath
             sha256 = (Get-FileHash -LiteralPath $media.FullName -Algorithm SHA256).Hash.ToLowerInvariant(); bytes = $media.Length
             codec = if($verification){$verification.video.codec}else{$null}

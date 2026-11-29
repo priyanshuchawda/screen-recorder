@@ -707,6 +707,8 @@ bool SessionController::stop() {
         std::to_wstring(writer_final.queue.stream_span_high_watermark_100ns) +
         L" rejected=" + std::to_wstring(writer_final.queue.rejected_packets) +
         L" discarded=" + std::to_wstring(writer_final.queue.discarded_packets) +
+        L" video_discarded=" + std::to_wstring(writer_final.queue.video_discarded_packets) +
+        L" audio_discarded=" + std::to_wstring(writer_final.queue.audio_discarded_packets) +
         L" video_queue_rejections=" + std::to_wstring(writer_final.video_queue_rejections) +
         L" audio_queue_rejections=" + std::to_wstring(writer_final.audio_queue_rejections) +
         L" video_sink_write_failures=" + std::to_wstring(writer_final.video_sink_write_failures) +

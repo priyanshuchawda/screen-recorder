@@ -3,6 +3,8 @@
 param()
 $ErrorActionPreference = 'Stop'
 $compareScript = Join-Path $PSScriptRoot 'Compare-Benchmarks.ps1'
+$accountingModule = Join-Path $PSScriptRoot 'WriterAccounting.psm1'
+Import-Module $accountingModule -Force
 $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ('sr-benchmark-integrity-' + [guid]::NewGuid().ToString('N'))
 [IO.Directory]::CreateDirectory($tempRoot) | Out-Null
 $scenarioRevision = '1' * 64
@@ -25,7 +27,14 @@ function New-Run([string]$campaign,[string]$runId,[string]$commit,[string]$exeHa
             power_source='AC';power_source_end='AC';battery_saver='off';battery_saver_end='off';encoder_signature='H264-720p30'}
         process=[ordered]@{exit_code=0;timed_out=$false;timeout_seconds=60;elapsed_seconds=5.0;cpu_seconds=0.1;normalized_cpu_percent=$cpu;private_bytes_sampled_peak=100000000;working_set_bytes_sampled_peak=110000000}
         workload=[ordered]@{revision=$scenarioRevision;scenario='static';requested_fps=0;executable_sha256=$workloadHash;process_id=1234;exit_code=0;timed_out=$false;summary_present=$true;requested_updates=1;generated_updates=1;paint_completions=1;presentation_evidence='gdi_paint_completion_only';missed_updates=0;elapsed_seconds=5.0;cpu_seconds=0.01;normalized_cpu_percent=0.1;private_bytes_sampled_peak=10000000;working_set_bytes_sampled_peak=12000000}
-        recording_counters=[ordered]@{};media=[ordered]@{codec='h264';audio_codec='aac';video_presentation_fps=30.0}
+        recording_counters=[ordered]@{
+            outcome=if($success){'complete'}else{'incomplete'};frames_captured=10;frames_encoded=10;video_frames_written=10
+            missed_deadline_slots=0;queue_drops=0;video_write_failures=0;audio_write_failures=0
+            writer_accepted=20;writer_written=20;writer_discarded=0
+            video_accepted=10;video_written=10;video_discarded=0;video_queue_rejections=0;video_sink_write_failures=0
+            audio_accepted=10;audio_written=10;audio_discarded=0;audio_queue_rejections=0;audio_sink_write_failures=0
+            writer_accounting_errors=@()
+        };media=[ordered]@{codec='h264';audio_codec='aac';video_presentation_fps=30.0}
         validation=[ordered]@{complete_recording_outcome=$success;mandatory_counters_present=$success;writer_accounting_reconciles=$success;writer_loss_free=$success;recording_loss_free=$success;provenance_matches=$true;workload_summary_valid=$true;inventory_probe_succeeded=$true;media_verification_passed=$success;process_not_timed_out=$true}
         run_success=$success
     }
@@ -50,6 +59,27 @@ function Write-Campaign([string]$name,[string]$commit,[string]$exeHash,[bool]$ex
 function Invoke-Compare([string]$base,[string]$candidate,[string]$label) { $out=Join-Path $tempRoot "$label-comparison.json";& $compareScript -BaselineSummary $base -CandidateSummary $candidate -OutputPath $out|Out-Null;return $out }
 function Assert-Fails([scriptblock]$action,[string]$name) { $failed=$false;try{& $action|Out-Null}catch{$failed=$true};if(-not $failed){throw "Adversarial case unexpectedly passed: $name"};Write-Output "PASS rejects $name" }
 try {
+    $validAccounting = Test-WriterPacketAccounting -Counters @{
+        accepted=10;written=10;discarded=0;rejected=0;write_failures=0;invalid_samples=0;drain_timed_out=0
+        video_accepted=4;video_written=4;video_discarded=0;video_queue_rejections=0;video_sink_write_failures=0
+        audio_accepted=6;audio_written=6;audio_discarded=0;audio_queue_rejections=0;audio_sink_write_failures=0
+    }
+    if (-not $validAccounting.valid -or -not $validAccounting.total_loss_free) { throw 'Independent loss-free packet accounting was rejected.' }
+    $discardAccounting = Test-WriterPacketAccounting -Counters @{
+        accepted=10;written=7;discarded=3;rejected=0;write_failures=0;invalid_samples=0;drain_timed_out=1
+        video_accepted=4;video_written=3;video_discarded=1;video_queue_rejections=0;video_sink_write_failures=0
+        audio_accepted=6;audio_written=4;audio_discarded=2;audio_queue_rejections=0;audio_sink_write_failures=0
+    }
+    if (-not $discardAccounting.valid -or $discardAccounting.total_loss_free) { throw 'Valid per-stream discarded packet accounting was not distinguished from loss-free output.' }
+    $badDiscardAccounting = Test-WriterPacketAccounting -Counters @{
+        accepted=10;written=7;discarded=3;rejected=0;write_failures=0;invalid_samples=0;drain_timed_out=1
+        video_accepted=4;video_written=3;video_discarded=0;video_queue_rejections=0;video_sink_write_failures=0
+        audio_accepted=6;audio_written=4;audio_discarded=2;audio_queue_rejections=0;audio_sink_write_failures=0
+    }
+    if ($badDiscardAccounting.valid -or $badDiscardAccounting.errors -notcontains 'aggregate_discarded_mismatch' -or
+        $badDiscardAccounting.errors -notcontains 'video_accepted_reconciliation_mismatch') { throw 'Independent counters did not reject fabricated stream discard totals.' }
+    Write-Output 'PASS reconciles independently measured per-stream accepted, written, discarded, failed and rejected counters'
+
     $base=Write-Campaign 'base-campaign' ('a'*40) ('4'*64) $true;$candidate=Write-Campaign 'candidate-campaign' ('b'*40) ('5'*64)
     $report=Get-Content (Invoke-Compare $base $candidate 'valid') -Raw|ConvertFrom-Json
     if($report.repetitions.baseline -ne 3 -or $report.reliability.baseline.failed_runs -ne 1 -or $report.reliability.milestone_closure_allowed){throw 'Reliability evidence was hidden or failed runs contaminated performance statistics.'}

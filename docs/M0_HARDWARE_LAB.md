@@ -256,3 +256,91 @@ missing-audio and report-path collision checks. A short recording-probe smoke
 run also exercised per-run JSON, inventory capture and writer-counter
 reconciliation; its FPS assertion correctly rejected a below-target run. This
 does not establish a product baseline or validate a final M0+M4.1 release.
+
+## M0 + M4.1 integration: first local ETW and hardware investigation
+
+This section records exploratory evidence collected on the Dell Inspiron 15
+3520 target. The ETLs, full diagnostics, screenshots and recordings are kept
+outside the repository under a local evidence directory; none are committed.
+These short runs are not official performance baselines.
+
+### CPU.light trace
+
+- WPR profile: `CPU.light`, file mode; trace duration 46.448 seconds.
+- `xperf -a tracestats -timespan actual` reported zero lost buffers and zero
+  lost events.
+- Reports were generated with `xperf -a profile -detail`, `-a cswitch -process`
+  and `-a diskio`.
+- The context-switch report attributed cumulative thread CPU time of about
+  2.448 s to `recording_probe.exe`, 0.097 s to `benchmark_workload.exe`,
+  1.147 s to DWM and 1.326 s to `audiodg.exe`. This was a short smoke workload,
+  not a matched idle/workload/recording comparison.
+- Sampled module attribution included `igdkmdn64.sys`, `dxgkrnl.sys`,
+  `igd11dxva64.dll` and `igd10um64xe.dll`, alongside Windows and audio modules.
+  Private Intel symbols and full stack attribution were unavailable, so this
+  does not identify an Intel driver hotspot or prove GPU execution time.
+- The DiskIO report did not provide interpretable nonzero device I/O for this
+  run. Storage latency remains unmeasured. Profiler overhead has not been
+  quantified against a matched uninstrumented run.
+
+### GPU.light trace and GPU engine counters
+
+- WPR profile: `GPU.light`, file mode; trace duration 49.197 seconds.
+- `xperf -a tracestats -timespan actual` reported zero lost buffers and zero
+  lost events. The trace contains DXGI/DxgKrnl graphics events and process data.
+- GPUView opened and loaded the trace for the Intel Iris Xe adapter. Its
+  hardware-queue view showed activity on 3D, Video Decode and Video Processing
+  queues. No Video Encode queue was visible in the inspected view. This does
+  not disprove hardware-MFT use; it means this trace has not yet established
+  Video Encode engine utilization or per-process encode duration.
+- A separate short Windows GPU Engine counter sample during a static
+  640x360@15 smoke showed the recorder PID on 3D, Copy, Video Decode and Video
+  Processing/unknown engine instances. Video Decode samples averaged about
+  0.89% with a 1.85% maximum. Video Processing, Copy and 3D sampled zero in
+  that static run; several engine names were blank/unknown, and no Video Encode
+  instance was reported. These brief counter samples are not representative of
+  sustained encoding load.
+- WPA and WPA Exporter executables are present, but both fail at startup because
+  their adjacent `wpa.deps.json` / `wpaexporter.deps.json` files are missing
+  from the installed toolkit. Consequently no WPA tables or symbol-coverage
+  report could be produced. GPUView remains usable for visual ETL inspection.
+
+### Encoder path and short recording verification
+
+Runtime diagnostics for the integrated smoke identify the activated transform
+as **Intel Quick Sync Video H.264 Encoder MFT**, CLSID
+`{4BE8D3C0-0515-4A37-AD55-E4BAE19AF471}`. The negotiated format was NV12 input
+to H.264 output at 640x360, 15/1 FPS and 1 Mbps, with asynchronous transform
+mode. The probe wrote and the verifier decoded 184 or 185 frames across short
+12-second runs, with no missing video PTS. This is direct evidence of a
+successful hardware-MFT recording path. Production enumeration was global, so
+the selected candidate's adapter association remains explicitly unknown; the
+logs do not establish Video Encode engine utilization independently.
+
+After adding independent per-stream queue-discard counters, a 12-second local
+smoke produced the following final writer values: 185 video packets accepted
+and written, 1,231–1,236 audio packets accepted and written, zero video/audio
+queue rejections, zero sink-write failures, and zero discarded packets. The
+media verifier and full decode passed. The run was intentionally built from a
+dirty working tree while testing the diagnostics change, so the harness marked
+`provenance_matches=false`; it is counter-format verification only and is not
+an eligible benchmark result.
+
+### M0 status after the first integrated measurements
+
+| Area | Evidence/status |
+| --- | --- |
+| Integrated Debug and Release suites | 291/291 passed in each configuration after the per-stream accounting change |
+| Hardware encoder | Intel Quick Sync MFT activated and produced decodable H.264 output; adapter association at production selection is unknown |
+| CPU trace | Loss-free short trace analyzed with xperf; WPA function-level analysis blocked by incomplete toolkit installation and private symbols |
+| GPU trace | Loss-free trace inspected in GPUView; queue activity visible, but Video Encode utilization not established |
+| Per-stream writer reconciliation | Independent accepted, written, discarded, rejected and sink-failure counters are now emitted and checked |
+| Digital A/V synchronization | No calibrated flash/tone marker workload yet |
+| Repeated uninstrumented baseline | Not collected; smoke runs are not official comparisons |
+| Battery energy, thermal state, CPU package power | Not measured in this campaign |
+
+The present measurements do not justify an optimization claim. The next useful
+work is to repair or reinstall the Windows Performance Toolkit components
+needed by WPA, collect a sustained motion trace that visibly exercises the
+encoder, and establish short matched idle/workload/recording measurements
+before optimizing the pipeline.

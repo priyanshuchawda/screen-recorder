@@ -142,15 +142,19 @@ TEST(BoundedMediaQueueTest, DrainsAcceptedStreamsInPresentationTimestampOrder) {
 
 TEST(BoundedMediaQueueTest, DiscardOnFailureIsExplicitAndWakesWaiter) {
     Queue queue({4, 100, 50'000'000});
-    ASSERT_EQ(queue.try_push(packet(sr::MediaStream::Audio, 1, 20, 0, 10'000'000)),
+    ASSERT_EQ(queue.try_push(packet(sr::MediaStream::Video, 1, 20, 0, 10'000'000)),
               sr::MediaQueueResult::Accepted);
     ASSERT_EQ(queue.try_push(packet(sr::MediaStream::Audio, 2, 30, 10'000'000, 10'000'000)),
+              sr::MediaQueueResult::Accepted);
+    ASSERT_EQ(queue.try_push(packet(sr::MediaStream::Video, 3, 40, 20'000'000, 10'000'000)),
               sr::MediaQueueResult::Accepted);
     queue.close_and_discard();
     const auto stats = queue.snapshot();
     EXPECT_EQ(stats.packet_count, 0u);
-    EXPECT_EQ(stats.discarded_packets, 2u);
-    EXPECT_EQ(stats.discarded_bytes, 50u);
+    EXPECT_EQ(stats.discarded_packets, 3u);
+    EXPECT_EQ(stats.video_discarded_packets, 2u);
+    EXPECT_EQ(stats.audio_discarded_packets, 1u);
+    EXPECT_EQ(stats.discarded_bytes, 90u);
     EXPECT_FALSE(queue.wait_pop().has_value());
 }
 
