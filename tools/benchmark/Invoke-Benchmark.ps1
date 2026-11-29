@@ -334,7 +334,6 @@ for ($runIndex = 1; $runIndex -le $Repetitions; $runIndex++) {
         $fixedFpsLine = ($diagLines | Where-Object { $_ -match 'event=fixed_fps_summary ' } | Select-Object -Last 1)
     }
     $stoppedSummary = [regex]::Match($stdout, 'Stopped; outcome=(\S+).*?captured=(\d+) encoded=(\d+) dropped=(\d+) audio_packets=(\d+)')
-    $missedDeadlineSlots = Get-DiagnosticNumber $fixedFpsLine 'missed_deadline_slots'
     $workloadEventLines = if (Test-Path -LiteralPath $workloadEventsPath) { Get-Content -LiteralPath $workloadEventsPath } else { @() }
     $workloadSummaryLine = ($workloadEventLines | Where-Object { $_ -match 'event=workload_summary ' } | Select-Object -Last 1)
     $workloadBuildLine = ($workloadEventLines | Where-Object { $_ -match 'event=hardware_build ' } | Select-Object -First 1)
@@ -351,6 +350,7 @@ for ($runIndex = 1; $runIndex -le $Repetitions; $runIndex++) {
         if ($line -and $line -match ("(?:^|\s)" + [regex]::Escape($key) + '=(\d+)')) { return [long]$Matches[1] }
         return $null
     }
+    $missedDeadlineSlots = Get-DiagnosticNumber $fixedFpsLine 'missed_deadline_slots'
     $verification = $null
     $verifyExit = -1
     $writerVideoWritten = $null; $writerAccepted = $null; $writerWritten = $null; $writerDiscarded = $null
