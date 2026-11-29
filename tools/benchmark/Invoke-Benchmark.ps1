@@ -196,7 +196,7 @@ for ($runIndex = 1; $runIndex -le $Repetitions; $runIndex++) {
     $workloadPsi = [Diagnostics.ProcessStartInfo]::new()
     $workloadPsi.FileName = $workloadPath; $workloadPsi.UseShellExecute = $false; $workloadPsi.CreateNoWindow = $true
     $workloadPsi.RedirectStandardOutput = $true; $workloadPsi.RedirectStandardError = $true
-    foreach ($arg in @('--scenario',$Scenario,'--fps',[string]$WorkloadFps,'--duration',[string]($DurationSeconds + 20),
+    foreach ($arg in @('--scenario',$Scenario,'--fps',[string]$WorkloadFps,'--duration',[string]$DurationSeconds,
             '--ready-file',$workloadReadyPath,'--start-file',$workloadStartPath,'--stop-file',$workloadStopPath,'--events-file',$workloadEventsPath)) {
         $workloadPsi.ArgumentList.Add([string]$arg)
     }
