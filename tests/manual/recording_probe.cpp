@@ -235,7 +235,7 @@ int wmain(int argc, wchar_t** argv) {
             L"[--startup-delay-ms 1..1000] [--expect-drain-timeout] "
             L"[--expect-startup-failure] "
             L"[--profile WIDTHxHEIGHT@FPS@BITRATE_BPS] "
-            L"[--scenario static|fine-text|cursor|scrolling|coding|motion] "
+            L"[--scenario static|fine-text|cursor|scrolling|coding|motion|av-sync] "
             L"[--audio-mode both|loopback-only|microphone-only|none] "
             L"[--external-workload --workload-start-signal PATH]\n");
         return 2;
@@ -289,7 +289,7 @@ int wmain(int argc, wchar_t** argv) {
         } else if (wcscmp(argv[i], L"--scenario") == 0 && i + 1 < argc) {
             g_scenario = argv[++i];
             if (g_scenario != L"static" && g_scenario != L"fine-text" && g_scenario != L"cursor" && g_scenario != L"scrolling" &&
-                g_scenario != L"coding" && g_scenario != L"motion") return 2;
+                g_scenario != L"coding" && g_scenario != L"motion" && g_scenario != L"av-sync") return 2;
         } else if (wcscmp(argv[i], L"--audio-mode") == 0 && !audio_mode_set && i + 1 < argc) {
             const std::wstring mode = argv[++i];
             if (mode == L"both") {
