@@ -629,15 +629,14 @@ periodic update cadence. The runner correction is commit `821fce2`.
 
 ### Remaining M0 measurements
 
-The new battery data establishes short exploratory CPU and memory observations
-at two profiles. It does not establish AC performance, incremental recording
-energy, long-duration stability, or controlled relative performance. No
-1080p60 run was started at 22% battery. A/V marker synchronization, same-process
-controller recovery after a startup failure, cancellation before the first
-frame, immediate pause/resume, and a sustained GPU trace also remain pending.
-No live QPC-synchronized flash/tone workload or independent hardware
-content-sync result exists yet. Keep M0 open; resume the AC campaigns when the
-charger is available.
+The battery data establishes short exploratory observations at two profiles.
+The three requested 120-second AC profile campaigns are now complete and
+eligible within their matched run groups. Idle/workload-only controls,
+incremental recording energy, ten-minute stability, calibrated hardware A/V
+synchronization, same-process controller recovery after startup failure,
+cancellation before the first frame, immediate pause/resume and a sustained GPU
+trace remain pending. No live QPC-synchronized flash/tone workload or
+independent hardware content-sync result exists yet. Keep M0 open.
 
 ### Offline flash/tone detector calibration (2026-11-30)
 
@@ -672,3 +671,51 @@ inside its declared 26.7 ms estimate at 30 FPS. This calibration only validates
 the synthetic detector against generated files. It does not establish recorder
 content synchronization. The live flash-and-tone workload, real loopback
 recordings, pause/resume sync and 10-minute sync trial remain pending.
+
+### Official AC profile campaigns (2026-11-30)
+
+Three repeated 120-second profile campaigns completed on AC power with the
+existing Power Saver plan. Each campaign had three successful runs, clean
+Release provenance, `comparison_eligible=true`, zero failed runs, zero missed
+CFR slots, zero capture drops, zero writer losses, and passed media verification
+including complete FFmpeg decode. These are profile reference groups; they are
+not optimization A/B comparisons. Idle and workload-only controls have not yet
+been collected. Power Saver remained active; Battery Saver was off; no power
+settings were changed.
+
+| Profile / workload | Run | Duration | CPU | CPU seconds | Peak private / working set | Written / captured video frames | Writer queue high | Write P95 / max | Encoder P95 upper bound | Writer accepted / written | File size |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 640x360@15 static | `static-01-ac379a4b` | 120.27 s | 0.653% | 9.61 s | 148.7 / 129.7 MiB | 1,804 / 2 | 8 | 64 / 1,286 us | 2.048 ms | 13,830 / 13,830 | 17.0 MiB |
+| 640x360@15 static | `static-02-0f4666d8` | 120.40 s | 0.890% | 13.12 s | 149.1 / 129.9 MiB | 1,806 / 1 | 9 | 128 / 474 us | 2.048 ms | 13,846 / 13,846 | 17.0 MiB |
+| 640x360@15 static | `static-03-21ac1aa6` | 120.47 s | 1.078% | 15.78 s | 148.9 / 129.9 MiB | 1,807 / 3 | 7 | 128 / 508 us | 4.096 ms | 13,853 / 13,853 | 17.0 MiB |
+| 1280x720@30 scrolling | `scrolling-01-a1357a12` | 120.27 s | 1.687% | 24.72 s | 182.5 / 179.6 MiB | 3,608 / 3,092 | 6 | 256 / 1,303 us | 8.192 ms | 15,634 / 15,634 | 74.0 MiB |
+| 1280x720@30 scrolling | `scrolling-02-c60bbb85` | 120.33 s | 1.892% | 27.70 s | 182.6 / 178.8 MiB | 3,610 / 3,154 | 5 | 512 / 1,256 us | 8.192 ms | 15,643 / 15,643 | 74.0 MiB |
+| 1280x720@30 scrolling | `scrolling-03-5243cc4b` | 120.43 s | 1.892% | 27.98 s | 182.5 / 178.7 MiB | 3,613 / 3,128 | 6 | 512 / 10,998 us | 8.192 ms | 15,656 / 15,656 | 74.0 MiB |
+| 1920x1080@60 motion | `motion-01-b2280d7f` | 120.25 s | 2.845% | 41.67 s | 226.1 / 216.8 MiB | 7,215 / 6,793 | 4 | 512 / 1,936 us | 8.192 ms | 19,240 / 19,240 | 145.0 MiB |
+| 1920x1080@60 motion | `motion-02-4c09186f` | 120.22 s | 2.888% | 42.30 s | 226.4 / 216.7 MiB | 7,213 / 6,924 | 4 | 512 / 1,071 us | 8.192 ms | 19,234 / 19,234 | 145.0 MiB |
+| 1920x1080@60 motion | `motion-03-bbac9ce9` | 120.33 s | 3.216% | 47.59 s | 226.4 / 217.0 MiB | 7,220 / 6,596 | 4 | 512 / 2,677 us | 8.192 ms | 19,253 / 19,253 | 145.0 MiB |
+
+Campaign medians were 0.890% CPU / 149.1 MiB private / 129.9 MiB working set
+at 360p15; 1.890% / 182.5 MiB / 178.8 MiB at 720p30; and 2.888% / 226.4
+MiB / 216.8 MiB at 1080p60. Every run had zero missed deadlines, zero capture
+queue drops, zero writer discard/rejection/failure, and zero encoder
+backpressure. The static 360p workload captured only 1–3 WGC images while the
+CFR scheduler produced 1,804–1,807 frames from the retained image. This is
+evidence of redundant CFR submissions in static content, not a measured CPU or
+energy saving from eliminating them.
+
+Battery snapshots were 12% to 18% during 360p, 19% to 26% during 720p, and 26%
+to 34% during 1080p while AC remained connected. Percentage changes are not
+power or energy measurements. CPU package power, GPU engine utilization,
+temperature and physical disk latency were unavailable in these runs.
+
+All nine runs used commit `faffd2f154d8bc441e9023a63931256b324cb8aa`, clean
+Release x64 binaries, MSVC 19.52.37029.0, SDK 10.0.26100.0, Windows build 26300,
+Intel driver 32.0.101.7088 and the same workload artifact. Recording-probe
+SHA-256 was
+`f17b3af3cbe11ede59ab974bb04842686a0204b35e7eaed9b304af0e725ffa9e`; workload
+SHA-256 was
+`daf2a29fbee54de478a4b79fc3efd88ff01ccfc2bb1b76ae6757e23bc22b81ac`. FFmpeg
+and FFprobe 9.1 executable hashes, media SHA-256s, encoder configuration,
+diagnostics and verification reports are in the local campaign manifests. Raw
+recordings remain outside Git.
