@@ -317,14 +317,15 @@ successful hardware-MFT recording path. Production enumeration was global, so
 the selected candidate's adapter association remains explicitly unknown; the
 logs do not establish Video Encode engine utilization independently.
 
-After adding independent per-stream queue-discard counters, a 12-second local
-smoke produced the following final writer values: 185 video packets accepted
-and written, 1,231–1,236 audio packets accepted and written, zero video/audio
-queue rejections, zero sink-write failures, and zero discarded packets. The
-media verifier and full decode passed. The run was intentionally built from a
-dirty working tree while testing the diagnostics change, so the harness marked
-`provenance_matches=false`; it is counter-format verification only and is not
-an eligible benchmark result.
+After adding independent per-stream queue-discard counters, three 12-second
+local smoke runs produced the following final writer values: 185 video packets
+accepted and written, 1,231–1,236 audio packets accepted and written, zero
+video/audio queue rejections, zero sink-write failures, and zero discarded
+packets. The media verifier and full decode passed in all three. These probes
+were intentionally built from a dirty working tree while testing the
+diagnostics change, so the harness marked `provenance_matches=false` on all
+three; they are counter-format verification only and are not eligible benchmark
+results.
 
 A second, clean-tree 12-second smoke on commit `4a83972` passed the complete
 benchmark gate: provenance matched, outcome was complete, and FFprobe plus full
