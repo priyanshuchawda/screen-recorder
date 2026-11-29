@@ -48,10 +48,10 @@ identifiers in shared diagnostics.
 | --- | --- | --- |
 | M0.1 runtime inventory | Initial implementation verified locally | Adapter-associated encoder candidates are enumerated separately from production selection; not every codec profile has been negotiated/exercised |
 | M0.2 measurement integrity/provenance | Partial | Configuration-specific build metadata, tool/executable hashes, typed run schemas, clean-tree identity checks, bounded process timeouts and allowlist exports exist; full ETW correlation and logger queue-loss/truncation accounting remain |
-| M0.3 deterministic workloads/runner | Initial implementation | Six separate-process synthetic scenes, QPC update scheduling, separate recorder/workload process sampling, power-plan snapshots, per-run JSON, media assertions and summaries exist; the offline flash/tone detector is calibrated on synthetic media, while the live QPC-synchronized workload remains |
+| M0.3 deterministic workloads/runner | Initial implementation | Separate-process scenes and QPC scheduling exist; offline detector calibration and a short live flash/tone workload exist, but its PlaySound/GDI timestamps are not device/compositor presentation clocks |
 | M0.4 ETW/CPU/GPU profiling | Pending | WPR/WPA/GPUView/VTune workflows are documented; no matched ETW trace analysis has been completed for this build |
 | M0.5 power/thermal/storage telemetry | Partial | Power plan, AC/battery and saver status are recorded for benchmark runs; watts, energy, CPU/GPU clocks, thermal flags and disk latency still need sensors/traces |
-| M0.6 independent media validation | Initial implementation strengthened | Explicit codec, resolution, duration, FPS and audio expectations; frame presentation cadence, packet/audio gaps, app counters, full decode and SHA-256 are checked; synthetic flash/tone detector calibration passes, while hardware content-sync measurements remain |
+| M0.6 independent media validation | Initial implementation strengthened | Explicit codec, resolution, duration, FPS and audio expectations; frame cadence, packet/audio gaps, app counters, full decode and SHA-256 are checked; synthetic detector calibration passes and live content offsets were measured, but calibrated source-sync validation remains |
 | M0.7 integrated reference baseline | Pending | Establish only after this branch is integrated with M4.1, with clean Release binaries and matched repeated runs |
 
 For H.264/HEVC resolution, frame rate and bitrate combinations, a profile is
@@ -561,7 +561,7 @@ Full Debug and Release builds and CTest each passed 303/303.
 | Per-stream writer reconciliation | Independent accepted, written, discarded, rejected and sink-failure counters are now emitted and checked |
 | Active loopback | Prior loopback-only tone capture verified; in the no-video startup run both sources started and loopback packets accumulated to 2,008 queued; no recorded media was expected |
 | Quiet-audio reliability | Clock-watermarked silence prevents reproduced writer stalls in five post-fix AC probes; 15/30/60 FPS shared-origin probes passed, while a 1 s injected delay correctly exceeded bounded CFR startup grace |
-| Digital A/V synchronization | Not calibrated; media tracks now share the first usable video frame as origin, but no flash/tone marker correlation has been run |
+| Digital A/V synchronization | Offline detector calibrated; first live loopback marker correlation observed audio about 260–283 ms after video, but source/device timing is not calibrated; 2/3 short CFR runs each missed one slot |
 | Repeated uninstrumented baseline | Six 30-second runs passed at 360p15 and 720p30 on battery/Power Saver; exploratory only, not an official matched AC baseline |
 | Battery energy, thermal state, CPU package power | Not measured in this campaign |
 
@@ -634,9 +634,11 @@ The three requested 120-second AC profile campaigns are now complete and
 eligible within their matched run groups. Idle/workload-only controls,
 incremental recording energy, ten-minute stability, calibrated hardware A/V
 synchronization, same-process controller recovery after startup failure,
-cancellation before the first frame, immediate pause/resume and a sustained GPU
-trace remain pending. No live QPC-synchronized flash/tone workload or
-independent hardware content-sync result exists yet. Keep M0 open.
+cancellation before the first frame, immediate pause/resume, a sustained GPU
+trace and calibrated live A/V source timing remain pending. A 30-second live
+loopback marker experiment has now produced exploratory content-offset results;
+the offset is not yet attributable between stimulus output latency and
+recorder timing. Keep M0 open.
 
 ### Offline flash/tone detector calibration (2026-11-30)
 
@@ -669,8 +671,9 @@ case is not exactly zero because the codec/edit-list presentation origin and
 10 ms audio detector window affect onset estimation; the measured residual is
 inside its declared 26.7 ms estimate at 30 FPS. This calibration only validates
 the synthetic detector against generated files. It does not establish recorder
-content synchronization. The live flash-and-tone workload, real loopback
-recordings, pause/resume sync and 10-minute sync trial remain pending.
+content synchronization. A short live loopback recording and content marker
+analysis are now documented below; pause/resume sync, longer live trials, and
+calibrated compositor/audio-device timing remain pending.
 
 ### Official AC profile campaigns (2026-11-30)
 
@@ -719,3 +722,58 @@ SHA-256 was
 and FFprobe 9.1 executable hashes, media SHA-256s, encoder configuration,
 diagnostics and verification reports are in the local campaign manifests. Raw
 recordings remain outside Git.
+
+### Live flash/tone exploratory recording (2026-11-30)
+
+The live marker workload was added on commit `b4e6a2e`, and the recording probe
+was updated on `659c447` to accept the `av-sync` scenario. The benchmark runner
+now records the selected audio mode and requires the workload to submit tones
+without missing scheduled marker opportunities. An initial three-run attempt
+was preserved but ineligible because the recording probe had been rebuilt at
+`659c447` while the workload and inventory probe still embedded `b4e6a2e`.
+All binaries were rebuilt at `659c447` before the second attempt.
+
+The matched exploratory attempt used AC power, the existing Power Saver plan,
+Battery Saver off, 1280x720@30, 5 Mbps, 30 seconds, and loopback-only AAC. The
+workload scheduled 15 paired markers per run. It reports tone submission QPC
+and GDI paint completion, which are not actual audio-device or compositor
+presentation timestamps.
+
+| Run | Outcome | CFR misses | Video frames | Audio blocks | Video/audio markers | Median signed offset (audio minus video) | P95 / max absolute offset | Drift estimate | Media verification |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `av-sync-01-29014f49` | Complete | 0 | 903 | 3,010 | 16 / 15 | +260.0 ms | 293.3 / 293.3 ms | +12.4 ms/min | FFprobe and full FFmpeg decode pass |
+| `av-sync-02-62edea8d` | Incomplete | 1 | 904 | 3,016 | 15 / 15 | +263.3 ms | 292.3 / 313.3 ms | -17.6 ms/min | FFprobe and full FFmpeg decode pass |
+| `av-sync-03-2aff7cd6` | Incomplete | 1 | 904 | 3,016 | 15 / 15 | +283.3 ms | 305.3 / 333.3 ms | -28.9 ms/min | FFprobe and full FFmpeg decode pass |
+
+All three runs submitted 15 tones with zero workload-scheduler marker misses.
+The first run contained one additional decoded visual transition at 13.2 s,
+near the expected 13.1 s flash; the detector therefore reported one unmatched
+visual marker. This is an unresolved duplicate/flicker or detector event and
+must not be hidden. The second and third runs detected 15 markers in each
+stream. All runs had zero writer losses and loopback packets were observed.
+Two of three recordings were classified incomplete because each had one
+missed CFR slot, despite successful media verification. The failed reliability
+outcomes remain in the run manifests and do not count as successful repetitions.
+
+The observed media-content estimates show the loopback tone approximately
+260–283 ms later than the captured flash in these short recordings. This is a
+real encoded-content observation, but it is **not yet calibrated source
+synchronization evidence**: the generator uses asynchronous `PlaySoundW`
+submission, not `IAudioClock` playback timing, and its visual event timestamp
+is GDI paint completion, not compositor presentation. The estimated drift over
+only 30 seconds is inconclusive. Do not use this result to change production
+timestamps or claim an A/V sync pass. A clock-timed WASAPI render workload and
+compositor/capture timing correlation are still needed to determine how much of
+the offset comes from stimulus output latency versus recorder timing.
+
+The three provenance-matched runs used clean Release binaries from commit
+`659c4479f320f92d021e424d74ce8d061b3cbab9`, with recording-probe SHA-256
+`60930e3e0646679cd45b93c7a7c13c9214eaf11435dfe16395b7b7fe2811ac97`, workload
+SHA-256 `cc16c2991f11ea561adc956672152bfce5486c3dc2d11f11e5d329f29896e7b2`,
+and inventory-probe SHA-256
+`d9c10eef702de8f0617277df8605e56c73c3e48755c5ca9ab4871d417f6eedd3`. The
+three MP4 SHA-256 values are in the run table's local evidence manifests; files
+remain outside Git. This short trial exposed a strict deadline reliability
+issue: two runs had exactly one missed slot at 30 FPS. It is preserved for
+focused investigation; queues and deadline thresholds were not changed. Raw
+MP4s, diagnostics, inventory output and analysis JSON remain local.

@@ -61,9 +61,10 @@ not evidence of a missed deadline or an official benchmark result.
 Initial workload scenarios are static document, dense fine text, blinking caret,
 scrolling document, coding-editor appearance and deterministic moving shape.
 The workload's GDI paint completions are a presentation proxy, not proof of
-physical display scanout. Repeated flash/tone synchronization markers,
-30/60 Hz update calibration, randomized build-order comparison and system-wide
-ETW collection remain follow-up M0.3/M0.4 work.
+physical display scanout. Synthetic flash/tone references and a live
+loopback-only marker workload are available; calibration against actual
+compositor and WASAPI device-clock timing, randomized build-order comparison
+and system-wide ETW collection remain follow-up M0.3/M0.4 work.
 
 ### Video-processor frame-rate descriptor A/B probe
 

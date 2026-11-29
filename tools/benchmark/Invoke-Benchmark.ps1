@@ -593,7 +593,7 @@ for ($runIndex = 1; $runIndex -le $Repetitions; $runIndex++) {
         limitations = @('A run is exploratory unless it satisfies the matched environment and repetition requirements for an official campaign.',
             'Recorder and workload process CPU/memory are reported separately; this runner does not attribute DWM or driver work to either process.',
             'GPU engine utilization, battery energy, thermal state and physical disk latency require paired ETW/sensor traces.',
-            'A generated flash/tone synchronization workload is not implemented yet.')
+            'Live flash/tone content offsets are exploratory because GDI paint and PlaySound submission are not actual compositor/audio-device presentation timestamps.')
         validation = [ordered]@{ complete_recording_outcome = $outcomeComplete; mandatory_counters_present = $mandatoryCountersPresent
             writer_accounting_reconciles = ($writerAccountingValid -and $streamAccountingValid); writer_loss_free = $writerLossFree
             recording_loss_free = $sessionLossFree; provenance_matches = $provenanceMatches; workload_summary_valid = $workloadSummaryValid
