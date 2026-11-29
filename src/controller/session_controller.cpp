@@ -1464,6 +1464,7 @@ void SessionController::encode_loop() {
     constexpr uint32_t kAudioOutputRate = 48'000;
 
     AudioTimelineMixer audio_mixer;
+    audio_mixer.begin_timeline(0);
 
     auto encode_frame_timed = [this](ID3D11Texture2D* texture, int64_t pts,
                                      std::shared_ptr<TextureSurfaceLease> surface_lease,
@@ -1853,10 +1854,11 @@ void SessionController::encode_loop() {
                 if (!machine_.is_paused() &&
                     !stopping_from_pause_.load(std::memory_order_acquire)) {
                     const auto result = audio_mixer.push(std::move(*packet), true);
-                    if (result.dropped_packets != 0 || result.rejected) {
+                    if (result.dropped_packets != 0 || result.late_frames != 0 || result.rejected) {
                         diagnostics_.write_event(L"event=audio_mixer_overflow source=microphone dropped=" +
                             std::to_wstring(result.dropped_packets) + L" rejected=" +
-                            std::to_wstring(result.rejected ? 1 : 0));
+                            std::to_wstring(result.rejected ? 1 : 0) + L" late_frames=" +
+                            std::to_wstring(result.late_frames));
                         report_recording_loss(L"audio_mixer_queue");
                     }
                 }
@@ -1865,10 +1867,11 @@ void SessionController::encode_loop() {
                 if (!machine_.is_paused() &&
                     !stopping_from_pause_.load(std::memory_order_acquire)) {
                     const auto result = audio_mixer.push(std::move(*packet), false);
-                    if (result.dropped_packets != 0 || result.rejected) {
+                    if (result.dropped_packets != 0 || result.late_frames != 0 || result.rejected) {
                         diagnostics_.write_event(L"event=audio_mixer_overflow source=loopback dropped=" +
                             std::to_wstring(result.dropped_packets) + L" rejected=" +
-                            std::to_wstring(result.rejected ? 1 : 0));
+                            std::to_wstring(result.rejected ? 1 : 0) + L" late_frames=" +
+                            std::to_wstring(result.late_frames));
                         report_recording_loss(L"audio_mixer_queue");
                     }
                 }
@@ -1877,8 +1880,15 @@ void SessionController::encode_loop() {
             // A fixed four blocks per video write cannot catch up after a slow
             // write. Advance audio towards the last submitted video timestamp,
             // with a hard bound to avoid starving video on large gaps.
+            const int64_t audio_reorder_margin_100ns =
+                AudioTimelineMixer::kReorderFrames * 10'000'000LL /
+                AudioTimelineMixer::kOutputRate;
+            const bool audio_timeline_advancing = machine_.is_recording() || machine_.is_stopping();
+            const int64_t audio_watermark = have_last_frame && audio_timeline_advancing
+                ? (std::max)(int64_t{0}, last_paced_pts - audio_reorder_margin_100ns)
+                : 0;
             for (unsigned blocks = 0; blocks < 200; ++blocks) {
-                auto mixed = audio_mixer.take();
+                auto mixed = audio_mixer.take_until(audio_watermark);
                 if (!mixed) break;
                 if (!write_mixed_audio(*mixed)) break;
                 if (!continue_audio_pass(blocks + 1, mixed->pts,
@@ -1966,14 +1976,23 @@ void SessionController::encode_loop() {
         std::to_wstring(controller_video_deadline_wakeups) + L" controller_power_check_wakeups=" +
         std::to_wstring(controller_power_check_wakeups));
 
-    // Capture is stopped before this thread is joined; flush the mixer reorder
-    // window so the final microphone/system audio samples reach the MP4.
+    // Capture is stopped before this thread is joined. Close the audio stream
+    // at the same output boundary as video, padding a final partial interval
+    // with bounded silence rather than ending at the last WASAPI packet.
     if (!output_failure_reported_.load(std::memory_order_acquire)) {
-        while (auto mixed = audio_mixer.take(true)) {
-            if (!write_mixed_audio(*mixed)) break;
+        if (first_scheduled_pts >= 0) {
+            const int64_t final_audio_watermark = last_paced_pts +
+                10'000'000LL / static_cast<int64_t>(pacer_.fps());
+            while (auto mixed = audio_mixer.take_until(final_audio_watermark)) {
+                if (!write_mixed_audio(*mixed)) break;
+            }
         }
     }
     audio_mixer_stats_ = audio_mixer.stats();
+    diagnostics_.write_event(L"event=audio_timeline_final generated_silence_blocks=" +
+        std::to_wstring(audio_mixer_stats_.generated_silence_blocks) +
+        L" generated_silence_frames=" + std::to_wstring(audio_mixer_stats_.generated_silence_frames) +
+        L" late_packet_frames=" + std::to_wstring(audio_mixer_stats_.late_packet_frames));
 }
 
 // ---------------------------------------------------------------------------

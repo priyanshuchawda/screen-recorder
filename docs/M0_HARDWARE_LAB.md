@@ -392,6 +392,74 @@ operation under high system-memory pressure. They verify active loopback
 capture and probe source selection, not official benchmark eligibility,
 perceptual A/V synchronization, AC performance or power efficiency.
 
+### Quiet-audio writer stall: reproduction and focused correction
+
+The earlier loopback-only test exposed long synchronous Sink Writer calls
+when the audio stream stopped advancing. The hypothesis was tested on AC at
+640x360@15, 1 Mbps, Power Saver with the same local probe and generated audio
+patterns. The pre-change 15-second runs reproduced the failure for no playback,
+tone startup after 5.5 seconds, a tone gap followed by resumed tone, and a tone
+stopping five seconds before the end. Depending on the case, `WriteSample`
+blocked for about 1.0–1.04 seconds repeatedly, the 15-second writer drain
+timed out, and 12–60 video packets were discarded. The tone-through-stop,
+actively rendered zero-PCM, and quiet-interval pause/resume controls completed.
+
+The diagnostic timestamps support the timeline-starvation explanation: in the
+original quiet-tail run, audio stopped at PTS 9.71 s while video writes reached
+PTS 13.48 s (3.77 s skew); `WriteSample` then blocked for about 1.03 s per video
+sample. In the no-playback run, no audio samples were submitted and the sink's
+processed timestamp stayed at 2.31 s while video submissions advanced beyond
+4.78 s. This is direct evidence of the stream-gap and stall association; the
+short experiments do not isolate every internal Media Foundation scheduling
+decision.
+
+The correction keeps Sink Writer throttling enabled. The mixer now starts on
+the common session timeline, emits 10 ms zero-PCM blocks through a bounded
+watermark 30 ms behind the latest scheduled video timestamp, preserves the
+timeline through source gaps, and fills the final interval through the last
+video sample boundary. A late packet whose timeline was already emitted is
+counted and triggers the existing terminal-loss path. Diagnostics report
+generated silence blocks/frames and late packet frames. This avoids generating
+silence in an unbounded catch-up loop. `SendStreamTick` and disabled-throttling
+experiments have not been implemented; default throttling remains active as
+documented by [IMFSinkWriter::WriteSample](https://learn.microsoft.com/en-us/windows/win32/api/mfreadwrite/nf-mfreadwrite-imfsinkwriter-writesample).
+Microsoft documents `SendStreamTick` as the mechanism for stream gaps and
+recommends audio ticks at least once per second during a gap; it remains a
+separate follow-up comparison, not a production change
+([API reference](https://learn.microsoft.com/en-us/windows/win32/api/mfreadwrite/nf-mfreadwrite-imfsinkwriter-sendstreamtick)).
+
+After the correction, five AC probes completed: no render stream, tone ending
+before video stop, tone starting after five seconds, a tone gap/resume, and a
+quiet interval spanning pause/resume. All decoded fully and reconciled writer
+counts with zero discard, sink failure or drain timeout. The bounded silence
+counts were 1,676 blocks (no playback), 811 (quiet tail), 551 (delayed start),
+545 (gap/resume), and 241 (pause/resume). Maximum `WriteSample` latency ranged
+from 0.212 to 6.724 ms. The quiet-tail case improved from 41 video packets
+discarded, a 15.074 s drain and 1,029 ms maximum write to 0 discarded packets,
+zero drain time and 1.267 ms maximum write. The delayed-start case improved
+from 362 total discarded packets and drain timeout to zero discards and a
+complete file.
+
+A repeated quiet-tail run on the final Release probe also completed: 226/226
+video frames and 1,649/1,649 audio blocks were written, with no drain timeout or
+discard. Its maximum `WriteSample` duration was 21.063 ms. FFmpeg decoding
+passed; the strict verifier again failed only `av_start_alignment` (1.431 s)
+while the end offset was 7.2 ms.
+
+All five final MP4s passed full FFmpeg decoding. Audio/video end offsets were
+approximately 2–16 ms. The strict verifier still reports `av_start_alignment`
+for these runs: audio begins at 0 with leading silence, while the first WGC
+video frame in these probe sessions arrived 0.69–1.63 s after the session
+clock started. This is an observed startup interval, not a calibrated
+perceptual-sync result. The verifier tolerance was not changed; startup
+presentation and a shared media-origin policy remain open.
+
+Five new mixer regression tests cover timeline continuity over silence, empty
+source silence generation, pause-frozen watermarks, leading/trailing silence,
+and late packet accounting. The continuity test failed before the correction
+because the mixer re-anchored to a resumed packet PTS; all five passed after
+the correction. Full Debug and Release builds and CTest each passed 296/296.
+
 ### M0 status after the first integrated measurements
 
 | Area | Evidence/status |
@@ -401,8 +469,9 @@ perceptual A/V synchronization, AC performance or power efficiency.
 | CPU trace | Loss-free short trace analyzed with xperf; WPA function-level analysis blocked by incomplete toolkit installation and private symbols |
 | GPU trace | Loss-free trace inspected in GPUView and partially analyzed with TraceProcessing; Render-type DMA activity observed, but Video Encode utilization not established |
 | Per-stream writer reconciliation | Independent accepted, written, discarded, rejected and sink-failure counters are now emitted and checked |
-| Active loopback | Loopback-only tone capture verified; microphone observed zero packets; quiet-tail stall observed in a separate exploratory run |
-| Digital A/V synchronization | Not calibrated; loopback start offset reflects deliberately delayed tone launch |
+| Active loopback | Loopback-only tone capture verified; microphone observed zero packets; active-zero, no-render, delayed, gap/resume and pause cases exercised |
+| Quiet-audio reliability | Clock-watermarked silence prevents reproduced writer stalls in five post-fix AC probes; strict A/V start alignment still fails on delayed first WGC frame |
+| Digital A/V synchronization | Not calibrated; stream start offsets include startup video readiness and no flash/tone marker correlation has been run |
 | Repeated uninstrumented baseline | Not collected; smoke runs are not official comparisons |
 | Battery energy, thermal state, CPU package power | Not measured in this campaign |
 

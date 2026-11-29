@@ -668,6 +668,98 @@ TEST(AudioMixerBoundsTest, EnforcesPacketCountCapForTinyPackets) {
     EXPECT_LE(stats.loopback_bytes, sr::AudioTimelineMixer::kMaxBufferedBytes);
 }
 
+TEST(AudioMixerTimelineTest, PreservesTimelineAcrossSilenceGap) {
+    sr::AudioTimelineMixer mixer;
+    ASSERT_TRUE(mixer.push(make_mixer_test_packet(0), true).accepted);
+
+    auto first = mixer.take(true);
+    ASSERT_TRUE(first.has_value());
+    EXPECT_EQ(first->pts, 0);
+
+    // The source is absent for 40 ms, then resumes. The mixed stream should
+    // retain its timeline and fill the gap with zero-valued audio blocks.
+    ASSERT_TRUE(mixer.push(make_mixer_test_packet(500'000), true).accepted);
+    auto gap = mixer.take(true);
+    ASSERT_TRUE(gap.has_value());
+    EXPECT_EQ(gap->pts, 100'000);
+    EXPECT_TRUE(std::all_of(gap->stereo.begin(), gap->stereo.end(),
+                            [](float sample) { return sample == 0.0f; }));
+}
+
+TEST(AudioMixerTimelineTest, EmitsBoundedSilenceWhenNoSourcePacketArrives) {
+    sr::AudioTimelineMixer mixer;
+    mixer.begin_timeline();
+
+    for (int64_t pts = 0; pts < 300'000; pts += 100'000) {
+        auto block = mixer.take_until(pts + 100'000);
+        ASSERT_TRUE(block.has_value());
+        EXPECT_EQ(block->pts, pts);
+        EXPECT_FALSE(block->has_source_audio);
+        EXPECT_TRUE(std::all_of(block->stereo.begin(), block->stereo.end(),
+                                [](float sample) { return sample == 0.0f; }));
+    }
+    EXPECT_FALSE(mixer.take_until(300'000).has_value());
+    EXPECT_EQ(mixer.stats().generated_silence_blocks, 3u);
+}
+
+TEST(AudioMixerTimelineTest, RepeatedWatermarkDoesNotAdvanceDuringPause) {
+    sr::AudioTimelineMixer mixer;
+    mixer.begin_timeline();
+    ASSERT_TRUE(mixer.take_until(100'000).has_value());
+
+    EXPECT_FALSE(mixer.take_until(100'000).has_value());
+    EXPECT_FALSE(mixer.take_until(100'000).has_value());
+    auto resumed = mixer.take_until(300'000);
+    ASSERT_TRUE(resumed.has_value());
+    EXPECT_EQ(resumed->pts, 100'000);
+}
+
+TEST(AudioMixerTimelineTest, AddsLeadingAndTrailingSilenceAroundLateSource) {
+    sr::AudioTimelineMixer mixer;
+    mixer.begin_timeline();
+
+    auto leading = mixer.take_until(200'000);
+    ASSERT_TRUE(leading.has_value());
+    EXPECT_EQ(leading->pts, 0);
+    EXPECT_FALSE(leading->has_source_audio);
+
+    ASSERT_TRUE(mixer.push(make_mixer_test_packet(300'000), false).accepted);
+    auto gap = mixer.take_until(400'000);
+    ASSERT_TRUE(gap.has_value());
+    EXPECT_EQ(gap->pts, 100'000);
+    EXPECT_FALSE(gap->has_source_audio);
+
+    auto source = mixer.take_until(400'000);
+    ASSERT_TRUE(source.has_value());
+    EXPECT_EQ(source->pts, 200'000);
+    EXPECT_FALSE(source->has_source_audio);
+
+    auto captured = mixer.take_until(500'000);
+    ASSERT_TRUE(captured.has_value());
+    EXPECT_EQ(captured->pts, 300'000);
+    EXPECT_TRUE(captured->has_source_audio);
+
+    auto trailing = mixer.take_until(600'000);
+    ASSERT_TRUE(trailing.has_value());
+    EXPECT_EQ(trailing->pts, 400'000);
+    EXPECT_FALSE(trailing->has_source_audio);
+}
+
+TEST(AudioMixerTimelineTest, ReportsAudioPacketsThatArriveAfterTheirTimelineWasEmitted) {
+    sr::AudioTimelineMixer mixer;
+    mixer.begin_timeline();
+    unsigned blocks = 0;
+    while (mixer.take_until(300'000)) ++blocks;
+    ASSERT_EQ(blocks, 3u);
+
+    const auto late = mixer.push(make_mixer_test_packet(200'000), true);
+
+    EXPECT_FALSE(late.accepted);
+    EXPECT_EQ(late.dropped_packets, 1u);
+    EXPECT_EQ(late.late_frames, 480u);
+    EXPECT_EQ(mixer.stats().late_packet_frames, 480u);
+}
+
 TEST(AudioEngineStartupTest, RejectsStartBeforeSuccessfulInitialization) {
     sr::AudioEngine engine;
     EXPECT_FALSE(engine.start());

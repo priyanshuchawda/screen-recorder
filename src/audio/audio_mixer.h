@@ -56,11 +56,15 @@ struct MixedAudioBlock {
     int64_t pts = 0;
     uint32_t frames = 0;
     std::vector<float> stereo;
+    bool has_source_audio = false;
 };
 
 struct AudioMixerStats {
     uint64_t dropped_packets = 0;
     uint64_t rejected_packets = 0;
+    uint64_t generated_silence_blocks = 0;
+    uint64_t generated_silence_frames = 0;
+    uint64_t late_packet_frames = 0;
     size_t microphone_packets = 0;
     size_t loopback_packets = 0;
     size_t microphone_bytes = 0;
@@ -76,6 +80,7 @@ struct AudioMixerStats {
 struct AudioMixerPushResult {
     bool accepted = false;
     uint64_t dropped_packets = 0;
+    uint64_t late_frames = 0;
     bool rejected = false;
 };
 
@@ -94,6 +99,17 @@ public:
     static constexpr int64_t kMaxBufferedFrames =
         static_cast<int64_t>(kOutputRate) * kMaxBufferedDurationMs / 1'000;
 
+    // Start a continuous session timeline before capture sources produce their
+    // first packet. This lets the caller emit leading and inter-packet silence
+    // through a bounded clock watermark.
+    void begin_timeline(int64_t start_pts_100ns = 0) {
+        next_frame_ = to_frame(start_pts_100ns);
+        latest_end_ = next_frame_;
+        initialized_ = true;
+        timeline_started_ = true;
+        emitted_ = true;
+    }
+
     AudioMixerPushResult push(AudioPacket packet, bool microphone) {
         AudioMixerPushResult result;
         if (!valid(packet) || packet.pts < 0 || packet.buffer.size() > kMaxBufferedBytes ||
@@ -104,15 +120,29 @@ public:
         }
         const int64_t start = to_frame(packet.pts);
         const int64_t end = start + duration_frames(packet);
+        if (timeline_started_ && start < next_frame_) {
+            result.late_frames = static_cast<uint64_t>((std::min)(end, next_frame_) - start);
+            stats_.late_packet_frames += result.late_frames;
+            if (end <= next_frame_) {
+                ++stats_.dropped_packets;
+                result.dropped_packets = 1;
+                return result;
+            }
+        }
         if (end <= next_frame_) {
             ++stats_.dropped_packets;
             result.dropped_packets = 1;
             return result;
         }
         if (!initialized_) {
-            next_frame_ = (start / kBlockFrames) * kBlockFrames;
+            if (!timeline_started_) {
+                next_frame_ = (start / kBlockFrames) * kBlockFrames;
+                emitted_ = false;
+                timeline_started_ = true;
+            } else {
+                emitted_ = true;
+            }
             initialized_ = true;
-            emitted_ = false;
         } else if (!emitted_) {
             next_frame_ = (std::min)(next_frame_, (start / kBlockFrames) * kBlockFrames);
         }
@@ -163,8 +193,9 @@ public:
         block.pts = frames_to_pts(next_frame_);
         block.frames = kBlockFrames;
         block.stereo.assign(static_cast<size_t>(kBlockFrames) * 2, 0.0f);
-        mix_source(microphone_.packets, block, next_frame_, block_end, true);
-        mix_source(loopback_.packets, block, next_frame_, block_end, false);
+        block.has_source_audio = mix_source(microphone_.packets, block, next_frame_, block_end, true);
+        block.has_source_audio = mix_source(loopback_.packets, block, next_frame_, block_end, false) ||
+                                 block.has_source_audio;
         limit(block.stereo);
 
         emitted_ = true;
@@ -175,6 +206,36 @@ public:
             initialized_ = false;
             emitted_ = false;
         }
+        return block;
+    }
+
+    // Emit complete 10 ms blocks through the caller's safe common-clock
+    // watermark. The caller keeps a reorder margin so normally late WASAPI
+    // packets can still be mixed before silence is committed to output.
+    std::optional<MixedAudioBlock> take_until(int64_t watermark_pts_100ns) {
+        if (!timeline_started_ || watermark_pts_100ns < 0) return std::nullopt;
+        const int64_t watermark_frame = to_frame(watermark_pts_100ns);
+        const int64_t block_end = next_frame_ + kBlockFrames;
+        if (block_end > watermark_frame) return std::nullopt;
+
+        MixedAudioBlock block;
+        block.pts = frames_to_pts(next_frame_);
+        block.frames = kBlockFrames;
+        block.stereo.assign(static_cast<size_t>(kBlockFrames) * 2, 0.0f);
+        block.has_source_audio = mix_source(microphone_.packets, block, next_frame_, block_end, true);
+        block.has_source_audio = mix_source(loopback_.packets, block, next_frame_, block_end, false) ||
+                                 block.has_source_audio;
+        limit(block.stereo);
+
+        if (!block.has_source_audio) {
+            ++stats_.generated_silence_blocks;
+            stats_.generated_silence_frames += kBlockFrames;
+        }
+        emitted_ = true;
+        next_frame_ = block_end;
+        discard_consumed(microphone_, next_frame_);
+        discard_consumed(loopback_, next_frame_);
+        initialized_ = true;
         return block;
     }
 
@@ -193,6 +254,7 @@ public:
         next_frame_ = 0;
         latest_end_ = 0;
         initialized_ = false;
+        timeline_started_ = false;
         emitted_ = false;
         stats_ = {};
     }
@@ -239,14 +301,16 @@ private:
         std::memcpy(&value, packet.buffer.data() + index * sizeof(int16_t), sizeof(int16_t));
         return static_cast<float>(value) / 32768.0f;
     }
-    static void mix_source(std::deque<AudioPacket>& packets, MixedAudioBlock& block,
+    static bool mix_source(std::deque<AudioPacket>& packets, MixedAudioBlock& block,
                            int64_t block_start, int64_t block_end, bool microphone) {
+        bool has_source_audio = false;
         for (const auto& packet : packets) {
             const int64_t packet_start = to_frame(packet.pts);
             const int64_t packet_end = packet_start + duration_frames(packet);
             const int64_t begin = (std::max)(block_start, packet_start);
             const int64_t end = (std::min)(block_end, packet_end);
             if (end <= begin) continue;
+            has_source_audio = true;
             const float gain = microphone ? 1.0f : 0.50f; // keep speech foregrounded
             for (int64_t frame = begin; frame < end; ++frame) {
                 const size_t in_frame = static_cast<size_t>(frame - packet_start);
@@ -256,6 +320,7 @@ private:
                     packet.channels > 1 ? 1 : 0) * gain;
             }
         }
+        return has_source_audio;
     }
     static int64_t queued_duration_frames(const PacketQueue& queue) {
         if (queue.packets.empty()) return 0;
@@ -312,6 +377,7 @@ private:
     int64_t next_frame_ = 0;
     int64_t latest_end_ = 0;
     bool initialized_ = false;
+    bool timeline_started_ = false;
     bool emitted_ = false;
 };
 
