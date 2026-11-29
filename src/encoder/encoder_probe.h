@@ -21,7 +21,11 @@ struct ProbeResult {
     ComPtr<IMFDXGIDeviceManager> dxgi_device_manager;
     UINT                         reset_token = 0;
     bool                         hw_encoder_available = false;
+    bool                         encoder_adapter_associated = false;
+    bool                         hevc_encoder_available = false;
+    bool                         hevc_encoder_adapter_associated = false;
     std::wstring                 encoder_name;
+    std::wstring                 hevc_encoder_name;
     std::wstring                 adapter_name;
 };
 

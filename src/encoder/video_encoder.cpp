@@ -3,6 +3,7 @@
 // Chain: HW MFT -> SW MFT (1080p) -> SW MFT (720p30)
 
 #include "encoder/video_encoder.h"
+#include "encoder/hardware_mft_enumeration.h"
 #include "encoder/drain_result.h"
 #include "encoder/tracked_sample_allocator.h"
 #include "utils/logging.h"
@@ -187,21 +188,20 @@ bool VideoEncoder::try_init_hw(const EncoderProfile& profile,
     hw_events_.Reset();
     hw_async_mft_ = false;
 
-    MFT_REGISTER_TYPE_INFO out_info{ MFMediaType_Video, MFVideoFormat_H264 };
     IMFActivate** activates = nullptr;
     UINT32 count = 0;
-
-    HRESULT hr = MFTEnumEx(
-        MFT_CATEGORY_VIDEO_ENCODER,
-        MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
-        nullptr, &out_info,
-        &activates, &count);
+    bool adapter_associated = false;
+    HRESULT hr = EnumerateHardwareVideoEncoders(
+        d3d_device_.Get(), MFVideoFormat_H264, &activates, &count,
+        &adapter_associated);
 
     if (FAILED(hr) || count == 0) {
-        SR_LOG_INFO(L"No hardware H.264 encoder found");
-        if (activates) { for (UINT32 i = 0; i < count; ++i) activates[i]->Release(); CoTaskMemFree(activates); }
+        SR_LOG_INFO(L"No hardware H.264 encoder found for selected adapter (hr=0x%08X)", hr);
+        ReleaseMftActivations(activates, count);
         return false;
     }
+    SR_LOG_INFO(L"event=hardware_encoder_candidates codec=H264 count=%u adapter_association=%s evidence=enumerated",
+        count, adapter_associated ? L"matched" : L"unknown_global_fallback");
 
     // Try each HW encoder
     for (UINT32 i = 0; i < count; ++i) {
@@ -359,13 +359,11 @@ bool VideoEncoder::try_init_hw(const EncoderProfile& profile,
         SR_LOG_INFO(L"event=hardware_encoder_negotiated mode=hardware_mft codec=H264 mft=%s width=%u height=%u fps_num=%u fps_den=1 bitrate_bps=%u input_format=NV12 output_format=H264 async=1 input_type_set=1 output_type_set=1",
             name, profile.width, profile.height, profile.fps, profile.bitrate_bps);
 
-        for (UINT32 j = 0; j < count; ++j) activates[j]->Release();
-        CoTaskMemFree(activates);
+        ReleaseMftActivations(activates, count);
         return true;
     }
 
-    for (UINT32 i = 0; i < count; ++i) activates[i]->Release();
-    CoTaskMemFree(activates);
+    ReleaseMftActivations(activates, count);
     return false;
 }
 

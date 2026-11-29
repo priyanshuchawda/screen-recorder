@@ -6,6 +6,7 @@
 #include <system_error>
 
 #include <windows.h>
+#include <objbase.h>
 
 namespace sr {
 
@@ -115,7 +116,17 @@ bool SessionDiagnostics::open_for_output(const std::wstring& output_path) {
         return false;
     }
     CloseHandle(file);
-    set_persistent_log_path(path_);
+    GUID session_guid{};
+    if (SUCCEEDED(CoCreateGuid(&session_guid))) {
+        wchar_t session_id[40]{};
+        if (StringFromGUID2(session_guid, session_id, _countof(session_id)) > 0) {
+            session_id_ = session_id;
+        }
+    }
+    if (session_id_.empty()) session_id_ = L"unavailable";
+    LARGE_INTEGER frequency{};
+    if (QueryPerformanceFrequency(&frequency)) qpc_frequency_ = frequency.QuadPart;
+    set_persistent_log_path(path_, session_id_);
     append_line(L"event=diagnostics_open format=2");
     return true;
 }
@@ -138,7 +149,16 @@ void SessionDiagnostics::write_event(const std::wstring& event) {
 
 void SessionDiagnostics::append_line(const std::wstring& line) const {
     if (path_.empty()) return;
-    append_persistent_log_line(path_, line);
+    LARGE_INTEGER qpc{};
+    QueryPerformanceCounter(&qpc);
+    std::wstring correlated = line;
+    correlated += L" session_id=";
+    correlated += session_id_;
+    correlated += L" event_qpc_ticks=";
+    correlated += std::to_wstring(qpc.QuadPart);
+    correlated += L" event_qpc_frequency=";
+    correlated += std::to_wstring(qpc_frequency_);
+    append_persistent_log_line(path_, correlated);
 }
 
 } // namespace sr

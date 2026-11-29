@@ -23,6 +23,9 @@ namespace sr {
 
 bool AudioEngine::initialize(AudioQueue* queue, AudioCaptureMode mode) {
     shutdown();
+    runtime_info_ = {};
+    packets_observed_.store(0, std::memory_order_relaxed);
+    started_.store(false, std::memory_order_release);
     queue_ = queue;
     mode_  = mode;
     bool initialized = false;
@@ -35,9 +38,11 @@ bool AudioEngine::initialize(AudioQueue* queue, AudioCaptureMode mode) {
     }
     if (!initialized) {
         shutdown();
+        runtime_info_.initialization_succeeded = false;
         return false;
     }
     initialized_ = true;
+    runtime_info_.initialization_succeeded = true;
     return true;
 }
 
@@ -101,6 +106,11 @@ bool AudioEngine::initialize_impl() {
         return false;
     }
     block_align_     = mix_fmt->nBlockAlign;
+    runtime_info_.mix_format_observed = true;
+    runtime_info_.native_rate_hz = sample_rate_;
+    runtime_info_.channels = channels_;
+    runtime_info_.bits_per_sample = bits_per_sample_;
+    runtime_info_.is_float = is_float_;
     SR_LOG_INFO(L"[%s] Audio device: %u Hz, %u ch, %u-bit", mode_name,
                 sample_rate_, channels_, bits_per_sample_);
 
@@ -110,6 +120,13 @@ bool AudioEngine::initialize_impl() {
         UINT32 default_period = 0, fundamental_period = 0, min_period = 0, max_period = 0;
         const HRESULT period_hr = audio_client3->GetSharedModeEnginePeriod(
             mix_fmt, &default_period, &fundamental_period, &min_period, &max_period);
+        runtime_info_.engine_period_range_available = SUCCEEDED(period_hr);
+        if (SUCCEEDED(period_hr)) {
+            runtime_info_.default_period_frames = default_period;
+            runtime_info_.fundamental_period_frames = fundamental_period;
+            runtime_info_.minimum_period_frames = min_period;
+            runtime_info_.maximum_period_frames = max_period;
+        }
         SR_LOG_INFO(L"event=hardware_audio_engine_period flow=%s source=IAudioClient3_GetSharedModeEnginePeriod query_hr=0x%08X default_frames=%u fundamental_frames=%u minimum_frames=%u maximum_frames=%u sample_rate_hz=%u",
             mode_name, static_cast<unsigned>(period_hr),
             SUCCEEDED(period_hr) ? default_period : 0u,
@@ -145,12 +162,19 @@ bool AudioEngine::initialize_impl() {
         stream_flags,
         buf_duration, 0, mix_fmt, nullptr
     );
-    CoTaskMemFree(mix_fmt);
-
     if (FAILED(hr)) {
+        CoTaskMemFree(mix_fmt);
         SR_LOG_ERROR(L"IAudioClient::Initialize failed: 0x%08X", hr);
         return false;
     }
+    runtime_info_.stream_format_initialized = true;
+    UINT32 buffer_frames = 0;
+    const HRESULT buffer_hr = audio_client_->GetBufferSize(&buffer_frames);
+    if (SUCCEEDED(buffer_hr)) runtime_info_.buffer_frames = buffer_frames;
+    SR_LOG_INFO(L"event=hardware_audio_stream_buffer flow=%s query_hr=0x%08X buffer_frames=%u format_rate_hz=%u",
+        mode_name, static_cast<unsigned>(buffer_hr),
+        SUCCEEDED(buffer_hr) ? buffer_frames : 0u, sample_rate_);
+    CoTaskMemFree(mix_fmt);
 
     // Opt-out of Windows communications ducking.
     // When any app opens an eCommunications stream, Windows can auto-duck
@@ -215,6 +239,8 @@ bool AudioEngine::start() {
         return false;
     }
     sample_count_ = 0;
+    packets_observed_.store(0, std::memory_order_relaxed);
+    started_.store(false, std::memory_order_release);
     queue_drops_.store(0, std::memory_order_relaxed);
     resampler_failures_.store(0, std::memory_order_relaxed);
     mic_level_envelope_ = 0.0f;
@@ -236,11 +262,34 @@ bool AudioEngine::start() {
         running_.store(false, std::memory_order_release);
         return false;
     }
+    started_.store(true, std::memory_order_release);
+    ComPtr<IAudioClient3> audio_client3;
+    if (SUCCEEDED(audio_client_.As(&audio_client3)) && audio_client3) {
+        WAVEFORMATEX* current_format = nullptr;
+        UINT32 current_period = 0;
+        const HRESULT period_hr = audio_client3->GetCurrentSharedModeEnginePeriod(
+            &current_format, &current_period);
+        runtime_info_.current_engine_period_available = SUCCEEDED(period_hr);
+        if (SUCCEEDED(period_hr)) {
+            runtime_info_.current_period_frames = current_period;
+            runtime_info_.current_engine_rate_hz = current_format ? current_format->nSamplesPerSec : 0;
+            runtime_info_.current_engine_channels = current_format ? current_format->nChannels : 0;
+        }
+        SR_LOG_INFO(L"event=hardware_audio_engine_current flow=%s source=IAudioClient3_GetCurrentSharedModeEnginePeriod query_hr=0x%08X period_frames=%u format_rate_hz=%u channels=%u",
+            mode_ == AudioCaptureMode::Loopback ? L"Loopback" : L"Microphone",
+            static_cast<unsigned>(period_hr), SUCCEEDED(period_hr) ? current_period : 0u,
+            SUCCEEDED(period_hr) ? runtime_info_.current_engine_rate_hz : 0u,
+            SUCCEEDED(period_hr) ? runtime_info_.current_engine_channels : 0u);
+        CoTaskMemFree(current_format);
+    } else {
+        runtime_info_.current_engine_period_available = false;
+    }
 
     try {
         thread_ = std::thread(&AudioEngine::capture_loop, this);
     } catch (const std::system_error& e) {
         running_.store(false, std::memory_order_release);
+        started_.store(false, std::memory_order_release);
         audio_client_->Stop();
         SR_LOG_ERROR(L"Audio capture thread creation failed: %S", e.what());
         return false;
@@ -250,6 +299,7 @@ bool AudioEngine::start() {
 
 void AudioEngine::stop() {
     running_.store(false, std::memory_order_release);
+    started_.store(false, std::memory_order_release);
     if (event_handle_) {
         SetEvent(event_handle_); // Wake the waiting thread
     }
@@ -533,6 +583,8 @@ void AudioEngine::capture_loop() {
                                     mode_ == AudioCaptureMode::Loopback ? L"Loopback" : L"Microphone",
                                     drops);
                     }
+                } else {
+                    packets_observed_.fetch_add(1, std::memory_order_relaxed);
                 }
             }
         }

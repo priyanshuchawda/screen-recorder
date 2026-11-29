@@ -17,6 +17,9 @@ application build that produced them.
 
 Capability records must include a source/status field or an HRESULT where a
 query failed. Keep slowly changing inventory separate from dynamic telemetry.
+Use the evidence labels **vendor specified**, **runtime observed**,
+**negotiated**, **exercised**, and **independently validated**; never promote a
+candidate enumeration result to an exercised encoder capability.
 Do not log audio endpoint IDs, serial numbers, user names, or other unnecessary
 identifiers in shared diagnostics.
 
@@ -25,24 +28,48 @@ identifiers in shared diagnostics.
 | Area | Runtime source and interpretation | Status |
 | --- | --- | --- |
 | OS version/build | `RtlGetVersion`; app architecture from pointer size | Implemented and observed by read-only probe |
-| SDK and build | CMake target SDK, compiler/version, configuration, commit | Embedded in diagnostics; verify commit is available at configure time |
+| SDK and build | Full source SHA, working-tree state, compiler/version, configuration, SDK and target architecture | Refreshed at build time and embedded in app/probes; executable SHA-256 and effective per-translation-unit flags remain benchmark-runner work |
+| CI tests | Windows Debug and Release build/test matrix | Added to `.github/workflows/windows-ci.yml`; GitHub execution on the M0 branch remains pending |
 | Capture APIs | Runtime API presence checks and actual WGC initialization; never infer support from build number alone | WGC initialization is logged; native interval/timestamps remain per-session evidence |
-| CPU model/topology/cache | CPUID brand/vendor and Windows `GetLogicalProcessorInformationEx`; efficiency classes remain distinct from P/E labels | Implemented and observed by read-only probe |
+| CPU model/topology/cache | CPUID brand/vendor and Windows `GetLogicalProcessorInformationEx`; CPU Sets map logical processors to cores and report process allocation | Core/cache/CPU Set mappings observed; Windows efficiency classes are reported without claiming universal P/E labels |
 | ISA | CPUID feature bits plus OS-enabled extended state (for AVX-family); distinguish hardware-present from usable-by-process | Implemented and observed by read-only probe |
 | Graphics adapter | Actual D3D11 device adapter: DXGI description, LUID and PCI IDs | Implemented and observed by read-only probe |
 | Driver/WDDM | Active adapter LUID through DXGI, then `D3DKMTQueryAdapterInfo` for WDDM KMD level and UMD driver version | Implemented in the inventory snapshot |
 | Memory budget | `GlobalMemoryStatusEx`; `IDXGIAdapter3::QueryVideoMemoryInfo` | Implemented and observed by read-only probe; values are dynamic snapshots |
-| Video processing | `ID3D11VideoProcessorEnumerator` caps and BGRA/NV12 format flags for actual content description | Logged on processor creation; hardware result pending a recorder session after this change |
-| Encoder | Record exact negotiated input/output profile and selected MFT | Successful hardware MFT negotiation is logged; hardware result pending a recorder session after this change |
-| Display | Active `QueryDisplayConfig` path and target signal timing; advanced color requires its own display capability query | Implemented and observed by read-only probe; advanced color pending |
-| Audio | Default endpoint flow/role, `GetMixFormat` (shared engine mix, not endpoint support list), `IAudioClient3` engine-period range | Mix format logged in diagnostics; engine period logged when IAudioClient3 is available; actual post-change result pending |
-| Power | `GetSystemPowerStatus`; report AC/DC and saver separately from the selected power plan | Implemented and observed by read-only probe; live power telemetry is dynamic |
+| Video processing | `ID3D11VideoProcessorEnumerator` caps and format flags; `Enumerator1::CheckVideoProcessorFormatConversion` checks an explicit format/color-space pair | Query and descriptor configuration logged at processor creation; candidate pair support is not a claim that the pipeline explicitly selected that color space |
+| Encoder | Adapter-associated MFT candidates plus exact negotiated input/output profile and selected MFT | Read-only probe matched H.264 and HEVC candidates to this D3D adapter; per-profile negotiation and real frame exercise remain distinct evidence |
+| Display | Active source/target modes, signal rate, rotation, output technology/scaling, system DPI, adapter LUID and advanced-color state | Implemented and observed by read-only probe; DPI is system DPI, not per-monitor scaling; HDR state is queried per active target |
+| Audio | Per-source endpoint flow/role, initialized shared mix and recording formats, supported engine period range/current engine period, buffer size and successfully queued packet count | Runtime initialization/start status distinguishes unavailable sources from defaults; actual packet cadence is counted in-session |
+| Power | `GetSystemPowerStatus`; normalize unknown sentinels and preserve raw values; AC/DC and battery-saver state are separate from the active power plan | Implemented and observed by read-only probe; active scheme and detailed battery telemetry remain an M0 follow-up |
 
 For H.264/HEVC resolution, frame rate and bitrate combinations, a profile is
 **supported** only after successful Media Foundation type negotiation and
 initialization. It is **hardware exercised** only after a successful recording
 and independent media validation. Store those separately from a transform's
 advertised types.
+
+### Verified local snapshot (2026-11-29)
+
+The Release read-only inventory probe ran successfully on the Dell Inspiron
+target. Coreinfo 4.02 independently agreed with CPUID family/model/stepping,
+the 10-core/12-thread topology, and the P/E-core mapping. The installed WDDM
+driver returned adapter-associated H.264 and HEVC MFT candidates for the
+selected Iris Xe adapter.
+
+| Runtime observation | Value | Evidence boundary |
+| --- | --- | --- |
+| OS / SDK / compiler | Windows build 26300 / SDK 10.0.26100.0 / MSVC 19.52.37029.0 | Runtime/build metadata; full source SHA and dirty state are emitted by the probe |
+| CPU | i7-1255U; family 6, model 154, stepping 4; 10 physical / 12 logical | CPUID plus Windows topology; Coreinfo cross-check; class 0 had 8 cores and class 1 had 2 |
+| Caches | L1/L2/L3 size, associativity and cache-line data returned by Windows | Runtime topology; Coreinfo agrees on the hybrid core/cache mapping |
+| GPU | Iris Xe, PCI 8086:46A8, Dell subsystem 1028:0B92, WDDM 3.2, driver 32.0.101.7088 | Active D3D adapter and D3DKMT query; feature level is explicitly the active device level, not the adapter maximum |
+| Encoders | Intel Quick Sync H.264 and Intel HEVC candidates, both adapter-associated | MFT enumeration only; this read-only probe does not negotiate every profile or encode a frame |
+| Display | Internal 1920×1080, 60.005 Hz, identity rotation, 8 bpc; advanced color supported but disabled | Active QueryDisplayConfig path; system DPI is reported separately from per-monitor scaling |
+| Memory and power sample | 16 GiB installed; AC; battery percentage and saver state available; remaining-time sentinel normalized to unavailable | Point-in-time snapshot; no energy-efficiency conclusion follows from this sample |
+| Power plan | `powercfg /getactivescheme` returned Power saver | Separate read-only command; plan name is not yet part of the application inventory record |
+
+The application inventory call is timed before capture/audio engines start and
+logs `collection_duration_us`. This measures the query block, not the total
+user-visible start latency. A matched benchmark must include both.
 
 ## M0.2 profiling tools on this laptop
 
@@ -128,6 +155,7 @@ that hardware counters were available.
 - [IAudioClient3 shared engine periods](https://learn.microsoft.com/windows/win32/api/audioclient/nf-audioclient-iaudioclient3-getsharedmodeengineperiod) — engine wake periods for a stream format.
 - [GetSystemPowerStatus](https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-getsystempowerstatus) — AC/DC, charging, battery and battery-saver fields.
 - [QueryDisplayConfig](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-querydisplayconfig) — active display paths and signal modes.
+- [CheckVideoProcessorFormatConversion](https://learn.microsoft.com/windows/win32/api/d3d11_1/nf-d3d11_1-id3d11videoprocessorenumerator1-checkvideoprocessorformatconversion) — driver support for a specific input/output format and color-space pair.
 - [GraphicsCaptureSession.IsSupported](https://learn.microsoft.com/uwp/api/windows.graphics.capture.graphicscapturesession.issupported) and [MinUpdateInterval](https://learn.microsoft.com/uwp/api/windows.graphics.capture.graphicscapturesession.minupdateinterval) — check runtime/API support and actual application of the capture interval.
 
 ### Profiling and platform references
@@ -143,8 +171,41 @@ that hardware counters were available.
 ### Local read-only inventory command
 
 Build `hardware_inventory_probe` and run it to query the selected D3D11 adapter,
-installed hardware encoder candidates, CPU/OS/memory/power/display state and
-DXGI memory budgets. It does not start WGC capture or create a recording. The
+adapter-associated H.264/HEVC candidates, CPU/cache/CPU Set topology, OS,
+memory, power plan, available system battery telemetry, active display paths
+and DXGI memory budgets. It explicitly initializes COM in MTA and Media
+Foundation with RAII. It does not start WGC capture or create a recording. The
 probe output is a point-in-time capability snapshot; actual encoder profile
 acceptance and video/audio negotiation outcomes remain tied to recorder
 initialization and recording diagnostics.
+
+### Sanitized sharing and media verification
+
+Before sharing diagnostics, export a copy with profile paths removed. The
+original is left intact:
+
+```powershell
+.\tools\Export-SanitizedDiagnostics.ps1 `
+  -InputPath .\_diagnostics\ScreenRec.diagnostics.txt `
+  -OutputPath .\_diagnostics\ScreenRec.sanitized.jsonl
+```
+
+The JSONL export has a versioned envelope, event/session/QPC fields when
+present, and sanitized source event text. It is machine-readable but does not
+yet normalize every event payload into a typed schema. Inspect the output
+before sharing it.
+
+Use the media verifier on important application recordings:
+
+```powershell
+.\tools\Verify-Recording.ps1 `
+  -InputPath .\ScreenRec.mp4 `
+  -ReportPath .\_diagnostics\ScreenRec.media-verification.json `
+  -ExpectedCfrFps 30
+```
+
+It scans video packet PTS/durations with FFprobe, reports monotonicity and CFR
+gaps when a target FPS is supplied, and runs a full FFmpeg decode. A clean
+decode alone does not prove zero timing gaps or A/V synchronization. The tool
+was smoke-tested with generated one-second 30 FPS video plus 48 kHz test audio;
+this is not validation of a Screen Recorder output file.

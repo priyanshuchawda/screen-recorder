@@ -80,6 +80,8 @@ private:
     void append_line(const std::wstring& line) const;
 
     std::wstring path_;
+    std::wstring session_id_;
+    int64_t qpc_frequency_ = 0;
 };
 
 } // namespace sr

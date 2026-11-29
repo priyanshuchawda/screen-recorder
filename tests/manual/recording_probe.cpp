@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <atomic>
 #include "controller/session_controller.h"
+#include "build_info.h"
 #include "storage/storage_manager.h"
 #include "storage/probe_fault_injection.h"
 
@@ -38,6 +39,9 @@ static LRESULT CALLBACK probe_window(HWND window, UINT message, WPARAM wparam, L
 }
 
 int wmain(int argc, wchar_t** argv) {
+    std::wprintf(L"event=hardware_build commit=%s working_tree=%s compiler=%s configuration=%s windows_sdk=%s target_arch=%s configured_flags=%s binary_role=recording_probe\n",
+        SR_BUILD_COMMIT, SR_BUILD_TREE_STATE, SR_BUILD_COMPILER,
+        SR_BUILD_CONFIGURATION, SR_WINDOWS_SDK, SR_BUILD_ARCH, SR_BUILD_FLAGS);
     if (argc < 3 || argc > 5) {
         std::fwprintf(stderr, L"Usage: recording_probe OUTPUT_DIRECTORY SECONDS [15] [--pause-resume|--stop-paused]\n");
         return 2;

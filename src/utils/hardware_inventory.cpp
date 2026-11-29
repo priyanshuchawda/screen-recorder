@@ -38,20 +38,50 @@ std::wstring hex32(uint32_t value) {
     return buffer;
 }
 
-bool query_topology(std::vector<std::byte>& bytes, LOGICAL_PROCESSOR_RELATIONSHIP relation) {
-    DWORD size = 0;
-    GetLogicalProcessorInformationEx(relation, nullptr, &size);
-    if (size == 0) return false;
-    bytes.resize(size);
-    if (!GetLogicalProcessorInformationEx(
-            relation,
-            reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(bytes.data()),
-            &size)) {
-        bytes.clear();
-        return false;
+const wchar_t* output_technology_name(DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY value) {
+    switch (value) {
+    case DISPLAYCONFIG_OUTPUT_TECHNOLOGY_OTHER: return L"other";
+    case DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI: return L"hdmi";
+    case DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL: return L"displayport_external";
+    case DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED: return L"displayport_embedded";
+    case DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL: return L"internal_panel";
+    case DISPLAYCONFIG_OUTPUT_TECHNOLOGY_MIRACAST: return L"miracast";
+    case DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED: return L"indirect_wired";
+    case DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL: return L"indirect_virtual";
+    default: return L"other_or_unmapped";
     }
-    bytes.resize(size);
-    return true;
+}
+
+const wchar_t* display_scaling_name(DISPLAYCONFIG_SCALING value) {
+    switch (value) {
+    case DISPLAYCONFIG_SCALING_IDENTITY: return L"identity";
+    case DISPLAYCONFIG_SCALING_CENTERED: return L"centered";
+    case DISPLAYCONFIG_SCALING_STRETCHED: return L"stretched";
+    case DISPLAYCONFIG_SCALING_ASPECTRATIOCENTEREDMAX: return L"aspect_ratio_centered_max";
+    case DISPLAYCONFIG_SCALING_CUSTOM: return L"custom";
+    case DISPLAYCONFIG_SCALING_PREFERRED: return L"preferred";
+    default: return L"unmapped";
+    }
+}
+
+bool query_topology(std::vector<std::byte>& bytes, LOGICAL_PROCESSOR_RELATIONSHIP relation) {
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        DWORD size = 0;
+        SetLastError(ERROR_SUCCESS);
+        GetLogicalProcessorInformationEx(relation, nullptr, &size);
+        if (size == 0) return false;
+        bytes.resize(size);
+        if (GetLogicalProcessorInformationEx(
+                relation,
+                reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(bytes.data()),
+                &size)) {
+            bytes.resize(size);
+            return true;
+        }
+        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) break;
+    }
+    bytes.clear();
+    return false;
 }
 
 std::wstring cpu_brand(uint32_t& family, uint32_t& model, uint32_t& stepping,
@@ -69,8 +99,8 @@ std::wstring cpu_brand(uint32_t& family, uint32_t& model, uint32_t& stepping,
     vendor.assign(vendor_text, vendor_text + std::strlen(vendor_text));
 
     uint32_t eax = 0;
-    uint32_t ebx = 0;
     uint32_t ecx = 0;
+    bool avx_hardware = false;
     if (max_basic >= 1) {
         __cpuidex(registers, 1, 0);
         eax = static_cast<uint32_t>(registers[0]);
@@ -92,22 +122,21 @@ std::wstring cpu_brand(uint32_t& family, uint32_t& model, uint32_t& stepping,
         __cpuidex(registers, 1, 0);
         const uint32_t ecx1 = static_cast<uint32_t>(registers[2]);
         osxsave = (ecx1 & (1u << 27)) != 0;
-        const bool avx_hardware = (ecx1 & (1u << 28)) != 0;
-        avx2_hardware = avx_hardware;
-    }
-
-    if (max_basic >= 7) {
-        __cpuidex(registers, 7, 0);
-        ebx = static_cast<uint32_t>(registers[1]);
-        avx2_hardware = avx2_hardware && (ebx & (1u << 5)) != 0;
-        bmi2_hardware = (ebx & (1u << 8)) != 0;
-        sha_hardware = (ebx & (1u << 29)) != 0;
+        avx_hardware = (ecx1 & (1u << 28)) != 0;
+        avx2_hardware = false;
+        if (max_basic >= 7) {
+            __cpuidex(registers, 7, 0);
+            const uint32_t ebx7 = static_cast<uint32_t>(registers[1]);
+            avx2_hardware = avx_hardware && (ebx7 & (1u << 5)) != 0;
+            bmi2_hardware = (ebx7 & (1u << 8)) != 0;
+            sha_hardware = (ebx7 & (1u << 29)) != 0;
+        }
     }
 
     const DWORD64 enabled_xstate = GetEnabledXStateFeatures();
     const bool avx_os_state = osxsave && ((enabled_xstate & XSTATE_MASK_AVX) == XSTATE_MASK_AVX);
     avx2_usable = avx2_hardware && avx_os_state;
-    fma_usable = fma_hardware && avx_os_state;
+    fma_usable = fma_hardware && avx_hardware && avx_os_state;
 
     int ext[4]{};
     __cpuid(ext, static_cast<int>(0x80000000u));
@@ -135,28 +164,57 @@ void append_cpu_inventory(std::vector<std::wstring>& lines) {
     size_t physical_cores = 0;
     size_t logical_processors = 0;
     std::map<BYTE, size_t> efficiency_classes;
-    if (query_topology(cores, RelationProcessorCore)) {
+    std::map<std::pair<WORD, BYTE>, std::pair<size_t, BYTE>> logical_map;
+    const bool core_query_ok = query_topology(cores, RelationProcessorCore);
+    bool core_records_valid = core_query_ok;
+    if (core_query_ok) {
         size_t offset = 0;
         while (offset + sizeof(DWORD) * 2 <= cores.size()) {
             const auto* info = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(cores.data() + offset);
-            if (info->Size == 0 || offset + info->Size > cores.size()) break;
+            const size_t group_masks_offset = offsetof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Processor.GroupMask);
+            if (info->Size < group_masks_offset || offset + info->Size > cores.size()) {
+                core_records_valid = false;
+                break;
+            }
             if (info->Relationship == RelationProcessorCore) {
+                const size_t available_masks = (info->Size - group_masks_offset) / sizeof(GROUP_AFFINITY);
+                if (info->Processor.GroupCount > available_masks) {
+                    core_records_valid = false;
+                    break;
+                }
+                const size_t core_index = physical_cores;
                 ++physical_cores;
                 ++efficiency_classes[info->Processor.EfficiencyClass];
                 for (WORD i = 0; i < info->Processor.GroupCount; ++i) {
-                    logical_processors += static_cast<size_t>(std::popcount(
-                        static_cast<ULONG_PTR>(info->Processor.GroupMask[i].Mask)));
+                    const auto& affinity = info->Processor.GroupMask[i];
+                    const ULONG_PTR mask = static_cast<ULONG_PTR>(affinity.Mask);
+                    logical_processors += static_cast<size_t>(std::popcount(mask));
+                    for (BYTE index = 0; index < sizeof(ULONG_PTR) * 8; ++index) {
+                        if ((mask & (static_cast<ULONG_PTR>(1) << index)) != 0) {
+                            logical_map[{affinity.Group, index}] =
+                                {core_index, info->Processor.EfficiencyClass};
+                        }
+                    }
                 }
             }
             offset += info->Size;
         }
+        if (offset != cores.size()) core_records_valid = false;
     }
+    if (physical_cores == 0 || logical_processors == 0) core_records_valid = false;
 
     wchar_t line[1024]{};
-    swprintf_s(line,
-        L"event=hardware_cpu vendor=%s model=%s family=%u model_id=%u stepping=%u physical_cores=%zu logical_processors=%zu os_logical_processors=%u topology_source=GetLogicalProcessorInformationEx",
-        vendor.c_str(), brand.c_str(), family, model, stepping,
-        physical_cores, logical_processors, system_info.dwNumberOfProcessors);
+    if (core_records_valid) {
+        swprintf_s(line,
+            L"event=hardware_cpu vendor=%s model=%s family=%u model_id=%u stepping=%u physical_cores=%zu logical_processors=%zu os_logical_processors=%u topology_status=complete topology_source=GetLogicalProcessorInformationEx",
+            vendor.c_str(), brand.c_str(), family, model, stepping,
+            physical_cores, logical_processors, system_info.dwNumberOfProcessors);
+    } else {
+        swprintf_s(line,
+            L"event=hardware_cpu vendor=%s model=%s family=%u model_id=%u stepping=%u physical_cores=unknown logical_processors=unknown os_logical_processors=%u topology_status=%s topology_source=GetLogicalProcessorInformationEx",
+            vendor.c_str(), brand.c_str(), family, model, stepping,
+            system_info.dwNumberOfProcessors, core_query_ok ? L"malformed_or_partial" : L"unavailable");
+    }
     lines.emplace_back(line);
 
     std::wstring topology = L"event=hardware_cpu_efficiency_classes source=Windows_efficiency_class higher_value_means_higher_performance=";
@@ -174,34 +232,104 @@ void append_cpu_inventory(std::vector<std::wstring>& lines) {
         swprintf_s(field, L" class_%u_cores=%zu", efficiency_class, count);
         topology += field;
     }
-    lines.push_back(std::move(topology));
+    if (core_records_valid) lines.push_back(std::move(topology));
+    else lines.emplace_back(L"event=hardware_cpu_efficiency_classes status=unavailable_or_partial source=GetLogicalProcessorInformationEx");
 
     std::vector<std::byte> caches;
-    using CacheKey = std::tuple<BYTE, BYTE, DWORD, WORD, ULONG_PTR>;
+    using CacheKey = std::tuple<BYTE, BYTE, DWORD, BYTE, WORD, WORD, ULONG_PTR>;
     std::map<CacheKey, size_t> caches_seen;
-    if (query_topology(caches, RelationCache)) {
+    const bool cache_query_ok = query_topology(caches, RelationCache);
+    bool cache_records_valid = cache_query_ok;
+    if (cache_query_ok) {
         size_t offset = 0;
         while (offset + sizeof(DWORD) * 2 <= caches.size()) {
             const auto* info = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(caches.data() + offset);
-            if (info->Size == 0 || offset + info->Size > caches.size()) break;
+            const size_t group_masks_offset = offsetof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Cache.GroupMasks);
+            if (info->Size < group_masks_offset || offset + info->Size > caches.size()) {
+                cache_records_valid = false;
+                break;
+            }
             if (info->Relationship == RelationCache) {
+                const size_t available_masks = (info->Size - group_masks_offset) / sizeof(GROUP_AFFINITY);
+                if (info->Cache.GroupCount > available_masks) {
+                    cache_records_valid = false;
+                    break;
+                }
                 for (WORD group = 0; group < info->Cache.GroupCount; ++group) {
                     const auto& affinity = info->Cache.GroupMasks[group];
                     const CacheKey key{info->Cache.Level,
                         static_cast<BYTE>(info->Cache.Type), info->Cache.CacheSize,
+                        info->Cache.Associativity, info->Cache.LineSize,
                         affinity.Group, affinity.Mask};
                     caches_seen.try_emplace(key, static_cast<size_t>(std::popcount(affinity.Mask)));
                 }
             }
             offset += info->Size;
         }
+        if (offset != caches.size() || caches_seen.empty()) cache_records_valid = false;
     }
     for (const auto& [key, sharers] : caches_seen) {
-        wchar_t cache_line[160]{};
-        swprintf_s(cache_line, L"event=hardware_cpu_cache level=%u type=%u size_kib=%u group=%u shared_logical_processors=%zu source=GetLogicalProcessorInformationEx",
+        if (!cache_records_valid) break;
+        wchar_t cache_line[224]{};
+        swprintf_s(cache_line, L"event=hardware_cpu_cache level=%u type=%u size_kib=%u associativity=%u line_bytes=%u group=%u shared_logical_processors=%zu source=GetLogicalProcessorInformationEx",
                    std::get<0>(key), std::get<1>(key), std::get<2>(key) / 1024,
-                   std::get<3>(key), sharers);
+                   std::get<3>(key), std::get<4>(key), std::get<5>(key), sharers);
         lines.emplace_back(cache_line);
+    }
+    if (!cache_records_valid) {
+        lines.emplace_back(L"event=hardware_cpu_cache status=unavailable_or_malformed source=GetLogicalProcessorInformationEx");
+    }
+
+    ULONG cpu_set_bytes = 0;
+    std::vector<std::byte> cpu_sets;
+    bool cpu_sets_available = false;
+    const size_t cpu_set_line_start = lines.size();
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        cpu_set_bytes = 0;
+        GetSystemCpuSetInformation(nullptr, 0, &cpu_set_bytes, GetCurrentProcess(), 0);
+        if (cpu_set_bytes == 0) break;
+        cpu_sets.resize(cpu_set_bytes);
+        ULONG returned = 0;
+        if (GetSystemCpuSetInformation(
+                reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(cpu_sets.data()),
+                cpu_set_bytes, &returned, GetCurrentProcess(), 0)) {
+            cpu_sets.resize(returned);
+            cpu_sets_available = true;
+            break;
+        }
+        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) break;
+    }
+    if (cpu_sets_available && !cpu_sets.empty()) {
+        size_t offset = 0;
+        while (offset + sizeof(DWORD) * 2 <= cpu_sets.size()) {
+            const auto* set = reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(cpu_sets.data() + offset);
+            if (set->Size < sizeof(SYSTEM_CPU_SET_INFORMATION) || offset + set->Size > cpu_sets.size()) {
+                cpu_sets_available = false;
+                break;
+            }
+            if (set->Type == CpuSetInformation) {
+                const auto core = core_records_valid
+                    ? logical_map.find({set->CpuSet.Group, set->CpuSet.LogicalProcessorIndex})
+                    : logical_map.end();
+                const std::wstring core_index = core == logical_map.end()
+                    ? L"unknown" : std::to_wstring(core->second.first);
+                wchar_t cpu_set_line[320]{};
+                swprintf_s(cpu_set_line,
+                    L"event=hardware_cpu_set id=%u group=%u logical_index=%u physical_core_index=%s efficiency_class=%u last_level_cache_index=%u numa_node_index=%u parked=%u allocated=%u allocated_to_process=%u realtime=%u source=GetSystemCpuSetInformation",
+                    set->CpuSet.Id, set->CpuSet.Group, set->CpuSet.LogicalProcessorIndex,
+                    core_index.c_str(), set->CpuSet.EfficiencyClass, set->CpuSet.LastLevelCacheIndex,
+                    set->CpuSet.NumaNodeIndex, set->CpuSet.Parked,
+                    set->CpuSet.Allocated, set->CpuSet.AllocatedToTargetProcess,
+                    set->CpuSet.RealTime);
+                lines.emplace_back(cpu_set_line);
+            }
+            offset += set->Size;
+        }
+        if (offset != cpu_sets.size()) cpu_sets_available = false;
+    } else cpu_sets_available = false;
+    if (!cpu_sets_available) {
+        lines.resize(cpu_set_line_start);
+        lines.emplace_back(L"event=hardware_cpu_set status=unavailable_or_malformed source=GetSystemCpuSetInformation");
     }
 
     wchar_t isa_line[512]{};
@@ -249,46 +377,106 @@ void append_os_memory_power(std::vector<std::wstring>& lines) {
     SYSTEM_POWER_STATUS power{};
     if (GetSystemPowerStatus(&power)) {
         const wchar_t* ac = power.ACLineStatus == 1 ? L"AC" : power.ACLineStatus == 0 ? L"Battery" : L"unknown";
-        const unsigned saver = power.SystemStatusFlag;
+        const std::wstring battery_pct = power.BatteryLifePercent == 255
+            ? L"unavailable" : std::to_wstring(power.BatteryLifePercent);
+        const std::wstring battery_seconds = power.BatteryLifeTime == static_cast<DWORD>(-1)
+            ? L"unavailable" : std::to_wstring(power.BatteryLifeTime);
+        const std::wstring battery_flags = power.BatteryFlag == 255
+            ? L"unknown" : std::to_wstring(power.BatteryFlag);
+        const wchar_t* saver = power.SystemStatusFlag == 1 ? L"on" :
+            power.SystemStatusFlag == 0 ? L"off" : L"unknown";
         wchar_t line[256]{};
-        swprintf_s(line, L"event=hardware_power source=%s battery_pct=%u battery_flags=%u saver=%s battery_seconds=%lu",
-                   ac, power.BatteryLifePercent, power.BatteryFlag,
-                   saver ? L"on" : L"off", power.BatteryLifeTime);
+        swprintf_s(line, L"event=hardware_power source=%s battery_pct=%s battery_pct_raw=%u battery_flags=%s battery_flags_raw=%u saver=%s saver_raw=%u battery_seconds=%s battery_seconds_raw=%lu",
+                   ac, battery_pct.c_str(), power.BatteryLifePercent, battery_flags.c_str(), power.BatteryFlag,
+                   saver, power.SystemStatusFlag, battery_seconds.c_str(), power.BatteryLifeTime);
         lines.emplace_back(line);
     } else {
         lines.emplace_back(L"event=hardware_power status=unavailable source=GetSystemPowerStatus");
     }
+
 }
 
-void append_display(std::vector<std::wstring>& lines) {
+void append_display(std::vector<std::wstring>& lines, ID3D11Device* active_device) {
+    bool selected_adapter_known = false;
+    LUID selected_adapter_luid{};
+    if (active_device) {
+        Microsoft::WRL::ComPtr<IDXGIDevice> dxgi_device;
+        Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
+        if (SUCCEEDED(active_device->QueryInterface(IID_PPV_ARGS(&dxgi_device))) &&
+            SUCCEEDED(dxgi_device->GetAdapter(&adapter))) {
+            DXGI_ADAPTER_DESC adapter_desc{};
+            if (SUCCEEDED(adapter->GetDesc(&adapter_desc))) {
+                selected_adapter_luid = adapter_desc.AdapterLuid;
+                selected_adapter_known = true;
+            }
+        }
+    }
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes;
     UINT32 path_count = 0;
     UINT32 mode_count = 0;
-    LONG status = GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count, &mode_count);
+    LONG status = ERROR_INSUFFICIENT_BUFFER;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        status = GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count, &mode_count);
+        if (status != ERROR_SUCCESS) break;
+        paths.resize(path_count);
+        modes.resize(mode_count);
+        status = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, paths.data(),
+                                    &mode_count, modes.data(), nullptr);
+        if (status == ERROR_SUCCESS) break;
+        if (status != ERROR_INSUFFICIENT_BUFFER) break;
+    }
     if (status != ERROR_SUCCESS || path_count == 0) {
-        lines.emplace_back(L"event=hardware_display status=unavailable source=QueryDisplayConfig");
+        wchar_t unavailable[160]{};
+        swprintf_s(unavailable, L"event=hardware_display status=%s win32_error=%ld source=QueryDisplayConfig",
+                   path_count == 0 && status == ERROR_SUCCESS ? L"no_active_paths" : L"unavailable", status);
+        lines.emplace_back(unavailable);
         return;
     }
-    std::vector<DISPLAYCONFIG_PATH_INFO> paths(path_count);
-    std::vector<DISPLAYCONFIG_MODE_INFO> modes(mode_count);
-    status = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, paths.data(),
-                                &mode_count, modes.data(), nullptr);
-    if (status != ERROR_SUCCESS) {
-        lines.emplace_back(L"event=hardware_display status=query_failed source=QueryDisplayConfig");
-        return;
-    }
+    paths.resize(path_count);
+    modes.resize(mode_count);
+    UINT dpi = GetDpiForSystem();
     for (UINT32 i = 0; i < path_count; ++i) {
         const auto& path = paths[i];
-        const UINT32 idx = path.targetInfo.modeInfoIdx;
-        if (idx >= mode_count || modes[idx].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_TARGET) continue;
-        const auto& signal = modes[idx].targetMode.targetVideoSignalInfo;
+        const UINT32 target_idx = path.targetInfo.modeInfoIdx;
+        const UINT32 source_idx = path.sourceInfo.modeInfoIdx;
+        if (target_idx >= mode_count || source_idx >= mode_count ||
+            modes[target_idx].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_TARGET ||
+            modes[source_idx].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) continue;
+        const auto& signal = modes[target_idx].targetMode.targetVideoSignalInfo;
+        const auto& source = modes[source_idx].sourceMode;
         const auto numerator = signal.vSyncFreq.Numerator;
         const auto denominator = signal.vSyncFreq.Denominator;
-        wchar_t line[256]{};
+        wchar_t line[896]{};
         const uint64_t refresh_millihz = denominator
             ? (static_cast<uint64_t>(numerator) * 1000u) / denominator : 0;
-        swprintf_s(line, L"event=hardware_display active=1 width=%u height=%u refresh_num=%u refresh_den=%u refresh_hz_milli=%llu source=QueryDisplayConfig",
-                   signal.activeSize.cx, signal.activeSize.cy, numerator, denominator,
-                   static_cast<unsigned long long>(refresh_millihz));
+        DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO color{};
+        color.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
+        color.header.size = sizeof(color);
+        color.header.adapterId = path.targetInfo.adapterId;
+        color.header.id = path.targetInfo.id;
+        const LONG color_status = DisplayConfigGetDeviceInfo(&color.header);
+        const auto rotation = path.targetInfo.rotation;
+        const wchar_t* rotation_name = rotation == DISPLAYCONFIG_ROTATION_IDENTITY ? L"identity" :
+            rotation == DISPLAYCONFIG_ROTATION_ROTATE90 ? L"90" :
+            rotation == DISPLAYCONFIG_ROTATION_ROTATE180 ? L"180" :
+            rotation == DISPLAYCONFIG_ROTATION_ROTATE270 ? L"270" : L"unspecified";
+        const wchar_t* advanced = color_status == ERROR_SUCCESS
+            ? (color.advancedColorEnabled ? L"enabled" : L"disabled") : L"unavailable";
+        const bool adapter_match = selected_adapter_known &&
+            path.targetInfo.adapterId.HighPart == selected_adapter_luid.HighPart &&
+            path.targetInfo.adapterId.LowPart == selected_adapter_luid.LowPart;
+        swprintf_s(line, L"event=hardware_display active=1 source_width=%u source_height=%u target_width=%u target_height=%u refresh_num=%u refresh_den=%u refresh_hz_milli=%llu rotation=%s output_technology=%s output_technology_raw=%u scaling=%s scaling_raw=%u dpi_system=%u display_adapter_luid_high=%08X display_adapter_luid_low=%08X active_d3d_adapter_match=%s advanced_color=%s advanced_color_supported=%u color_encoding=%u bits_per_color=%u color_query_status=%ld source=QueryDisplayConfig",
+                   source.width, source.height, signal.activeSize.cx, signal.activeSize.cy,
+                   numerator, denominator, static_cast<unsigned long long>(refresh_millihz),
+                   rotation_name, output_technology_name(path.targetInfo.outputTechnology),
+                   static_cast<unsigned>(path.targetInfo.outputTechnology),
+                   display_scaling_name(path.targetInfo.scaling), static_cast<unsigned>(path.targetInfo.scaling), dpi,
+                   static_cast<uint32_t>(path.targetInfo.adapterId.HighPart), path.targetInfo.adapterId.LowPart,
+                   selected_adapter_known ? (adapter_match ? L"yes" : L"no") : L"unknown", advanced,
+                   color_status == ERROR_SUCCESS ? color.advancedColorSupported : 0,
+                   color_status == ERROR_SUCCESS ? static_cast<unsigned>(color.colorEncoding) : 0,
+                   color_status == ERROR_SUCCESS ? color.bitsPerColorChannel : 0, color_status);
         lines.emplace_back(line);
     }
 }
@@ -313,7 +501,7 @@ void append_graphics(std::vector<std::wstring>& lines, ID3D11Device* device) {
     const auto feature_level = device->GetFeatureLevel();
     wchar_t line[768]{};
     swprintf_s(line,
-        L"event=hardware_dxgi adapter=%s vendor_id=%04X device_id=%04X subsystem_id=%08X revision=%u luid_high=%08X luid_low=%08X feature_level=%x source=active_D3D11_device",
+        L"event=hardware_dxgi adapter=%s vendor_id=%04X device_id=%04X subsystem_id=%08X revision=%u luid_high=%08X luid_low=%08X active_device_feature_level=%x source=active_D3D11_device",
         token(desc.Description).c_str(), desc.VendorId, desc.DeviceId, desc.SubSysId,
         desc.Revision, static_cast<uint32_t>(desc.AdapterLuid.HighPart), desc.AdapterLuid.LowPart,
         static_cast<unsigned>(feature_level));
@@ -395,7 +583,7 @@ std::vector<std::wstring> HardwareInventory::collect(ID3D11Device* active_device
     std::vector<std::wstring> lines;
     append_os_memory_power(lines);
     append_cpu_inventory(lines);
-    append_display(lines);
+    append_display(lines, active_device);
     append_graphics(lines, active_device);
     return lines;
 }

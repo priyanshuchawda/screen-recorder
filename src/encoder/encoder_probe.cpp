@@ -1,5 +1,6 @@
 // encoder_probe.cpp — D3D11 device creation and HW encoder enumeration
 #include "encoder/encoder_probe.h"
+#include "encoder/hardware_mft_enumeration.h"
 #include "utils/logging.h"
 
 #include <d3d11_1.h>    // ID3D11Multithread
@@ -191,34 +192,50 @@ bool EncoderProbe::run(ProbeResult& result) {
     }
 
     // --- Hardware H.264 Encoder Enumeration ---
-    MFT_REGISTER_TYPE_INFO output_type{ MFMediaType_Video, MFVideoFormat_H264 };
     IMFActivate** activates = nullptr;
     UINT32 count = 0;
 
-    hr = MFTEnumEx(
-        MFT_CATEGORY_VIDEO_ENCODER,
-        MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
-        nullptr,
-        &output_type,
-        &activates,
-        &count
-    );
+    bool adapter_associated = false;
+    hr = EnumerateHardwareVideoEncoders(result.d3d_device.Get(),
+        MFVideoFormat_H264, &activates, &count, &adapter_associated);
 
     if (SUCCEEDED(hr) && count > 0) {
         WCHAR name_buf[256]{};
         activates[0]->GetString(MFT_FRIENDLY_NAME_Attribute, name_buf, 256, nullptr);
         result.encoder_name        = name_buf;
         result.hw_encoder_available = true;
-        SR_LOG_INFO(L"HW encoder found: %s", name_buf);
+        result.encoder_adapter_associated = adapter_associated;
+        SR_LOG_INFO(L"event=hardware_encoder_candidate codec=H264 name=%s adapter_association=%s evidence=enumerated",
+            name_buf, adapter_associated ? L"matched" : L"unknown_global_fallback");
     } else {
         result.hw_encoder_available = false;
-        SR_LOG_INFO(L"No hardware H.264 encoder — will use software fallback");
+        SR_LOG_INFO(L"event=hardware_encoder_candidate codec=H264 status=unavailable enumeration_hr=0x%08X",
+                    static_cast<unsigned>(hr));
     }
 
-    if (activates) {
-        for (UINT32 i = 0; i < count; ++i) activates[i]->Release();
-        CoTaskMemFree(activates);
+    ReleaseMftActivations(activates, count);
+
+    // Inventory HEVC candidate presence independently from app support. This
+    // probe does not configure an HEVC MFT or claim a negotiated profile.
+    activates = nullptr;
+    count = 0;
+    adapter_associated = false;
+    hr = EnumerateHardwareVideoEncoders(result.d3d_device.Get(),
+        MFVideoFormat_HEVC, &activates, &count, &adapter_associated);
+    if (SUCCEEDED(hr) && count > 0) {
+        WCHAR hevc_name[256]{};
+        activates[0]->GetString(MFT_FRIENDLY_NAME_Attribute, hevc_name, 256, nullptr);
+        SR_LOG_INFO(L"event=hardware_encoder_candidate codec=HEVC name=%s adapter_association=%s evidence=enumerated app_path=not_implemented",
+            hevc_name, adapter_associated ? L"matched" : L"unknown_global_fallback");
+        result.hevc_encoder_available = true;
+        result.hevc_encoder_name = hevc_name;
+        result.hevc_encoder_adapter_associated = adapter_associated;
+    } else {
+        SR_LOG_INFO(L"event=hardware_encoder_candidate codec=HEVC status=unavailable enumeration_hr=0x%08X",
+                    static_cast<unsigned>(hr));
+        result.hevc_encoder_available = false;
     }
+    ReleaseMftActivations(activates, count);
 
     return true;
 }
