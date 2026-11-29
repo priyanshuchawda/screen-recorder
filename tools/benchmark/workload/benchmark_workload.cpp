@@ -1,23 +1,30 @@
 // Synthetic full-screen desktop workload for controlled recorder measurements.
 // It runs in a separate process so its CPU time can be reported independently.
 #include <windows.h>
+#include <mmsystem.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
 #include "build_info.h"
 
 namespace {
-enum class Scenario { Static, FineText, Cursor, Scrolling, Coding, Motion };
+enum class Scenario { Static, FineText, Cursor, Scrolling, Coding, Motion, AvSync };
 Scenario g_scenario = Scenario::Static;
 uint32_t g_fps = 0;
 uint64_t g_update_index = 0;
 uint64_t g_paint_count = 0;
 LARGE_INTEGER g_frequency{};
 std::wstring g_event_path;
+bool g_avsync_flash_active = false;
+uint64_t g_avsync_marker_id = 0;
+uint64_t g_avsync_painted_marker_id = 0;
+int64_t g_avsync_flash_end_qpc = 0;
+std::vector<uint8_t> g_avsync_tone_wav;
 
 std::wstring scenario_name() {
     switch (g_scenario) {
@@ -27,6 +34,7 @@ std::wstring scenario_name() {
     case Scenario::Scrolling: return L"scrolling";
     case Scenario::Coding: return L"coding";
     case Scenario::Motion: return L"motion";
+    case Scenario::AvSync: return L"av-sync";
     }
     return L"unknown";
 }
@@ -103,6 +111,60 @@ void draw_document(HDC dc, const RECT& rect, bool dark) {
     DeleteObject(body);
 }
 
+void build_avsync_tone() {
+    constexpr uint32_t sample_rate = 48000;
+    constexpr uint16_t channels = 2;
+    constexpr uint16_t bits_per_sample = 16;
+    constexpr uint32_t sample_count = sample_rate / 10; // 100 ms, low-level 1 kHz tone.
+    constexpr uint32_t data_bytes = sample_count * channels * (bits_per_sample / 8);
+    g_avsync_tone_wav.assign(44 + data_bytes, 0);
+    auto put16 = [](std::vector<uint8_t>& out, size_t offset, uint16_t value) {
+        out[offset] = static_cast<uint8_t>(value & 0xff);
+        out[offset + 1] = static_cast<uint8_t>((value >> 8) & 0xff);
+    };
+    auto put32 = [](std::vector<uint8_t>& out, size_t offset, uint32_t value) {
+        out[offset] = static_cast<uint8_t>(value & 0xff);
+        out[offset + 1] = static_cast<uint8_t>((value >> 8) & 0xff);
+        out[offset + 2] = static_cast<uint8_t>((value >> 16) & 0xff);
+        out[offset + 3] = static_cast<uint8_t>((value >> 24) & 0xff);
+    };
+    std::memcpy(g_avsync_tone_wav.data(), "RIFF", 4);
+    put32(g_avsync_tone_wav, 4, 36 + data_bytes);
+    std::memcpy(g_avsync_tone_wav.data() + 8, "WAVEfmt ", 8);
+    put32(g_avsync_tone_wav, 16, 16);
+    put16(g_avsync_tone_wav, 20, 1);
+    put16(g_avsync_tone_wav, 22, channels);
+    put32(g_avsync_tone_wav, 24, sample_rate);
+    put32(g_avsync_tone_wav, 28, sample_rate * channels * (bits_per_sample / 8));
+    put16(g_avsync_tone_wav, 32, channels * (bits_per_sample / 8));
+    put16(g_avsync_tone_wav, 34, bits_per_sample);
+    std::memcpy(g_avsync_tone_wav.data() + 36, "data", 4);
+    put32(g_avsync_tone_wav, 40, data_bytes);
+    for (uint32_t i = 0; i < sample_count; ++i) {
+        const auto sample = static_cast<int16_t>(2200.0 * std::sin(2.0 * 3.14159265358979323846 * 1000.0 * i / sample_rate));
+        const uint16_t bits = static_cast<uint16_t>(sample);
+        const size_t offset = 44 + static_cast<size_t>(i) * channels * 2;
+        put16(g_avsync_tone_wav, offset, bits);
+        put16(g_avsync_tone_wav, offset + 2, bits);
+    }
+}
+
+void draw_avsync_marker(HDC dc) {
+    RECT marker{ 16, 16, 112, 112 };
+    HBRUSH brush = CreateSolidBrush(g_avsync_flash_active ? RGB(255, 255, 255) : RGB(16, 16, 16));
+    FillRect(dc, &marker, brush);
+    DeleteObject(brush);
+    if (g_avsync_flash_active && g_avsync_painted_marker_id != g_avsync_marker_id) {
+        LARGE_INTEGER painted{};
+        QueryPerformanceCounter(&painted);
+        wchar_t event[320]{};
+        swprintf_s(event, L"event=avsync_visual_paint marker_id=%llu paint_completion_qpc=%lld qpc_frequency=%lld evidence=gdi_paint_completion_not_compositor_presentation",
+            static_cast<unsigned long long>(g_avsync_marker_id), painted.QuadPart, g_frequency.QuadPart);
+        append_event(event);
+        g_avsync_painted_marker_id = g_avsync_marker_id;
+    }
+}
+
 LRESULT CALLBACK workload_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
     switch (message) {
     case WM_PAINT: {
@@ -110,7 +172,10 @@ LRESULT CALLBACK workload_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lp
         HDC dc = BeginPaint(hwnd, &ps);
         RECT rect{};
         GetClientRect(hwnd, &rect);
-        if (g_scenario == Scenario::Motion) {
+        if (g_scenario == Scenario::AvSync) {
+            fill_background(dc, rect, RGB(16, 16, 16));
+            draw_avsync_marker(dc);
+        } else if (g_scenario == Scenario::Motion) {
             fill_background(dc, rect, RGB(24, 27, 33));
             const int width = (std::max)(1L, rect.right - rect.left);
             const int height = (std::max)(1L, rect.bottom - rect.top);
@@ -146,6 +211,7 @@ bool parse_scenario(const std::wstring& value) {
     else if (value == L"scrolling") g_scenario = Scenario::Scrolling;
     else if (value == L"coding") g_scenario = Scenario::Coding;
     else if (value == L"motion") g_scenario = Scenario::Motion;
+    else if (value == L"av-sync") g_scenario = Scenario::AvSync;
     else return false;
     return true;
 }
@@ -176,6 +242,7 @@ int wmain(int argc, wchar_t** argv) {
 
     QueryPerformanceFrequency(&g_frequency);
     if (g_frequency.QuadPart <= 0) return 3;
+    if (g_scenario == Scenario::AvSync) build_avsync_tone();
     wchar_t build[4096]{};
     swprintf_s(build, L"event=hardware_build commit=%s working_tree=%s compiler=%s configuration=%s windows_sdk=%s target_arch=%s configured_flags=%s binary_role=benchmark_workload",
         SR_BUILD_COMMIT, SR_BUILD_TREE_STATE, SR_BUILD_COMPILER_TOKEN, SR_BUILD_CONFIGURATION,
@@ -218,6 +285,9 @@ int wmain(int argc, wchar_t** argv) {
     QueryPerformanceCounter(&now);
     int64_t start_ticks = now.QuadPart;
     int64_t next_slot = 1;
+    int64_t next_avsync_marker = start_ticks + g_frequency.QuadPart;
+    uint64_t avsync_markers_submitted = 0;
+    uint64_t avsync_markers_missed = 0;
     LARGE_INTEGER end_time{};
     end_time.QuadPart = start_ticks + static_cast<int64_t>(duration_seconds) * g_frequency.QuadPart;
     HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr,
@@ -234,6 +304,44 @@ int wmain(int argc, wchar_t** argv) {
         if (finished || exists(stop_path)) break;
         QueryPerformanceCounter(&now);
         if (now.QuadPart >= end_time.QuadPart) break;
+        if (g_scenario == Scenario::AvSync) {
+            if (g_avsync_flash_active && now.QuadPart >= g_avsync_flash_end_qpc) {
+                g_avsync_flash_active = false;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            if (now.QuadPart >= next_avsync_marker) {
+                const int64_t scheduled_qpc = next_avsync_marker;
+                next_avsync_marker += 2 * g_frequency.QuadPart;
+                ++g_avsync_marker_id;
+                const int64_t lateness_ticks = now.QuadPart - scheduled_qpc;
+                if (lateness_ticks <= g_frequency.QuadPart / 4) {
+                    g_avsync_flash_active = true;
+                    g_avsync_flash_end_qpc = now.QuadPart + (g_frequency.QuadPart * 150) / 1000;
+                    const BOOL tone_submitted = PlaySoundW(
+                        reinterpret_cast<LPCWSTR>(g_avsync_tone_wav.data()), nullptr,
+                        SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+                    LARGE_INTEGER tone_submit_qpc{};
+                    QueryPerformanceCounter(&tone_submit_qpc);
+                    wchar_t marker_event[512]{};
+                    swprintf_s(marker_event, L"event=avsync_marker marker_id=%llu scheduled_qpc=%lld trigger_qpc=%lld tone_submission_qpc=%lld qpc_frequency=%lld lateness_us=%lld tone_status=%s audio_api=PlaySound_default_render_endpoint",
+                        static_cast<unsigned long long>(g_avsync_marker_id), scheduled_qpc, now.QuadPart,
+                        tone_submit_qpc.QuadPart, g_frequency.QuadPart,
+                        static_cast<long long>(lateness_ticks * 1'000'000LL / g_frequency.QuadPart),
+                        tone_submitted ? L"submitted" : L"failed");
+                    append_event(marker_event);
+                    if (tone_submitted) ++avsync_markers_submitted;
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                } else {
+                    ++avsync_markers_missed;
+                    wchar_t marker_event[320]{};
+                    swprintf_s(marker_event, L"event=avsync_marker_missed marker_id=%llu scheduled_qpc=%lld observed_qpc=%lld qpc_frequency=%lld lateness_us=%lld",
+                        static_cast<unsigned long long>(g_avsync_marker_id), scheduled_qpc, now.QuadPart,
+                        g_frequency.QuadPart,
+                        static_cast<long long>(lateness_ticks * 1'000'000LL / g_frequency.QuadPart));
+                    append_event(marker_event);
+                }
+            }
+        }
         if (g_fps == 0) {
             LARGE_INTEGER due{};
             due.QuadPart = -10'000'000;
@@ -274,6 +382,12 @@ int wmain(int argc, wchar_t** argv) {
         static_cast<unsigned long long>(generated), static_cast<unsigned long long>(g_paint_count),
         static_cast<unsigned long long>(missed), elapsed, g_frequency.QuadPart);
     append_event(event);
+    if (g_scenario == Scenario::AvSync) {
+        swprintf_s(event, L"event=avsync_summary submitted_tones=%llu missed_markers=%llu tone_frequency_hz=1000 tone_duration_ms=100 flash_duration_ms=150 marker_period_ms=2000 visual_evidence=gdi_paint_completion_not_presentation audio_evidence=PlaySound_submission_timestamps_not_device_clock",
+            static_cast<unsigned long long>(avsync_markers_submitted),
+            static_cast<unsigned long long>(avsync_markers_missed));
+        append_event(event);
+    }
     DestroyWindow(hwnd);
     UnregisterClassW(cls.lpszClassName, cls.hInstance);
     return 0;

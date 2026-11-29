@@ -163,7 +163,7 @@ add_executable(benchmark_workload
 add_dependencies(benchmark_workload refresh_build_info)
 target_include_directories(benchmark_workload PRIVATE ${SCREEN_RECORDER_GENERATED_DIR})
 target_compile_definitions(benchmark_workload PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
-target_link_libraries(benchmark_workload PRIVATE user32 gdi32)
+target_link_libraries(benchmark_workload PRIVATE user32 gdi32 winmm)
 
 # Packaging
 set(CPACK_PACKAGE_NAME "ScreenRecorder")

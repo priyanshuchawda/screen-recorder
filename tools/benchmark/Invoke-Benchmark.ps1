@@ -4,7 +4,7 @@ param(
     [Parameter(Mandatory = $true)] [string] $RecordingProbe,
     [Parameter(Mandatory = $true)] [string] $OutputDirectory,
     [string] $WorkloadExecutable,
-    [Parameter(Mandatory = $true)] [ValidateSet('static','fine-text','cursor','scrolling','coding','motion')] [string] $Scenario,
+    [Parameter(Mandatory = $true)] [ValidateSet('static','fine-text','cursor','scrolling','coding','motion','av-sync')] [string] $Scenario,
     [string] $HardwareInventoryProbe,
     [int] $Width = 0,
     [int] $Height = 0,
@@ -18,6 +18,7 @@ param(
     [ValidateSet('smoke','exploratory','official')] [string] $RunClass = 'exploratory',
     [string] $CampaignId,
     [ValidateSet('required','absent')] [string] $AudioExpectation = 'required',
+    [ValidateSet('both','loopback-only','microphone-only','none')] [string] $AudioMode = 'both',
     [string] $ExpectedAudioCodec = 'aac',
     [string] $FfprobePath,
     [string] $FfmpegPath,
@@ -235,6 +236,8 @@ for ($runIndex = 1; $runIndex -le $Repetitions; $runIndex++) {
     $psi.ArgumentList.Add('--scenario')
     $psi.ArgumentList.Add($Scenario)
     $psi.ArgumentList.Add('--external-workload')
+    $psi.ArgumentList.Add('--audio-mode')
+    $psi.ArgumentList.Add($AudioMode)
     $psi.ArgumentList.Add('--workload-start-signal')
     $psi.ArgumentList.Add($workloadStartPath)
     $process = [Diagnostics.Process]::new()
@@ -338,6 +341,7 @@ for ($runIndex = 1; $runIndex -le $Repetitions; $runIndex++) {
     $stoppedSummary = [regex]::Match($stdout, 'Stopped; outcome=(\S+).*?captured=(\d+) encoded=(\d+) dropped=(\d+) audio_packets=(\d+)')
     $workloadEventLines = if (Test-Path -LiteralPath $workloadEventsPath) { Get-Content -LiteralPath $workloadEventsPath } else { @() }
     $workloadSummaryLine = ($workloadEventLines | Where-Object { $_ -match 'event=workload_summary ' } | Select-Object -Last 1)
+    $avsyncSummaryLine = ($workloadEventLines | Where-Object { $_ -match 'event=avsync_summary ' } | Select-Object -Last 1)
     $workloadBuildLine = ($workloadEventLines | Where-Object { $_ -match 'event=hardware_build ' } | Select-Object -First 1)
     function Get-EventValue([string] $line, [string] $key) {
         if ($line -and $line -match ("(?:^|\s)" + [regex]::Escape($key) + '=(\S+)')) { return $Matches[1] }
@@ -458,6 +462,14 @@ for ($runIndex = 1; $runIndex -le $Repetitions; $runIndex++) {
     if ($workloadSummaryLine) {
         foreach ($match in [regex]::Matches($workloadSummaryLine,'(?:^|\s)([A-Za-z0-9_]+)=(\S+)')) { $workloadSummaryValues[$match.Groups[1].Value] = $match.Groups[2].Value }
     }
+    $avsyncSummaryValues = @{}
+    if ($avsyncSummaryLine) {
+        foreach ($match in [regex]::Matches($avsyncSummaryLine,'(?:^|\s)([A-Za-z0-9_]+)=(\S+)')) { $avsyncSummaryValues[$match.Groups[1].Value] = $match.Groups[2].Value }
+    }
+    $avsyncMarkersSubmitted = Get-EventInteger $avsyncSummaryValues 'submitted_tones'
+    $avsyncMarkersMissed = Get-EventInteger $avsyncSummaryValues 'missed_markers'
+    $avsyncMarkersValid = ($Scenario -ne 'av-sync' -or
+        ($null -ne $avsyncMarkersSubmitted -and $avsyncMarkersSubmitted -gt 0 -and $avsyncMarkersMissed -eq 0))
     $workloadElapsed = 0.0
     $workloadElapsedValue = if ($workloadSummaryValues.ContainsKey('elapsed_seconds')) { $workloadSummaryValues.elapsed_seconds } else { $null }
     $workloadElapsedValid = $null -ne $workloadElapsedValue -and [double]::TryParse([string]$workloadElapsedValue,[Globalization.NumberStyles]::Float,[Globalization.CultureInfo]::InvariantCulture,[ref]$workloadElapsed)
@@ -525,7 +537,7 @@ for ($runIndex = 1; $runIndex -le $Repetitions; $runIndex++) {
             active_power_plan_start_raw = $powerPlan; active_power_plan_end_raw = $powerPlanEnd
             active_power_plan_guid_start = $powerPlanGuidStart; active_power_plan_guid_end = $powerPlanGuidEnd
             gpu_driver_version = $gpuDriverVersion; display_signature = $displaySignature
-            audio_signature = $audioSignature; capture_mode = $captureMode; encoder_signature = $encoderSignature
+            audio_signature = $audioSignature; audio_mode = $AudioMode; capture_mode = $captureMode; encoder_signature = $encoderSignature
             power_source = $powerSourceObserved; battery_saver = $batterySaverObserved
             battery_percent_at_inventory = $batteryPercentObserved
             power_source_end = $powerSourceEnd; battery_saver_end = $batterySaverEnd
@@ -548,6 +560,7 @@ for ($runIndex = 1; $runIndex -le $Repetitions; $runIndex++) {
             requested_updates = $workloadRequested; generated_updates = $workloadGenerated; paint_completions = $workloadPresented
             presentation_evidence = 'gdi_paint_completion_only'
             missed_updates = $workloadMissed; elapsed_seconds = if ($workloadElapsedValid) { $workloadElapsed } else { $null }
+            avsync_markers_submitted = $avsyncMarkersSubmitted; avsync_markers_missed = $avsyncMarkersMissed
             cpu_seconds = [math]::Round($workloadCpuEnd,6); normalized_cpu_percent = if ($null -ne $workloadNormalizedCpu) { [math]::Round($workloadNormalizedCpu,3) } else { $null }
             private_bytes_sampled_peak = $workloadPrivatePeak; working_set_bytes_sampled_peak = $workloadWorkingPeak
             events_path = $workloadEventsPath; stdout_path = $workloadStdoutPath; stderr_path = $workloadStderrPath
@@ -586,11 +599,12 @@ for ($runIndex = 1; $runIndex -le $Repetitions; $runIndex++) {
             recording_loss_free = $sessionLossFree; provenance_matches = $provenanceMatches; workload_summary_valid = $workloadSummaryValid
             workload_updates_reconcile = ($null -ne $workloadRequested -and $null -ne $workloadGenerated -and $null -ne $workloadMissed -and $workloadRequested -eq ($workloadGenerated + $workloadMissed))
             workload_missed_updates_zero = ($null -ne $workloadMissed -and $workloadMissed -eq 0)
+            avsync_markers_valid = $avsyncMarkersValid
             inventory_probe_succeeded = ($inventoryExit -eq 0 -and $inventoryEndExit -eq 0)
             media_verification_passed = ($verifyExit -eq 0); process_not_timed_out = (-not $timedOut) }
         run_success = ($procExit -eq 0 -and -not $timedOut -and $null -ne $media -and $verifyExit -eq 0 -and
             $outcomeComplete -and $mandatoryCountersPresent -and $writerAccountingValid -and $streamAccountingValid -and
-            $writerLossFree -and $sessionLossFree -and $provenanceMatches -and $workloadSummaryValid -and
+            $writerLossFree -and $sessionLossFree -and $provenanceMatches -and $workloadSummaryValid -and $avsyncMarkersValid -and
             ($inventoryExit -eq 0) -and ($inventoryEndExit -eq 0))
     }
     $resultJson = $result | ConvertTo-Json -Depth 12

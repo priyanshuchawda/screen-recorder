@@ -147,3 +147,26 @@ analysis-window quantization only. This detector does not measure WGC or WASAPI
 source timing, physical display scanout, speaker latency or microphone acoustic
 latency. Those require the separate live synchronized workload and hardware
 recording campaign. Keep generated references and reports local.
+
+### Live QPC marker workload
+
+The `av-sync` independent workload pairs a white desktop flash with a low-level
+1 kHz tone every two seconds. The workload records scheduled/trigger/submission
+QPC values, missed markers and GDI paint completion. GDI paint completion is
+not compositor presentation, and `PlaySoundW` submission is not the audio
+device presentation clock. Use the `--audio-mode loopback-only` recording
+probe option (exposed as `-AudioMode loopback-only` by the benchmark runner) to
+avoid microphone acoustic latency when measuring digital loopback content.
+Analyze the resulting MP4 without rebasing its streams:
+
+```powershell
+python .\tools\benchmark\av_sync.py analyze `
+  .\recording.mp4 --roi 16 16 48 48 `
+  --report .\av-sync-analysis.json
+```
+
+An `av-sync` benchmark run is invalid if no tone markers were submitted or the
+workload missed any scheduled markers. The encoded-media detector result is
+still exploratory until source timing is calibrated against actual compositor
+and WASAPI device-clock timestamps; it does not measure physical display or
+speaker latency.

@@ -9,7 +9,7 @@
     "campaign_id": { "type": "string", "minLength": 8, "maxLength": 64, "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]+$" },
     "run_class": { "enum": ["smoke", "exploratory", "official"] },
     "run_id": { "type": "string", "minLength": 1 },
-    "scenario": { "enum": ["static", "fine-text", "cursor", "scrolling", "coding", "motion"] },
+    "scenario": { "enum": ["static", "fine-text", "cursor", "scrolling", "coding", "motion", "av-sync"] },
     "scenario_description": { "type": "string" },
     "scenario_revision": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
     "started_utc": { "type": "string", "format": "date-time" },
@@ -41,7 +41,7 @@
         "logical_processors": { "type": "integer", "minimum": 1 },
         "active_power_plan_guid_start": { "type": ["string", "null"] }, "active_power_plan_guid_end": { "type": ["string", "null"] },
         "gpu_driver_version": { "type": ["string", "null"] }, "display_signature": { "type": ["string", "null"] },
-        "audio_signature": { "type": ["string", "null"] }, "capture_mode": { "type": ["string", "null"] }
+        "audio_signature": { "type": ["string", "null"] }, "audio_mode": { "enum": ["both", "loopback-only", "microphone-only", "none"] }, "capture_mode": { "type": ["string", "null"] }
       }
     },
     "process": {
@@ -54,6 +54,7 @@
         "revision": { "type": "string", "pattern": "^[a-f0-9]{64}$" }, "scenario": { "type": "string" }, "requested_fps": { "type": "integer", "minimum": 0 },
         "executable_sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" }, "process_id": { "type": ["integer", "null"] },
         "presentation_evidence": { "enum": ["gdi_paint_completion_only"] },
+        "avsync_markers_submitted": { "type": ["integer", "null"], "minimum": 0 }, "avsync_markers_missed": { "type": ["integer", "null"], "minimum": 0 },
         "exit_code": { "type": ["integer", "null"] }, "timed_out": { "type": "boolean" }, "summary_present": { "type": "boolean" },
         "requested_updates": { "type": ["integer", "null"], "minimum": 0 }, "generated_updates": { "type": ["integer", "null"], "minimum": 0 },
         "paint_completions": { "type": ["integer", "null"], "minimum": 0 }, "missed_updates": { "type": ["integer", "null"], "minimum": 0 },
@@ -92,7 +93,7 @@
       "additionalProperties": false
     },
     "media": { "type": ["object", "null"] },
-    "validation": { "type": "object", "required": ["complete_recording_outcome", "mandatory_counters_present", "writer_accounting_reconciles", "writer_loss_free", "recording_loss_free", "provenance_matches", "workload_summary_valid", "inventory_probe_succeeded", "media_verification_passed", "process_not_timed_out"], "properties": { "complete_recording_outcome": { "type": "boolean" }, "mandatory_counters_present": { "type": "boolean" }, "writer_accounting_reconciles": { "type": "boolean" }, "writer_loss_free": { "type": "boolean" }, "recording_loss_free": { "type": "boolean" }, "provenance_matches": { "type": "boolean" }, "workload_summary_valid": { "type": "boolean" }, "inventory_probe_succeeded": { "type": "boolean" }, "media_verification_passed": { "type": "boolean" }, "process_not_timed_out": { "type": "boolean" } } },
+    "validation": { "type": "object", "required": ["complete_recording_outcome", "mandatory_counters_present", "writer_accounting_reconciles", "writer_loss_free", "recording_loss_free", "provenance_matches", "workload_summary_valid", "inventory_probe_succeeded", "media_verification_passed", "process_not_timed_out"], "properties": { "complete_recording_outcome": { "type": "boolean" }, "mandatory_counters_present": { "type": "boolean" }, "writer_accounting_reconciles": { "type": "boolean" }, "writer_loss_free": { "type": "boolean" }, "recording_loss_free": { "type": "boolean" }, "provenance_matches": { "type": "boolean" }, "workload_summary_valid": { "type": "boolean" }, "avsync_markers_valid": { "type": "boolean" }, "inventory_probe_succeeded": { "type": "boolean" }, "media_verification_passed": { "type": "boolean" }, "process_not_timed_out": { "type": "boolean" } } },
     "run_success": { "type": "boolean" },
     "limitations": { "type": "array", "items": { "type": "string" } }
   },
