@@ -5,29 +5,119 @@
 #include <cstdio>
 #include <cstdlib>
 #include <atomic>
+#include <string>
+#include <algorithm>
+#include <cmath>
 #include "controller/session_controller.h"
 #include "build_info.h"
 #include "storage/storage_manager.h"
 #include "storage/probe_fault_injection.h"
 
+namespace {
+std::wstring g_scenario = L"motion";
+ULONGLONG g_workload_started = 0;
+ULONGLONG g_last_invalidate = 0;
+uint64_t g_paint_count = 0;
+int64_t g_paint_qpc_ticks = 0;
+uint64_t g_paint_cpu_100ns = 0;
+LARGE_INTEGER g_qpc_frequency{};
+uint32_t g_target_fps = 60;
+
+uint64_t filetime_value(const FILETIME& value) {
+    ULARGE_INTEGER result{};
+    result.LowPart = value.dwLowDateTime;
+    result.HighPart = value.dwHighDateTime;
+    return result.QuadPart;
+}
+
+void draw_document(HDC dc, const RECT& bounds, bool dark, bool scrolling, bool cursor) {
+    const COLORREF background = dark ? RGB(24, 27, 33) : RGB(248, 247, 242);
+    const COLORREF foreground = dark ? RGB(215, 222, 230) : RGB(35, 40, 48);
+    HBRUSH brush = CreateSolidBrush(background);
+    FillRect(dc, &bounds, brush);
+    DeleteObject(brush);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, foreground);
+    HFONT font = CreateFontW(24, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    HFONT old_font = static_cast<HFONT>(SelectObject(dc, font));
+    TextOutW(dc, 72, 48, L"M0 Deterministic Recording Workload", 34);
+    SelectObject(dc, old_font);
+    DeleteObject(font);
+    HFONT body = CreateFontW(19, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        DEFAULT_PITCH | FF_DONTCARE, dark ? L"Consolas" : L"Segoe UI");
+    old_font = static_cast<HFONT>(SelectObject(dc, body));
+    const int elapsed = static_cast<int>(GetTickCount64() - g_workload_started);
+    const int scroll = scrolling ? (elapsed / 8) % 900 : 0;
+    for (int row = 0; row < 28; ++row) {
+        wchar_t line[192]{};
+        swprintf_s(line, L"%02d  Deterministic sample text: capture timing, color edges, and repeatable motion.", row + 1);
+        const int y = 108 + row * 31 - scroll;
+        if (y >= 84 && y < bounds.bottom - 20) TextOutW(dc, 76, y, line, static_cast<int>(wcslen(line)));
+    }
+    if (cursor && ((elapsed / 500) % 2 == 0)) {
+        HBRUSH caret = CreateSolidBrush(dark ? RGB(230, 230, 230) : RGB(35, 90, 190));
+        RECT rect{ 76, 142, 79, 169 };
+        FillRect(dc, &rect, caret);
+        DeleteObject(caret);
+    }
+    SelectObject(dc, old_font);
+    DeleteObject(body);
+}
+
 static LRESULT CALLBACK probe_window(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
     switch (message) {
     case WM_TIMER:
-        InvalidateRect(window, nullptr, TRUE);
+        if (g_scenario == L"motion") {
+            InvalidateRect(window, nullptr, FALSE);
+        } else if (g_scenario == L"scrolling") {
+            const ULONGLONG now = GetTickCount64();
+            if (now - g_last_invalidate >= 33) { g_last_invalidate = now; InvalidateRect(window, nullptr, FALSE); }
+        } else if (g_scenario == L"cursor" || g_scenario == L"coding") {
+            const ULONGLONG now = GetTickCount64();
+            if (now - g_last_invalidate >= 500) { g_last_invalidate = now; InvalidateRect(window, nullptr, FALSE); }
+        }
         return 0;
     case WM_PAINT: {
+        LARGE_INTEGER paint_begin{}, paint_end{};
+        QueryPerformanceCounter(&paint_begin);
+        FILETIME create_before{}, exit_before{}, kernel_before{}, user_before{};
+        const bool have_cpu_before = GetThreadTimes(GetCurrentThread(), &create_before, &exit_before,
+                                                     &kernel_before, &user_before) != FALSE;
         PAINTSTRUCT ps{};
         HDC dc = BeginPaint(window, &ps);
         RECT bounds{};
         GetClientRect(window, &bounds);
-        FillRect(dc, &bounds, reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1));
-        wchar_t text[128]{};
-        swprintf_s(text, L"Screen recorder local diagnostic: %llu ms", GetTickCount64());
-        TextOutW(dc, 20, 20, text, static_cast<int>(wcslen(text)));
-        const int x = 20 + static_cast<int>((GetTickCount64() / 10) % 400);
-        RECT marker{x, 70, x + 60, 130};
-        FillRect(dc, &marker, reinterpret_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+        const bool dark = g_scenario == L"coding";
+        if (g_scenario == L"motion") {
+            HBRUSH background = CreateSolidBrush(RGB(24, 27, 33));
+            FillRect(dc, &bounds, background);
+            DeleteObject(background);
+            const int width = (std::max)(1L, bounds.right - bounds.left);
+            const int height = (std::max)(1L, bounds.bottom - bounds.top);
+            const ULONGLONG t = GetTickCount64() - g_workload_started;
+            const int x = static_cast<int>((t * 2) % (static_cast<ULONGLONG>(width + 180))) - 90;
+            const int y = height / 2 + static_cast<int>(80 * std::sin(static_cast<double>(t) / 430.0));
+            HBRUSH marker = CreateSolidBrush(RGB(40, 160, 245));
+            HBRUSH old = static_cast<HBRUSH>(SelectObject(dc, marker));
+            Ellipse(dc, x, y - 70, x + 140, y + 70);
+            SelectObject(dc, old); DeleteObject(marker);
+        } else {
+            draw_document(dc, bounds, dark, g_scenario == L"scrolling", g_scenario == L"cursor" || g_scenario == L"coding");
+        }
         EndPaint(window, &ps);
+        QueryPerformanceCounter(&paint_end);
+        ++g_paint_count;
+        g_paint_qpc_ticks += paint_end.QuadPart - paint_begin.QuadPart;
+        FILETIME create_after{}, exit_after{}, kernel_after{}, user_after{};
+        if (have_cpu_before && GetThreadTimes(GetCurrentThread(), &create_after, &exit_after,
+                                               &kernel_after, &user_after)) {
+            const uint64_t before = filetime_value(kernel_before) + filetime_value(user_before);
+            const uint64_t after = filetime_value(kernel_after) + filetime_value(user_after);
+            if (after >= before) g_paint_cpu_100ns += after - before;
+        }
         return 0;
     }
     case WM_CLOSE:
@@ -37,18 +127,20 @@ static LRESULT CALLBACK probe_window(HWND window, UINT message, WPARAM wparam, L
         return DefWindowProcW(window, message, wparam, lparam);
     }
 }
+}
 
 int wmain(int argc, wchar_t** argv) {
     std::wprintf(L"event=hardware_build commit=%s working_tree=%s compiler=%s configuration=%s windows_sdk=%s target_arch=%s configured_flags=%s binary_role=recording_probe\n",
         SR_BUILD_COMMIT, SR_BUILD_TREE_STATE, SR_BUILD_COMPILER,
         SR_BUILD_CONFIGURATION, SR_WINDOWS_SDK, SR_BUILD_ARCH, SR_BUILD_FLAGS);
-    if (argc < 3 || argc > 5) {
-        std::fwprintf(stderr, L"Usage: recording_probe OUTPUT_DIRECTORY SECONDS [15] [--pause-resume|--stop-paused]\n");
+    if (argc < 3 || argc > 8) {
+        std::fwprintf(stderr, L"Usage: recording_probe OUTPUT_DIRECTORY SECONDS [15] [--profile WIDTHxHEIGHT@FPS@BITRATE_BPS] [--scenario static|cursor|scrolling|coding|motion] [--pause-resume|--stop-paused]\n");
         return 2;
     }
     const int seconds = _wtoi(argv[2]);
     if (seconds < 1 || seconds > 3600) return 2;
     bool low_rate = false;
+    uint32_t requested_width = 1920, requested_height = 1080, requested_fps = 60, requested_bitrate = 10'000'000;
     bool pause_resume_test = false;
     bool stop_paused_test = false;
     for (int i = 3; i < argc; ++i) {
@@ -58,13 +150,24 @@ int wmain(int argc, wchar_t** argv) {
             pause_resume_test = true;
         } else if (wcscmp(argv[i], L"--stop-paused") == 0 && !stop_paused_test) {
             stop_paused_test = true;
+        } else if (wcscmp(argv[i], L"--scenario") == 0 && i + 1 < argc) {
+            g_scenario = argv[++i];
+            if (g_scenario != L"static" && g_scenario != L"cursor" && g_scenario != L"scrolling" &&
+                g_scenario != L"coding" && g_scenario != L"motion") return 2;
+        } else if (wcscmp(argv[i], L"--profile") == 0 && i + 1 < argc) {
+            if (swscanf_s(argv[++i], L"%ux%u@%u@%u", &requested_width, &requested_height,
+                          &requested_fps, &requested_bitrate) != 4) return 2;
         } else {
             std::fwprintf(stderr, L"Invalid or repeated probe option: %ls\n", argv[i]);
             return 2;
         }
     }
+    if (requested_width < 320 || requested_width > 7680 || requested_height < 240 || requested_height > 4320 ||
+        requested_fps < 1 || requested_fps > 120 || requested_bitrate < 100'000 || requested_bitrate > 100'000'000) return 2;
+    g_target_fps = requested_fps;
     if ((pause_resume_test && stop_paused_test) ||
         ((pause_resume_test || stop_paused_test) && seconds < 6)) return 2;
+    const BOOL dpi_aware = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 #ifdef SR_LOCAL_RECORDING_PROBE
     wchar_t stall_value[2]{};
     const bool stall_requested =
@@ -80,12 +183,17 @@ int wmain(int argc, wchar_t** argv) {
     cls.lpszClassName = L"ScreenRecorderLocalProbe";
     cls.hCursor = LoadCursor(nullptr, IDC_ARROW);
     if (!RegisterClassW(&cls)) return 4;
+    QueryPerformanceFrequency(&g_qpc_frequency);
+    g_workload_started = GetTickCount64();
+    g_last_invalidate = g_workload_started;
+    const int screen_width = GetSystemMetrics(SM_CXSCREEN);
+    const int screen_height = GetSystemMetrics(SM_CYSCREEN);
     HWND window = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE,
-                                  cls.lpszClassName, L"Screen recorder local diagnostic",
-                                  WS_OVERLAPPEDWINDOW | WS_VISIBLE, 50, 50, 640, 240,
+                                  cls.lpszClassName, L"M0 deterministic recording workload",
+                                  WS_POPUP | WS_VISIBLE, 0, 0, screen_width, screen_height,
                                   nullptr, nullptr, cls.hInstance, nullptr);
     if (!window) return 5;
-    SetTimer(window, 1, 16, nullptr);
+    SetTimer(window, 1, (std::max)(1u, 1000u / g_target_fps), nullptr);
     std::atomic<bool> stop_requested{false};
     int result = 0;
     {
@@ -96,8 +204,8 @@ int wmain(int argc, wchar_t** argv) {
                 [](const std::wstring& error) { std::fwprintf(stderr, L"Error: %ls\n", error.c_str()); },
                 [&stop_requested]() { stop_requested.store(true); })) return 6;
         sr::EncoderProfile profile{};
-        profile.width = 1920; profile.height = 1080;
-        profile.fps = 60; profile.bitrate_bps = 10'000'000;
+        profile.width = requested_width; profile.height = requested_height;
+        profile.fps = requested_fps; profile.bitrate_bps = requested_bitrate;
         if (low_rate) {
             profile.width = 640; profile.height = 360;
             profile.fps = 15; profile.bitrate_bps = 1'000'000;
@@ -105,6 +213,9 @@ int wmain(int argc, wchar_t** argv) {
         controller.set_encoder_profile(profile, !low_rate);
         if (!controller.start()) return 7;
         std::fwprintf(stdout, L"Recording: %ls\n", controller.output_path().c_str());
+    std::fwprintf(stdout, L"event=benchmark_workload scenario=%ls profile=%ux%u@%u@%u display_pixels=%dx%d per_monitor_dpi_aware=%u qpc_frequency=%lld\n",
+            g_scenario.c_str(), profile.width, profile.height, profile.fps, profile.bitrate_bps,
+        screen_width, screen_height, dpi_aware ? 1u : 0u, g_qpc_frequency.QuadPart);
         std::fflush(stdout);
         const ULONGLONG test_started = GetTickCount64();
         const ULONGLONG deadline = test_started + static_cast<ULONGLONG>(seconds) * 1000;
@@ -167,6 +278,12 @@ int wmain(int argc, wchar_t** argv) {
                       sr::recording_outcome_name(outcome),
                       controller.frames_captured(), controller.frames_encoded(),
                       controller.frames_dropped(), controller.audio_packets_written());
+        std::fwprintf(stdout, L"event=benchmark_workload_summary scenario=%ls paints=%llu paint_cpu_ms=%.3f paint_wall_ms=%.3f paint_cpu_status=%ls elapsed_ms=%llu\n",
+            g_scenario.c_str(), static_cast<unsigned long long>(g_paint_count),
+            static_cast<double>(g_paint_cpu_100ns) / 10000.0,
+            g_qpc_frequency.QuadPart > 0 ? 1000.0 * static_cast<double>(g_paint_qpc_ticks) / static_cast<double>(g_qpc_frequency.QuadPart) : 0.0,
+            g_paint_count >= 10 ? L"quantized_sample_count_ok" : L"insufficient_samples_for_cpu_timing",
+            static_cast<unsigned long long>(GetTickCount64() - g_workload_started));
     }
     DestroyWindow(window);
     MFShutdown();

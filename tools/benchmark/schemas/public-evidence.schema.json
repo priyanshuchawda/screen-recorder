@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://screen-recorder.invalid/schemas/public-evidence.schema.json",
+  "title": "Allowlist-only benchmark evidence",
+  "type": "object",
+  "required": ["schema_version", "exported_utc", "export_policy", "scenario", "profile", "runs"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "exported_utc": { "type": "string", "format": "date-time" },
+    "export_policy": { "const": "typed_allowlist_no_local_paths_or_raw_logs" },
+    "scenario": { "type": "string" },
+    "profile": { "type": "object" },
+    "runs": { "type": "array", "items": { "type": "object", "required": ["run_id", "scenario", "provenance", "environment", "performance", "run_success"] } }
+  }
+}

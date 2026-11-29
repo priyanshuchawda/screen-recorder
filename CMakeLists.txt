@@ -7,8 +7,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 # Refresh provenance at build time, not only at CMake configure time, so a
 # checkout/commit change cannot silently leave stale identity in the binary.
-set(SCREEN_RECORDER_GENERATED_DIR "${CMAKE_BINARY_DIR}/generated")
-file(MAKE_DIRECTORY "${SCREEN_RECORDER_GENERATED_DIR}")
+set(SCREEN_RECORDER_GENERATED_DIR "${CMAKE_BINARY_DIR}/generated/$<CONFIG>")
 set(SCREEN_RECORDER_BUILD_INFO "${SCREEN_RECORDER_GENERATED_DIR}/build_info.h")
 if(CMAKE_SIZEOF_VOID_P EQUAL 8)
     set(SCREEN_RECORDER_TARGET_ARCH "x64")

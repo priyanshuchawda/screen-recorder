@@ -42,6 +42,18 @@ identifiers in shared diagnostics.
 | Audio | Per-source endpoint flow/role, initialized shared mix and recording formats, supported engine period range/current engine period, buffer size and successfully queued packet count | Runtime initialization/start status distinguishes unavailable sources from defaults; actual packet cadence is counted in-session |
 | Power | `GetSystemPowerStatus`; normalize unknown sentinels and preserve raw values; AC/DC and battery-saver state are separate from the active power plan | Implemented and observed by read-only probe; active scheme and detailed battery telemetry remain an M0 follow-up |
 
+### M0 subphase status (2026-11-29)
+
+| Subphase | Status | Boundary |
+| --- | --- | --- |
+| M0.1 runtime inventory | Initial implementation verified locally | Adapter-associated encoder candidates are enumerated separately from production selection; not every codec profile has been negotiated/exercised |
+| M0.2 measurement integrity/provenance | Partial | Configuration-specific generated headers and executable/PDB hashes are in place; immutable logger context, sequence/truncation accounting and a complete evidence schema remain |
+| M0.3 deterministic workloads/runner | Initial implementation | Five generated full-display scenes, process sampling, power-plan snapshot, per-run JSON, media assertions and summaries exist; AB order randomization and audio-sync markers remain |
+| M0.4 ETW/CPU/GPU profiling | Pending | WPR/WPA/GPUView/VTune workflows are documented; no matched ETW trace analysis has been completed for this build |
+| M0.5 power/thermal/storage telemetry | Partial | Power plan, AC/battery and saver status are recorded for benchmark runs; watts, energy, CPU/GPU clocks, thermal flags and disk latency still need sensors/traces |
+| M0.6 independent media validation | Initial implementation strengthened | Explicit codec, resolution, duration, FPS and audio expectations; frame presentation cadence, packet/audio gaps, app counters, full decode and SHA-256 are checked; perceptual A/V sync needs calibrated flash/tone workload |
+| M0.7 integrated reference baseline | Pending | Establish only after this branch is integrated with M4.1, with clean Release binaries and matched repeated runs |
+
 For H.264/HEVC resolution, frame rate and bitrate combinations, a profile is
 **supported** only after successful Media Foundation type negotiation and
 initialization. It is **hardware exercised** only after a successful recording
@@ -65,7 +77,7 @@ selected Iris Xe adapter.
 | Encoders | Intel Quick Sync H.264 and Intel HEVC candidates, both adapter-associated | MFT enumeration only; this read-only probe does not negotiate every profile or encode a frame |
 | Display | Internal 1920×1080, 60.005 Hz, identity rotation, 8 bpc; advanced color supported but disabled | Active QueryDisplayConfig path; system DPI is reported separately from per-monitor scaling |
 | Memory and power sample | 16 GiB installed; AC; battery percentage and saver state available; remaining-time sentinel normalized to unavailable | Point-in-time snapshot; no energy-efficiency conclusion follows from this sample |
-| Power plan | `powercfg /getactivescheme` returned Power saver | Separate read-only command; plan name is not yet part of the application inventory record |
+| Power plan | `powercfg /getactivescheme` returned Power saver | Benchmark runner captures it on every run; the application inventory still does not query the active plan |
 
 The application inventory call is timed before capture/audio engines start and
 logs `collection_duration_us`. This measures the query block, not the total
@@ -172,8 +184,10 @@ that hardware counters were available.
 
 Build `hardware_inventory_probe` and run it to query the selected D3D11 adapter,
 adapter-associated H.264/HEVC candidates, CPU/cache/CPU Set topology, OS,
-memory, power plan, available system battery telemetry, active display paths
-and DXGI memory budgets. It explicitly initializes COM in MTA and Media
+memory, AC/DC and battery-saver state, available system battery telemetry,
+active display paths and DXGI memory budgets. The active power-plan GUID/name is
+not yet collected by the application; capture it externally with
+`powercfg /getactivescheme` for every benchmark. It explicitly initializes COM in MTA and Media
 Foundation with RAII. It does not start WGC capture or create a recording. The
 probe output is a point-in-time capability snapshot; actual encoder profile
 acceptance and video/audio negotiation outcomes remain tied to recorder
@@ -201,11 +215,26 @@ Use the media verifier on important application recordings:
 .\tools\Verify-Recording.ps1 `
   -InputPath .\ScreenRec.mp4 `
   -ReportPath .\_diagnostics\ScreenRec.media-verification.json `
-  -ExpectedCfrFps 30
+  -ExpectedCodec h264 `
+  -ExpectedWidth 1280 -ExpectedHeight 720 `
+  -ExpectedDurationSeconds 300 -DurationToleranceSeconds 2 `
+  -ExpectedFps 30 -ExpectedCfrFps 30 `
+  -AudioExpectation required -ExpectedAudioCodec aac `
+  -ApplicationVideoFrames 9000
 ```
 
-It scans video packet PTS/durations with FFprobe, reports monotonicity and CFR
-gaps when a target FPS is supplied, and runs a full FFmpeg decode. A clean
-decode alone does not prove zero timing gaps or A/V synchronization. The tool
-was smoke-tested with generated one-second 30 FPS video plus 48 kHz test audio;
-this is not validation of a Screen Recorder output file.
+The verifier requires expected codec, dimensions, duration, frame rate and an
+explicit audio expectation (`required` or `absent`) so a missing or wrong stream
+cannot silently pass as a complete validation. It scans packets for missing
+timestamps/durations, decoded frames for presentation-order cadence and gaps,
+checks requested A/V stream timing and audio packet continuity, reconciles
+optional application counters, hashes the MP4, and runs a full FFmpeg decode.
+Packet PTS order is not treated as presentation order because B-frame codecs
+may reorder packets; decoded-frame timestamps are used for that check. This
+does not measure perceptual A/V sync; that requires a repeated synthetic
+flash-and-tone workload with calibrated display/audio output latency. The tool
+was smoke-tested with generated H.264/AAC media, including expected-audio,
+missing-audio and report-path collision checks. A short recording-probe smoke
+run also exercised per-run JSON, inventory capture and writer-counter
+reconciliation; its FPS assertion correctly rejected a below-target run. This
+does not establish a product baseline or validate a final M0+M4.1 release.

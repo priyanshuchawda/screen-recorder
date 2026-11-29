@@ -48,6 +48,8 @@ string(REPLACE "|" "%7C" flags_single_token "${flags_single_token}")
 cpp_escape(flags_escaped "${flags_single_token}")
 
 set(contents "#pragma once\n#define SR_BUILD_COMMIT L\"${commit_escaped}\"\n#define SR_BUILD_TREE_STATE L\"${tree_escaped}\"\n#define SR_BUILD_COMPILER L\"${compiler_escaped}\"\n#define SR_WINDOWS_SDK L\"${sdk_escaped}\"\n#define SR_BUILD_ARCH L\"${arch_escaped}\"\n#define SR_BUILD_CONFIGURATION L\"${config_escaped}\"\n#define SR_BUILD_FLAGS L\"${flags_escaped}\"\n")
+get_filename_component(output_directory "${OUTPUT_FILE}" DIRECTORY)
+file(MAKE_DIRECTORY "${output_directory}")
 set(write_file TRUE)
 if(EXISTS "${OUTPUT_FILE}")
     file(READ "${OUTPUT_FILE}" previous)

@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "id": "static",
+  "description": "Fixed synthetic document with no periodic invalidation after initial paint.",
+  "minimum_duration_seconds": 30,
+  "workload_fps": 0,
+  "recording_profile": { "width": 1280, "height": 720, "fps": 30, "bitrate_bps": 5000000 },
+  "audio_expectation": "required"
+}

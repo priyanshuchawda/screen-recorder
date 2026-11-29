@@ -24,8 +24,20 @@ struct ProbeResult {
     bool                         encoder_adapter_associated = false;
     bool                         hevc_encoder_available = false;
     bool                         hevc_encoder_adapter_associated = false;
+    HRESULT                      h264_adapter_query_hr = E_PENDING;
+    HRESULT                      h264_adapter_enum_hr = E_NOTIMPL;
+    HRESULT                      h264_global_enum_hr = E_PENDING;
+    HRESULT                      hevc_adapter_query_hr = E_PENDING;
+    HRESULT                      hevc_adapter_enum_hr = E_NOTIMPL;
+    HRESULT                      hevc_global_enum_hr = E_PENDING;
+    UINT32                       h264_candidate_count = 0;
+    UINT32                       hevc_candidate_count = 0;
+    bool                         h264_global_fallback_used = false;
+    bool                         hevc_global_fallback_used = false;
     std::wstring                 encoder_name;
     std::wstring                 hevc_encoder_name;
+    std::wstring                 encoder_candidate_clsid;
+    std::wstring                 hevc_encoder_candidate_clsid;
     std::wstring                 adapter_name;
 };
 

@@ -107,13 +107,10 @@ struct CaptureEngineImpl {
             if (FAILED(hr)) { SR_LOG_ERROR(L"QueryInterface(ID3D11VideoContext) failed: 0x%08X", hr); return false; }
         }
 
-        const uint32_t fps = parent ? (std::max)(1u, parent->target_fps()) : 1u;
         D3D11_VIDEO_PROCESSOR_CONTENT_DESC vpcd{};
         vpcd.InputFrameFormat  = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
-        vpcd.InputFrameRate    = { fps, 1 };
         vpcd.InputWidth        = in_w;
         vpcd.InputHeight       = in_h;
-        vpcd.OutputFrameRate   = { fps, 1 };
         vpcd.OutputWidth       = out_w;
         vpcd.OutputHeight      = out_h;
         vpcd.Usage             = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
@@ -146,7 +143,8 @@ struct CaptureEngineImpl {
         }
         SR_LOG_INFO(L"event=hardware_video_processor input_width=%u input_height=%u output_width=%u output_height=%u input_fps_num=%u input_fps_den=%u output_fps_num=%u output_fps_den=%u frame_format=progressive usage=playback_normal rate_conversion_index=0 caps_hr=0x%08X device_caps=0x%08X feature_caps=0x%08X filter_caps=0x%08X input_format_caps=0x%08X auto_stream_caps=0x%08X stereo_caps=0x%08X rate_conversion_caps_count=%u max_input_streams=%u max_stream_states=%u bgra_check_hr=0x%08X bgra_support=0x%08X nv12_check_hr=0x%08X nv12_support=0x%08X color_conversion_query_hr=0x%08X bgra_full_p709_to_nv12_studio_p709_supported=%u color_space_configuration=driver_default_not_explicitly_set",
             in_w, in_h, out_w, out_h,
-            fps, fps ? 1u : 0u, fps, fps ? 1u : 0u,
+            vpcd.InputFrameRate.Numerator, vpcd.InputFrameRate.Denominator,
+            vpcd.OutputFrameRate.Numerator, vpcd.OutputFrameRate.Denominator,
             static_cast<unsigned>(caps_hr),
             SUCCEEDED(caps_hr) ? processor_caps.DeviceCaps : 0u,
             SUCCEEDED(caps_hr) ? processor_caps.FeatureCaps : 0u,
