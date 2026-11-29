@@ -325,14 +325,16 @@ for ($runIndex = 1; $runIndex -le $Repetitions; $runIndex++) {
     $newMedia = @(Get-ChildItem -LiteralPath $runDir -Filter '*.mp4' -File -Recurse | Where-Object { -not $beforeFiles.ContainsKey($_.FullName) })
     $media = $newMedia | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
     $diag = if ($media) { Join-Path (Join-Path $runDir '_diagnostics') ($media.BaseName + '.diagnostics.txt') } else { $null }
-    $sessionStopLine = $null; $writerFinalLine = $null
+    $sessionStopLine = $null; $writerFinalLine = $null; $fixedFpsLine = $null
     $diagLines = @()
     if ($diag -and (Test-Path -LiteralPath $diag)) {
         $diagLines = Get-Content -LiteralPath $diag
         $sessionStopLine = ($diagLines | Where-Object { $_ -match 'event=session_stop ' } | Select-Object -Last 1)
         $writerFinalLine = ($diagLines | Where-Object { $_ -match 'event=writer_final ' } | Select-Object -Last 1)
+        $fixedFpsLine = ($diagLines | Where-Object { $_ -match 'event=fixed_fps_summary ' } | Select-Object -Last 1)
     }
-    $stoppedSummary = [regex]::Match($stdout, 'Stopped; outcome=(\S+) captured=(\d+) encoded=(\d+) dropped=(\d+) audio_packets=(\d+)')
+    $stoppedSummary = [regex]::Match($stdout, 'Stopped; outcome=(\S+).*?captured=(\d+) encoded=(\d+) dropped=(\d+) audio_packets=(\d+)')
+    $missedDeadlineSlots = Get-DiagnosticNumber $fixedFpsLine 'missed_deadline_slots'
     $workloadEventLines = if (Test-Path -LiteralPath $workloadEventsPath) { Get-Content -LiteralPath $workloadEventsPath } else { @() }
     $workloadSummaryLine = ($workloadEventLines | Where-Object { $_ -match 'event=workload_summary ' } | Select-Object -Last 1)
     $workloadBuildLine = ($workloadEventLines | Where-Object { $_ -match 'event=hardware_build ' } | Select-Object -First 1)
@@ -413,7 +415,7 @@ for ($runIndex = 1; $runIndex -le $Repetitions; $runIndex++) {
         $null -ne (Get-DiagnosticNumber $sessionStopLine 'frames_captured') -and
         $null -ne (Get-DiagnosticNumber $sessionStopLine 'frames_encoded') -and
         $null -ne $writerVideoWritten -and $null -ne (Get-DiagnosticNumber $sessionStopLine 'queue_drops') -and
-        $null -ne (Get-DiagnosticNumber $sessionStopLine 'missed_deadline_slots') -and
+        $null -ne $missedDeadlineSlots -and
         $null -ne (Get-DiagnosticNumber $sessionStopLine 'video_write_failures') -and
         $null -ne (Get-DiagnosticNumber $sessionStopLine 'audio_write_failures') -and
         $null -ne $writerAccepted -and $null -ne $writerWritten -and $null -ne $writerDiscarded -and $null -ne $videoAccepted -and
@@ -424,7 +426,7 @@ for ($runIndex = 1; $runIndex -le $Repetitions; $runIndex++) {
     $sessionLossFree = ((Get-DiagnosticNumber $sessionStopLine 'queue_drops') -eq 0 -and
         (Get-DiagnosticNumber $sessionStopLine 'video_write_failures') -eq 0 -and
         (Get-DiagnosticNumber $sessionStopLine 'audio_write_failures') -eq 0 -and
-        (Get-DiagnosticNumber $sessionStopLine 'missed_deadline_slots') -eq 0)
+        $missedDeadlineSlots -eq 0)
     $outcomeComplete = ($stoppedSummary.Success -and $stoppedSummary.Groups[1].Value -eq 'complete' -and
         $sessionStopLine -match '(?:^|\s)status=complete(?:\s|$)')
     # The workload is a frozen artifact with independent provenance, not a
@@ -538,7 +540,7 @@ for ($runIndex = 1; $runIndex -le $Repetitions; $runIndex++) {
             frames_captured = Get-DiagnosticNumber $sessionStopLine 'frames_captured'
             frames_encoded = Get-DiagnosticNumber $sessionStopLine 'frames_encoded'
             video_frames_written = $writerVideoWritten
-            missed_deadline_slots = Get-DiagnosticNumber $sessionStopLine 'missed_deadline_slots'
+            missed_deadline_slots = $missedDeadlineSlots
             queue_drops = Get-DiagnosticNumber $sessionStopLine 'queue_drops'
             video_write_failures = Get-DiagnosticNumber $sessionStopLine 'video_write_failures'
             audio_write_failures = Get-DiagnosticNumber $sessionStopLine 'audio_write_failures'
