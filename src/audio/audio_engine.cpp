@@ -104,6 +104,23 @@ bool AudioEngine::initialize_impl() {
     SR_LOG_INFO(L"[%s] Audio device: %u Hz, %u ch, %u-bit", mode_name,
                 sample_rate_, channels_, bits_per_sample_);
 
+    ComPtr<IAudioClient3> audio_client3;
+    hr = audio_client_.As(&audio_client3);
+    if (SUCCEEDED(hr) && audio_client3) {
+        UINT32 default_period = 0, fundamental_period = 0, min_period = 0, max_period = 0;
+        const HRESULT period_hr = audio_client3->GetSharedModeEnginePeriod(
+            mix_fmt, &default_period, &fundamental_period, &min_period, &max_period);
+        SR_LOG_INFO(L"event=hardware_audio_engine_period flow=%s source=IAudioClient3_GetSharedModeEnginePeriod query_hr=0x%08X default_frames=%u fundamental_frames=%u minimum_frames=%u maximum_frames=%u sample_rate_hz=%u",
+            mode_name, static_cast<unsigned>(period_hr),
+            SUCCEEDED(period_hr) ? default_period : 0u,
+            SUCCEEDED(period_hr) ? fundamental_period : 0u,
+            SUCCEEDED(period_hr) ? min_period : 0u,
+            SUCCEEDED(period_hr) ? max_period : 0u, sample_rate_);
+    } else {
+        SR_LOG_INFO(L"event=hardware_audio_engine_period flow=%s source=IAudioClient3_GetSharedModeEnginePeriod query_hr=0x%08X state=unavailable",
+            mode_name, static_cast<unsigned>(hr));
+    }
+
     // T032: Initialize MF Resampler if device rate differs from 48 kHz
     if (!resampler_.initialize(sample_rate_, static_cast<uint16_t>(channels_),
                                 bits_per_sample_, 48000)) {

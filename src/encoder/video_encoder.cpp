@@ -356,6 +356,8 @@ bool VideoEncoder::try_init_hw(const EncoderProfile& profile,
 
         SR_LOG_INFO(L"HW H.264 async encoder active: %s (%ux%u @ %u fps, %u bps)",
             name, profile.width, profile.height, profile.fps, profile.bitrate_bps);
+        SR_LOG_INFO(L"event=hardware_encoder_negotiated mode=hardware_mft codec=H264 mft=%s width=%u height=%u fps_num=%u fps_den=1 bitrate_bps=%u input_format=NV12 output_format=H264 async=1 input_type_set=1 output_type_set=1",
+            name, profile.width, profile.height, profile.fps, profile.bitrate_bps);
 
         for (UINT32 j = 0; j < count; ++j) activates[j]->Release();
         CoTaskMemFree(activates);

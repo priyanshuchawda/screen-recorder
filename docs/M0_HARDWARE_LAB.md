@@ -1,0 +1,150 @@
+# M0 — Hardware knowledge and performance lab
+
+M0 runs alongside every recorder phase. Its job is to make measurements and
+runtime capability claims traceable to the machine, Windows build, driver and
+application build that produced them.
+
+## Evidence rules
+
+- **Runtime observed** means read from the current Windows session/device.
+- **Negotiated** means an API or driver accepted the exact requested format or
+  configuration.
+- **Exercised** means a real recording successfully used that configuration.
+- **Vendor specification** is context only; it is not proof that the installed
+  driver exposes a feature.
+- **Unknown / unavailable** is a valid result. Do not infer a capability from
+  a model number or OS version.
+
+Capability records must include a source/status field or an HRESULT where a
+query failed. Keep slowly changing inventory separate from dynamic telemetry.
+Do not log audio endpoint IDs, serial numbers, user names, or other unnecessary
+identifiers in shared diagnostics.
+
+## M0.1 capability inventory map
+
+| Area | Runtime source and interpretation | Status |
+| --- | --- | --- |
+| OS version/build | `RtlGetVersion`; app architecture from pointer size | Implemented and observed by read-only probe |
+| SDK and build | CMake target SDK, compiler/version, configuration, commit | Embedded in diagnostics; verify commit is available at configure time |
+| Capture APIs | Runtime API presence checks and actual WGC initialization; never infer support from build number alone | WGC initialization is logged; native interval/timestamps remain per-session evidence |
+| CPU model/topology/cache | CPUID brand/vendor and Windows `GetLogicalProcessorInformationEx`; efficiency classes remain distinct from P/E labels | Implemented and observed by read-only probe |
+| ISA | CPUID feature bits plus OS-enabled extended state (for AVX-family); distinguish hardware-present from usable-by-process | Implemented and observed by read-only probe |
+| Graphics adapter | Actual D3D11 device adapter: DXGI description, LUID and PCI IDs | Implemented and observed by read-only probe |
+| Driver/WDDM | Active adapter LUID through DXGI, then `D3DKMTQueryAdapterInfo` for WDDM KMD level and UMD driver version | Implemented in the inventory snapshot |
+| Memory budget | `GlobalMemoryStatusEx`; `IDXGIAdapter3::QueryVideoMemoryInfo` | Implemented and observed by read-only probe; values are dynamic snapshots |
+| Video processing | `ID3D11VideoProcessorEnumerator` caps and BGRA/NV12 format flags for actual content description | Logged on processor creation; hardware result pending a recorder session after this change |
+| Encoder | Record exact negotiated input/output profile and selected MFT | Successful hardware MFT negotiation is logged; hardware result pending a recorder session after this change |
+| Display | Active `QueryDisplayConfig` path and target signal timing; advanced color requires its own display capability query | Implemented and observed by read-only probe; advanced color pending |
+| Audio | Default endpoint flow/role, `GetMixFormat` (shared engine mix, not endpoint support list), `IAudioClient3` engine-period range | Mix format logged in diagnostics; engine period logged when IAudioClient3 is available; actual post-change result pending |
+| Power | `GetSystemPowerStatus`; report AC/DC and saver separately from the selected power plan | Implemented and observed by read-only probe; live power telemetry is dynamic |
+
+For H.264/HEVC resolution, frame rate and bitrate combinations, a profile is
+**supported** only after successful Media Foundation type negotiation and
+initialization. It is **hardware exercised** only after a successful recording
+and independent media validation. Store those separately from a transform's
+advertised types.
+
+## M0.2 profiling tools on this laptop
+
+| Tool | Local status | Intended evidence |
+| --- | --- | --- |
+| Windows Performance Recorder (WPR) | Installed (`10.0.26100`); idle at inventory | ETW CPU sampling/scheduling, context switches, disk I/O, memory, power and graphics providers |
+| Windows Performance Analyzer (WPA) | Installed with Windows Performance Toolkit | Inspect WPR ETL traces and correlate CPU, I/O, memory and power timelines |
+| GPUView | Installed under Windows Performance Toolkit `gpuview` | DXGKRNL scheduling, GPU engine queues, CPU/GPU submission and stalls |
+| HWiNFO64 | Portable v8.60 downloaded from vendor and Authenticode-verified | Live effective clocks, temperatures, throttling, GPU and battery sensors; freeware GUI sensor logging is manual |
+| Intel VTune Profiler | Installed at `C:\Program Files (x86)\Intel\oneAPI\vtune\2026.7`; CLI reports 2026.7.0 build 633713, Intel signature valid | CPU hotspots, threading and memory access; check supported collection modes and driver requirements before using |
+| FFprobe / FFmpeg | Installed (FFmpeg 9.1) | Independent packet/frame timestamps, stream durations and complete decode verification |
+| Coreinfo | Installed (Sysinternals Coreinfo 4.02) | Independent cross-check of CPU topology/cache/features, not the runtime app database |
+
+### Repeatable capture protocol
+
+1. Record the app commit, build configuration, output profile, active display
+   mode, power source/saver state, free disk space, system memory and GPU memory
+   budget before each run.
+2. Use a short, repeatable workload first: static desktop, scrolling text, then
+   continuously moving content. Record the same duration, resolution, frame
+   rate, bitrate, audio sources and power conditions for comparisons.
+3. Start WPR with an appropriate built-in or custom profile, reproduce the
+   workload, stop the trace, and inspect it in WPA. Keep ETL files with the
+   matching diagnostics and note the profile used; ETL traces can contain
+   sensitive process and activity details.
+4. Use GPUView only when GPU scheduling/queue behavior is the question. Collect
+   WPR graphics events using the installed WPT/GPUView workflow and correlate
+   GPU queue gaps with the app's conversion and encoder timestamps.
+5. Use HWiNFO sensor readings to correlate CPU effective clocks, thermal/limit
+   flags, GPU clocks and battery discharge. Keep the sensor window/log cadence
+   modest so measurement overhead does not become the workload.
+6. Use FFprobe and FFmpeg on every important candidate recording before
+   describing it as validated. App counters alone do not prove media timing or
+   decodability.
+
+### Short Windows Performance Recorder capture
+
+Run from an elevated PowerShell window because some ETW providers require it.
+Check `wpr -status` first so an existing trace is not overwritten. For a short
+recording workload, use built-in profiles and a dedicated ETL path:
+
+```powershell
+wpr -status
+wpr -start GeneralProfile -start GPU -filemode
+# Reproduce one short, controlled recording workload (for example 30–60 s).
+wpr -stop "$env:USERPROFILE\Videos\Recordings\_diagnostics\m0-gpu.etl" "M0 controlled recorder run"
+```
+
+For CPU/scheduling, disk and power questions, substitute or add the relevant
+profiles shown by `wpr -profiles` (for example `CPU`, `DiskIO`, `Power`). Avoid
+collecting every provider at once: traces grow quickly and instrumentation can
+perturb short workloads. Open the resulting ETL in WPA; use GPUView only for
+graphics queue/scheduling questions. ETL files may contain sensitive process,
+file and activity information, so keep them local unless intentionally shared.
+
+VTune is installed on this laptop. Verify the active executable instead of
+relying on the stale `VTUNE_PROFILER_2025_DIR` environment variable:
+
+```powershell
+$vtune = 'C:\Program Files (x86)\Intel\oneAPI\vtune\2026.7\bin64\vtune.exe'
+& $vtune -version
+& $vtune -help collect
+& $vtune -collect hotspots -target-process ScreenRecorder.exe -result-dir .\_diagnostics\vtune-hotspots
+```
+
+VTune collection mode, driver permissions and GPU metric support depend on the
+installed platform and profiler configuration. Check `-help collect hotspots`
+and use short captures; do not interpret a requested collection mode as proof
+that hardware counters were available.
+
+## Official documentation, reviewed for M0
+
+### Windows runtime inventory APIs
+
+- [GetLogicalProcessorInformationEx](https://learn.microsoft.com/windows/win32/api/sysinfoapi/nf-sysinfoapi-getlogicalprocessorinformationex) — processor groups, core and cache topology.
+- [GetSystemCpuSetInformation](https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-getsystemcpusetinformation) — active CPU sets and efficiency class; useful for hybrid scheduling context.
+- [DXGI adapter description](https://learn.microsoft.com/windows/win32/api/dxgi/nf-dxgi-idxgiadapter-getdesc) — runtime adapter description and LUID.
+- [D3DKMTQueryAdapterInfo](https://learn.microsoft.com/windows-hardware/drivers/ddi/d3dkmthk/nf-d3dkmthk-d3dkmtqueryadapterinfo), [WDDM driver-version query](https://learn.microsoft.com/windows-hardware/drivers/ddi/d3dkmthk/ne-d3dkmthk-_kmtqueryadapterinfotype), and [WDDM version values](https://learn.microsoft.com/windows-hardware/drivers/ddi/d3dkmthk/ne-d3dkmthk-_qai_driverversion) — active KMD model support and UMD driver version.
+- [QueryVideoMemoryInfo](https://learn.microsoft.com/windows/win32/api/dxgi1_4/nf-dxgi1_4-idxgiadapter3-queryvideomemoryinfo) — process usage and current dynamic memory budget.
+- [D3D11 video processor format support](https://learn.microsoft.com/windows/win32/api/d3d11/nf-d3d11-id3d11videoprocessorenumerator-checkvideoprocessorformat) — format support flags for a created processor enumerator.
+- [Media Foundation encoder type negotiation](https://learn.microsoft.com/windows/win32/medfound/media-type-negotiation-on-the-encoder) — enumerate and negotiate actual MFT media types.
+- [Audio device formats](https://learn.microsoft.com/windows/win32/coreaudio/device-formats) — distinguishes the shared-mode engine mix format from endpoint format support.
+- [IAudioClient3 shared engine periods](https://learn.microsoft.com/windows/win32/api/audioclient/nf-audioclient-iaudioclient3-getsharedmodeengineperiod) — engine wake periods for a stream format.
+- [GetSystemPowerStatus](https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-getsystempowerstatus) — AC/DC, charging, battery and battery-saver fields.
+- [QueryDisplayConfig](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-querydisplayconfig) — active display paths and signal modes.
+- [GraphicsCaptureSession.IsSupported](https://learn.microsoft.com/uwp/api/windows.graphics.capture.graphicscapturesession.issupported) and [MinUpdateInterval](https://learn.microsoft.com/uwp/api/windows.graphics.capture.graphicscapturesession.minupdateinterval) — check runtime/API support and actual application of the capture interval.
+
+### Profiling and platform references
+
+- [WPR/WPA and GPUView overview](https://learn.microsoft.com/windows-hardware/drivers/display/using-gpuview) and [install GPUView](https://learn.microsoft.com/windows-hardware/drivers/display/installing-gpuview).
+- [Intel Core i7-1255U product specifications](https://www.intel.com/content/www/us/en/products/sku/226259/intel-core-i71255u-processor-12m-cache-up-to-4-70-ghz/specifications.html) — reference only; runtime values still come from this laptop.
+- [Intel 64 and IA-32 Software Developer Manuals](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html) and [Optimization Reference Manual / hybrid architecture material](https://www.intel.com/content/www/us/en/developer/articles/technical/intel64-and-ia32-architectures-optimization.html).
+- [Dell Inspiron 15 3520 support manuals](https://www.dell.com/support/product-details/en-py/product/inspiron-15-3520-laptop/resources/manuals) — chassis/service context, not runtime device proof.
+- [Intel VTune Profiler](https://www.intel.com/content/www/us/en/developer/tools/oneapi/vtune-profiler.html) — CPU hotspot, memory, threading and selected GPU analysis workflows; check exact feature support before relying on a collection.
+- VTune CLI verified locally with `vtune.exe -version`; version 2026.7.0, build 633713. The installed command-line binary is `C:\Program Files (x86)\Intel\oneAPI\vtune\2026.7\bin64\vtune.exe`. Use this full path or the matching `vtune-vars.bat`; the existing `VTUNE_PROFILER_2025_DIR` environment variable points to a stale version.
+- [FFprobe documentation](https://ffmpeg.org/ffprobe.html) and [FFmpeg documentation](https://ffmpeg.org/documentation.html).
+
+### Local read-only inventory command
+
+Build `hardware_inventory_probe` and run it to query the selected D3D11 adapter,
+installed hardware encoder candidates, CPU/OS/memory/power/display state and
+DXGI memory budgets. It does not start WGC capture or create a recording. The
+probe output is a point-in-time capability snapshot; actual encoder profile
+acceptance and video/audio negotiation outcomes remain tied to recorder
+initialization and recording diagnostics.

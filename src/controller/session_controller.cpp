@@ -11,6 +11,7 @@
 #include "storage/mux_writer.h"
 #include "storage/storage_manager.h"
 #include "utils/logging.h"
+#include "utils/hardware_inventory.h"
 #include "utils/qpc_clock.h"
 #include "audio/audio_sample_factory.h"
 #include "utils/resource_metrics.h"
@@ -352,6 +353,23 @@ bool SessionController::start() {
     diagnostics_start.fps = encoder_->output_fps();
     diagnostics_start.bitrate_bps = encoder_->output_bitrate();
     diagnostics_.write_start(diagnostics_start);
+
+    wchar_t build_line[512]{};
+    swprintf_s(build_line,
+        L"event=hardware_build commit=%s compiler=%s configuration=%s windows_sdk=%s target_arch=%s",
+        SR_BUILD_COMMIT, SR_BUILD_COMPILER, SR_BUILD_CONFIGURATION, SR_WINDOWS_SDK,
+        sizeof(void*) == 8 ? L"x64" : L"x86");
+    diagnostics_.write_event(build_line);
+    for (const auto& capability : HardwareInventory::collect(probe_.d3d_device.Get())) {
+        diagnostics_.write_event(capability);
+    }
+    diagnostics_.write_event(L"event=hardware_capture_api api=Windows.Graphics.Capture state=initialized");
+    wchar_t audio_line[384]{};
+    swprintf_s(audio_line,
+        L"event=hardware_audio endpoint_role=default_shared_engine_mix microphone_rate_hz=%u microphone_channels=%u microphone_bits=%u microphone_float=%u loopback_rate_hz=%u loopback_channels=%u loopback_bits=%u loopback_float=%u source=IAudioClient_GetMixFormat",
+        audio_->native_sample_rate(), audio_->channels(), audio_->bits_per_sample(), audio_->is_float() ? 1u : 0u,
+        loopback_audio_->native_sample_rate(), loopback_audio_->channels(), loopback_audio_->bits_per_sample(), loopback_audio_->is_float() ? 1u : 0u);
+    diagnostics_.write_event(audio_line);
 
     // ---------------------------------------------------------------
     // Start engines

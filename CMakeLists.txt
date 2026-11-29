@@ -14,6 +14,17 @@ if(NOT SCREEN_RECORDER_BUILD_COMMIT)
     set(SCREEN_RECORDER_BUILD_COMMIT "unknown")
 endif()
 
+if(MSVC)
+    set(SCREEN_RECORDER_BUILD_COMPILER "MSVC_${MSVC_VERSION}")
+else()
+    set(SCREEN_RECORDER_BUILD_COMPILER "${CMAKE_CXX_COMPILER_ID}_${CMAKE_CXX_COMPILER_VERSION}")
+endif()
+if(CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION)
+    set(SCREEN_RECORDER_WINDOWS_SDK "${CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION}")
+else()
+    set(SCREEN_RECORDER_WINDOWS_SDK "unknown")
+endif()
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -46,6 +57,7 @@ set(WIN_LIBS
     windowsapp
     Shlwapi
     shell32
+    gdi32
     Propsys
     avrt
 )
@@ -81,7 +93,10 @@ set(SCREEN_RECORDER_CORE_SOURCES
 add_library(screen_recorder_core STATIC ${SCREEN_RECORDER_CORE_SOURCES})
 target_include_directories(screen_recorder_core PUBLIC ${CMAKE_SOURCE_DIR}/src)
 target_compile_definitions(screen_recorder_core PRIVATE
-    SR_BUILD_COMMIT=L"${SCREEN_RECORDER_BUILD_COMMIT}"
+    "SR_BUILD_COMMIT=L\"${SCREEN_RECORDER_BUILD_COMMIT}\""
+    "SR_BUILD_COMPILER=L\"${SCREEN_RECORDER_BUILD_COMPILER}\""
+    "SR_BUILD_CONFIGURATION=L\"$<CONFIG>\""
+    "SR_WINDOWS_SDK=L\"${SCREEN_RECORDER_WINDOWS_SDK}\""
 )
 target_link_libraries(screen_recorder_core PUBLIC ${WIN_LIBS})
 
@@ -91,6 +106,14 @@ add_executable(ScreenRecorder WIN32
 
 target_include_directories(ScreenRecorder PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(ScreenRecorder PRIVATE screen_recorder_core)
+
+# Read-only M0 inventory probe. This queries the same preferred D3D11 adapter
+# and hardware encoder enumeration as the recorder without starting capture or
+# creating a recording file.
+add_executable(hardware_inventory_probe tools/hardware_inventory_probe.cpp)
+target_include_directories(hardware_inventory_probe PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_definitions(hardware_inventory_probe PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
+target_link_libraries(hardware_inventory_probe PRIVATE screen_recorder_core)
 
 install(TARGETS ScreenRecorder
     RUNTIME DESTINATION .
@@ -119,7 +142,13 @@ target_compile_definitions(recording_probe PRIVATE SR_LOCAL_RECORDING_PROBE)
 add_library(screen_recorder_probe_core STATIC EXCLUDE_FROM_ALL ${SCREEN_RECORDER_CORE_SOURCES})
 target_include_directories(screen_recorder_probe_core PUBLIC ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(screen_recorder_probe_core PUBLIC ${WIN_LIBS})
-target_compile_definitions(screen_recorder_probe_core PRIVATE SR_LOCAL_RECORDING_PROBE)
+target_compile_definitions(screen_recorder_probe_core PRIVATE
+    SR_LOCAL_RECORDING_PROBE
+    "SR_BUILD_COMMIT=L\"${SCREEN_RECORDER_BUILD_COMMIT}\""
+    "SR_BUILD_COMPILER=L\"${SCREEN_RECORDER_BUILD_COMPILER}\""
+    "SR_BUILD_CONFIGURATION=L\"$<CONFIG>\""
+    "SR_WINDOWS_SDK=L\"${SCREEN_RECORDER_WINDOWS_SDK}\""
+)
 target_link_libraries(recording_probe PRIVATE screen_recorder_probe_core psapi)
 
 # Packaging

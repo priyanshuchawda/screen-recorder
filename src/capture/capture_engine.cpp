@@ -121,6 +121,29 @@ struct CaptureEngineImpl {
         hr = video_device->CreateVideoProcessor(vp_enum.get(), 0, vp.put());
         if (FAILED(hr)) { SR_LOG_ERROR(L"CreateVideoProcessor failed: 0x%08X", hr); return false; }
 
+        D3D11_VIDEO_PROCESSOR_CAPS processor_caps{};
+        const HRESULT caps_hr = vp_enum->GetVideoProcessorCaps(&processor_caps);
+        UINT bgra_support = 0;
+        UINT nv12_support = 0;
+        const HRESULT bgra_hr = vp_enum->CheckVideoProcessorFormat(
+            DXGI_FORMAT_B8G8R8A8_UNORM, &bgra_support);
+        const HRESULT nv12_hr = vp_enum->CheckVideoProcessorFormat(
+            DXGI_FORMAT_NV12, &nv12_support);
+        SR_LOG_INFO(L"event=hardware_video_processor input_width=%u input_height=%u output_width=%u output_height=%u frame_format=progressive usage=playback_normal caps_hr=0x%08X device_caps=0x%08X feature_caps=0x%08X filter_caps=0x%08X input_format_caps=0x%08X auto_stream_caps=0x%08X stereo_caps=0x%08X rate_conversion_caps_count=%u max_input_streams=%u max_stream_states=%u bgra_check_hr=0x%08X bgra_support=0x%08X nv12_check_hr=0x%08X nv12_support=0x%08X",
+            in_w, in_h, out_w, out_h,
+            static_cast<unsigned>(caps_hr),
+            SUCCEEDED(caps_hr) ? processor_caps.DeviceCaps : 0u,
+            SUCCEEDED(caps_hr) ? processor_caps.FeatureCaps : 0u,
+            SUCCEEDED(caps_hr) ? processor_caps.FilterCaps : 0u,
+            SUCCEEDED(caps_hr) ? processor_caps.InputFormatCaps : 0u,
+            SUCCEEDED(caps_hr) ? processor_caps.AutoStreamCaps : 0u,
+            SUCCEEDED(caps_hr) ? processor_caps.StereoCaps : 0u,
+            SUCCEEDED(caps_hr) ? processor_caps.RateConversionCapsCount : 0u,
+            SUCCEEDED(caps_hr) ? processor_caps.MaxInputStreams : 0u,
+            SUCCEEDED(caps_hr) ? processor_caps.MaxStreamStates : 0u,
+            static_cast<unsigned>(bgra_hr), SUCCEEDED(bgra_hr) ? bgra_support : 0u,
+            static_cast<unsigned>(nv12_hr), SUCCEEDED(nv12_hr) ? nv12_support : 0u);
+
         // NV12 output texture — always at fixed output resolution
         D3D11_TEXTURE2D_DESC td{};
         td.Width            = out_w;
