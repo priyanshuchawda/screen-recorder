@@ -109,3 +109,41 @@ That export contains selected typed fields only. It omits local paths, raw logs,
 window titles, endpoint identifiers and the original inventory text. Review the
 result before publishing; keep recordings and ETL traces local unless they are
 deliberately prepared for sharing.
+
+## Synthetic flash/tone detector calibration
+
+`av_sync.py` detects a bright marker in a configured video ROI and 1 kHz tone
+bursts in decoded audio. It retains FFprobe presentation timestamps, reports
+signed offsets, missing/extra markers and linear drift, and can generate
+reference MP4 files. It requires Python's standard library and FFmpeg/FFprobe.
+
+Run its deterministic checks with:
+
+```powershell
+.\tools\benchmark\Test-AVSyncDetector.ps1 `
+  -Python (Get-Command python.exe).Source `
+  -Ffmpeg (Get-Command ffmpeg.exe).Source `
+  -Ffprobe (Get-Command ffprobe.exe).Source
+```
+
+Generate and inspect one reference manually:
+
+```powershell
+python .\tools\benchmark\av_sync.py generate-reference `
+  --output "$env:TEMP\av-sync-reference.mp4" `
+  --fps 30 --duration 16 --offset-ms 150 `
+  --drift-ms-per-min 120 --output-timestamp-offset 3
+
+python .\tools\benchmark\av_sync.py analyze `
+  "$env:TEMP\av-sync-reference.mp4" `
+  --roi 16 16 48 48 `
+  --report "$env:TEMP\av-sync-analysis.json"
+```
+
+The synthetic checks cover zero and signed offsets, known drift, missing and
+extra audio markers, 15/30/60 FPS, nonzero stream timestamps and AAC
+presentation/priming behavior. The uncertainty estimate covers frame and
+analysis-window quantization only. This detector does not measure WGC or WASAPI
+source timing, physical display scanout, speaker latency or microphone acoustic
+latency. Those require the separate live synchronized workload and hardware
+recording campaign. Keep generated references and reports local.

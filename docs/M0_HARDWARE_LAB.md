@@ -48,10 +48,10 @@ identifiers in shared diagnostics.
 | --- | --- | --- |
 | M0.1 runtime inventory | Initial implementation verified locally | Adapter-associated encoder candidates are enumerated separately from production selection; not every codec profile has been negotiated/exercised |
 | M0.2 measurement integrity/provenance | Partial | Configuration-specific build metadata, tool/executable hashes, typed run schemas, clean-tree identity checks, bounded process timeouts and allowlist exports exist; full ETW correlation and logger queue-loss/truncation accounting remain |
-| M0.3 deterministic workloads/runner | Initial implementation | Six separate-process synthetic scenes, QPC update scheduling, separate recorder/workload process sampling, power-plan snapshots, per-run JSON, media assertions and summaries exist; A/B order randomization and audio-sync markers remain |
+| M0.3 deterministic workloads/runner | Initial implementation | Six separate-process synthetic scenes, QPC update scheduling, separate recorder/workload process sampling, power-plan snapshots, per-run JSON, media assertions and summaries exist; the offline flash/tone detector is calibrated on synthetic media, while the live QPC-synchronized workload remains |
 | M0.4 ETW/CPU/GPU profiling | Pending | WPR/WPA/GPUView/VTune workflows are documented; no matched ETW trace analysis has been completed for this build |
 | M0.5 power/thermal/storage telemetry | Partial | Power plan, AC/battery and saver status are recorded for benchmark runs; watts, energy, CPU/GPU clocks, thermal flags and disk latency still need sensors/traces |
-| M0.6 independent media validation | Initial implementation strengthened | Explicit codec, resolution, duration, FPS and audio expectations; frame presentation cadence, packet/audio gaps, app counters, full decode and SHA-256 are checked; perceptual A/V sync needs calibrated flash/tone workload |
+| M0.6 independent media validation | Initial implementation strengthened | Explicit codec, resolution, duration, FPS and audio expectations; frame presentation cadence, packet/audio gaps, app counters, full decode and SHA-256 are checked; synthetic flash/tone detector calibration passes, while hardware content-sync measurements remain |
 | M0.7 integrated reference baseline | Pending | Establish only after this branch is integrated with M4.1, with clean Release binaries and matched repeated runs |
 
 For H.264/HEVC resolution, frame rate and bitrate combinations, a profile is
@@ -635,5 +635,40 @@ energy, long-duration stability, or controlled relative performance. No
 1080p60 run was started at 22% battery. A/V marker synchronization, same-process
 controller recovery after a startup failure, cancellation before the first
 frame, immediate pause/resume, and a sustained GPU trace also remain pending.
-No calibrated flash/tone marker generator or independent content-sync result
-exists yet. Keep M0 open; resume the AC campaigns when the charger is available.
+No live QPC-synchronized flash/tone workload or independent hardware
+content-sync result exists yet. Keep M0 open; resume the AC campaigns when the
+charger is available.
+
+### Offline flash/tone detector calibration (2026-11-30)
+
+Added `tools/benchmark/av_sync.py` and
+`tools/benchmark/Test-AVSyncDetector.ps1`. The analyzer decodes a bright ROI
+sample per presentation frame and 1 kHz audio energy windows, preserving
+FFprobe video PTS and the audio stream start time. It reports signed offset,
+median absolute offset, p95/max, linear drift, unmatched audio markers and
+missing video PTS. Its uncertainty estimate includes half a video frame and
+the 10 ms audio analysis hop. It is a detector-calibration tool, not a live
+WGC/WASAPI workload or a physical A/V latency measurement.
+
+The eight generated MP4 references passed the detector suite:
+
+| Reference | Expected condition | Detector result |
+| --- | --- | --- |
+| 30 FPS, timestamp offset +3 s | Zero content offset with AAC priming | 7/7 markers; signed offset -11.333 ms; drift approximately 0; video start 3.000 s and AAC stream start 2.978667 s retained |
+| 30 FPS positive shift | Audio +150 ms | 7/7 markers; measured median signed shift approximately +140 ms |
+| 30 FPS negative shift | Audio -150 ms | 7/7 markers; measured median signed shift approximately -160 ms |
+| 30 FPS drift, timestamp offset +2 s | +50 ms initial offset and +600 ms/min drift | Measured initial offset +48.667 ms; drift +600 ms/min |
+| 30 FPS missing tone | One audio marker omitted | 7 video / 6 audio; one missing audio marker reported |
+| 30 FPS extra tone | One extra audio marker inserted | 7 video / 8 audio; one extra audio marker reported |
+| 15 FPS | Zero offset | 7/7 markers within reported frame/sample uncertainty |
+| 60 FPS | Zero offset | 7/7 markers within reported frame/sample uncertainty |
+
+The test script reports five passing groups: zero offset/timestamps/AAC priming;
+positive and negative offsets; known linear drift; missing and duplicate marker
+classification; and 15/60 FPS. The decoded marker offset for a nominal zero
+case is not exactly zero because the codec/edit-list presentation origin and
+10 ms audio detector window affect onset estimation; the measured residual is
+inside its declared 26.7 ms estimate at 30 FPS. This calibration only validates
+the synthetic detector against generated files. It does not establish recorder
+content synchronization. The live flash-and-tone workload, real loopback
+recordings, pause/resume sync and 10-minute sync trial remain pending.
