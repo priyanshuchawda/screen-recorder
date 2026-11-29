@@ -1271,6 +1271,10 @@ void SessionController::diagnostics_monitor_loop() {
                                    now_ms - last_video_progress_ms >= 20'000 &&
                                    (audio_written_.load(std::memory_order_relaxed) > 0 ||
                                     (capture_ && capture_->frames_captured() > 0));
+        const bool startup_video_stalled = recording && startup_video_timeout_elapsed(
+            media_timeline_started_.load(std::memory_order_acquire),
+            now_ms >= diagnostics_start_ms ? now_ms - diagnostics_start_ms : 0,
+            20'000);
         const auto callback_stage = capture_ ? capture_->frame_callback_stage()
                                              : CaptureEngine::FrameCallbackStage::Idle;
         const uint64_t callback_age = capture_ ? capture_->frame_callback_age_ms() : 0;
@@ -1282,7 +1286,8 @@ void SessionController::diagnostics_monitor_loop() {
             ? current_audio_drops - last_audio_drops : 0;
         const bool audio_lost = recording && audio_drop_delta != 0;
         last_audio_drops = current_audio_drops;
-        if (!write_stall_reported && recording && (write_blocked || video_stalled || callback_stalled || audio_lost)) {
+        if (!write_stall_reported && recording &&
+            (write_blocked || video_stalled || startup_video_stalled || callback_stalled || audio_lost)) {
             write_stall_reported = true;
             pipeline_stall_events_.fetch_add(1, std::memory_order_relaxed);
             const wchar_t* failure_stage = L"watchdog_video_stall";
@@ -1291,6 +1296,10 @@ void SessionController::diagnostics_monitor_loop() {
                 failure_stage = L"watchdog_audio_queue_loss";
                 failure_detail = L"audio_drops=" + std::to_wstring(current_audio_drops) +
                     L" audio_drop_delta=" + std::to_wstring(audio_drop_delta);
+            } else if (startup_video_stalled) {
+                failure_stage = L"watchdog_initial_video_timeout";
+                failure_detail = L"media_origin_unavailable elapsed_ms=" +
+                    std::to_wstring(now_ms - diagnostics_start_ms);
             } else if (write_blocked) {
                 failure_stage = L"watchdog_mux_write_stall";
                 failure_detail = L"active_write_elapsed_ms=" +
@@ -1711,7 +1720,11 @@ void SessionController::encode_loop() {
         diagnostics_stage_.store(DiagnosticsStage::WaitingForFrame, std::memory_order_relaxed);
         // Coalesce queued captures to the newest image. Replacing a pending
         // image is intentional cadence coalescing, not a media-loss drop.
-        while (auto captured = frame_queue_->try_pop()) {
+        while (should_drain_capture_queue(
+                   media_origin_session_pts >= 0, scheduled_output_frames != 0,
+                   pending_video_frame.has_value())) {
+            auto captured = frame_queue_->try_pop();
+            if (!captured) break;
             if (machine_.is_paused() ||
                 stopping_from_pause_.load(std::memory_order_acquire)) continue;
             if (encoder_->async_worker_failed()) {

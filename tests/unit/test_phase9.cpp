@@ -163,6 +163,19 @@ TEST(M4FixedFramePacer, ProducesExactThirtyAndSixtyFpsDeadlines) {
     }
 }
 
+TEST(M4FixedFramePacer, HoldsOriginFrameUntilOpeningSlotIsScheduled) {
+    EXPECT_FALSE(sr::should_drain_capture_queue(true, false, true));
+    EXPECT_TRUE(sr::should_drain_capture_queue(false, false, true));
+    EXPECT_TRUE(sr::should_drain_capture_queue(true, true, true));
+    EXPECT_TRUE(sr::should_drain_capture_queue(true, false, false));
+}
+
+TEST(M4FixedFramePacer, StartupVideoTimeoutRequiresMissingOriginAndElapsedLimit) {
+    EXPECT_FALSE(sr::startup_video_timeout_elapsed(false, 19'999, 20'000));
+    EXPECT_TRUE(sr::startup_video_timeout_elapsed(false, 20'000, 20'000));
+    EXPECT_FALSE(sr::startup_video_timeout_elapsed(true, 60'000, 20'000));
+}
+
 TEST(M4FixedFramePacer, StaticScreenRepeatsOnlyOnOutputDeadlines) {
     sr::FixedFramePacer pacer(30);
     pacer.begin(0);

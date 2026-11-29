@@ -7,6 +7,21 @@
 
 namespace sr {
 
+// Keep the frame that established the media origin until the first output
+// slot is scheduled. Once that opening sample is scheduled, queued captures
+// can be coalesced normally to keep latency bounded.
+inline constexpr bool should_drain_capture_queue(
+    bool media_origin_selected,
+    bool first_video_slot_scheduled,
+    bool opening_frame_pending) noexcept {
+    return !media_origin_selected || first_video_slot_scheduled || !opening_frame_pending;
+}
+
+inline constexpr bool startup_video_timeout_elapsed(
+    bool media_timeline_started, uint64_t elapsed_ms, uint64_t timeout_ms) noexcept {
+    return !media_timeline_started && elapsed_ms >= timeout_ms;
+}
+
 // Fixed-rate output clock. Capture arrivals only replace the pending image;
 // this clock is the sole authority that decides when a video sample is emitted.
 class FixedFramePacer {

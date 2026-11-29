@@ -498,19 +498,39 @@ failure result for a delay beyond the grace budget, not a clean recording.
 Startup delay tests at 100 ms, no-first-frame cancellation, simultaneous
 microphone and loopback, and pause/resume at 30/60 FPS remain to be exercised.
 
-Five new mixer regression tests cover timeline continuity over silence, empty
-source silence generation, pause-frozen watermarks, leading/trailing silence,
-late packet accounting, and shared-origin packet rebasing including the
-sub-sample end boundary. The continuity test failed before the correction
-because the mixer re-anchored to a resumed packet PTS; all ten timeline/origin
-regressions pass after the correction. Full Debug and Release builds and CTest
-each passed 301/301.
+The startup review found that a queued capture could replace the frame that
+selected the origin before the pacer emitted slot zero. The controller now
+holds that opening frame until the first output slot is scheduled, then resumes
+normal newest-frame coalescing. A 20-second watchdog now reports terminal
+`watchdog_initial_video_timeout` if no common video origin becomes available.
+Microphone and loopback queues remain fixed-capacity (2,048 packets each); an
+audio queue overflow remains a terminal loss. The gate and watchdog boundary
+have unit coverage. The no-frame hardware fault path and prolonged active-audio
+startup queue-pressure case have not yet been injected on hardware.
+
+After the opening-frame gate was added, a fresh 8-second Release probe at
+640x360@30 with a 500 ms injected first-conversion delay completed. The
+diagnostic selected `normalized_video_pts=0`; FFprobe/FFmpeg verification passed
+all assertions: 241/241 decoded video frames, 30 FPS with no CFR gaps, audio and
+video starting at 0, 9.3 ms end offset, and 1,044/1,044 writer packets
+accepted/written with zero discard. This confirms the gate in a delayed-start
+hardware run, but it did not force a multi-frame startup queue or exercise the
+20-second no-origin watchdog.
+
+The mixer/origin/startup regressions cover timeline continuity over silence,
+empty-source silence generation, pause-frozen watermarks, leading/trailing
+silence, late-packet accounting, shared-origin packet rebasing including the
+sub-sample end boundary, and opening-frame/startup-timeout policy. The
+continuity test failed before the correction because the mixer re-anchored to a
+resumed packet PTS; all twelve timeline/origin/startup regressions pass after
+the correction.
+Full Debug and Release builds and CTest each passed 303/303.
 
 ### M0 status after the first integrated measurements
 
 | Area | Evidence/status |
 | --- | --- |
-| Integrated Debug and Release suites | 301/301 passed in each configuration after shared-origin rebasing |
+| Integrated Debug and Release suites | 303/303 passed in each configuration after startup-frame retention and timeout coverage |
 | Hardware encoder | Intel Quick Sync MFT activated and produced decodable H.264 output; adapter association at production selection is unknown |
 | CPU trace | Loss-free short trace analyzed with xperf; WPA function-level analysis blocked by incomplete toolkit installation and private symbols |
 | GPU trace | Loss-free trace inspected in GPUView and partially analyzed with TraceProcessing; Render-type DMA activity observed, but Video Encode utilization not established |
