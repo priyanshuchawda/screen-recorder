@@ -777,3 +777,40 @@ remain outside Git. This short trial exposed a strict deadline reliability
 issue: two runs had exactly one missed slot at 30 FPS. It is preserved for
 focused investigation; queues and deadline thresholds were not changed. Raw
 MP4s, diagnostics, inventory output and analysis JSON remain local.
+
+### Post-run inspection of live synchronization diagnostics
+
+The local diagnostics were inspected after the charger was disconnected; no
+additional hardware run was made. In both incomplete runs, the stop request
+occurred at about 30.00–30.01 s. The single missed CFR slot was recorded 61–87
+ms later for deadline PTS 30.0666667 s. The scheduler emitted at PTS 30.1000000
+s after observing 30.1055077 s in run 3 (5.508 ms late) and 30.1065377 s in run
+2 (6.538 ms late). Encoder input capacity was available, the encoder was not
+blocked, and backpressure attempts were zero. MFT ProcessInput/ProcessOutput
+P95 upper bounds were 2.048/0.256 ms; conversion P95 was 2.048 ms, with maximum
+conversion submissions of 5.052 ms and 9.712 ms respectively. No capture,
+writer, or audio losses were reported.
+
+Both missed events occurred while `stop()` was still stopping the disk monitor
+and before capture shutdown completed. Source review confirms the encode loop
+continues while the state is `Stopping` and `encode_running_` remains true;
+`stop()` stops the disk monitor and producers before it clears that flag and
+joins the encode thread. Therefore a CFR deadline can still be serviced during
+the shutdown interval after the requested test duration. This timing
+correlation explains why the missed slots cluster just after the 30 s stop
+request, but does not yet establish whether a small controller wake delay,
+stop-stage contention, or both caused the 5.5–6.5 ms lateness. Do not attribute
+these events to audio or encoder backpressure, and do not change deadline
+thresholds based on this evidence alone.
+
+The first run's extra detected visual marker was checked against decoded ROI
+pixels. At 13.100 and 13.133 s the 48x48 ROI averaged luma 255; it returned to
+16 at 13.167 s, then became 255 again at 13.200 and 13.233 s before returning
+to 16. Thus the extra detector transition corresponds to an actual split
+bright interval in the encoded frames, not only a threshold crossing in the
+analysis output. The workload event file has one scheduled marker for this
+time; its current paint log does not timestamp every subsequent repaint, and
+GDI paint completion is not compositor presentation. The exact cause remains
+undetermined. Capture-side `SystemRelativeTime` correlated with per-frame ROI
+state, plus paint-state transition events, is needed before calling this a
+workload bug, compositor repeat, or encoder issue.
