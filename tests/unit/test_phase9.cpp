@@ -614,6 +614,67 @@ sr::AudioPacket make_mixer_test_packet(int64_t pts, uint32_t frames = 480,
 }
 } // namespace
 
+TEST(AudioPacketOriginTest, RebasesPacketAfterSharedOrigin) {
+    auto packet = make_mixer_test_packet(300'000);
+
+    const auto result = sr::rebase_audio_packet_to_origin(packet, 100'000);
+
+    EXPECT_TRUE(result.retained);
+    EXPECT_EQ(result.trimmed_frames, 0u);
+    EXPECT_EQ(packet.pts, 200'000);
+    EXPECT_EQ(packet.frame_count, 480u);
+}
+
+TEST(AudioPacketOriginTest, TrimsCrossingPacketAtSampleBoundary) {
+    auto packet = make_mixer_test_packet(0);
+    const size_t original_bytes = packet.buffer.size();
+
+    const auto result = sr::rebase_audio_packet_to_origin(packet, 50'000);
+
+    EXPECT_TRUE(result.retained);
+    EXPECT_EQ(result.trimmed_frames, 240u);
+    EXPECT_EQ(result.discarded_frames, 0u);
+    EXPECT_EQ(packet.pts, 0);
+    EXPECT_EQ(packet.frame_count, 240u);
+    EXPECT_EQ(packet.buffer.size(), original_bytes / 2);
+}
+
+TEST(AudioPacketOriginTest, DiscardsPacketEntirelyBeforeSharedOrigin) {
+    auto packet = make_mixer_test_packet(0);
+
+    const auto result = sr::rebase_audio_packet_to_origin(packet, 100'000);
+
+    EXPECT_FALSE(result.retained);
+    EXPECT_EQ(result.trimmed_frames, 0u);
+    EXPECT_EQ(result.discarded_frames, 480u);
+    EXPECT_EQ(packet.frame_count, 480u);
+}
+
+TEST(AudioPacketOriginTest, DiscardsPacketWhenOriginFallsAfterItsLastSample) {
+    auto packet = make_mixer_test_packet(0);
+
+    // 9.9998 ms is still after the packet's last 48 kHz sample. Rounding the
+    // trim up reaches the full packet, which must be accounted as discarded.
+    const auto result = sr::rebase_audio_packet_to_origin(packet, 99'998);
+
+    EXPECT_FALSE(result.retained);
+    EXPECT_EQ(result.trimmed_frames, 0u);
+    EXPECT_EQ(result.discarded_frames, 480u);
+    EXPECT_EQ(packet.frame_count, 480u);
+}
+
+TEST(AudioPacketOriginTest, RejectsMalformedPacketWithoutMutatingIt) {
+    auto packet = make_mixer_test_packet(0);
+    packet.buffer.resize(3);
+
+    const auto result = sr::rebase_audio_packet_to_origin(packet, 50'000);
+
+    EXPECT_FALSE(result.retained);
+    EXPECT_EQ(packet.pts, 0);
+    EXPECT_EQ(packet.frame_count, 480u);
+    EXPECT_EQ(packet.buffer.size(), 3u);
+}
+
 TEST(AudioMixerBoundsTest, DropsOldestPacketsAtDurationLimitAndReportsLoss) {
     sr::AudioTimelineMixer mixer;
     for (int64_t index = 0; index < 250; ++index) {

@@ -210,6 +210,8 @@ private:
     std::thread       encode_thread_;
     std::atomic<bool> encode_running_{ false };
     std::atomic<bool> pacer_reset_requested_{ false };
+    std::atomic<bool> media_timeline_started_{ false };
+    std::atomic<int64_t> recording_request_qpc_{ 0 };
     std::atomic<uint64_t> scheduled_video_frames_{ 0 };
     std::atomic<int64_t> first_scheduled_video_pts_{ -1 };
     std::atomic<int64_t> last_scheduled_video_pts_{ -1 };

@@ -446,32 +446,78 @@ discard. Its maximum `WriteSample` duration was 21.063 ms. FFmpeg decoding
 passed; the strict verifier again failed only `av_start_alignment` (1.431 s)
 while the end offset was 7.2 ms.
 
-All five final MP4s passed full FFmpeg decoding. Audio/video end offsets were
-approximately 2–16 ms. The strict verifier still reports `av_start_alignment`
-for these runs: audio begins at 0 with leading silence, while the first WGC
-video frame in these probe sessions arrived 0.69–1.63 s after the session
-clock started. This is an observed startup interval, not a calibrated
-perceptual-sync result. The verifier tolerance was not changed; startup
-presentation and a shared media-origin policy remain open.
+All five pre-origin MP4s passed full FFmpeg decoding. Their audio/video end
+offsets were approximately 2–16 ms, but the strict verifier reported
+`av_start_alignment`: the audio track began at 0 with leading silence while the
+first WGC video frame arrived 0.69–1.63 s after the session clock started.
+The verifier tolerance was not changed. The common-origin correction and its
+post-change validation are documented below; calibrated perceptual A/V sync
+remains open.
+
+### Shared recording media origin follow-up
+
+The controller now retains the request-relative `SyncManager` clock and chooses
+the first usable WGC frame's original session PTS as a single media origin.
+That frame is output at PTS 0; later video PTS, the pause-aware scheduler clock,
+and audio packet PTS are all rebased by that same value. Audio acquired before
+the origin is dropped as pre-roll if wholly earlier, or trimmed at an exact
+sample-frame boundary if it crosses the origin. No video is synthesized before
+the first usable capture. The diagnostic event records the original session
+origin, request-to-ready and capture-to-ready latency, and trimmed/discarded
+audio frame totals. The UI remains in Starting until the first usable video is
+ready. The shared `SyncManager` anchor itself is not reset while producers run.
+
+Short Release hardware probes on AC validated this policy at 15, 30 and 60 FPS.
+Each was independently checked with the strict media verifier and full FFmpeg
+decode. At 15 FPS, a 15-second loopback-only quiet-tail run wrote 227/227 video
+frames and 1,513/1,513 audio blocks; writer accepted/written totals were
+1,740/1,740, with no losses or drain timeout. Video/audio both start at 0.000 s,
+end offset was 13.4 ms, and the verifier passed. At 30 FPS, a 500 ms injected
+first-conversion delay produced a 531.7 ms capture-to-ready interval and 17
+startup backfilled slots; 452/452 video frames and 1,506/1,506 audio blocks
+were written. The verifier passed with 0 ms start offset and 5.3 ms end offset.
+At 60 FPS, the same injected delay produced a 525.9 ms capture-to-ready
+interval and 38 backfilled slots; 602/602 video frames and 1,003/1,003 audio
+blocks were written. The verifier passed with 0 ms start offset and 14.7 ms end
+offset. All three had zero packet discards, queue rejections, sink failures,
+drain timeouts and late audio frames. These are short correctness probes, not
+calibrated digital-sync or performance baselines; the delayed cases used
+loopback-only with no active playback, so they validate track origin and
+container timing rather than an audible synchronization marker.
+
+The 500 ms artifacts predate the direct request-QPC diagnostic field, so their
+request-to-ready value is session-anchor-relative. A final-build 30 FPS probe
+with 1,000 ms injected conversion delay measured 2.708 s from recording
+request to usable video, 1.027 s from capture timestamp to conversion
+readiness, and 29 backfilled slots against the one-second/30-slot budget. The
+controller then counted three missed CFR slots instead of extending startup
+grace. It wrote 299/299 video frames and 1,006/1,006 audio blocks with zero
+writer losses or timeout; full FFmpeg decoding passed, while the unchanged
+strict verifier rejected `expected_cfr_cadence`. This is the expected bounded
+failure result for a delay beyond the grace budget, not a clean recording.
+Startup delay tests at 100 ms, no-first-frame cancellation, simultaneous
+microphone and loopback, and pause/resume at 30/60 FPS remain to be exercised.
 
 Five new mixer regression tests cover timeline continuity over silence, empty
 source silence generation, pause-frozen watermarks, leading/trailing silence,
-and late packet accounting. The continuity test failed before the correction
-because the mixer re-anchored to a resumed packet PTS; all five passed after
-the correction. Full Debug and Release builds and CTest each passed 296/296.
+late packet accounting, and shared-origin packet rebasing including the
+sub-sample end boundary. The continuity test failed before the correction
+because the mixer re-anchored to a resumed packet PTS; all ten timeline/origin
+regressions pass after the correction. Full Debug and Release builds and CTest
+each passed 301/301.
 
 ### M0 status after the first integrated measurements
 
 | Area | Evidence/status |
 | --- | --- |
-| Integrated Debug and Release suites | 291/291 passed in each configuration after the per-stream accounting change |
+| Integrated Debug and Release suites | 301/301 passed in each configuration after shared-origin rebasing |
 | Hardware encoder | Intel Quick Sync MFT activated and produced decodable H.264 output; adapter association at production selection is unknown |
 | CPU trace | Loss-free short trace analyzed with xperf; WPA function-level analysis blocked by incomplete toolkit installation and private symbols |
 | GPU trace | Loss-free trace inspected in GPUView and partially analyzed with TraceProcessing; Render-type DMA activity observed, but Video Encode utilization not established |
 | Per-stream writer reconciliation | Independent accepted, written, discarded, rejected and sink-failure counters are now emitted and checked |
 | Active loopback | Loopback-only tone capture verified; microphone observed zero packets; active-zero, no-render, delayed, gap/resume and pause cases exercised |
-| Quiet-audio reliability | Clock-watermarked silence prevents reproduced writer stalls in five post-fix AC probes; strict A/V start alignment still fails on delayed first WGC frame |
-| Digital A/V synchronization | Not calibrated; stream start offsets include startup video readiness and no flash/tone marker correlation has been run |
+| Quiet-audio reliability | Clock-watermarked silence prevents reproduced writer stalls in five post-fix AC probes; 15/30/60 FPS shared-origin probes passed, while a 1 s injected delay correctly exceeded bounded CFR startup grace |
+| Digital A/V synchronization | Not calibrated; media tracks now share the first usable video frame as origin, but no flash/tone marker correlation has been run |
 | Repeated uninstrumented baseline | Not collected; smoke runs are not official comparisons |
 | Battery energy, thermal state, CPU package power | Not measured in this campaign |
 

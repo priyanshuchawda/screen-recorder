@@ -226,8 +226,12 @@ bool SessionController::start() {
     // Join any completed prior-session monitor before allowing a new session.
     if (machine_.is_idle()) stop_diagnostics_monitor();
     if (!machine_.transition(SessionEvent::Start)) return false;
+    LARGE_INTEGER recording_request{};
+    QueryPerformanceCounter(&recording_request);
+    recording_request_qpc_.store(recording_request.QuadPart, std::memory_order_release);
     last_recording_outcome_.store(RecordingOutcome::NotRun, std::memory_order_release);
     pipeline_stall_events_.store(0, std::memory_order_relaxed);
+    media_timeline_started_.store(false, std::memory_order_release);
 
     diagnostics_stage_.store(DiagnosticsStage::Starting, std::memory_order_relaxed);
 
@@ -537,7 +541,6 @@ bool SessionController::start() {
         return false;
     }
     diagnostics_.write_event(L"event=recording_started");
-    notify_status(L"Recording...");
     SR_LOG_INFO(L"Recording started -> %s", current_output_path_.c_str());
     return true;
 }
@@ -1377,7 +1380,8 @@ bool SessionController::resume() {
     // Force an IDR keyframe on the next encoded frame so the resumed segment
     // is independently decodable and seeks work correctly after pause gaps.
     encoder_->request_keyframe();
-    notify_status(L"Recording...");
+    notify_status(media_timeline_started_.load(std::memory_order_acquire)
+        ? L"Recording..." : L"Starting video...");
     return true;
 }
 
@@ -1456,9 +1460,13 @@ void SessionController::encode_loop() {
     uint64_t scheduled_output_frames = 0;
     int64_t first_scheduled_pts = -1;
     int64_t last_scheduled_pts = -1;
+    int64_t media_origin_session_pts = -1;
     bool initial_video_timeline_started = false;
     int64_t initial_video_capture_pts = -1;
     int64_t initial_video_ready_pts = -1;
+    int64_t request_to_first_video_ready_100ns = -1;
+    uint64_t audio_preroll_trimmed_frames = 0;
+    uint64_t audio_preroll_discarded_frames = 0;
     ULONGLONG   last_power_check_ms = 0;
     constexpr ULONGLONG kPowerCheckIntervalMs = 10'000;
     constexpr uint32_t kAudioOutputRate = 48'000;
@@ -1649,6 +1657,30 @@ void SessionController::encode_loop() {
         return false;
     };
 
+    auto rebase_audio_packet = [this, &media_origin_session_pts,
+                                &audio_preroll_trimmed_frames,
+                                &audio_preroll_discarded_frames](
+                                   AudioPacket& packet, const wchar_t* source) {
+        const int64_t source_pts = packet.pts;
+        const auto rebased = rebase_audio_packet_to_origin(packet, media_origin_session_pts);
+        audio_preroll_trimmed_frames += rebased.trimmed_frames;
+        audio_preroll_discarded_frames += rebased.discarded_frames;
+        if (rebased.trimmed_frames || rebased.discarded_frames) {
+            diagnostics_.write_event(L"event=audio_before_media_origin source=" +
+                std::wstring(source) + L" packet_source_pts=" + std::to_wstring(source_pts) +
+                L" origin_session_pts=" + std::to_wstring(media_origin_session_pts) +
+                L" trimmed_frames=" + std::to_wstring(rebased.trimmed_frames) +
+                L" discarded_frames=" + std::to_wstring(rebased.discarded_frames));
+        }
+        if (!rebased.retained && rebased.discarded_frames == 0) {
+            diagnostics_.write_event(L"event=audio_origin_rebase_failed source=" +
+                std::wstring(source) + L" packet_source_pts=" + std::to_wstring(source_pts) +
+                L" frame_count=" + std::to_wstring(packet.frame_count));
+            report_recording_loss(L"audio_origin_rebase");
+        }
+        return rebased.retained;
+    };
+
     // Interleave video and audio. Captures only update the pending image;
     // FixedFramePacer is the sole authority for video sample cadence.
     while (!output_failure_reported_.load(std::memory_order_acquire) &&
@@ -1671,7 +1703,9 @@ void SessionController::encode_loop() {
             // A static desktop may not trigger a new WGC callback after resume.
             // Re-anchor the existing image to the resumed session clock.
             if (machine_.is_recording() && have_last_frame && last_texture) {
-                pacer_.begin(sync_.now_pts());
+                const int64_t resumed_pts = media_origin_session_pts >= 0
+                    ? (std::max)(int64_t{0}, sync_.now_pts() - media_origin_session_pts) : 0;
+                pacer_.begin(resumed_pts);
             }
         }
         diagnostics_stage_.store(DiagnosticsStage::WaitingForFrame, std::memory_order_relaxed);
@@ -1684,35 +1718,89 @@ void SessionController::encode_loop() {
                 video_unsubmitted_frames_.fetch_add(1, std::memory_order_relaxed);
                 continue;
             }
+            if (media_origin_session_pts < 0) {
+                media_origin_session_pts = captured->pts;
+                initial_video_capture_pts = captured->pts;
+                initial_video_ready_pts = sync_.now_pts();
+                LARGE_INTEGER ready_qpc{}, qpc_frequency{};
+                QueryPerformanceCounter(&ready_qpc);
+                QueryPerformanceFrequency(&qpc_frequency);
+                const int64_t request_qpc = recording_request_qpc_.load(std::memory_order_acquire);
+                request_to_first_video_ready_100ns =
+                    request_qpc > 0 && ready_qpc.QuadPart >= request_qpc && qpc_frequency.QuadPart > 0
+                        ? static_cast<int64_t>(static_cast<long double>(ready_qpc.QuadPart - request_qpc) *
+                                               10'000'000.0L / qpc_frequency.QuadPart)
+                        : -1;
+                captured->pts = 0;
+                media_timeline_started_.store(true, std::memory_order_release);
+                diagnostics_.write_event(
+                    L"event=media_origin_selected source=first_usable_video_frame"
+                    L" origin_session_pts=" + std::to_wstring(media_origin_session_pts) +
+                    L" ready_session_pts=" + std::to_wstring(initial_video_ready_pts) +
+                    L" session_anchor_to_ready_100ns=" + std::to_wstring(initial_video_ready_pts) +
+                    L" request_to_first_video_ready_100ns=" +
+                        std::to_wstring(request_to_first_video_ready_100ns) +
+                    L" capture_to_ready_100ns=" + std::to_wstring((std::max)(
+                        int64_t{0}, initial_video_ready_pts - media_origin_session_pts)) +
+                    L" normalized_video_pts=0 audio_policy=trim_before_origin");
+                notify_status(L"Recording...");
+            } else {
+                if (captured->pts < media_origin_session_pts) {
+                    diagnostics_.write_event(L"event=capture_frame_before_media_origin source_pts=" +
+                        std::to_wstring(captured->pts) + L" origin_session_pts=" +
+                        std::to_wstring(media_origin_session_pts));
+                    continue;
+                }
+                captured->pts -= media_origin_session_pts;
+            }
             if (pending_video_frame) ++coalesced_capture_frames;
             pending_video_frame = std::move(*captured);
+        }
+
+        // If startup is cancelled before the first usable capture, no common
+        // media origin exists. Drain queued pre-roll so the worker can exit;
+        // these samples cannot be represented without inventing video.
+        if (media_origin_session_pts < 0 &&
+            !encode_running_.load(std::memory_order_acquire) &&
+            !pending_video_frame && frame_queue_->empty()) {
+            uint64_t discarded_mic_packets = 0;
+            uint64_t discarded_loopback_packets = 0;
+            while (audio_queue_->try_pop()) ++discarded_mic_packets;
+            while (loopback_queue_->try_pop()) ++discarded_loopback_packets;
+            if (discarded_mic_packets || discarded_loopback_packets) {
+                diagnostics_.write_event(L"event=audio_preroll_discarded reason=no_video_media_origin microphone_packets=" +
+                    std::to_wstring(discarded_mic_packets) + L" loopback_packets=" +
+                    std::to_wstring(discarded_loopback_packets));
+            }
+            break;
         }
 
         if (!pacer_.started() && pending_video_frame &&
             (machine_.is_recording() || machine_.is_stopping())) {
             if (!initial_video_timeline_started) {
                 pacer_.begin_startup(pending_video_frame->pts);
-                const int64_t ready_pts = sync_.now_pts();
-                initial_video_capture_pts = pending_video_frame->pts;
-                initial_video_ready_pts = ready_pts;
+                const int64_t ready_pts = (std::max)(int64_t{0},
+                    sync_.now_pts() - media_origin_session_pts);
                 const int64_t startup_latency_100ns =
-                    (std::max)(int64_t{0}, ready_pts - pending_video_frame->pts);
+                    (std::max)(int64_t{0}, ready_pts);
                 diagnostics_.write_event(
-                    L"event=video_timeline_started capture_pts=" +
-                    std::to_wstring(pending_video_frame->pts) +
-                    L" ready_pts=" + std::to_wstring(ready_pts) +
+                    L"event=video_timeline_started capture_pts=0 ready_pts=" +
+                    std::to_wstring(ready_pts) +
                     L" startup_latency_100ns=" + std::to_wstring(startup_latency_100ns) +
                     L" startup_latency_us=" + std::to_wstring(startup_latency_100ns / 10) +
+                    L" request_to_first_video_ready_100ns=" +
+                        std::to_wstring(request_to_first_video_ready_100ns) +
                     L" fps=" + std::to_wstring(pacer_.fps()));
                 initial_video_timeline_started = true;
             } else {
                 // Used after a pause/reset: startup grace is one-shot per
                 // recording and must not mask ordinary resumed deadlines.
-                pacer_.begin(pending_video_frame->pts);
+                pacer_.begin((std::max)(int64_t{0}, sync_.now_pts() - media_origin_session_pts));
             }
         }
 
-        const int64_t now_pts = sync_.now_pts();
+        const int64_t now_pts = media_origin_session_pts >= 0
+            ? (std::max)(int64_t{0}, sync_.now_pts() - media_origin_session_pts) : 0;
         const bool session_accepts_video = machine_.is_recording() || machine_.is_stopping();
         const bool encode_active = encode_running_.load(std::memory_order_acquire);
         const bool scheduled_deadline_due = encode_active && pacer_.output_due(now_pts);
@@ -1850,29 +1938,33 @@ void SessionController::encode_loop() {
         // --- Audio: timestamp-align mic and loopback, mix, and write one stream ---
         {
             diagnostics_stage_.store(DiagnosticsStage::MixingAudio, std::memory_order_relaxed);
-            while (auto packet = audio_queue_->try_pop()) {
-                if (!machine_.is_paused() &&
-                    !stopping_from_pause_.load(std::memory_order_acquire)) {
-                    const auto result = audio_mixer.push(std::move(*packet), true);
-                    if (result.dropped_packets != 0 || result.late_frames != 0 || result.rejected) {
-                        diagnostics_.write_event(L"event=audio_mixer_overflow source=microphone dropped=" +
-                            std::to_wstring(result.dropped_packets) + L" rejected=" +
-                            std::to_wstring(result.rejected ? 1 : 0) + L" late_frames=" +
-                            std::to_wstring(result.late_frames));
-                        report_recording_loss(L"audio_mixer_queue");
+            if (media_origin_session_pts >= 0) {
+                while (auto packet = audio_queue_->try_pop()) {
+                    if (!machine_.is_paused() &&
+                        !stopping_from_pause_.load(std::memory_order_acquire)) {
+                        if (!rebase_audio_packet(*packet, L"microphone")) continue;
+                        const auto result = audio_mixer.push(std::move(*packet), true);
+                        if (result.dropped_packets != 0 || result.late_frames != 0 || result.rejected) {
+                            diagnostics_.write_event(L"event=audio_mixer_overflow source=microphone dropped=" +
+                                std::to_wstring(result.dropped_packets) + L" rejected=" +
+                                std::to_wstring(result.rejected ? 1 : 0) + L" late_frames=" +
+                                std::to_wstring(result.late_frames));
+                            report_recording_loss(L"audio_mixer_queue");
+                        }
                     }
                 }
-            }
-            while (auto packet = loopback_queue_->try_pop()) {
-                if (!machine_.is_paused() &&
-                    !stopping_from_pause_.load(std::memory_order_acquire)) {
-                    const auto result = audio_mixer.push(std::move(*packet), false);
-                    if (result.dropped_packets != 0 || result.late_frames != 0 || result.rejected) {
-                        diagnostics_.write_event(L"event=audio_mixer_overflow source=loopback dropped=" +
-                            std::to_wstring(result.dropped_packets) + L" rejected=" +
-                            std::to_wstring(result.rejected ? 1 : 0) + L" late_frames=" +
-                            std::to_wstring(result.late_frames));
-                        report_recording_loss(L"audio_mixer_queue");
+                while (auto packet = loopback_queue_->try_pop()) {
+                    if (!machine_.is_paused() &&
+                        !stopping_from_pause_.load(std::memory_order_acquire)) {
+                        if (!rebase_audio_packet(*packet, L"loopback")) continue;
+                        const auto result = audio_mixer.push(std::move(*packet), false);
+                        if (result.dropped_packets != 0 || result.late_frames != 0 || result.rejected) {
+                            diagnostics_.write_event(L"event=audio_mixer_overflow source=loopback dropped=" +
+                                std::to_wstring(result.dropped_packets) + L" rejected=" +
+                                std::to_wstring(result.rejected ? 1 : 0) + L" late_frames=" +
+                                std::to_wstring(result.late_frames));
+                            report_recording_loss(L"audio_mixer_queue");
+                        }
                     }
                 }
             }
@@ -1928,7 +2020,9 @@ void SessionController::encode_loop() {
             auto sleep_for = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::hours(24));
             if (machine_.is_recording() && pacer_.started() && encoder_->input_capacity_available()) {
-                const int64_t remaining_100ns = pacer_.next_deadline() - sync_.now_pts();
+                const int64_t timeline_now_pts = media_origin_session_pts >= 0
+                    ? (std::max)(int64_t{0}, sync_.now_pts() - media_origin_session_pts) : 0;
+                const int64_t remaining_100ns = pacer_.next_deadline() - timeline_now_pts;
                 if (remaining_100ns <= 0) {
                     // Work is already due; reevaluate rather than sleeping on
                     // notifications that may never arrive.
@@ -1957,6 +2051,11 @@ void SessionController::encode_loop() {
             }
         }
 
+    }
+
+    if (media_origin_session_pts < 0) {
+        diagnostics_.write_event(L"event=media_start_unavailable reason=no_usable_video_frame"
+            L" recording_request_to_stop_100ns=" + std::to_wstring(sync_.now_pts()));
     }
 
     const uint64_t output_duration_100ns = first_scheduled_pts >= 0
@@ -1992,7 +2091,10 @@ void SessionController::encode_loop() {
     diagnostics_.write_event(L"event=audio_timeline_final generated_silence_blocks=" +
         std::to_wstring(audio_mixer_stats_.generated_silence_blocks) +
         L" generated_silence_frames=" + std::to_wstring(audio_mixer_stats_.generated_silence_frames) +
-        L" late_packet_frames=" + std::to_wstring(audio_mixer_stats_.late_packet_frames));
+        L" late_packet_frames=" + std::to_wstring(audio_mixer_stats_.late_packet_frames) +
+        L" pre_origin_trimmed_frames=" + std::to_wstring(audio_preroll_trimmed_frames) +
+        L" pre_origin_discarded_frames=" + std::to_wstring(audio_preroll_discarded_frames) +
+        L" media_origin_session_pts=" + std::to_wstring(media_origin_session_pts));
 }
 
 // ---------------------------------------------------------------------------

@@ -3,6 +3,7 @@
 #include "utils/render_frame.h"
 
 #include <cstdint>
+#include <cstddef>
 #include <cstdlib>
 #include <cmath>
 #include <limits>
@@ -83,6 +84,57 @@ struct AudioMixerPushResult {
     uint64_t late_frames = 0;
     bool rejected = false;
 };
+
+struct AudioPacketRebaseResult {
+    bool retained = false;
+    uint32_t trimmed_frames = 0;
+    uint32_t discarded_frames = 0;
+};
+
+// Convert a packet timestamp from the request-relative session clock to the
+// shared media origin. If it straddles the origin, trim whole sample frames so
+// no pre-origin audio is shifted into the output timeline.
+inline AudioPacketRebaseResult rebase_audio_packet_to_origin(
+    AudioPacket& packet, int64_t origin_pts_100ns) {
+    AudioPacketRebaseResult result;
+    if (origin_pts_100ns < 0 || packet.pts < 0 || packet.sample_rate == 0 ||
+        packet.channels == 0 || packet.bits_per_sample == 0) return result;
+
+    const size_t bytes_per_frame = static_cast<size_t>(packet.channels) *
+                                   (packet.bits_per_sample / 8u);
+    if (bytes_per_frame == 0 ||
+        packet.buffer.size() < static_cast<size_t>(packet.frame_count) * bytes_per_frame) return result;
+
+    if (packet.pts >= origin_pts_100ns) {
+        packet.pts -= origin_pts_100ns;
+        result.retained = packet.frame_count != 0;
+        return result;
+    }
+
+    const int64_t delta_100ns = origin_pts_100ns - packet.pts;
+    const long double exact_frames = static_cast<long double>(delta_100ns) * packet.sample_rate /
+                                     10'000'000.0L;
+    if (packet.frame_count == 0 || exact_frames >= packet.frame_count) {
+        result.discarded_frames = packet.frame_count;
+        return result;
+    }
+    const uint64_t frames_to_trim = static_cast<uint64_t>(std::ceil(exact_frames));
+    if (frames_to_trim >= packet.frame_count) {
+        result.discarded_frames = packet.frame_count;
+        return result;
+    }
+
+    const size_t bytes_to_trim = static_cast<size_t>(frames_to_trim) * bytes_per_frame;
+    packet.buffer.erase(packet.buffer.begin(), packet.buffer.begin() +
+                        static_cast<std::ptrdiff_t>(bytes_to_trim));
+    packet.frame_count -= static_cast<uint32_t>(frames_to_trim);
+    const int64_t trimmed_duration_100ns = static_cast<int64_t>(
+        (frames_to_trim * 10'000'000ULL + packet.sample_rate - 1) / packet.sample_rate);
+    packet.pts = (std::max)(int64_t{0}, packet.pts + trimmed_duration_100ns - origin_pts_100ns);
+    result.retained = packet.frame_count != 0;
+    result.trimmed_frames = static_cast<uint32_t>(frames_to_trim);
+    return result;
+}
 
 // Stateful 10 ms mixer with a short reorder window. It aligns packets by PTS,
 // holds output briefly so the slower WASAPI endpoint can deliver its matching
