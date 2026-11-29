@@ -338,6 +338,60 @@ write failures; aggregate writer counts were 1,426/1,426. The short run sampled
 is harness validation only, not a performance baseline. Loopback initialized,
 but observed zero loopback packets, so it does not validate active system audio.
 
+### TraceProcessing and isolated loopback follow-up
+
+The WPA/WPAExporter installation remains unusable because its dependency
+manifests are missing. As a local alternative, a .NET 10 x64 analyzer using
+`Microsoft.Windows.EventTracing.Processing.All` 1.12.10 processed the existing
+loss-free traces. The analyzer and raw ETLs remain under the local evidence
+directory and are not part of the repository.
+
+- `integrated-cpu-light-smoke.etl` (SHA-256
+  `ca12e928e1c5d4aafb34be8fe8477975a671715ad8df027c42f4ce9fc5ca3268`):
+  TraceProcessing measured 2.448 CPU seconds for `recording_probe.exe` PID
+  9040 over the 46.448-second trace. Its 24,149 ready intervals had median
+  0.027 ms, p95 0.140 ms, p99 0.215 ms and maximum 2.337 ms. The trace had no
+  reported lost events/buffers, but unrelated browser and shell activity
+  dominated system CPU; this is exploratory trace evidence, not a baseline.
+- `integrated-gpu-light-motion.etl` (SHA-256
+  `fe67cae0709d5df96b483f79c12d0091099f110cb56e47b2a3b0879363d02bf5`):
+  TraceProcessing parsed 502,068 DxgKrnl events and 2,862 DMA packets without
+  reported trace loss. For recorder PID 21976, adapter 2 had Render-type DMA
+  packet groups on nodes 4, 5 and 1, with summed execution durations 647.740,
+  333.003 and 7.306 ms respectively. These are classified as Render packets;
+  node meanings and Video Encode engine utilization were not established.
+  Disk event sizes were not decoded reliably by the local analyzer, so no disk
+  byte or latency conclusion is drawn.
+
+The manual recording probe now has an opt-in `--audio-mode` selector so a
+loopback-only test can leave microphone capture disabled; production defaults
+remain microphone plus loopback. On a 20-second 640x360@15 Release probe with a
+known repeating 1 kHz digital tone kept active through recording stop, the
+microphone observed zero packets and loopback observed 1,903 audio packets.
+All 307 video frames and 2,210 total writer packets were accepted and written,
+with zero rejections, discards, sink failures or drain timeout. FFprobe found
+307 ordered H.264 frames, 1,903 AAC packets, no timestamp gaps, and FFmpeg
+decoded the complete file. A decoded-waveform check found the expected 200 ms
+tone each second: mean 1 kHz amplitude 0.08698 in tone windows versus 0.00305
+between tones (28.5x ratio).
+
+The strict verifier passed media decoding, cadence and packet reconciliation,
+but flagged A/V start alignment: audio began 1.384 s after video; the end offset
+was 32 ms. The tone was deliberately launched after recording had started, so
+this is expected for that active-loopback test and is not a synchronization
+measurement. A separate exploratory run where the tone stopped several seconds
+before video ended showed slow `WriteSample` calls up to about 1.03 s and
+triggered the 15-second writer drain timeout; 21 accepted video packets were
+discarded while accepted audio was written. This is a real failure observation,
+but the short runs do not prove that audio/video skew caused it. Keep the
+failure evidence and investigate the quiet-tail behavior before making a
+causality claim.
+
+Both loopback-only runs used a dirty working tree, Power Saver and battery
+operation under high system-memory pressure. They verify active loopback
+capture and probe source selection, not official benchmark eligibility,
+perceptual A/V synchronization, AC performance or power efficiency.
+
 ### M0 status after the first integrated measurements
 
 | Area | Evidence/status |
@@ -345,9 +399,10 @@ but observed zero loopback packets, so it does not validate active system audio.
 | Integrated Debug and Release suites | 291/291 passed in each configuration after the per-stream accounting change |
 | Hardware encoder | Intel Quick Sync MFT activated and produced decodable H.264 output; adapter association at production selection is unknown |
 | CPU trace | Loss-free short trace analyzed with xperf; WPA function-level analysis blocked by incomplete toolkit installation and private symbols |
-| GPU trace | Loss-free trace inspected in GPUView; queue activity visible, but Video Encode utilization not established |
+| GPU trace | Loss-free trace inspected in GPUView and partially analyzed with TraceProcessing; Render-type DMA activity observed, but Video Encode utilization not established |
 | Per-stream writer reconciliation | Independent accepted, written, discarded, rejected and sink-failure counters are now emitted and checked |
-| Digital A/V synchronization | No calibrated flash/tone marker workload yet |
+| Active loopback | Loopback-only tone capture verified; microphone observed zero packets; quiet-tail stall observed in a separate exploratory run |
+| Digital A/V synchronization | Not calibrated; loopback start offset reflects deliberately delayed tone launch |
 | Repeated uninstrumented baseline | Not collected; smoke runs are not official comparisons |
 | Battery energy, thermal state, CPU package power | Not measured in this campaign |
 

@@ -2,10 +2,10 @@
 
 The opt-in `recording_probe` exercises the production capture, microphone,
 loopback, encoder, and muxer on the current Windows device. Its small animated
-window provides a visible motion reference. It records the real desktop and
-microphone, so use a private disposable directory and do not publish the output.
-It never uploads a recording. The probe is not part of the default build or
-CTest run.
+window provides a visible motion reference. By default it records the real
+desktop and both audio sources, so use a private disposable directory and do
+not publish the output. It never uploads a recording. The probe is not part of
+the default build or CTest run.
 
 From the repository root in PowerShell:
 
@@ -15,6 +15,20 @@ $probeOutput = Join-Path $env:TEMP ('screen-recorder-probe-' + [guid]::NewGuid()
 New-Item -ItemType Directory -Path $probeOutput | Out-Null
 .\build\Release\recording_probe.exe $probeOutput 150 15
 ```
+
+For isolated audio-source checks, select `both`, `loopback-only`, or
+`microphone-only`. Disabled sources are not initialized or started. The
+production application continues to use both sources by default.
+
+```powershell
+.\build\Release\recording_probe.exe $probeOutput 20 `
+  --profile 640x360@15@1000000 --audio-mode loopback-only
+```
+
+For an active loopback check, play a known low-level digital signal through the
+selected Windows render endpoint during the recording, then verify nonzero
+loopback packet counts and the decoded AAC waveform. A valid AAC stream without
+the expected signal is not an active loopback pass.
 
 For hardware pause-path checks, add `--pause-resume` to pause for three seconds
 and then resume, or `--stop-paused` to request stop while paused. Use at least

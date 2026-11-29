@@ -82,6 +82,15 @@ public:
         has_pending_profile_ = true;
     }
 
+    // Optional source selection for focused probes; production defaults retain
+    // both microphone and loopback capture.
+    bool set_audio_sources_enabled(bool microphone, bool loopback) {
+        if (!machine_.is_idle()) return false;
+        microphone_capture_enabled_ = microphone;
+        loopback_capture_enabled_ = loopback;
+        return true;
+    }
+
     // Mute/Unmute audio
     void set_muted(bool muted);
     bool is_muted() const;
@@ -180,6 +189,8 @@ private:
     std::atomic<bool> last_power_ac_{ true }; // T042: published power source state
     bool            active_high_quality_ = false;
     bool            mf_initialized_ = false;
+    bool            microphone_capture_enabled_ = true;
+    bool            loopback_capture_enabled_ = true;
 
     // Engines
     std::unique_ptr<CaptureEngine> capture_;

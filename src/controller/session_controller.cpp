@@ -298,22 +298,24 @@ bool SessionController::start() {
     // ---------------------------------------------------------------
     // Initialize AudioEngine (microphone)
     // ---------------------------------------------------------------
-    const bool microphone_initialized = audio_->initialize(audio_queue_.get(), AudioCaptureMode::Microphone);
+    const bool microphone_initialized = !microphone_capture_enabled_ ||
+        audio_->initialize(audio_queue_.get(), AudioCaptureMode::Microphone);
     if (!microphone_initialized) {
         notify_error(L"Microphone audio init failed (no microphone?)");
         SR_LOG_WARN(L"Continuing without microphone audio");
-    } else {
+    } else if (microphone_capture_enabled_) {
         audio_->set_sync_anchor_100ns(sync_.anchor_100ns());
     }
 
     // ---------------------------------------------------------------
     // Initialize Loopback AudioEngine (system/desktop audio)
     // ---------------------------------------------------------------
-    const bool loopback_initialized = loopback_audio_->initialize(loopback_queue_.get(), AudioCaptureMode::Loopback);
+    const bool loopback_initialized = !loopback_capture_enabled_ ||
+        loopback_audio_->initialize(loopback_queue_.get(), AudioCaptureMode::Loopback);
     if (!loopback_initialized) {
         notify_error(L"System audio loopback init failed");
         SR_LOG_WARN(L"Continuing without system audio capture");
-    } else {
+    } else if (loopback_capture_enabled_) {
         loopback_audio_->set_sync_anchor_100ns(sync_.anchor_100ns());
     }
 
@@ -390,12 +392,13 @@ bool SessionController::start() {
         diagnostics_.write_event(capability);
     }
     diagnostics_.write_event(L"event=hardware_capture_api api=Windows.Graphics.Capture state=initialized");
-    const auto write_audio_inventory = [this](const wchar_t* source, const wchar_t* flow,
+    const auto write_audio_inventory = [this](const wchar_t* source, const wchar_t* flow, bool enabled,
                                                 const AudioEngine::RuntimeInfo& info) {
         wchar_t audio_line[640]{};
         swprintf_s(audio_line,
-            L"event=hardware_audio_source source=%s endpoint_flow=%s endpoint_role=eConsole initialization_status=%s mix_format_status=%s native_rate_hz=%u channels=%u bits_per_sample=%u float=%u requested_recording_rate_hz=48000 requested_recording_channels=2 requested_recording_format=float32 engine_period_range_status=%s default_period_frames=%u fundamental_period_frames=%u minimum_period_frames=%u maximum_period_frames=%u initialized_stream_status=%s buffer_frames=%u",
-            source, flow, info.initialization_succeeded ? L"success" : L"failed",
+            L"event=hardware_audio_source source=%s endpoint_flow=%s endpoint_role=eConsole enabled=%u initialization_status=%s mix_format_status=%s native_rate_hz=%u channels=%u bits_per_sample=%u float=%u requested_recording_rate_hz=48000 requested_recording_channels=2 requested_recording_format=float32 engine_period_range_status=%s default_period_frames=%u fundamental_period_frames=%u minimum_period_frames=%u maximum_period_frames=%u initialized_stream_status=%s buffer_frames=%u",
+            source, flow, enabled ? 1u : 0u,
+            !enabled ? L"disabled" : (info.initialization_succeeded ? L"success" : L"failed"),
             info.mix_format_observed ? L"success" : L"unavailable",
             info.mix_format_observed ? info.native_rate_hz : 0u,
             info.mix_format_observed ? info.channels : 0u,
@@ -410,8 +413,8 @@ bool SessionController::start() {
             info.stream_format_initialized ? info.buffer_frames : 0u);
         diagnostics_.write_event(audio_line);
     };
-    write_audio_inventory(L"microphone", L"capture", audio_->runtime_info());
-    write_audio_inventory(L"loopback", L"render_loopback", loopback_audio_->runtime_info());
+    write_audio_inventory(L"microphone", L"capture", microphone_capture_enabled_, audio_->runtime_info());
+    write_audio_inventory(L"loopback", L"render_loopback", loopback_capture_enabled_, loopback_audio_->runtime_info());
 
     // ---------------------------------------------------------------
     // Start engines
@@ -475,20 +478,24 @@ bool SessionController::start() {
         return false;
     }
     diagnostics_.write_event(L"event=start_stage stage=capture state=complete");
-    const bool microphone_started = audio_->start();
-    const bool loopback_started = loopback_audio_->start();
-    diagnostics_.write_event(microphone_started
-        ? L"event=hardware_audio_source_start source=microphone start_status=success"
-        : L"event=hardware_audio_source_start source=microphone start_status=failed");
-    diagnostics_.write_event(loopback_started
-        ? L"event=hardware_audio_source_start source=loopback start_status=success"
-        : L"event=hardware_audio_source_start source=loopback start_status=failed");
-    const auto log_audio_engine_state = [this](const wchar_t* source,
+    const bool microphone_started = microphone_capture_enabled_ ? audio_->start() : true;
+    const bool loopback_started = loopback_capture_enabled_ ? loopback_audio_->start() : true;
+    diagnostics_.write_event(!microphone_capture_enabled_
+        ? L"event=hardware_audio_source_start source=microphone start_status=disabled"
+        : (microphone_started
+            ? L"event=hardware_audio_source_start source=microphone start_status=success"
+            : L"event=hardware_audio_source_start source=microphone start_status=failed"));
+    diagnostics_.write_event(!loopback_capture_enabled_
+        ? L"event=hardware_audio_source_start source=loopback start_status=disabled"
+        : (loopback_started
+            ? L"event=hardware_audio_source_start source=loopback start_status=success"
+            : L"event=hardware_audio_source_start source=loopback start_status=failed"));
+    const auto log_audio_engine_state = [this](const wchar_t* source, bool enabled,
                                                 const AudioEngine::RuntimeInfo& info) {
         wchar_t line[320]{};
         swprintf_s(line,
-            L"event=hardware_audio_engine_state source=%s started=%u current_period_status=%s current_period_frames=%u current_format_rate_hz=%u current_format_channels=%u buffer_frames=%u",
-            source, info.started ? 1u : 0u,
+            L"event=hardware_audio_engine_state source=%s enabled=%u started=%u current_period_status=%s current_period_frames=%u current_format_rate_hz=%u current_format_channels=%u buffer_frames=%u",
+            source, enabled ? 1u : 0u, info.started ? 1u : 0u,
             info.current_engine_period_available ? L"success" : L"unavailable",
             info.current_engine_period_available ? info.current_period_frames : 0u,
             info.current_engine_period_available ? info.current_engine_rate_hz : 0u,
@@ -496,17 +503,22 @@ bool SessionController::start() {
             info.buffer_frames);
         diagnostics_.write_event(line);
     };
-    log_audio_engine_state(L"microphone", audio_->runtime_info());
-    log_audio_engine_state(L"loopback", loopback_audio_->runtime_info());
+    log_audio_engine_state(L"microphone", microphone_capture_enabled_, audio_->runtime_info());
+    log_audio_engine_state(L"loopback", loopback_capture_enabled_, loopback_audio_->runtime_info());
     audio_source_start_failures_.store(
-        static_cast<uint32_t>(!microphone_started) + static_cast<uint32_t>(!loopback_started),
+        static_cast<uint32_t>(microphone_capture_enabled_ && !microphone_started) +
+        static_cast<uint32_t>(loopback_capture_enabled_ && !loopback_started),
         std::memory_order_relaxed);
-    diagnostics_.write_event(microphone_started
-        ? L"event=start_stage stage=microphone state=complete"
-        : L"event=start_stage stage=microphone state=unavailable");
-    diagnostics_.write_event(loopback_started
-        ? L"event=start_stage stage=loopback state=complete"
-        : L"event=start_stage stage=loopback state=unavailable");
+    diagnostics_.write_event(!microphone_capture_enabled_
+        ? L"event=start_stage stage=microphone state=disabled"
+        : (microphone_started
+            ? L"event=start_stage stage=microphone state=complete"
+            : L"event=start_stage stage=microphone state=unavailable"));
+    diagnostics_.write_event(!loopback_capture_enabled_
+        ? L"event=start_stage stage=loopback state=disabled"
+        : (loopback_started
+            ? L"event=start_stage stage=loopback state=complete"
+            : L"event=start_stage stage=loopback state=unavailable"));
 
     try {
         // T031: Start async disk space polling — auto-stop on < 500 MB free
@@ -561,13 +573,13 @@ bool SessionController::stop() {
     diagnostics_.write_event(L"event=stop_stage stage=stop_capture state=complete");
     diagnostics_stage_.store(DiagnosticsStage::StoppingMicrophone, std::memory_order_relaxed);
     diagnostics_.write_event(L"event=stop_stage stage=stop_microphone state=begin");
-    audio_->stop();
+    if (microphone_capture_enabled_) audio_->stop();
     diagnostics_.write_event(L"event=hardware_audio_source_stop source=microphone packets_observed=" +
         std::to_wstring(audio_->runtime_info().packets_observed));
     diagnostics_.write_event(L"event=stop_stage stage=stop_microphone state=complete");
     diagnostics_stage_.store(DiagnosticsStage::StoppingLoopback, std::memory_order_relaxed);
     diagnostics_.write_event(L"event=stop_stage stage=stop_loopback state=begin");
-    loopback_audio_->stop();
+    if (loopback_capture_enabled_) loopback_audio_->stop();
     diagnostics_.write_event(L"event=hardware_audio_source_stop source=loopback packets_observed=" +
         std::to_wstring(loopback_audio_->runtime_info().packets_observed));
     diagnostics_.write_event(L"event=stop_stage stage=stop_loopback state=complete");

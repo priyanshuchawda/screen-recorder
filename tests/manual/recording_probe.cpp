@@ -235,6 +235,7 @@ int wmain(int argc, wchar_t** argv) {
             L"[--startup-delay-ms 1..1000] [--expect-drain-timeout] "
             L"[--profile WIDTHxHEIGHT@FPS@BITRATE_BPS] "
             L"[--scenario static|fine-text|cursor|scrolling|coding|motion] "
+            L"[--audio-mode both|loopback-only|microphone-only] "
             L"[--external-workload --workload-start-signal PATH]\n");
         return 2;
     }
@@ -248,6 +249,9 @@ int wmain(int argc, wchar_t** argv) {
     bool expect_drain_timeout = false;
     uint32_t startup_delay_ms = 0;
     bool external_workload = false;
+    bool microphone_enabled = true;
+    bool loopback_enabled = true;
+    bool audio_mode_set = false;
     std::wstring workload_start_signal;
     for (int i = 3; i < argc; ++i) {
         if (wcscmp(argv[i], L"15") == 0 && !low_rate) {
@@ -281,6 +285,22 @@ int wmain(int argc, wchar_t** argv) {
             g_scenario = argv[++i];
             if (g_scenario != L"static" && g_scenario != L"fine-text" && g_scenario != L"cursor" && g_scenario != L"scrolling" &&
                 g_scenario != L"coding" && g_scenario != L"motion") return 2;
+        } else if (wcscmp(argv[i], L"--audio-mode") == 0 && !audio_mode_set && i + 1 < argc) {
+            const std::wstring mode = argv[++i];
+            if (mode == L"both") {
+                microphone_enabled = true;
+                loopback_enabled = true;
+            } else if (mode == L"loopback-only") {
+                microphone_enabled = false;
+                loopback_enabled = true;
+            } else if (mode == L"microphone-only") {
+                microphone_enabled = true;
+                loopback_enabled = false;
+            } else {
+                std::fwprintf(stderr, L"Invalid audio mode: %ls\n", mode.c_str());
+                return 2;
+            }
+            audio_mode_set = true;
         } else if (wcscmp(argv[i], L"--profile") == 0 && i + 1 < argc) {
             if (swscanf_s(argv[++i], L"%ux%u@%u@%u", &requested_width, &requested_height,
                           &requested_fps, &requested_bitrate) != 4) return 2;
@@ -344,6 +364,7 @@ int wmain(int argc, wchar_t** argv) {
             !controller.initialize(&storage, nullptr,
                 [](const std::wstring& error) { std::fwprintf(stderr, L"Error: %ls\n", error.c_str()); },
                 [&stop_requested]() { stop_requested.store(true); })) return 6;
+        if (!controller.set_audio_sources_enabled(microphone_enabled, loopback_enabled)) return 6;
         sr::EncoderProfile profile{};
         profile.width = requested_width; profile.height = requested_height;
         profile.fps = requested_fps; profile.bitrate_bps = requested_bitrate;
