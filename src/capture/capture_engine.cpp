@@ -114,6 +114,20 @@ struct CaptureEngineImpl {
         vpcd.OutputWidth       = out_w;
         vpcd.OutputHeight      = out_h;
         vpcd.Usage             = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+        const wchar_t* frame_rate_descriptor_source = L"zero_initialized";
+#ifdef SR_LOCAL_RECORDING_PROBE
+        // Diagnostic A/B switch only. Never changes the production recorder.
+        // The D3D11 descriptor contains rational input/output rates.
+        wchar_t set_rate_descriptor[2]{};
+        if (GetEnvironmentVariableW(L"SR_PROBE_SET_VIDEO_PROCESSOR_RATE_DESCRIPTOR",
+                                    set_rate_descriptor, _countof(set_rate_descriptor)) == 1 &&
+            set_rate_descriptor[0] == L'1' && parent && parent->target_fps() > 0) {
+            const UINT fps = parent->target_fps();
+            vpcd.InputFrameRate = { fps, 1 };
+            vpcd.OutputFrameRate = { fps, 1 };
+            frame_rate_descriptor_source = L"probe_target_rate_experiment";
+        }
+#endif
 
         hr = video_device->CreateVideoProcessorEnumerator(&vpcd, vp_enum.put());
         if (FAILED(hr)) { SR_LOG_ERROR(L"CreateVideoProcessorEnumerator failed: 0x%08X", hr); return false; }
@@ -141,10 +155,11 @@ struct CaptureEngineImpl {
                 DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
                 &bgra_to_nv12_full_p709);
         }
-        SR_LOG_INFO(L"event=hardware_video_processor input_width=%u input_height=%u output_width=%u output_height=%u input_fps_num=%u input_fps_den=%u output_fps_num=%u output_fps_den=%u frame_format=progressive usage=playback_normal rate_conversion_index=0 caps_hr=0x%08X device_caps=0x%08X feature_caps=0x%08X filter_caps=0x%08X input_format_caps=0x%08X auto_stream_caps=0x%08X stereo_caps=0x%08X rate_conversion_caps_count=%u max_input_streams=%u max_stream_states=%u bgra_check_hr=0x%08X bgra_support=0x%08X nv12_check_hr=0x%08X nv12_support=0x%08X color_conversion_query_hr=0x%08X bgra_full_p709_to_nv12_studio_p709_supported=%u color_space_configuration=driver_default_not_explicitly_set",
+        SR_LOG_INFO(L"event=hardware_video_processor input_width=%u input_height=%u output_width=%u output_height=%u input_fps_num=%u input_fps_den=%u output_fps_num=%u output_fps_den=%u frame_rate_descriptor_source=%s frame_format=progressive usage=playback_normal rate_conversion_index=0 caps_hr=0x%08X device_caps=0x%08X feature_caps=0x%08X filter_caps=0x%08X input_format_caps=0x%08X auto_stream_caps=0x%08X stereo_caps=0x%08X rate_conversion_caps_count=%u max_input_streams=%u max_stream_states=%u bgra_check_hr=0x%08X bgra_support=0x%08X nv12_check_hr=0x%08X nv12_support=0x%08X color_conversion_query_hr=0x%08X bgra_full_p709_to_nv12_studio_p709_supported=%u color_space_configuration=driver_default_not_explicitly_set",
             in_w, in_h, out_w, out_h,
             vpcd.InputFrameRate.Numerator, vpcd.InputFrameRate.Denominator,
             vpcd.OutputFrameRate.Numerator, vpcd.OutputFrameRate.Denominator,
+            frame_rate_descriptor_source,
             static_cast<unsigned>(caps_hr),
             SUCCEEDED(caps_hr) ? processor_caps.DeviceCaps : 0u,
             SUCCEEDED(caps_hr) ? processor_caps.FeatureCaps : 0u,

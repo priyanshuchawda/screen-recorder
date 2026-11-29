@@ -50,6 +50,14 @@ function Parse-Number([object] $value) {
             $culture, [ref]$number) -and [double]::IsFinite($number)) { return $number }
     return $null
 }
+function Parse-ProbeKeyValues([string] $line) {
+    $values = @{}
+    foreach ($part in ($line -split '\|')) {
+        $separator = $part.IndexOf('=')
+        if ($separator -gt 0) { $values[$part.Substring(0, $separator)] = $part.Substring($separator + 1) }
+    }
+    return $values
+}
 function Invoke-FfprobeJson([string[]] $Arguments, [string] $Description) {
     $raw = & $FfprobePath @Arguments
     $code = $LASTEXITCODE
@@ -68,14 +76,14 @@ if (-not $videoStream) { throw 'No video stream was found.' }
 # when B-frames are present. Inspect packets for timestamp availability/duration,
 # and decoded frames in presentation order for cadence and gaps.
 $packetCount = 0L; $missingPacketPts = 0L; $missingPacketDts = 0L; $invalidPacketDurations = 0L
-& $FfprobePath -v error -select_streams v:0 -show_packets -show_entries packet=pts_time,dts_time,duration_time -of csv=p=0 $videoPath |
+& $FfprobePath -v error -select_streams v:0 -show_packets -show_entries packet=pts_time,dts_time,duration_time -of compact=p=0:nk=0 $videoPath |
     ForEach-Object {
     $line = $_
     if ([string]::IsNullOrWhiteSpace($line)) { continue }
-    $c = $line -split ',', 4
-    $pts = if ($c.Count -gt 0) { Parse-Number $c[0] } else { $null }
-    $dts = if ($c.Count -gt 1) { Parse-Number $c[1] } else { $null }
-    $dur = if ($c.Count -gt 2) { Parse-Number $c[2] } else { $null }
+    $fields = Parse-ProbeKeyValues $line
+    $pts = Parse-Number $fields['pts_time']
+    $dts = Parse-Number $fields['dts_time']
+    $dur = Parse-Number $fields['duration_time']
     if ($null -eq $pts) { $missingPacketPts++ }
     if ($null -eq $dts) { $missingPacketDts++ }
     if ($null -eq $dur -or $dur -le 0) { $invalidPacketDurations++ }
@@ -88,15 +96,14 @@ $frameCount = 0L; $missingFrameTimestamps = 0L; $presentationReversals = 0L
 $frameGapCount = 0L; $largestFrameGap = 0.0; $firstFramePts = $null; $lastFramePts = $null
 $lastFrameDuration = $null; $frameIntervals = [System.Collections.Generic.List[double]]::new()
 & $FfprobePath -v error -select_streams v:0 -show_frames `
-    -show_entries frame=best_effort_timestamp_time,pkt_duration_time,duration_time -of csv=p=0 $videoPath |
+    -show_entries frame=best_effort_timestamp_time,pkt_duration_time,duration_time -of compact=p=0:nk=0 $videoPath |
     ForEach-Object {
     $line = $_
     if ([string]::IsNullOrWhiteSpace($line)) { continue }
-    $c = $line -split ',', 4
-    $pts = if ($c.Count -gt 0) { Parse-Number $c[0] } else { $null }
-    $dur = $null
-    if ($c.Count -gt 1) { $dur = Parse-Number $c[1] }
-    if ($null -eq $dur -and $c.Count -gt 2) { $dur = Parse-Number $c[2] }
+    $fields = Parse-ProbeKeyValues $line
+    $pts = Parse-Number $fields['best_effort_timestamp_time']
+    $dur = Parse-Number $fields['pkt_duration_time']
+    if ($null -eq $dur) { $dur = Parse-Number $fields['duration_time'] }
     if ($null -eq $pts) { $missingFrameTimestamps++; continue }
     if ($null -eq $firstFramePts) { $firstFramePts = $pts }
     if ($null -ne $lastFramePts) {
@@ -148,13 +155,13 @@ $audioPacketCount = 0L; $missingAudioPts = 0L; $audioNonMonotonicPts = 0L; $audi
 $audioMaxGap = 0.0; $priorAudioPts = $null; $priorAudioDur = $null
 if ($audioStream) {
     & $FfprobePath -v error -select_streams a:0 -show_packets `
-        -show_entries packet=pts_time,duration_time -of csv=p=0 $videoPath |
+        -show_entries packet=pts_time,duration_time -of compact=p=0:nk=0 $videoPath |
         ForEach-Object {
         $line = $_
         if ([string]::IsNullOrWhiteSpace($line)) { continue }
-        $c = $line -split ',', 3
-        $pts = if ($c.Count -gt 0) { Parse-Number $c[0] } else { $null }
-        $dur = if ($c.Count -gt 1) { Parse-Number $c[1] } else { $null }
+        $fields = Parse-ProbeKeyValues $line
+        $pts = Parse-Number $fields['pts_time']
+        $dur = Parse-Number $fields['duration_time']
         if ($null -eq $pts) { $missingAudioPts++; $audioPacketCount++; continue }
         if ($null -ne $priorAudioPts) {
             $delta = $pts - $priorAudioPts

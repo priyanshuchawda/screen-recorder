@@ -9,7 +9,27 @@
     "exported_utc": { "type": "string", "format": "date-time" },
     "export_policy": { "const": "typed_allowlist_no_local_paths_or_raw_logs" },
     "scenario": { "type": "string" },
-    "profile": { "type": "object" },
-    "runs": { "type": "array", "items": { "type": "object", "required": ["run_id", "scenario", "provenance", "environment", "performance", "run_success"] } }
+    "profile": { "type": "object", "required": ["width", "height", "fps", "bitrate_bps"], "properties": { "width": { "type": "integer" }, "height": { "type": "integer" }, "fps": { "type": "integer" }, "bitrate_bps": { "type": "integer" } } },
+    "repetitions": { "type": "integer", "minimum": 1 },
+    "all_runs_success": { "type": "boolean" },
+    "cpu_normalized_percent_median": { "type": ["number", "null"], "minimum": 0 },
+    "cpu_normalized_percent_min": { "type": ["number", "null"], "minimum": 0 },
+    "cpu_normalized_percent_max": { "type": ["number", "null"], "minimum": 0 },
+    "presentation_fps_median": { "type": ["number", "null"], "minimum": 0 },
+    "private_bytes_sampled_peak_median": { "type": ["number", "null"], "minimum": 0 },
+    "file_bytes_median": { "type": ["number", "null"], "minimum": 0 },
+    "runs": {
+      "type": "array", "minItems": 1,
+      "items": {
+        "type": "object", "required": ["run_id", "scenario", "provenance", "environment", "performance", "media", "recording_counters", "run_success"],
+        "properties": {
+          "run_id": { "type": "string" }, "scenario": { "type": "string" },
+          "provenance": { "type": "object", "required": ["commit", "working_tree", "compiler", "configuration", "windows_sdk", "target_arch", "executable_sha256"], "properties": { "commit": { "type": ["string", "null"] }, "working_tree": { "type": ["string", "null"] }, "compiler": { "type": ["string", "null"] }, "configuration": { "type": ["string", "null"] }, "windows_sdk": { "type": ["string", "null"] }, "target_arch": { "type": ["string", "null"] }, "executable_sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" }, "pdb_sha256": { "type": ["string", "null"] } } },
+          "environment": { "type": "object", "required": ["windows_build", "windows_ubr", "logical_processors", "active_power_plan_guid", "power_source", "power_source_end", "battery_saver", "battery_saver_end"], "properties": { "windows_build": { "type": ["string", "integer", "null"] }, "windows_ubr": { "type": ["integer", "null"] }, "logical_processors": { "type": ["integer", "null"] }, "active_power_plan_guid": { "type": ["string", "null"] }, "power_source": { "type": ["string", "null"] }, "power_source_end": { "type": ["string", "null"] }, "battery_saver": { "type": ["string", "null"] }, "battery_saver_end": { "type": ["string", "null"] }, "battery_percent_start": { "type": ["integer", "null"] }, "battery_percent_end": { "type": ["integer", "null"] } } },
+          "performance": { "type": "object", "required": ["duration_seconds", "process_elapsed_seconds", "normalized_cpu_percent", "process_cpu_seconds", "resource_sample_interval_ms", "private_bytes_sampled_peak", "working_set_bytes_sampled_peak", "workload_requested_fps", "workload_requested_updates", "workload_generated_updates", "workload_paint_completions", "workload_missed_updates", "workload_cpu_seconds"], "properties": { "duration_seconds": { "type": ["number", "null"] }, "process_elapsed_seconds": { "type": ["number", "null"] }, "normalized_cpu_percent": { "type": ["number", "null"] }, "process_cpu_seconds": { "type": ["number", "null"] }, "resource_sample_interval_ms": { "type": ["integer", "null"] }, "private_bytes_sampled_peak": { "type": ["integer", "null"] }, "working_set_bytes_sampled_peak": { "type": ["integer", "null"] }, "workload_requested_fps": { "type": ["integer", "null"] }, "workload_requested_updates": { "type": ["integer", "null"] }, "workload_generated_updates": { "type": ["integer", "null"] }, "workload_paint_completions": { "type": ["integer", "null"] }, "workload_missed_updates": { "type": ["integer", "null"] }, "workload_cpu_seconds": { "type": ["number", "null"] } } },
+          "media": { "type": ["object", "null"] }, "recording_counters": { "type": ["object", "null"] }, "run_success": { "type": "boolean" }
+        }
+      }
+    }
   }
 }

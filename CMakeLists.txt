@@ -129,6 +129,12 @@ install(FILES
 # Tests
 enable_testing()
 add_subdirectory(tests)
+find_program(POWERSHELL_CORE_EXECUTABLE NAMES pwsh pwsh.exe)
+if(POWERSHELL_CORE_EXECUTABLE)
+    add_test(NAME BenchmarkIntegrityPowerShell
+        COMMAND "${POWERSHELL_CORE_EXECUTABLE}" -NoProfile -File
+            "${CMAKE_SOURCE_DIR}/tools/benchmark/Test-BenchmarkIntegrity.ps1")
+endif()
 
 # Explicitly built local hardware diagnostic; it records a disposable desktop
 # session and is not run as part of the unattended unit-test suite.
@@ -148,6 +154,16 @@ target_link_libraries(screen_recorder_probe_core PUBLIC ${WIN_LIBS})
 target_compile_definitions(screen_recorder_probe_core PRIVATE SR_LOCAL_RECORDING_PROBE)
 target_include_directories(recording_probe PRIVATE ${SCREEN_RECORDER_GENERATED_DIR})
 target_link_libraries(recording_probe PRIVATE screen_recorder_probe_core psapi)
+
+# Independent synthetic desktop workload. It is built separately from the
+# recorder so benchmark process CPU samples can exclude GDI drawing work.
+add_executable(benchmark_workload
+    tools/benchmark/workload/benchmark_workload.cpp
+)
+add_dependencies(benchmark_workload refresh_build_info)
+target_include_directories(benchmark_workload PRIVATE ${SCREEN_RECORDER_GENERATED_DIR})
+target_compile_definitions(benchmark_workload PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
+target_link_libraries(benchmark_workload PRIVATE user32 gdi32)
 
 # Packaging
 set(CPACK_PACKAGE_NAME "ScreenRecorder")

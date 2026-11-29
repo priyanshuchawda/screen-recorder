@@ -21,7 +21,7 @@ struct MediaFoundationRuntime {
 
 int wmain() {
     std::wprintf(L"event=hardware_build commit=%s working_tree=%s compiler=%s configuration=%s windows_sdk=%s target_arch=%s configured_flags=%s binary_role=read_only_inventory_probe\n",
-        SR_BUILD_COMMIT, SR_BUILD_TREE_STATE, SR_BUILD_COMPILER,
+        SR_BUILD_COMMIT, SR_BUILD_TREE_STATE, SR_BUILD_COMPILER_TOKEN,
         SR_BUILD_CONFIGURATION, SR_WINDOWS_SDK, SR_BUILD_ARCH, SR_BUILD_FLAGS);
     ComApartment com;
     if (!com.ok()) {

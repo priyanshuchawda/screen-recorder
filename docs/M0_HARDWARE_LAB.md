@@ -47,8 +47,8 @@ identifiers in shared diagnostics.
 | Subphase | Status | Boundary |
 | --- | --- | --- |
 | M0.1 runtime inventory | Initial implementation verified locally | Adapter-associated encoder candidates are enumerated separately from production selection; not every codec profile has been negotiated/exercised |
-| M0.2 measurement integrity/provenance | Partial | Configuration-specific generated headers and executable/PDB hashes are in place; immutable logger context, sequence/truncation accounting and a complete evidence schema remain |
-| M0.3 deterministic workloads/runner | Initial implementation | Five generated full-display scenes, process sampling, power-plan snapshot, per-run JSON, media assertions and summaries exist; AB order randomization and audio-sync markers remain |
+| M0.2 measurement integrity/provenance | Partial | Configuration-specific build metadata, tool/executable hashes, typed run schemas, clean-tree identity checks, bounded process timeouts and allowlist exports exist; full ETW correlation and logger queue-loss/truncation accounting remain |
+| M0.3 deterministic workloads/runner | Initial implementation | Six separate-process synthetic scenes, QPC update scheduling, separate recorder/workload process sampling, power-plan snapshots, per-run JSON, media assertions and summaries exist; A/B order randomization and audio-sync markers remain |
 | M0.4 ETW/CPU/GPU profiling | Pending | WPR/WPA/GPUView/VTune workflows are documented; no matched ETW trace analysis has been completed for this build |
 | M0.5 power/thermal/storage telemetry | Partial | Power plan, AC/battery and saver status are recorded for benchmark runs; watts, energy, CPU/GPU clocks, thermal flags and disk latency still need sensors/traces |
 | M0.6 independent media validation | Initial implementation strengthened | Explicit codec, resolution, duration, FPS and audio expectations; frame presentation cadence, packet/audio gaps, app counters, full decode and SHA-256 are checked; perceptual A/V sync needs calibrated flash/tone workload |
@@ -83,15 +83,33 @@ The application inventory call is timed before capture/audio engines start and
 logs `collection_duration_us`. This measures the query block, not the total
 user-visible start latency. A matched benchmark must include both.
 
+### Exploratory video-processor frame-rate descriptor A/B (2026-11-29)
+
+The production path remains zero-initialized. A probe-only environment switch
+was used to compare that descriptor with explicit 15/1 input and output rates
+on this Intel Iris Xe driver. Both 640×360 H.264/AAC probe recordings started
+and stopped successfully; D3D11 enumerator/capability/format-conversion HRESULTs
+were successful and matched. The zero-rate run wrote 113 video frames; the
+explicit-rate run wrote 112. Both had no video timestamp gaps and FFmpeg
+decoded them fully. The media verifier rejected both only for an audio/video
+end-duration offset (about 255 ms and 280 ms), which is a separate issue.
+
+This is a small exploratory check, not a controlled performance comparison:
+there were only two and three conversion submissions in the sampled window,
+the generated desktop was static, and the recordings ran on the M0-only branch.
+It shows that the installed driver accepts both descriptor forms; it does not
+establish an efficiency or long-term behavior difference. Production behavior
+was not changed.
+
 ## M0.2 profiling tools on this laptop
 
 | Tool | Local status | Intended evidence |
 | --- | --- | --- |
 | Windows Performance Recorder (WPR) | Installed (`10.0.26100`); idle at inventory | ETW CPU sampling/scheduling, context switches, disk I/O, memory, power and graphics providers |
 | Windows Performance Analyzer (WPA) | Installed with Windows Performance Toolkit | Inspect WPR ETL traces and correlate CPU, I/O, memory and power timelines |
-| GPUView | Installed under Windows Performance Toolkit `gpuview` | DXGKRNL scheduling, GPU engine queues, CPU/GPU submission and stalls |
+| GPUView | Installed at `C:\Program Files (x86)\Windows Kits\10\Windows Performance Toolkit\gpuview\GPUView.exe` (not on PATH) | DXGKRNL scheduling, GPU engine queues, CPU/GPU submission and stalls |
 | HWiNFO64 | Portable v8.60 downloaded from vendor and Authenticode-verified | Live effective clocks, temperatures, throttling, GPU and battery sensors; freeware GUI sensor logging is manual |
-| Intel VTune Profiler | Installed at `C:\Program Files (x86)\Intel\oneAPI\vtune\2026.7`; CLI reports 2026.7.0 build 633713, Intel signature valid | CPU hotspots, threading and memory access; check supported collection modes and driver requirements before using |
+| Intel VTune Profiler | Installed at `C:\Program Files (x86)\Intel\oneAPI\vtune\2026.7\bin64\vtune.exe` (not on PATH); CLI reports 2026.7.0 build 633713, Intel signature valid | CPU hotspots, threading and memory access; check supported collection modes and driver requirements before using |
 | FFprobe / FFmpeg | Installed (FFmpeg 9.1) | Independent packet/frame timestamps, stream durations and complete decode verification |
 | Coreinfo | Installed (Sysinternals Coreinfo 4.02) | Independent cross-check of CPU topology/cache/features, not the runtime app database |
 

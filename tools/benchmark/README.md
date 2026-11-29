@@ -1,27 +1,43 @@
 # Deterministic benchmark runner (M0.3 initial)
 
-`Invoke-Benchmark.ps1` runs the isolated `recording_probe.exe` with a generated
-full-display scene, records process CPU/private bytes/working-set samples,
+`Invoke-Benchmark.ps1` runs the `recording_probe.exe` and a separate
+`benchmark_workload.exe` process. The workload process draws only generated
+full-display scenes and signals readiness before recording starts; the recorder
+signals the workload start after its recording session is active. Workload FPS
+is read from the scenario file and is independent of recording FPS. Motion and
+scrolling updates use absolute QPC deadlines with a waitable timer; the event
+summary reports requested, generated, GDI paint-completed and missed updates.
+The runner records recorder and workload CPU/private bytes/working-set samples
+separately and in a shared resource-sample CSV,
 captures an inventory and active power plan, then validates the new MP4 using
 explicit codec, resolution, duration, frame-rate and audio expectations. It
 writes a per-run JSON result, raw probe stdout/stderr, resource CSV and media
 verification report. Repetitions are retained individually and summarized by
 median and range; no Windows power or display settings are changed.
 
+The scripts require PowerShell 7.2 or newer. Each run has a bounded process
+timeout; Ctrl+C attempts to terminate the recorder and workload process trees,
+then leaves any partial run evidence in its campaign directory.
+
 Example (use a disposable output folder):
 
 ```powershell
 .\tools\benchmark\Invoke-Benchmark.ps1 `
   -RecordingProbe .\build\Debug\recording_probe.exe `
+  -WorkloadExecutable .\build\Debug\benchmark_workload.exe `
   -OutputDirectory .\_diagnostics\benchmarks `
   -Scenario scrolling -DurationSeconds 60 -Repetitions 3 `
+  -RunClass official -CampaignId scroll-20261129-A `
   -AudioExpectation required -ExpectedCfr
 ```
 
-The probe displays generated content full-screen while it records; it does not
-record private desktop content. Close or cancel the probe to stop the run. A
-nonzero runner exit means at least one run or media assertion failed; inspect
-the JSON report for the exact assertion and preserved media path.
+The workload displays synthetic generated content full-screen, but the recorder
+captures the selected display; this is not a privacy boundary. Notifications,
+other overlays, or content outside the generated window may still appear in the
+recording. Use a disposable desktop/session and keep raw recordings local.
+Close or cancel the probe to stop the run. A nonzero runner exit means at least
+one run or media assertion failed; inspect the JSON report for the exact
+assertion and preserved media path.
 
 The runner requires a clean source tree unless `-AllowDirtySource` is supplied.
 That override is for engineering smoke tests only; dirty builds must not be
@@ -36,23 +52,56 @@ baseline. Run official baselines only after integrating M0 with M4.1 and using
 the same clean Release build, profile, display mode, power scheme, audio setup
 and scenario for every repetition.
 
-Initial workload scenarios are static document, blinking caret, scrolling
-document, coding-editor appearance and deterministic moving shape. Repeated
-flash/tone synchronization markers, fine-text patterns, 30/60 Hz update
-calibration, randomized build-order comparison and system-wide ETW collection
-remain follow-up M0.3/M0.4 work.
+The initial short M0-only smoke was independently decoded successfully, but
+the runner marked it ineligible because this branch does not emit the M4.1
+`missed_deadline_slots` counter. The runner intentionally treats that absent
+counter as unknown rather than assuming zero; this is an integration blocker,
+not evidence of a missed deadline or an official benchmark result.
 
-`Compare-Benchmarks.ps1` compares two completed summary files only when scenario,
-profile, source tree cleanliness, power plan, AC/battery source and saver state
-match. It requires at least three successful runs on each side. It does not
-randomize execution order; schedule alternating runs manually when comparing
-builds so temperature and background activity do not bias one side.
+Initial workload scenarios are static document, dense fine text, blinking caret,
+scrolling document, coding-editor appearance and deterministic moving shape.
+The workload's GDI paint completions are a presentation proxy, not proof of
+physical display scanout. Repeated flash/tone synchronization markers,
+30/60 Hz update calibration, randomized build-order comparison and system-wide
+ETW collection remain follow-up M0.3/M0.4 work.
+
+### Video-processor frame-rate descriptor A/B probe
+
+The production path remains unchanged and leaves the D3D11 video-processor
+input/output rates zero-initialized. The local `recording_probe` build supports
+an opt-in experiment: run an otherwise identical short probe with
+`SR_PROBE_SET_VIDEO_PROCESSOR_RATE_DESCRIPTOR` unset, then set it to `1`. The
+enabled probe supplies its requested FPS to both rational descriptor fields
+and logs `frame_rate_descriptor_source` and the selected numerators/denominators.
+Compare HRESULTs, conversion counts, decoding, actual timestamps and conversion
+latency before deciding whether production behavior should change.
+
+### Video-processor frame-rate descriptor A/B probe
+
+The production path remains unchanged and leaves the D3D11 video-processor
+input/output rates zero-initialized. The local `recording_probe` build supports
+an opt-in experiment: run an otherwise identical short probe with
+`SR_PROBE_SET_VIDEO_PROCESSOR_RATE_DESCRIPTOR` unset, then set it to `1`. The
+enabled probe supplies its requested FPS to both rational descriptor fields
+and logs `frame_rate_descriptor_source` and the selected numerators/denominators.
+Compare HRESULTs, conversion counts, decoding, actual timestamps and conversion
+latency before deciding whether production behavior should change.
+
+`Compare-Benchmarks.ps1` compares two official summary files only when scenario,
+profile, scenario revision, workload binary, source tree cleanliness, recorder
+and inventory provenance, power plan at start/end, AC/battery source, saver
+state, Windows build, GPU driver, display mode, audio configuration, capture
+mode, encoder configuration and codecs match. It requires at least three
+successful runs on each side and rejects mixed executable hashes or missing
+numeric measurements. It does not randomize execution order; schedule alternating
+runs manually when comparing builds so temperature and background activity do
+not bias one side.
 
 Before sharing benchmark results, create a separate allowlist-only export:
 
 ```powershell
 .\tools\benchmark\Export-BenchmarkEvidence.ps1 `
-  -SummaryPath .\_diagnostics\benchmarks\summary-scrolling.json `
+  -SummaryPath .\_diagnostics\benchmarks\campaign-scrolling-scroll-20261129-A\summary-scrolling-scroll-20261129-A.json `
   -OutputPath .\_diagnostics\benchmarks\public-evidence.json
 ```
 

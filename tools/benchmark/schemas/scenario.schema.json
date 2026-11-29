@@ -6,7 +6,7 @@
   "required": ["schema_version", "id", "description", "minimum_duration_seconds", "workload_fps", "recording_profile", "audio_expectation"],
   "properties": {
     "schema_version": { "const": 1 },
-    "id": { "type": "string" },
+    "id": { "enum": ["static", "fine-text", "cursor", "scrolling", "coding", "motion"] },
     "description": { "type": "string" },
     "minimum_duration_seconds": { "type": "integer", "minimum": 1 },
     "workload_fps": { "type": "integer", "minimum": 0 },

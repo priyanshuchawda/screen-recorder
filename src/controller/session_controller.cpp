@@ -360,7 +360,7 @@ bool SessionController::start() {
     wchar_t build_line[1536]{};
     swprintf_s(build_line,
         L"event=hardware_build commit=%s working_tree=%s compiler=%s configuration=%s windows_sdk=%s target_arch=%s configured_flags=%s",
-        SR_BUILD_COMMIT, SR_BUILD_TREE_STATE, SR_BUILD_COMPILER,
+        SR_BUILD_COMMIT, SR_BUILD_TREE_STATE, SR_BUILD_COMPILER_TOKEN,
         SR_BUILD_CONFIGURATION, SR_WINDOWS_SDK, SR_BUILD_ARCH, SR_BUILD_FLAGS);
     diagnostics_.write_event(build_line);
     LARGE_INTEGER inventory_start{}, inventory_end{}, inventory_frequency{};

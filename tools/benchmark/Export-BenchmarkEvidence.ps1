@@ -1,3 +1,4 @@
+#Requires -Version 7.2
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)] [string] $SummaryPath,
@@ -7,9 +8,18 @@ $ErrorActionPreference = 'Stop'
 $summaryFull = [IO.Path]::GetFullPath($SummaryPath)
 $outputFull = [IO.Path]::GetFullPath($OutputPath)
 if ([string]::Equals($summaryFull, $outputFull, [StringComparison]::OrdinalIgnoreCase)) { throw 'OutputPath must not overwrite the summary.' }
+if (Test-Path -LiteralPath $outputFull) { throw 'Refusing to overwrite an existing evidence export.' }
 $summary = Get-Content -LiteralPath $summaryFull -Raw | ConvertFrom-Json
 function Get-Token([string] $text, [string] $key) {
     if ($text -and $text -match ("(?:^|\s)" + [regex]::Escape($key) + '=(\S+)')) { return $Matches[1] }
+    return $null
+}
+function Get-NullableBatteryPercent([object] $value) {
+    $number = 0
+    if ($null -ne $value -and [int]::TryParse([string]$value,[Globalization.NumberStyles]::Integer,
+            [Globalization.CultureInfo]::InvariantCulture,[ref]$number) -and $number -ge 0 -and $number -le 100) {
+        return $number
+    }
     return $null
 }
 $safeRuns = foreach ($runRef in $summary.runs) {
@@ -47,19 +57,23 @@ $safeRuns = foreach ($runRef in $summary.runs) {
             power_source_end = $run.environment.power_source_end
             battery_saver = $run.environment.battery_saver
             battery_saver_end = $run.environment.battery_saver_end
-            battery_percent_start = $run.environment.battery_percent_at_inventory
-            battery_percent_end = $run.environment.battery_percent_end
+            battery_percent_start = Get-NullableBatteryPercent $run.environment.battery_percent_at_inventory
+            battery_percent_end = Get-NullableBatteryPercent $run.environment.battery_percent_end
         }
         performance = [ordered]@{
             duration_seconds = $run.duration_measured_seconds
+            process_elapsed_seconds = $run.process.elapsed_seconds
             normalized_cpu_percent = $run.process.normalized_cpu_percent
             process_cpu_seconds = $run.process.cpu_seconds
             resource_sample_interval_ms = $run.process.resource_sample_interval_ms
             private_bytes_sampled_peak = $run.process.private_bytes_sampled_peak
             working_set_bytes_sampled_peak = $run.process.working_set_bytes_sampled_peak
-            workload_paint_count = $run.workload.paint_count
-            workload_paint_cpu_ms = $run.workload.paint_cpu_ms
-            workload_paint_cpu_status = $run.workload.paint_cpu_status
+            workload_requested_fps = $run.workload.requested_fps
+            workload_requested_updates = $run.workload.requested_updates
+            workload_generated_updates = $run.workload.generated_updates
+            workload_paint_completions = $run.workload.paint_completions
+            workload_missed_updates = $run.workload.missed_updates
+            workload_cpu_seconds = $run.workload.cpu_seconds
         }
         media = if ($run.media) { [ordered]@{
             sha256 = $run.media.sha256; bytes = $run.media.bytes; codec = $run.media.codec
@@ -92,5 +106,7 @@ $export = [ordered]@{
     runs = @($safeRuns)
 }
 [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($outputFull)) | Out-Null
-[IO.File]::WriteAllText($outputFull, ($export | ConvertTo-Json -Depth 12), [Text.UTF8Encoding]::new($false))
+$exportJson = $export | ConvertTo-Json -Depth 12
+if (-not (Test-Json -Json $exportJson -SchemaFile (Join-Path $PSScriptRoot 'schemas\public-evidence.schema.json'))) { throw 'Public evidence export failed public-evidence.schema.json validation.' }
+[IO.File]::WriteAllText($outputFull, $exportJson, [Text.UTF8Encoding]::new($false))
 Write-Output "Allowlist-only benchmark evidence exported to $outputFull"

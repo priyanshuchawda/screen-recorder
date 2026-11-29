@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://screen-recorder.invalid/schemas/benchmark-comparison.schema.json",
+  "type": "object",
+  "required": ["schema_version", "scenario", "profile", "campaigns", "repetitions", "baseline", "candidate", "interpretation"],
+  "properties": {
+    "schema_version": { "const": 1 }, "scenario": { "type": "string" }, "profile": { "type": "object" },
+    "campaigns": { "type": "object", "required": ["baseline", "candidate"], "properties": { "baseline": { "type": "string" }, "candidate": { "type": "string" } } },
+    "repetitions": { "type": "object", "required": ["baseline", "candidate"], "properties": { "baseline": { "type": "integer", "minimum": 3 }, "candidate": { "type": "integer", "minimum": 3 } } },
+    "environment": { "type": "object" },
+    "baseline": { "$ref": "#/$defs/group" }, "candidate": { "$ref": "#/$defs/group" },
+    "cpu_percent_median_change_percent": { "type": ["number", "null"] },
+    "interpretation": { "type": "string" }
+  },
+  "$defs": { "group": { "type": "object", "required": ["commit", "executable_sha256", "cpu_percent_median", "private_bytes_sampled_peak_median", "presentation_fps_median"], "properties": { "commit": { "type": "string" }, "executable_sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" }, "cpu_percent_median": { "type": "number", "minimum": 0 }, "private_bytes_sampled_peak_median": { "type": "number", "minimum": 0 }, "presentation_fps_median": { "type": "number", "minimum": 0 } } } }
+}
