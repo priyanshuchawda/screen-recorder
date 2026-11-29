@@ -1,5 +1,6 @@
 // encoder_probe.cpp — D3D11 device creation and HW encoder enumeration
 #include "encoder/encoder_probe.h"
+#include "encoder/hardware_mft_enumeration.h"
 #include "utils/logging.h"
 
 #include <d3d11_1.h>    // ID3D11Multithread
@@ -191,34 +192,82 @@ bool EncoderProbe::run(ProbeResult& result) {
     }
 
     // --- Hardware H.264 Encoder Enumeration ---
-    MFT_REGISTER_TYPE_INFO output_type{ MFMediaType_Video, MFVideoFormat_H264 };
     IMFActivate** activates = nullptr;
     UINT32 count = 0;
 
-    hr = MFTEnumEx(
-        MFT_CATEGORY_VIDEO_ENCODER,
-        MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
-        nullptr,
-        &output_type,
-        &activates,
-        &count
-    );
+    HardwareMftEnumerationEvidence h264_evidence{};
+    hr = EnumerateHardwareVideoEncoders(result.d3d_device.Get(),
+        MFVideoFormat_H264, &activates, &count, &h264_evidence);
+    result.h264_adapter_query_hr = h264_evidence.adapter_query_hr;
+    result.h264_adapter_enum_hr = h264_evidence.adapter_enumeration_hr;
+    result.h264_global_enum_hr = h264_evidence.global_fallback_hr;
+    result.h264_global_fallback_used = h264_evidence.global_fallback_used;
+    result.h264_candidate_count = count;
+    SR_LOG_INFO(L"event=hardware_encoder_enumeration codec=H264 adapter_query_hr=0x%08X adapter_enum_hr=0x%08X global_fallback_used=%u global_enum_hr=0x%08X candidate_count=%u evidence=enumerated_only",
+        static_cast<unsigned>(h264_evidence.adapter_query_hr),
+        static_cast<unsigned>(h264_evidence.adapter_enumeration_hr),
+        h264_evidence.global_fallback_used ? 1u : 0u,
+        static_cast<unsigned>(h264_evidence.global_fallback_hr), count);
 
     if (SUCCEEDED(hr) && count > 0) {
         WCHAR name_buf[256]{};
+        GUID candidate_clsid{};
+        WCHAR clsid_text[40]{};
         activates[0]->GetString(MFT_FRIENDLY_NAME_Attribute, name_buf, 256, nullptr);
+        const HRESULT clsid_hr = activates[0]->GetGUID(MFT_TRANSFORM_CLSID_Attribute, &candidate_clsid);
+        if (SUCCEEDED(clsid_hr)) StringFromGUID2(candidate_clsid, clsid_text, _countof(clsid_text));
+        result.encoder_candidate_clsid = clsid_text;
         result.encoder_name        = name_buf;
         result.hw_encoder_available = true;
-        SR_LOG_INFO(L"HW encoder found: %s", name_buf);
+        result.encoder_adapter_associated = h264_evidence.adapter_associated;
+        SR_LOG_INFO(L"event=hardware_encoder_candidate codec=H264 name=%s clsid=%s clsid_hr=0x%08X adapter_association=%s candidate_count=%u evidence=enumerated",
+            name_buf, clsid_text[0] ? clsid_text : L"unavailable", static_cast<unsigned>(clsid_hr),
+            h264_evidence.adapter_associated ? L"matched" : L"unknown_global_fallback", count);
     } else {
         result.hw_encoder_available = false;
-        SR_LOG_INFO(L"No hardware H.264 encoder — will use software fallback");
+        SR_LOG_INFO(L"event=hardware_encoder_candidate codec=H264 status=unavailable enumeration_hr=0x%08X",
+                    static_cast<unsigned>(hr));
     }
 
-    if (activates) {
-        for (UINT32 i = 0; i < count; ++i) activates[i]->Release();
-        CoTaskMemFree(activates);
+    ReleaseMftActivations(activates, count);
+
+    // Inventory HEVC candidate presence independently from app support. This
+    // probe does not configure an HEVC MFT or claim a negotiated profile.
+    activates = nullptr;
+    count = 0;
+    HardwareMftEnumerationEvidence hevc_evidence{};
+    hr = EnumerateHardwareVideoEncoders(result.d3d_device.Get(),
+        MFVideoFormat_HEVC, &activates, &count, &hevc_evidence);
+    result.hevc_adapter_query_hr = hevc_evidence.adapter_query_hr;
+    result.hevc_adapter_enum_hr = hevc_evidence.adapter_enumeration_hr;
+    result.hevc_global_enum_hr = hevc_evidence.global_fallback_hr;
+    result.hevc_global_fallback_used = hevc_evidence.global_fallback_used;
+    result.hevc_candidate_count = count;
+    SR_LOG_INFO(L"event=hardware_encoder_enumeration codec=HEVC adapter_query_hr=0x%08X adapter_enum_hr=0x%08X global_fallback_used=%u global_enum_hr=0x%08X candidate_count=%u evidence=enumerated_only",
+        static_cast<unsigned>(hevc_evidence.adapter_query_hr),
+        static_cast<unsigned>(hevc_evidence.adapter_enumeration_hr),
+        hevc_evidence.global_fallback_used ? 1u : 0u,
+        static_cast<unsigned>(hevc_evidence.global_fallback_hr), count);
+    if (SUCCEEDED(hr) && count > 0) {
+        WCHAR hevc_name[256]{};
+        GUID candidate_clsid{};
+        WCHAR clsid_text[40]{};
+        activates[0]->GetString(MFT_FRIENDLY_NAME_Attribute, hevc_name, 256, nullptr);
+        const HRESULT clsid_hr = activates[0]->GetGUID(MFT_TRANSFORM_CLSID_Attribute, &candidate_clsid);
+        if (SUCCEEDED(clsid_hr)) StringFromGUID2(candidate_clsid, clsid_text, _countof(clsid_text));
+        result.hevc_encoder_candidate_clsid = clsid_text;
+        SR_LOG_INFO(L"event=hardware_encoder_candidate codec=HEVC name=%s clsid=%s clsid_hr=0x%08X adapter_association=%s candidate_count=%u evidence=enumerated_only app_path=not_implemented",
+            hevc_name, clsid_text[0] ? clsid_text : L"unavailable", static_cast<unsigned>(clsid_hr),
+            hevc_evidence.adapter_associated ? L"matched" : L"unknown_global_fallback", count);
+        result.hevc_encoder_available = true;
+        result.hevc_encoder_name = hevc_name;
+        result.hevc_encoder_adapter_associated = hevc_evidence.adapter_associated;
+    } else {
+        SR_LOG_INFO(L"event=hardware_encoder_candidate codec=HEVC status=unavailable enumeration_hr=0x%08X",
+                    static_cast<unsigned>(hr));
+        result.hevc_encoder_available = false;
     }
+    ReleaseMftActivations(activates, count);
 
     return true;
 }

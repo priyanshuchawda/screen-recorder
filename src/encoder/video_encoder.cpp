@@ -3,6 +3,7 @@
 // Chain: HW MFT -> SW MFT (1080p) -> SW MFT (720p30)
 
 #include "encoder/video_encoder.h"
+#include "encoder/hardware_mft_enumeration.h" // activation-array release helper
 #include "encoder/drain_result.h"
 #include "encoder/tracked_sample_allocator.h"
 #include "utils/logging.h"
@@ -187,21 +188,24 @@ bool VideoEncoder::try_init_hw(const EncoderProfile& profile,
     hw_events_.Reset();
     hw_async_mft_ = false;
 
-    MFT_REGISTER_TYPE_INFO out_info{ MFMediaType_Video, MFVideoFormat_H264 };
     IMFActivate** activates = nullptr;
     UINT32 count = 0;
-
+    // M0's adapter-filtered query is diagnostic-only. Preserve the production
+    // candidate ordering/selection behavior until a separate encoder change
+    // is validated on the recorder's supported hardware matrix.
+    MFT_REGISTER_TYPE_INFO output_type{ MFMediaType_Video, MFVideoFormat_H264 };
     HRESULT hr = MFTEnumEx(
         MFT_CATEGORY_VIDEO_ENCODER,
         MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
-        nullptr, &out_info,
-        &activates, &count);
+        nullptr, &output_type, &activates, &count);
 
     if (FAILED(hr) || count == 0) {
-        SR_LOG_INFO(L"No hardware H.264 encoder found");
-        if (activates) { for (UINT32 i = 0; i < count; ++i) activates[i]->Release(); CoTaskMemFree(activates); }
+        SR_LOG_INFO(L"No hardware H.264 encoder found (hr=0x%08X)", hr);
+        ReleaseMftActivations(activates, count);
         return false;
     }
+    SR_LOG_INFO(L"event=hardware_encoder_candidates codec=H264 count=%u adapter_association=unknown evidence=global_production_enumeration",
+        count);
 
     // Try each HW encoder
     for (UINT32 i = 0; i < count; ++i) {
@@ -354,16 +358,22 @@ bool VideoEncoder::try_init_hw(const EncoderProfile& profile,
             continue;
         }
 
+        GUID selected_clsid{};
+        WCHAR selected_clsid_text[40]{};
+        const HRESULT selected_clsid_hr = activates[i]->GetGUID(MFT_TRANSFORM_CLSID_Attribute, &selected_clsid);
+        if (SUCCEEDED(selected_clsid_hr)) StringFromGUID2(selected_clsid, selected_clsid_text, _countof(selected_clsid_text));
         SR_LOG_INFO(L"HW H.264 async encoder active: %s (%ux%u @ %u fps, %u bps)",
             name, profile.width, profile.height, profile.fps, profile.bitrate_bps);
+        SR_LOG_INFO(L"event=hardware_encoder_negotiated mode=hardware_mft codec=H264 mft=%s selected_clsid=%s selected_clsid_hr=0x%08X width=%u height=%u fps_num=%u fps_den=1 bitrate_bps=%u input_format=NV12 output_format=H264 async=1 input_type_set=1 output_type_set=1 candidate_index=%u candidate_count=%u selection=global_production_order",
+            name, selected_clsid_text[0] ? selected_clsid_text : L"unavailable",
+            static_cast<unsigned>(selected_clsid_hr), profile.width, profile.height,
+            profile.fps, profile.bitrate_bps, i, count);
 
-        for (UINT32 j = 0; j < count; ++j) activates[j]->Release();
-        CoTaskMemFree(activates);
+        ReleaseMftActivations(activates, count);
         return true;
     }
 
-    for (UINT32 i = 0; i < count; ++i) activates[i]->Release();
-    CoTaskMemFree(activates);
+    ReleaseMftActivations(activates, count);
     return false;
 }
 

@@ -92,6 +92,28 @@ private:
 // ─── AudioEngine ─────────────────────────────────────────────────────────────
 class AudioEngine {
 public:
+    struct RuntimeInfo {
+        bool initialization_succeeded = false;
+        bool mix_format_observed = false;
+        bool stream_format_initialized = false;
+        bool engine_period_range_available = false;
+        bool current_engine_period_available = false;
+        bool started = false;
+        uint32_t native_rate_hz = 0;
+        uint32_t channels = 0;
+        uint32_t bits_per_sample = 0;
+        bool is_float = false;
+        uint32_t default_period_frames = 0;
+        uint32_t fundamental_period_frames = 0;
+        uint32_t minimum_period_frames = 0;
+        uint32_t maximum_period_frames = 0;
+        uint32_t current_period_frames = 0;
+        uint32_t current_engine_rate_hz = 0;
+        uint32_t current_engine_channels = 0;
+        uint32_t buffer_frames = 0;
+        uint64_t packets_observed = 0;
+    };
+
     AudioEngine()  = default;
     ~AudioEngine() { stop(); }
 
@@ -136,6 +158,13 @@ public:
 
     // Native device rate (before resampling) — for diagnostics
     uint32_t native_sample_rate() const { return sample_rate_; }
+    RuntimeInfo runtime_info() const {
+        RuntimeInfo info = runtime_info_;
+        info.initialization_succeeded = initialized_;
+        info.started = started_.load(std::memory_order_acquire);
+        info.packets_observed = packets_observed_.load(std::memory_order_relaxed);
+        return info;
+    }
 
     // Set QPC anchor for PTS calculation (call just before start())
     void set_sync_anchor_100ns(int64_t anchor) { pts_anchor_100ns_ = anchor; }
@@ -169,6 +198,9 @@ private:
     AudioCaptureMode           mode_ = AudioCaptureMode::Microphone;
     std::atomic<bool> running_{ false };
     bool              initialized_ = false;
+    RuntimeInfo       runtime_info_{};
+    std::atomic<bool> started_{ false };
+    std::atomic<uint64_t> packets_observed_{ 0 };
     std::atomic<bool> muted_  { false };
     std::atomic<uint32_t> queue_drops_{ 0 };
     std::atomic<uint32_t> resampler_failures_{ 0 };

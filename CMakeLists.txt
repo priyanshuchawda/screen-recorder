@@ -1,22 +1,39 @@
 cmake_minimum_required(VERSION 3.20)
 project(ScreenRecorder VERSION 0.3.18 LANGUAGES CXX)
 
-# Embed the source revision in recording diagnostics so hardware results can
-# be tied to the exact candidate. Fall back cleanly for source archives.
-execute_process(
-    COMMAND git rev-parse --short=12 HEAD
-    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-    OUTPUT_VARIABLE SCREEN_RECORDER_BUILD_COMMIT
-    OUTPUT_STRIP_TRAILING_WHITESPACE
-    ERROR_QUIET
-)
-if(NOT SCREEN_RECORDER_BUILD_COMMIT)
-    set(SCREEN_RECORDER_BUILD_COMMIT "unknown")
-endif()
-
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+
+# Refresh provenance at build time, not only at CMake configure time, so a
+# checkout/commit change cannot silently leave stale identity in the binary.
+set(SCREEN_RECORDER_GENERATED_DIR "${CMAKE_BINARY_DIR}/generated/$<CONFIG>")
+set(SCREEN_RECORDER_BUILD_INFO "${SCREEN_RECORDER_GENERATED_DIR}/build_info.h")
+if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+    set(SCREEN_RECORDER_TARGET_ARCH "x64")
+else()
+    set(SCREEN_RECORDER_TARGET_ARCH "x86")
+endif()
+if(CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION)
+    set(SCREEN_RECORDER_WINDOWS_SDK "${CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION}")
+else()
+    set(SCREEN_RECORDER_WINDOWS_SDK "unknown")
+endif()
+set(SCREEN_RECORDER_BUILD_FLAGS
+    "base:${CMAKE_CXX_FLAGS} | Debug:${CMAKE_CXX_FLAGS_DEBUG} | Release:${CMAKE_CXX_FLAGS_RELEASE} | RelWithDebInfo:${CMAKE_CXX_FLAGS_RELWITHDEBINFO} | MinSizeRel:${CMAKE_CXX_FLAGS_MINSIZEREL} | target:/W4 /utf-8 /permissive- /Zc:__cplusplus /EHsc")
+add_custom_target(refresh_build_info ALL
+    COMMAND ${CMAKE_COMMAND}
+        "-DSOURCE_DIR=${CMAKE_SOURCE_DIR}"
+        "-DOUTPUT_FILE=${SCREEN_RECORDER_BUILD_INFO}"
+        "-DCOMPILER_ID=${CMAKE_CXX_COMPILER_ID}"
+        "-DCOMPILER_VERSION=${CMAKE_CXX_COMPILER_VERSION}"
+        "-DWINDOWS_SDK=${SCREEN_RECORDER_WINDOWS_SDK}"
+        "-DTARGET_ARCH=${SCREEN_RECORDER_TARGET_ARCH}"
+        "-DBUILD_CONFIG=$<CONFIG>"
+        "-DBUILD_FLAGS=${SCREEN_RECORDER_BUILD_FLAGS}"
+        -P "${CMAKE_SOURCE_DIR}/cmake/GenerateBuildInfo.cmake"
+    BYPRODUCTS "${SCREEN_RECORDER_BUILD_INFO}"
+    VERBATIM)
 
 # MSVC-specific flags
 if(MSVC)
@@ -46,6 +63,7 @@ set(WIN_LIBS
     windowsapp
     Shlwapi
     shell32
+    gdi32
     Propsys
     avrt
 )
@@ -79,10 +97,8 @@ set(SCREEN_RECORDER_CORE_SOURCES
 )
 
 add_library(screen_recorder_core STATIC ${SCREEN_RECORDER_CORE_SOURCES})
-target_include_directories(screen_recorder_core PUBLIC ${CMAKE_SOURCE_DIR}/src)
-target_compile_definitions(screen_recorder_core PRIVATE
-    SR_BUILD_COMMIT=L"${SCREEN_RECORDER_BUILD_COMMIT}"
-)
+add_dependencies(screen_recorder_core refresh_build_info)
+target_include_directories(screen_recorder_core PUBLIC ${CMAKE_SOURCE_DIR}/src PRIVATE ${SCREEN_RECORDER_GENERATED_DIR})
 target_link_libraries(screen_recorder_core PUBLIC ${WIN_LIBS})
 
 add_executable(ScreenRecorder WIN32
@@ -91,6 +107,15 @@ add_executable(ScreenRecorder WIN32
 
 target_include_directories(ScreenRecorder PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(ScreenRecorder PRIVATE screen_recorder_core)
+
+# Read-only M0 inventory probe. This queries the same preferred D3D11 adapter
+# and hardware encoder enumeration as the recorder without starting capture or
+# creating a recording file.
+add_executable(hardware_inventory_probe tools/hardware_inventory_probe.cpp)
+add_dependencies(hardware_inventory_probe refresh_build_info)
+target_include_directories(hardware_inventory_probe PRIVATE ${CMAKE_SOURCE_DIR}/src ${SCREEN_RECORDER_GENERATED_DIR})
+target_compile_definitions(hardware_inventory_probe PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
+target_link_libraries(hardware_inventory_probe PRIVATE screen_recorder_core)
 
 install(TARGETS ScreenRecorder
     RUNTIME DESTINATION .
@@ -104,6 +129,12 @@ install(FILES
 # Tests
 enable_testing()
 add_subdirectory(tests)
+find_program(POWERSHELL_CORE_EXECUTABLE NAMES pwsh pwsh.exe)
+if(POWERSHELL_CORE_EXECUTABLE)
+    add_test(NAME BenchmarkIntegrityPowerShell
+        COMMAND "${POWERSHELL_CORE_EXECUTABLE}" -NoProfile -File
+            "${CMAKE_SOURCE_DIR}/tools/benchmark/Test-BenchmarkIntegrity.ps1")
+endif()
 
 # Explicitly built local hardware diagnostic; it records a disposable desktop
 # session and is not run as part of the unattended unit-test suite.
@@ -117,13 +148,22 @@ target_compile_definitions(recording_probe PRIVATE SR_LOCAL_RECORDING_PROBE)
 # belongs to the library. Keep this probe-only copy isolated from the production
 # core so the app cannot contain or activate the simulated writer stall.
 add_library(screen_recorder_probe_core STATIC EXCLUDE_FROM_ALL ${SCREEN_RECORDER_CORE_SOURCES})
-target_include_directories(screen_recorder_probe_core PUBLIC ${CMAKE_SOURCE_DIR}/src)
+add_dependencies(screen_recorder_probe_core refresh_build_info)
+target_include_directories(screen_recorder_probe_core PUBLIC ${CMAKE_SOURCE_DIR}/src PRIVATE ${SCREEN_RECORDER_GENERATED_DIR})
 target_link_libraries(screen_recorder_probe_core PUBLIC ${WIN_LIBS})
-target_compile_definitions(screen_recorder_probe_core PRIVATE
-    SR_BUILD_COMMIT=L"${SCREEN_RECORDER_BUILD_COMMIT}"
-    SR_LOCAL_RECORDING_PROBE
-)
+target_compile_definitions(screen_recorder_probe_core PRIVATE SR_LOCAL_RECORDING_PROBE)
+target_include_directories(recording_probe PRIVATE ${SCREEN_RECORDER_GENERATED_DIR})
 target_link_libraries(recording_probe PRIVATE screen_recorder_probe_core psapi)
+
+# Independent synthetic desktop workload. It is built separately from the
+# recorder so benchmark process CPU samples can exclude GDI drawing work.
+add_executable(benchmark_workload
+    tools/benchmark/workload/benchmark_workload.cpp
+)
+add_dependencies(benchmark_workload refresh_build_info)
+target_include_directories(benchmark_workload PRIVATE ${SCREEN_RECORDER_GENERATED_DIR})
+target_compile_definitions(benchmark_workload PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
+target_link_libraries(benchmark_workload PRIVATE user32 gdi32)
 
 # Packaging
 set(CPACK_PACKAGE_NAME "ScreenRecorder")
