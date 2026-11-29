@@ -1271,10 +1271,11 @@ void SessionController::diagnostics_monitor_loop() {
                                    now_ms - last_video_progress_ms >= 20'000 &&
                                    (audio_written_.load(std::memory_order_relaxed) > 0 ||
                                     (capture_ && capture_->frames_captured() > 0));
+        const uint64_t active_session_elapsed_ms = static_cast<uint64_t>(
+            (std::max)(int64_t{0}, sync_.now_pts()) / 10'000);
         const bool startup_video_stalled = recording && startup_video_timeout_elapsed(
             media_timeline_started_.load(std::memory_order_acquire),
-            now_ms >= diagnostics_start_ms ? now_ms - diagnostics_start_ms : 0,
-            20'000);
+            active_session_elapsed_ms, 20'000);
         const auto callback_stage = capture_ ? capture_->frame_callback_stage()
                                              : CaptureEngine::FrameCallbackStage::Idle;
         const uint64_t callback_age = capture_ ? capture_->frame_callback_age_ms() : 0;
@@ -1297,9 +1298,20 @@ void SessionController::diagnostics_monitor_loop() {
                 failure_detail = L"audio_drops=" + std::to_wstring(current_audio_drops) +
                     L" audio_drop_delta=" + std::to_wstring(audio_drop_delta);
             } else if (startup_video_stalled) {
+                LARGE_INTEGER watchdog_qpc{}, qpc_frequency{};
+                QueryPerformanceCounter(&watchdog_qpc);
+                QueryPerformanceFrequency(&qpc_frequency);
+                const int64_t request_qpc = recording_request_qpc_.load(std::memory_order_acquire);
+                const uint64_t request_to_watchdog_ms = request_qpc > 0 &&
+                    watchdog_qpc.QuadPart >= request_qpc && qpc_frequency.QuadPart > 0
+                    ? static_cast<uint64_t>(static_cast<long double>(watchdog_qpc.QuadPart - request_qpc) *
+                                            1'000.0L / qpc_frequency.QuadPart)
+                    : 0;
                 failure_stage = L"watchdog_initial_video_timeout";
-                failure_detail = L"media_origin_unavailable elapsed_ms=" +
-                    std::to_wstring(now_ms - diagnostics_start_ms);
+                failure_detail = L"media_origin_unavailable request_to_watchdog_ms=" +
+                    std::to_wstring(request_to_watchdog_ms) + L" monitor_elapsed_ms=" +
+                    std::to_wstring(now_ms - diagnostics_start_ms) + L" active_session_elapsed_ms=" +
+                    std::to_wstring(active_session_elapsed_ms) + L" timeout_active_ms=20000";
             } else if (write_blocked) {
                 failure_stage = L"watchdog_mux_write_stall";
                 failure_detail = L"active_write_elapsed_ms=" +

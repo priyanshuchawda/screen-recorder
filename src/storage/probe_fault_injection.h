@@ -21,6 +21,25 @@ inline std::atomic<bool>& probe_startup_conversion_delay_triggered_state() noexc
     return triggered;
 }
 
+inline std::atomic<uint64_t>& probe_suppressed_capture_frames_state() noexcept {
+    static std::atomic<uint64_t> suppressed{0};
+    return suppressed;
+}
+
+inline bool try_suppress_probe_capture_frame() noexcept {
+    wchar_t value[2]{};
+    if (GetEnvironmentVariableW(L"SR_PROBE_SUPPRESS_CAPTURE_FRAMES", value, 2) != 1 ||
+        value[0] != L'1') {
+        return false;
+    }
+    probe_suppressed_capture_frames_state().fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+inline uint64_t probe_suppressed_capture_frames() noexcept {
+    return probe_suppressed_capture_frames_state().load(std::memory_order_acquire);
+}
+
 inline uint32_t probe_startup_conversion_delay_config_ms() noexcept {
     wchar_t value[32]{};
     const DWORD length = GetEnvironmentVariableW(
@@ -87,6 +106,8 @@ inline uint32_t probe_audio_stall_duration_ms() noexcept { return 0; }
 inline uint32_t probe_startup_conversion_delay_config_ms() noexcept { return 0; }
 inline bool try_trigger_probe_startup_conversion_delay(uint32_t&) noexcept { return false; }
 inline bool probe_startup_conversion_delay_was_triggered() noexcept { return false; }
+inline bool try_suppress_probe_capture_frame() noexcept { return false; }
+inline uint64_t probe_suppressed_capture_frames() noexcept { return 0; }
 #endif
 
 } // namespace sr

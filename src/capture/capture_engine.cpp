@@ -352,6 +352,10 @@ struct CaptureEngineImpl {
 
         auto frame = pool.TryGetNextFrame();
         if (!frame) return;
+        // Probe-only fault injection: consume each WGC callback promptly but
+        // suppress usable-frame delivery so the controller's missing-origin
+        // watchdog can be tested independently of a blocked callback.
+        if (try_suppress_probe_capture_frame()) return;
         apply_min_update_interval(requested_native_fps.load(std::memory_order_relaxed));
 
         if (parent->sync_manager_ && parent->sync_manager_->is_paused()) return;

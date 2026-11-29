@@ -233,9 +233,10 @@ int wmain(int argc, wchar_t** argv) {
             L"Usage: recording_probe OUTPUT_DIRECTORY SECONDS [15] "
             L"[--pause-resume|--stop-paused] [--fps 30|60] "
             L"[--startup-delay-ms 1..1000] [--expect-drain-timeout] "
+            L"[--expect-startup-failure] "
             L"[--profile WIDTHxHEIGHT@FPS@BITRATE_BPS] "
             L"[--scenario static|fine-text|cursor|scrolling|coding|motion] "
-            L"[--audio-mode both|loopback-only|microphone-only] "
+            L"[--audio-mode both|loopback-only|microphone-only|none] "
             L"[--external-workload --workload-start-signal PATH]\n");
         return 2;
     }
@@ -247,6 +248,7 @@ int wmain(int argc, wchar_t** argv) {
     bool stop_paused_test = false;
     bool fps_override = false;
     bool expect_drain_timeout = false;
+    bool expect_startup_failure = false;
     uint32_t startup_delay_ms = 0;
     bool external_workload = false;
     bool microphone_enabled = true;
@@ -277,6 +279,9 @@ int wmain(int argc, wchar_t** argv) {
         } else if (wcscmp(argv[i], L"--expect-drain-timeout") == 0 &&
                    !expect_drain_timeout) {
             expect_drain_timeout = true;
+        } else if (wcscmp(argv[i], L"--expect-startup-failure") == 0 &&
+                   !expect_startup_failure) {
+            expect_startup_failure = true;
         } else if (wcscmp(argv[i], L"--external-workload") == 0 && !external_workload) {
             external_workload = true;
         } else if (wcscmp(argv[i], L"--workload-start-signal") == 0 && i + 1 < argc && workload_start_signal.empty()) {
@@ -295,6 +300,9 @@ int wmain(int argc, wchar_t** argv) {
                 loopback_enabled = true;
             } else if (mode == L"microphone-only") {
                 microphone_enabled = true;
+                loopback_enabled = false;
+            } else if (mode == L"none") {
+                microphone_enabled = false;
                 loopback_enabled = false;
             } else {
                 std::fwprintf(stderr, L"Invalid audio mode: %ls\n", mode.c_str());
@@ -334,6 +342,22 @@ int wmain(int argc, wchar_t** argv) {
         return 2;
     }
     const bool startup_delay_requested = startup_delay_ms != 0;
+#ifdef SR_LOCAL_RECORDING_PROBE
+    wchar_t suppress_capture_value[2]{};
+    const bool suppress_capture_requested =
+        GetEnvironmentVariableW(L"SR_PROBE_SUPPRESS_CAPTURE_FRAMES", suppress_capture_value, 2) == 1 &&
+        suppress_capture_value[0] == L'1';
+#else
+    const bool suppress_capture_requested = false;
+#endif
+    if (expect_startup_failure != suppress_capture_requested ||
+        (expect_startup_failure && (expect_drain_timeout || startup_delay_requested ||
+                                    pause_resume_test || stop_paused_test))) {
+        std::fwprintf(stderr,
+            L"--expect-startup-failure requires SR_PROBE_SUPPRESS_CAPTURE_FRAMES=1 "
+            L"and excludes other fault scenarios.\n");
+        return 2;
+    }
     if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) return 3;
     QueryPerformanceFrequency(&g_qpc_frequency);
     g_workload_started = GetTickCount64();
@@ -433,6 +457,7 @@ int wmain(int argc, wchar_t** argv) {
         const auto outcome = controller.last_recording_outcome();
         const auto expected = expect_drain_timeout
             ? sr::RecordingOutcome::FailedPartialKept
+            : expect_startup_failure ? sr::RecordingOutcome::FailedPartialKept
             : stall_requested ? sr::RecordingOutcome::Incomplete
                               : sr::RecordingOutcome::Complete;
         if (outcome != expected) {
@@ -449,6 +474,59 @@ int wmain(int argc, wchar_t** argv) {
             !sr::probe_startup_conversion_delay_was_triggered()) {
             std::fwprintf(stderr, L"FAIL: requested startup conversion delay was not triggered.\n");
             result = 12;
+        }
+        if (expect_startup_failure) {
+            const auto diagnostics_path = sr::SessionDiagnostics::path_for_output(
+                controller.output_path());
+            std::ifstream diagnostics{std::filesystem::path(diagnostics_path), std::ios::binary};
+            std::string line;
+            bool initial_video_timeout_seen = false;
+            bool audio_queue_loss_seen = false;
+            uint64_t request_to_watchdog_ms = 0;
+            uint64_t monitor_elapsed_ms = 0;
+            uint64_t active_session_elapsed_ms = 0;
+            uint64_t timeout_active_ms = 0;
+            uint64_t audio_drops = 0;
+            while (std::getline(diagnostics, line)) {
+                if (line.find("event=recording_loss stage=watchdog_initial_video_timeout") !=
+                    std::string::npos) {
+                    initial_video_timeout_seen =
+                        parse_unsigned_field(line, "request_to_watchdog_ms", request_to_watchdog_ms) &&
+                        parse_unsigned_field(line, "monitor_elapsed_ms", monitor_elapsed_ms) &&
+                        parse_unsigned_field(line, "active_session_elapsed_ms", active_session_elapsed_ms) &&
+                        parse_unsigned_field(line, "timeout_active_ms", timeout_active_ms);
+                } else if (line.find("event=recording_loss stage=watchdog_audio_queue_loss") !=
+                           std::string::npos) {
+                    audio_queue_loss_seen = parse_unsigned_field(line, "audio_drops", audio_drops);
+                }
+            }
+            const uint64_t suppressed = sr::probe_suppressed_capture_frames();
+            auto partial_path = std::filesystem::path(controller.output_path());
+            partial_path.replace_extension(L".partial.mp4");
+            const bool partial_exists = std::filesystem::exists(partial_path);
+            std::fwprintf(stdout,
+                L"event=probe_startup_failure suppressed_capture_callbacks=%llu "
+                L"initial_video_timeout_seen=%u audio_queue_loss_seen=%u audio_drops=%llu "
+                L"request_to_watchdog_ms=%llu monitor_elapsed_ms=%llu active_session_elapsed_ms=%llu "
+                L"timeout_active_ms=%llu partial_exists=%u diagnostics=%ls\n",
+                static_cast<unsigned long long>(suppressed), initial_video_timeout_seen ? 1u : 0u,
+                audio_queue_loss_seen ? 1u : 0u, static_cast<unsigned long long>(audio_drops),
+                static_cast<unsigned long long>(request_to_watchdog_ms),
+                static_cast<unsigned long long>(monitor_elapsed_ms),
+                static_cast<unsigned long long>(active_session_elapsed_ms),
+                static_cast<unsigned long long>(timeout_active_ms), partial_exists ? 1u : 0u,
+                diagnostics_path.c_str());
+            const bool initial_timeout_timing_valid = initial_video_timeout_seen &&
+                timeout_active_ms == 20'000 && active_session_elapsed_ms >= timeout_active_ms &&
+                monitor_elapsed_ms != 0 && request_to_watchdog_ms >= monitor_elapsed_ms;
+            if (suppressed == 0 || (!initial_timeout_timing_valid &&
+                                    !(audio_queue_loss_seen && audio_drops > 0)) ||
+                !partial_exists) {
+                std::fwprintf(stderr,
+                    L"FAIL: expected startup watchdog or audio-queue failure, suppressed WGC frames, "
+                    L"and a preserved partial.\n");
+                result = 13;
+            }
         }
         if (expect_drain_timeout) {
             const auto diagnostics_path = sr::SessionDiagnostics::path_for_output(

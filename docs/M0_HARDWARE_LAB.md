@@ -495,8 +495,8 @@ grace. It wrote 299/299 video frames and 1,006/1,006 audio blocks with zero
 writer losses or timeout; full FFmpeg decoding passed, while the unchanged
 strict verifier rejected `expected_cfr_cadence`. This is the expected bounded
 failure result for a delay beyond the grace budget, not a clean recording.
-Startup delay tests at 100 ms, no-first-frame cancellation, simultaneous
-microphone and loopback, and pause/resume at 30/60 FPS remain to be exercised.
+The 100 ms startup-delay case, user cancellation before the first frame, and
+pause/resume at 30/60 FPS remain to be exercised.
 
 The startup review found that a queued capture could replace the frame that
 selected the origin before the pacer emitted slot zero. The controller now
@@ -504,9 +504,11 @@ holds that opening frame until the first output slot is scheduled, then resumes
 normal newest-frame coalescing. A 20-second watchdog now reports terminal
 `watchdog_initial_video_timeout` if no common video origin becomes available.
 Microphone and loopback queues remain fixed-capacity (2,048 packets each); an
-audio queue overflow remains a terminal loss. The gate and watchdog boundary
-have unit coverage. The no-frame hardware fault path and prolonged active-audio
-startup queue-pressure case have not yet been injected on hardware.
+audio queue overflow remains a terminal loss. The watchdog's 20-second budget
+uses the pause-aware shared session clock, which starts at the recording
+request. It is checked only while the controller is Recording; time spent
+Paused does not consume the budget. The diagnostic monitor polls every five
+seconds, so the observed stop can occur after the threshold.
 
 After the opening-frame gate was added, a fresh 8-second Release probe at
 640x360@30 with a 500 ms injected first-conversion delay completed. The
@@ -516,6 +518,28 @@ video starting at 0, 9.3 ms end offset, and 1,044/1,044 writer packets
 accepted/written with zero discard. This confirms the gate in a delayed-start
 hardware run, but it did not force a multi-frame startup queue or exercise the
 20-second no-origin watchdog.
+
+The no-origin fault path was then exercised on battery with the probe-only
+nonblocking WGC-frame suppression enabled. Microphone and loopback initialized
+and started successfully; a generated low-level loopback tone played during
+startup. The probe suppressed 249 WGC callbacks and recorded
+`watchdog_initial_video_timeout` at 21,245 ms from request, 20,031 ms from
+diagnostics-monitor start, and 21,242 ms of active session time against the
+20,000 ms threshold. At the 20-second resource sample, queues were at 2,023/2,048
+microphone packets and 2,008/2,048 loopback packets; producers stopped after
+the watchdog, with five audio queue drops counted during shutdown. Both audio
+source stop events completed. No media samples had reached the writer, so
+finalization kept an empty partial file and correctly reported
+`failed_partial_kept`; this is failure-path cleanup evidence, not a recoverable
+recording. The probe exited successfully against those expected assertions.
+This exploratory run used a dirty probe build, battery power and Power Saver.
+
+A separate 8-second follow-up probe after that failed startup completed at
+640x360@15 with no audio sources. FFprobe and full FFmpeg decoding passed: 121
+video frames at 15 FPS, zero CFR gaps, both streams starting at zero, 2.6 ms end
+offset, 927/927 writer packets accepted/written, and no media losses. This was a
+new probe process, so it confirms the machine and capture path recovered after
+the failure; it does not prove reuse of the same controller instance.
 
 The mixer/origin/startup regressions cover timeline continuity over silence,
 empty-source silence generation, pause-frozen watermarks, leading/trailing
@@ -530,15 +554,15 @@ Full Debug and Release builds and CTest each passed 303/303.
 
 | Area | Evidence/status |
 | --- | --- |
-| Integrated Debug and Release suites | 303/303 passed in each configuration after startup-frame retention and timeout coverage |
+| Integrated Debug and Release suites | 303/303 passed in each configuration after startup-frame retention and timeout coverage; the current probe-only fault addition is pending the rerun below |
 | Hardware encoder | Intel Quick Sync MFT activated and produced decodable H.264 output; adapter association at production selection is unknown |
 | CPU trace | Loss-free short trace analyzed with xperf; WPA function-level analysis blocked by incomplete toolkit installation and private symbols |
 | GPU trace | Loss-free trace inspected in GPUView and partially analyzed with TraceProcessing; Render-type DMA activity observed, but Video Encode utilization not established |
 | Per-stream writer reconciliation | Independent accepted, written, discarded, rejected and sink-failure counters are now emitted and checked |
-| Active loopback | Loopback-only tone capture verified; microphone observed zero packets; active-zero, no-render, delayed, gap/resume and pause cases exercised |
+| Active loopback | Prior loopback-only tone capture verified; in the no-video startup run both sources started and loopback packets accumulated to 2,008 queued; no recorded media was expected |
 | Quiet-audio reliability | Clock-watermarked silence prevents reproduced writer stalls in five post-fix AC probes; 15/30/60 FPS shared-origin probes passed, while a 1 s injected delay correctly exceeded bounded CFR startup grace |
 | Digital A/V synchronization | Not calibrated; media tracks now share the first usable video frame as origin, but no flash/tone marker correlation has been run |
-| Repeated uninstrumented baseline | Not collected; smoke runs are not official comparisons |
+| Repeated uninstrumented baseline | Not collected; laptop is currently on battery, so present probes are exploratory only |
 | Battery energy, thermal state, CPU package power | Not measured in this campaign |
 
 The present measurements do not justify an optimization claim. The next useful
