@@ -326,6 +326,17 @@ dirty working tree while testing the diagnostics change, so the harness marked
 `provenance_matches=false`; it is counter-format verification only and is not
 an eligible benchmark result.
 
+A second, clean-tree 12-second smoke on commit `4a83972` passed the complete
+benchmark gate: provenance matched, outcome was complete, and FFprobe plus full
+FFmpeg decode passed. The MP4 contained 186 H.264 frames at 640x360 with an
+actual presentation rate of approximately 15 FPS and 1,240 AAC audio packets.
+Per-stream writer counts independently reconciled as video 186/186 and audio
+1,240/1,240 accepted/written, with zero discards, queue rejections or sink
+write failures; aggregate writer counts were 1,426/1,426. The short run sampled
+1.351% normalized recorder CPU under Power Saver on AC. This single static smoke
+is harness validation only, not a performance baseline. Loopback initialized,
+but observed zero loopback packets, so it does not validate active system audio.
+
 ### M0 status after the first integrated measurements
 
 | Area | Evidence/status |
