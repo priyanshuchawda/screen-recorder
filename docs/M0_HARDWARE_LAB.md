@@ -1448,3 +1448,83 @@ was complete and the probe's full-media validation passed. This single clean
 run supports that the committed candidate executes successfully on hardware;
 it is not a repeated baseline and still uses the probe harness rather than
 the desktop UI or the frozen independent workload.
+
+#### Production deadline-wait diagnostics and saved A/V analysis (2026-11-30)
+
+The production deadline-wait API now returns a structured result instead of
+discarding everything except the notification boolean. The controller emits
+one bounded per-session summary with timer availability at start/end, timer
+and notification-event creation errors, QPC deadline wait count, high-resolution
+timer-path count, fallback count, and the last fallback, wait, notification
+signal, and timer-cancel error codes. It does not log per frame. Timer fallback
+continues to recompute the remaining time against the original absolute QPC
+deadline. Pipeline notification-source increments now occur inside the same
+mutex critical section as the generation increment, so `probe_snapshot()`
+reports source counts and generation from one consistent point. Counter reset
+uses that mutex as well.
+
+Focused Release validation passed: six `M4PipelineWake` tests and all 13
+`PipelineWakeProbe` tests. The probe tests cover timer creation, arm and wait
+failures, finite fallback, simultaneous/stale signal handling, multi-producer
+notifications, and reusing one wake object across consecutive waits. After the
+final timer-availability atomic and error-count changes, both Debug and Release
+full builds succeeded and CTest passed 321/321 in each configuration. The
+build emitted existing C4324 bounded-queue alignment-padding warnings.
+
+The existing decoded-content reports were inspected directly from local JSON;
+no recordings were made for this review. Five reports contain 165 matched
+visual/audio markers, with no missing or extra audio markers. Their values are:
+
+| Trial | Markers | Median absolute offset | P95 | Maximum | Linear-fit drift | Verification |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 30 s WASAPI pilot 1 | 15/15 | 16.7 ms | 22.7 ms | 36.7 ms | +21.68 ms/min | Not a long-duration test |
+| 30 s WASAPI pilot 2 | 15/15 | 6.7 ms | 9.7 ms | 16.7 ms | +2.14 ms/min | Not a long-duration test |
+| 30 s WASAPI pilot 3 | 15/15 | 13.3 ms | 32.7 ms | 46.7 ms | -72.90 ms/min | Not a long-duration test |
+| 120 s, 30 FPS | 60/60 | 6.7 ms | 40.0 ms | 40.0 ms | +0.60 ms/min | Strict CFR and full decode passed |
+| 120 s, 60 FPS | 60/60 | 10.0 ms | 10.0 ms | 10.0 ms | +10.71 ms/min | Full decode passed; strict CFR failed |
+
+For the 120-second 60 FPS trial, signed offsets are approximately -6.7 ms
+through the marker near 29 s, then approximately +10 ms from about 31 s onward.
+This is a step close to one 60 FPS frame, not evidence of a steadily accumulating
+offset. The reported linear-fit drift compresses that step into a misleading
+single slope. The detector estimates 18.3 ms uncertainty for this report and
+uses frame-quantized visual PTS and 10 ms audio analysis hops; compositor
+scanout and physical audio endpoint latency are excluded. The 60 FPS media
+fully decodes and its streams have 0 ms start and about 4 ms end-boundary
+offset, but the media verifier reports one CFR gap event of 83.334 ms, so this
+trial does not pass strict recording correctness. The 30 FPS file fully decodes,
+passes CFR, and has 6.679 ms end-boundary offset. These results characterize
+decoded synthetic markers and container timing, not physical audiovisual
+synchronization.
+
+#### Current battery-conscious validation status (2026-11-30)
+
+At the time of the latest local check the machine was discharging at an
+estimated 65% battery; no additional recording or benchmark was started. The
+source audit shows `SessionController::start()` accepts only the Idle state,
+reinitializes capture, audio, encoder and mux components, resets per-session
+counters, and the startup rollback path drains all three queues, stops/join
+threads, shuts down the encoder and aborts the partial writer before returning
+the state machine to Idle. The shared capture object recreates its internal WGC
+implementation on `initialize()`, while audio and encoder initialization
+explicitly call their shutdown paths first. This makes same-instance recovery
+plausible from source, but no same-`SessionController` hardware recovery has
+yet been executed; keep that acceptance item open.
+
+The desktop GUI executable is present in the local Release build, and the
+production code compiles as part of that target. A GUI start/pause/resume/stop
+recording was not performed: the desktop app captures the full monitor and a
+clean synthetic-only display could not be guaranteed from the current desktop
+state. Do not treat probe recordings as desktop UI validation, and do not
+replace the installed app or shortcut. Run this short manual UI check only on
+a prepared synthetic desktop: start a local build, record briefly, pause,
+resume, stop, and independently verify the resulting local MP4 plus its
+diagnostics.
+
+M0 exit status after this update: production timer diagnostics and
+notification-count synchronization are implemented and full Debug/Release
+validation passed. Same-controller recovery on hardware, desktop UI recording,
+stop-boundary verification, and a long calibrated A/V trial remain open. Matched
+battery/AC resource attribution remains exploratory
+hardware characterization, not a reason to change timer or encoder behavior
+without new evidence. Raw recordings and ETLs remain local.

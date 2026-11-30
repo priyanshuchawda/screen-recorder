@@ -379,12 +379,17 @@ TEST(M4PipelineWake, ProductionDeadlineWaitUsesAbsoluteQpcDeadline) {
     ASSERT_TRUE(QueryPerformanceFrequency(&frequency));
     const int64_t deadline = now.QuadPart + frequency.QuadPart / 20;
 
-    const bool changed = wake.wait_for_change_until_qpc_deadline(
+    const auto result = wake.wait_for_change_until_qpc_deadline(
         wake.generation(), deadline);
     LARGE_INTEGER returned{};
     ASSERT_TRUE(QueryPerformanceCounter(&returned));
 
-    EXPECT_FALSE(changed);
+    EXPECT_FALSE(result.changed);
+    EXPECT_TRUE(result.high_resolution_timer_available_at_entry || result.fallback_used);
+    EXPECT_EQ(result.high_resolution_timer_available_at_return,
+              wake.high_resolution_probe_wait_available());
+    EXPECT_TRUE(result.used_high_resolution_timer || result.fallback_used);
+    EXPECT_EQ(result.wait_error, ERROR_SUCCESS);
     EXPECT_GE(returned.QuadPart, deadline);
 }
 
@@ -404,7 +409,7 @@ TEST(M4PipelineWake, ProductionDeadlineWaitStillHonorsPipelineNotifications) {
     wake.notify(sr::PipelineWakeSource::Lifecycle);
 
     ASSERT_EQ(waiter.wait_for(std::chrono::milliseconds(250)), std::future_status::ready);
-    EXPECT_TRUE(waiter.get());
+    EXPECT_TRUE(waiter.get().changed);
 }
 
 TEST(M4PipelineWake, QueuePushNotifiesSharedConsumer) {

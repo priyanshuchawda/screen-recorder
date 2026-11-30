@@ -36,17 +36,23 @@ public:
     }
     explicit PipelineWakeSignal(bool simulate_timer_creation_failure = false) {
         notification_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!notification_event_) notification_event_create_error_ = GetLastError();
         if (!simulate_timer_creation_failure) {
             high_resolution_timer_ = CreateWaitableTimerExW(
                 nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+            if (!high_resolution_timer_) timer_create_error_ = GetLastError();
+        } else {
+            timer_create_error_ = ERROR_NOT_SUPPORTED;
         }
         high_resolution_available_ = notification_event_ != nullptr && high_resolution_timer_ != nullptr;
     }
 #else
     PipelineWakeSignal() {
         notification_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!notification_event_) notification_event_create_error_ = GetLastError();
         high_resolution_timer_ = CreateWaitableTimerExW(
             nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        if (!high_resolution_timer_) timer_create_error_ = GetLastError();
         high_resolution_available_ = notification_event_ != nullptr && high_resolution_timer_ != nullptr;
     }
 #endif
@@ -60,7 +66,16 @@ public:
     PipelineWakeSignal& operator=(const PipelineWakeSignal&) = delete;
 
     bool high_resolution_probe_wait_available() const {
-        return high_resolution_available_;
+        return high_resolution_available_.load(std::memory_order_acquire);
+    }
+
+    DWORD timer_creation_error() const { return timer_create_error_; }
+    DWORD notification_event_creation_error() const { return notification_event_create_error_; }
+    uint64_t notification_signal_failure_count() const {
+        return probe_notification_signal_failures_.load(std::memory_order_acquire);
+    }
+    DWORD last_notification_signal_error() const {
+        return probe_last_notification_error_.load(std::memory_order_acquire);
     }
 
 #if defined(SR_PIPELINE_WAKE_TEST_HOOKS)
@@ -92,9 +107,17 @@ public:
         std::array<uint64_t, static_cast<std::size_t>(PipelineWakeSource::Count)> notifications{};
     };
 
-    struct ProbeWaitResult {
+    struct DeadlineWaitResult {
         bool changed = false;
         bool blocked = false;
+        bool high_resolution_timer_available_at_entry = false;
+        bool high_resolution_timer_available_at_return = false;
+        bool used_high_resolution_timer = false;
+        bool fallback_used = false;
+        DWORD timer_create_error = ERROR_SUCCESS;
+        DWORD notification_event_create_error = ERROR_SUCCESS;
+        DWORD fallback_error = ERROR_SUCCESS;
+        DWORD notification_signal_error = ERROR_SUCCESS;
         DWORD wait_error = ERROR_SUCCESS;
         DWORD timer_cancel_error = ERROR_SUCCESS;
         int64_t wait_entry_qpc = 0;
@@ -114,11 +137,11 @@ public:
     }
 
     template <typename Rep, typename Period>
-    ProbeWaitResult wait_for_change_probe(
+    DeadlineWaitResult wait_for_change_probe(
         const ProbeSnapshot& observed,
         std::chrono::duration<Rep, Period> timeout) {
         std::unique_lock<std::mutex> lock(mutex_);
-        ProbeWaitResult result{};
+        DeadlineWaitResult result{};
         LARGE_INTEGER entry{};
         QueryPerformanceCounter(&entry);
         result.wait_entry_qpc = entry.QuadPart;
@@ -139,11 +162,15 @@ public:
     // Use a QPC-domain absolute deadline; do not round the frame interval to
     // milliseconds before arming the one-shot high-resolution timer. This path
     // is shared by the production controller and the manual recording probe.
-    ProbeWaitResult wait_for_change_high_resolution_probe(
+    DeadlineWaitResult wait_for_change_high_resolution_probe(
         const ProbeSnapshot& observed,
         int64_t deadline_qpc) {
         std::unique_lock<std::mutex> lock(mutex_);
-        ProbeWaitResult result{};
+        DeadlineWaitResult result{};
+        result.high_resolution_timer_available_at_entry =
+            high_resolution_available_.load(std::memory_order_acquire);
+        result.timer_create_error = timer_create_error_;
+        result.notification_event_create_error = notification_event_create_error_;
         LARGE_INTEGER entry{};
         if (!QueryPerformanceCounter(&entry)) {
             result.wait_error = GetLastError();
@@ -155,7 +182,10 @@ public:
         } else {
             waiter_active_ = true;
             result.blocked = true;
-            if (!high_resolution_available_) {
+            if (!high_resolution_available_.load(std::memory_order_acquire)) {
+                result.fallback_used = true;
+                result.fallback_error = notification_event_create_error_ != ERROR_SUCCESS
+                    ? notification_event_create_error_ : timer_create_error_;
                 result.changed = wait_cv_until_qpc_deadline(lock, observed, deadline_qpc, result);
             } else {
                 high_resolution_waiter_active_ = true;
@@ -168,6 +198,8 @@ public:
                         : result.wait_error;
                     high_resolution_available_ = false;
                     high_resolution_waiter_active_ = false;
+                    result.fallback_used = true;
+                    result.fallback_error = result.wait_error;
                     result.changed = wait_cv_until_qpc_deadline(lock, observed, deadline_qpc, result);
                 } else if (now.QuadPart >= deadline_qpc) {
                     result.changed = generation_ != observed.generation;
@@ -182,6 +214,8 @@ public:
                         result.wait_error = GetLastError();
                         high_resolution_available_ = false;
                         high_resolution_waiter_active_ = false;
+                        result.fallback_used = true;
+                        result.fallback_error = result.wait_error;
                         result.changed = wait_cv_until_qpc_deadline(lock, observed, deadline_qpc, result);
                     } else {
                         LARGE_INTEGER arm_now{};
@@ -189,6 +223,8 @@ public:
                             result.wait_error = GetLastError();
                             high_resolution_available_ = false;
                             high_resolution_waiter_active_ = false;
+                            result.fallback_used = true;
+                            result.fallback_error = result.wait_error;
                             result.changed = wait_cv_until_qpc_deadline(lock, observed, deadline_qpc, result);
                         } else if (arm_now.QuadPart >= deadline_qpc) {
                             result.changed = generation_ != observed.generation;
@@ -210,8 +246,11 @@ public:
                                 result.wait_error = inject_arm_failure ? ERROR_INVALID_FUNCTION : GetLastError();
                                 high_resolution_available_ = false;
                                 high_resolution_waiter_active_ = false;
+                                result.fallback_used = true;
+                                result.fallback_error = result.wait_error;
                                 result.changed = wait_cv_until_qpc_deadline(lock, observed, deadline_qpc, result);
                             } else {
+                                result.used_high_resolution_timer = true;
                                 lock.unlock();
                                 HANDLE handles[] = { notification_event_, high_resolution_timer_ };
                                 bool wait_failed = false;
@@ -277,6 +316,8 @@ public:
                                 high_resolution_waiter_active_ = false;
                                 if (wait_failed) {
                                     high_resolution_available_ = false;
+                                    result.fallback_used = true;
+                                    result.fallback_error = result.wait_error;
                                     result.changed = wait_cv_until_qpc_deadline(
                                         lock, observed, deadline_qpc, result);
                                 }
@@ -285,6 +326,7 @@ public:
                                 if (signal_failures_after_wait != signal_failures_at_entry) {
                                     result.wait_error = probe_last_notification_error_.load(
                                         std::memory_order_acquire);
+                                    result.notification_signal_error = result.wait_error;
                                     high_resolution_available_ = false;
                                     result.changed = generation_ != observed.generation;
                                 }
@@ -299,6 +341,8 @@ public:
         // Reconcile once more under mutex_: a notification can race timer
         // expiry after WaitForMultipleObjects selects the timer handle.
         result.changed = generation_ != observed.generation;
+        result.high_resolution_timer_available_at_return =
+            high_resolution_available_.load(std::memory_order_acquire);
         finish_probe_wait(result);
         return result;
     }
@@ -309,13 +353,13 @@ public:
 
     void notify(PipelineWakeSource source = PipelineWakeSource::Lifecycle) {
         const auto index = static_cast<std::size_t>(source);
-        if (index < notification_counts_.size()) {
-            notification_counts_[index].fetch_add(1, std::memory_order_relaxed);
-        }
         bool should_wake = false;
         bool should_signal_timer_waiter = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            if (index < notification_counts_.size()) {
+                notification_counts_[index].fetch_add(1, std::memory_order_relaxed);
+            }
             ++generation_;
             should_wake = waiter_active_;
             should_signal_timer_waiter = high_resolution_waiter_active_;
@@ -348,11 +392,11 @@ public:
         return changed;
     }
 
-    bool wait_for_change_until_qpc_deadline(uint64_t observed_generation,
-                                            int64_t deadline_qpc) {
+    DeadlineWaitResult wait_for_change_until_qpc_deadline(uint64_t observed_generation,
+                                                          int64_t deadline_qpc) {
         ProbeSnapshot snapshot{};
         snapshot.generation = observed_generation;
-        return wait_for_change_high_resolution_probe(snapshot, deadline_qpc).changed;
+        return wait_for_change_high_resolution_probe(snapshot, deadline_qpc);
     }
 
     uint64_t notification_count(PipelineWakeSource source) const {
@@ -362,6 +406,7 @@ public:
     }
 
     void reset_notification_counts() {
+        std::lock_guard<std::mutex> lock(mutex_);
         for (auto& count : notification_counts_) count.store(0, std::memory_order_relaxed);
     }
 
@@ -369,7 +414,7 @@ private:
     bool wait_cv_until_qpc_deadline(std::unique_lock<std::mutex>& lock,
                                     const ProbeSnapshot& observed,
                                     int64_t deadline_qpc,
-                                    ProbeWaitResult& result) {
+                                    DeadlineWaitResult& result) {
         LARGE_INTEGER frequency{};
         LARGE_INTEGER now{};
         if (deadline_qpc <= 0 || !QueryPerformanceFrequency(&frequency) ||
@@ -388,7 +433,7 @@ private:
         });
     }
 
-    void finish_probe_wait(ProbeWaitResult& result) const {
+    void finish_probe_wait(DeadlineWaitResult& result) const {
         LARGE_INTEGER returned{};
         if (QueryPerformanceCounter(&returned)) result.wait_return_qpc = returned.QuadPart;
         result.generation_at_return = generation_;
@@ -408,7 +453,9 @@ private:
     std::atomic<DWORD> probe_last_notification_error_{ERROR_SUCCESS};
     HANDLE notification_event_ = nullptr;
     HANDLE high_resolution_timer_ = nullptr;
-    bool high_resolution_available_ = false;
+    DWORD notification_event_create_error_ = ERROR_SUCCESS;
+    DWORD timer_create_error_ = ERROR_SUCCESS;
+    std::atomic<bool> high_resolution_available_{ false };
     bool high_resolution_waiter_active_ = false;
 
     mutable std::mutex mutex_;

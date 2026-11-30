@@ -1478,6 +1478,20 @@ void SessionController::encode_loop() {
     uint64_t controller_wakeups = 0;
     uint64_t controller_video_deadline_wakeups = 0;
     uint64_t controller_power_check_wakeups = 0;
+    const bool high_resolution_timer_available_at_start =
+        pipeline_wake_->high_resolution_probe_wait_available();
+    const uint64_t notification_signal_failures_at_start =
+        pipeline_wake_->notification_signal_failure_count();
+    uint64_t qpc_deadline_waits = 0;
+    uint64_t high_resolution_timer_waits = 0;
+    uint64_t deadline_wait_fallbacks = 0;
+    uint64_t deadline_wait_error_count = 0;
+    uint64_t notification_signal_error_count = 0;
+    uint64_t timer_cancel_error_count = 0;
+    DWORD last_deadline_fallback_error = ERROR_SUCCESS;
+    DWORD last_deadline_wait_error = ERROR_SUCCESS;
+    DWORD last_notification_signal_error = ERROR_SUCCESS;
+    DWORD last_timer_cancel_error = ERROR_SUCCESS;
     const int64_t qpc_ticks_per_second = QPCClock::instance().frequency();
 #if defined(SR_LOCAL_RECORDING_PROBE)
     uint64_t deadline_wait_arms = 0;
@@ -2283,6 +2297,26 @@ void SessionController::encode_loop() {
                     L" fallback=condition_variable");
             }
             const bool wake_notified = probe_wait.changed;
+            if (frame_deadline_can_wake && requested_deadline_qpc > 0) {
+                ++qpc_deadline_waits;
+                if (probe_wait.used_high_resolution_timer) ++high_resolution_timer_waits;
+                if (probe_wait.fallback_used) {
+                    ++deadline_wait_fallbacks;
+                    last_deadline_fallback_error = probe_wait.fallback_error;
+                }
+                if (probe_wait.wait_error != ERROR_SUCCESS) {
+                    ++deadline_wait_error_count;
+                    last_deadline_wait_error = probe_wait.wait_error;
+                }
+                if (probe_wait.notification_signal_error != ERROR_SUCCESS) {
+                    ++notification_signal_error_count;
+                    last_notification_signal_error = probe_wait.notification_signal_error;
+                }
+                if (probe_wait.timer_cancel_error != ERROR_SUCCESS) {
+                    ++timer_cancel_error_count;
+                    last_timer_cancel_error = probe_wait.timer_cancel_error;
+                }
+            }
             const int64_t wait_end_qpc = probe_wait.wait_return_qpc;
             const bool immediate_generation_change = !probe_wait.blocked && probe_wait.changed;
             if (immediate_generation_change) ++immediate_generation_changes;
@@ -2332,10 +2366,32 @@ void SessionController::encode_loop() {
             }
             controller_wait_timing.record(qpc_delta_us(history.plan_qpc, wait_end_qpc));
 #else
-            const bool wake_notified = frame_deadline_can_wake && requested_deadline_qpc > 0
-                ? pipeline_wake_->wait_for_change_until_qpc_deadline(
-                    observed_wake_generation, requested_deadline_qpc)
-                : pipeline_wake_->wait_for_change(observed_wake_generation, sleep_for);
+            bool wake_notified = false;
+            if (frame_deadline_can_wake && requested_deadline_qpc > 0) {
+                const auto wait_result = pipeline_wake_->wait_for_change_until_qpc_deadline(
+                    observed_wake_generation, requested_deadline_qpc);
+                wake_notified = wait_result.changed;
+                ++qpc_deadline_waits;
+                if (wait_result.used_high_resolution_timer) ++high_resolution_timer_waits;
+                if (wait_result.fallback_used) {
+                    ++deadline_wait_fallbacks;
+                    last_deadline_fallback_error = wait_result.fallback_error;
+                }
+                if (wait_result.wait_error != ERROR_SUCCESS) {
+                    ++deadline_wait_error_count;
+                    last_deadline_wait_error = wait_result.wait_error;
+                }
+                if (wait_result.notification_signal_error != ERROR_SUCCESS) {
+                    ++notification_signal_error_count;
+                    last_notification_signal_error = wait_result.notification_signal_error;
+                }
+                if (wait_result.timer_cancel_error != ERROR_SUCCESS) {
+                    ++timer_cancel_error_count;
+                    last_timer_cancel_error = wait_result.timer_cancel_error;
+                }
+            } else {
+                wake_notified = pipeline_wake_->wait_for_change(observed_wake_generation, sleep_for);
+            }
 #endif
             if (wake_notified) {
 #if defined(SR_LOCAL_RECORDING_PROBE)
@@ -2372,6 +2428,14 @@ void SessionController::encode_loop() {
         : 0;
     const uint64_t output_fps_milli = output_duration_100ns > 0
         ? scheduled_output_frames * 10'000'000'000ULL / output_duration_100ns : 0;
+    const uint64_t notification_signal_failure_count =
+        pipeline_wake_->notification_signal_failure_count();
+    const uint64_t notification_signal_failure_delta =
+        notification_signal_failure_count >= notification_signal_failures_at_start
+            ? notification_signal_failure_count - notification_signal_failures_at_start : 0;
+    if (notification_signal_failure_delta > 0 && last_notification_signal_error == ERROR_SUCCESS) {
+        last_notification_signal_error = pipeline_wake_->last_notification_signal_error();
+    }
     diagnostics_.write_event(L"event=fixed_fps_summary requested_fps=" +
         std::to_wstring(pacer_.fps()) + L" synthetic_repeats=" +
         std::to_wstring(pacer_.emitted_repeats()) + L" missed_deadline_slots=" +
@@ -2381,7 +2445,25 @@ void SessionController::encode_loop() {
         std::to_wstring(output_fps_milli) + L" controller_wakeups=" +
         std::to_wstring(controller_wakeups) + L" controller_video_deadline_wakeups=" +
         std::to_wstring(controller_video_deadline_wakeups) + L" controller_power_check_wakeups=" +
-        std::to_wstring(controller_power_check_wakeups));
+        std::to_wstring(controller_power_check_wakeups) + L" high_resolution_timer_available_at_start=" +
+        (high_resolution_timer_available_at_start ? L"true" : L"false") +
+        L" high_resolution_timer_available_at_end=" +
+        (pipeline_wake_->high_resolution_probe_wait_available() ? L"true" : L"false") +
+        L" high_resolution_timer_create_error=" +
+        std::to_wstring(pipeline_wake_->timer_creation_error()) +
+        L" notification_event_create_error=" +
+        std::to_wstring(pipeline_wake_->notification_event_creation_error()) +
+        L" qpc_deadline_waits=" + std::to_wstring(qpc_deadline_waits) +
+        L" high_resolution_timer_waits=" + std::to_wstring(high_resolution_timer_waits) +
+        L" deadline_wait_fallbacks=" + std::to_wstring(deadline_wait_fallbacks) +
+        L" deadline_wait_error_count=" + std::to_wstring(deadline_wait_error_count) +
+        L" last_deadline_fallback_error=" + std::to_wstring(last_deadline_fallback_error) +
+        L" last_deadline_wait_error=" + std::to_wstring(last_deadline_wait_error) +
+        L" notification_signal_error_count=" + std::to_wstring(
+            (std::max)(notification_signal_error_count, notification_signal_failure_delta)) +
+        L" last_notification_signal_error=" + std::to_wstring(last_notification_signal_error) +
+        L" timer_cancel_error_count=" + std::to_wstring(timer_cancel_error_count) +
+        L" last_timer_cancel_error=" + std::to_wstring(last_timer_cancel_error));
 #if defined(SR_LOCAL_RECORDING_PROBE)
     const auto wait_timing = controller_wait_timing.snapshot();
     const auto wait_to_loop_timing = controller_wait_to_loop_timing.snapshot();

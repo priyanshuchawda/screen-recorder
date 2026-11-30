@@ -73,6 +73,10 @@ TEST(PipelineWakeProbe, CreationFailureFallsBackToRemainingDeadline) {
     const int64_t deadline = qpc_deadline_after(40ms);
     const auto result = wake.wait_for_change_high_resolution_probe(observed, deadline);
     EXPECT_FALSE(result.changed);
+    EXPECT_FALSE(result.high_resolution_timer_available_at_entry);
+    EXPECT_TRUE(result.fallback_used);
+    EXPECT_NE(result.fallback_error, ERROR_SUCCESS);
+    EXPECT_EQ(result.timer_create_error, ERROR_NOT_SUPPORTED);
     EXPECT_GE(result.wait_return_qpc, deadline);
 }
 
@@ -85,6 +89,8 @@ TEST(PipelineWakeProbe, ArmFailureFallsBackWithoutRestartingDeadline) {
     const auto result = wake.wait_for_change_high_resolution_probe(observed, deadline);
     EXPECT_FALSE(result.changed);
     EXPECT_NE(result.wait_error, ERROR_SUCCESS);
+    EXPECT_TRUE(result.fallback_used);
+    EXPECT_EQ(result.fallback_error, result.wait_error);
     EXPECT_GE(result.wait_return_qpc, deadline);
 }
 
@@ -97,6 +103,8 @@ TEST(PipelineWakeProbe, WaitFailureFallsBackAndRecomputesDeadline) {
     const auto result = wake.wait_for_change_high_resolution_probe(observed, deadline);
     EXPECT_FALSE(result.changed);
     EXPECT_NE(result.wait_error, ERROR_SUCCESS);
+    EXPECT_TRUE(result.fallback_used);
+    EXPECT_EQ(result.fallback_error, result.wait_error);
     EXPECT_GE(result.wait_return_qpc, deadline);
 }
 
@@ -173,6 +181,26 @@ TEST(PipelineWakeProbe, SignalFailureStillReturnsAtFiniteDeadline) {
     const auto result = waiter.get();
     EXPECT_TRUE(result.changed);
     EXPECT_NE(result.wait_error, ERROR_SUCCESS);
+    EXPECT_NE(result.notification_signal_error, ERROR_SUCCESS);
+}
+
+TEST(PipelineWakeProbe, ReusedSignalReportsTimerModeAndNotificationsPerWait) {
+    PipelineWakeSignal wake;
+    auto observed = wake.probe_snapshot();
+    const auto first = wake.wait_for_change_high_resolution_probe(
+        observed, qpc_deadline_after(20ms));
+    EXPECT_FALSE(first.changed);
+    EXPECT_EQ(first.used_high_resolution_timer, first.high_resolution_timer_available_at_entry);
+    EXPECT_EQ(first.high_resolution_timer_available_at_return,
+              wake.high_resolution_probe_wait_available());
+
+    observed = wake.probe_snapshot();
+    wake.notify(PipelineWakeSource::EncoderOutput);
+    const auto second = wake.wait_for_change_high_resolution_probe(
+        observed, qpc_deadline_after(100ms));
+    EXPECT_TRUE(second.changed);
+    EXPECT_FALSE(second.blocked);
+    EXPECT_EQ(second.notifications[static_cast<std::size_t>(PipelineWakeSource::EncoderOutput)], 1u);
 }
 
 TEST(PipelineWakeProbe, CancelFailureDisablesTimerButPreservesNotification) {
