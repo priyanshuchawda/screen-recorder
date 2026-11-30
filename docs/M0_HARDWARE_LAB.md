@@ -1151,3 +1151,33 @@ including motion, audio notifications, pause, cancellation, and shutdown. It
 does not yet justify enabling the timer mechanism in the production desktop
 recorder. CPU from the two controller paths is not an isolated timer-overhead
 comparison because only the experimental path delivered the full frame count.
+
+#### QPC-deadline hardening and isolated wait tests (2026-11-30)
+
+The recording-probe wait now receives the absolute QPC deadline rather than
+the controller's millisecond-rounded duration. It arms the one-shot timer from
+the remaining QPC interval immediately before waiting. The opt-in high-
+resolution wait is used only when an active CFR frame deadline can wake the
+controller; idle, pause, and other non-deadline waits retain the condition-
+variable path. Timer creation, arming, or wait failures fall back using the
+remaining time to the same QPC deadline. A failed event signal is recorded;
+the finite frame-deadline timer still bounds that wait. Timer cancellation is
+checked and stale signaled timer state is drained before rearming. Generation
+is reconciled again under the mutex after timer/event completion.
+
+The probe implementation is compiled into an isolated Windows test executable
+with test-only failure hooks, not into the production core. Its 12 tests cover
+notification before and during waits, deadline expiration, creation/arm/wait
+failure fallback, stale event and timer signals, multi-producer notifications,
+a notification after timer selection, event-signal failure, and timer-cancel
+failure. The focused tests and full registered suites passed in Debug and
+Release: 316/316 in each configuration. Existing C4324 alignment warnings in
+the bounded queues remain unchanged.
+
+No new integrated recording campaign was run for this code revision. At the
+time of validation, `GetSystemPowerStatus` reported AC disconnected and 80%
+battery; Balanced was the active Windows power plan. The prior AC/Balanced
+timer and recorder trials therefore remain evidence for the earlier candidate,
+not for this QPC-deadline hardening. Production scheduling remains unchanged,
+and the high-resolution path remains probe-only pending clean hardware
+validation of motion, audio, lifecycle, CPU overhead, and frame reliability.

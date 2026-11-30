@@ -2270,8 +2270,10 @@ void SessionController::encode_loop() {
 #if defined(SR_LOCAL_RECORDING_PROBE)
             LARGE_INTEGER wait_plan_qpc{};
             QueryPerformanceCounter(&wait_plan_qpc);
-            const auto probe_wait = high_resolution_wait_enabled
-                ? pipeline_wake_->wait_for_change_high_resolution_probe(wake_probe_snapshot, sleep_for)
+            const auto probe_wait = high_resolution_wait_enabled && frame_deadline_can_wake &&
+                    requested_deadline_qpc > 0
+                ? pipeline_wake_->wait_for_change_high_resolution_probe(
+                    wake_probe_snapshot, requested_deadline_qpc)
                 : pipeline_wake_->wait_for_change_probe(wake_probe_snapshot, sleep_for);
             if (probe_wait.wait_error != ERROR_SUCCESS) {
                 diagnostics_.write_event(L"event=probe_high_resolution_wait_error win32_error=" +
