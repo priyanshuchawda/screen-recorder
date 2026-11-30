@@ -1436,3 +1436,15 @@ probe harness. The battery-specific MFT/GPU/system-resource cause remains
 unresolved, as do matched AC/battery tests, focused motion ETW/GPU traces,
 same-controller recovery after startup failure, and long-duration calibrated
 A/V synchronization. No power-plan or affinity settings were changed.
+
+After commit `405d5035ab35398df2fac4451ee3071e6f5b58b1` was pushed, its clean
+Release recording probe was rebuilt and one additional 35-second 720p60,
+5-Mbps in-process motion run was performed on AC/Balanced with input audio
+disabled and the probe high-resolution wait enabled. The binary reported
+`working_tree=clean`; the wait reported timer availability. It captured 1,160
+frames and encoded 2,098 CFR frames, with zero missed slots, drops,
+backpressure, writer losses, or finalization failures. The recording outcome
+was complete and the probe's full-media validation passed. This single clean
+run supports that the committed candidate executes successfully on hardware;
+it is not a repeated baseline and still uses the probe harness rather than
+the desktop UI or the frozen independent workload.
