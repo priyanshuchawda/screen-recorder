@@ -88,6 +88,32 @@ TEST(EncoderBackpressureIntegration,
     EXPECT_EQ(scheduler.input_count(), 1u);
 }
 
+TEST(EncoderBackpressureIntegration,
+     FinalWaitRegistrationReceivesCapacityOpenedAfterSubmission) {
+    Scheduler scheduler(1, 1, 1, sizeof(int));
+    sr::PipelineWakeSignal wake;
+
+    // Model the controller's initial capacity check succeeding before this
+    // iteration submits its frame and consumes the last application slot.
+    ASSERT_TRUE(scheduler.input_capacity_available());
+    ASSERT_TRUE(scheduler.enqueue_input(10));
+    const auto observed_generation = wake.generation();
+
+    // The final pre-wait check is required to register after the submission.
+    EXPECT_FALSE(scheduler.register_input_capacity_waiter());
+    scheduler.grant_input(0);
+    ASSERT_TRUE(scheduler.take_input_request().has_value());
+    if (scheduler.mark_input_accepted()) {
+        wake.notify(sr::PipelineWakeSource::EncoderInputCapacity);
+    }
+
+    const auto result = wake.wait_for_change(observed_generation,
+                                             std::chrono::milliseconds(0));
+    EXPECT_TRUE(result);
+    EXPECT_EQ(wake.notification_count(
+                  sr::PipelineWakeSource::EncoderInputCapacity), 1u);
+}
+
 TEST(EncoderBackpressureIntegration, LifecycleNotificationCancelsCooperativeWaitPromptly) {
     Scheduler scheduler(1, 1, 1, sizeof(int));
     ASSERT_TRUE(scheduler.enqueue_input(10));

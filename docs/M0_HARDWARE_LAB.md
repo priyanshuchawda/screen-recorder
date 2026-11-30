@@ -1265,3 +1265,39 @@ M0 scheduler status: high-resolution QPC waiting remains probe-only. Static
 motion reliability, same-controller lifecycle behavior, calibrated decoded
 A/V synchronization, matched AC validation and timer energy/CPU overhead
 remain open. Do not promote these battery runs to the official baseline.
+
+#### Encoder-capacity wait audit (2026-11-30)
+
+The existing local motion campaign was inspected before making code changes.
+In its failed run, the two missed-slot diagnostics reported preceding waits
+with no CFR deadline armed and an `EncoderInputCapacity` notification delta
+of one. At the point of each miss the application input capacity was available
+again; capture and audio queues were empty, with no capture drops, queue drops,
+writer losses, or sink-write failures. The wait therefore resumed on a real
+capacity notification, rather than demonstrating a lost notification in that
+recorded run. The 32.860 ms and 111.586 ms intervals since the preceding
+successful encode call remain unexplained by the recorded 0.911/1.089 ms
+backpressure maxima. These counters cover different intervals and do not
+establish that MFT execution or encoder output cadence caused the gap.
+
+Source review did identify a separate check-to-sleep race: the controller
+registered a capacity waiter before its frame submission, but that submission
+could consume the last deferred-input slot. The final wait-planning check then
+observed no capacity and disabled the CFR deadline without registering a
+waiter. The final wait-planning path now uses the scheduler's atomic
+check-or-register operation. This preserves bounded queues and the existing
+notification path; it does not change encoder limits or frame-loss rules.
+
+Two focused regressions model this interleaving at the scheduler and
+controller-wake boundary. The full CTest suite passed 318/318 in both Debug
+and Release after the change. The Release `recording_probe` and desktop
+application both built successfully after the source change; final clean-commit
+provenance will be refreshed after committing. The hardware correction has
+not been retested. At validation time Windows reported Balanced power,
+58% battery, and discharging. Do not treat the earlier battery motion trials
+as validation of this correction or as official performance results.
+
+Current conclusion: the source-level lost-wake opportunity is closed, but the
+motion missed-slot cause and long encode-call gaps are not resolved. Repeat
+the matched motion trial on AC with the corrected clean Release build and
+retain a focused trace if a miss recurs.

@@ -2231,7 +2231,16 @@ void SessionController::encode_loop() {
 #endif
             auto sleep_for = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::hours(24));
-            if (machine_.is_recording() && pacer_.started() && encoder_->input_capacity_available()) {
+            // The frame submission above can consume the final deferred-input
+            // slot after the earlier capacity check/waiter registration. Close
+            // that check-to-sleep gap here: this operation either observes an
+            // available slot or atomically registers for the notification that
+            // opens one. Without it, the controller could sleep without a CFR
+            // deadline armed and without a capacity waiter.
+            const bool deadline_capacity_available =
+                machine_.is_recording() && pacer_.started() &&
+                encoder_->register_input_capacity_waiter();
+            if (deadline_capacity_available) {
 #if defined(SR_LOCAL_RECORDING_PROBE)
                 LARGE_INTEGER deadline_plan_qpc{};
                 QueryPerformanceCounter(&deadline_plan_qpc);

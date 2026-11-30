@@ -241,6 +241,23 @@ TEST(AsyncMftSchedulerTest, CapacityWaitRegistrationClosesCheckRegisterRace) {
     EXPECT_TRUE(scheduler.register_input_capacity_waiter());
 }
 
+TEST(AsyncMftSchedulerTest, FinalWaitCheckRegistersAfterSubmissionConsumesLastSlot) {
+    sr::AsyncMftScheduler<int, int> scheduler(1, 1, 4, 16);
+
+    // The controller's earlier capacity check can succeed, then its own frame
+    // submission can consume the last queue slot before the final wait plan.
+    ASSERT_TRUE(scheduler.input_capacity_available());
+    ASSERT_TRUE(scheduler.enqueue_input(1));
+    EXPECT_FALSE(scheduler.input_capacity_available());
+
+    // The final wait-plan check must atomically register for the capacity wake.
+    EXPECT_FALSE(scheduler.register_input_capacity_waiter());
+    scheduler.grant_input(0);
+    ASSERT_TRUE(scheduler.take_input_request().has_value());
+    EXPECT_TRUE(scheduler.mark_input_accepted());
+    EXPECT_TRUE(scheduler.input_capacity_available());
+}
+
 TEST(AsyncMftSchedulerTest, AcceptedInputWithoutWaiterDoesNotRequestCapacityWake) {
     sr::AsyncMftScheduler<int, int> scheduler(1, 1, 4, 16);
     ASSERT_TRUE(scheduler.enqueue_input(1));
