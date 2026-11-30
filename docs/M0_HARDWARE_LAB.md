@@ -876,3 +876,40 @@ GDI paint completion is not compositor presentation. The exact cause remains
 undetermined. Capture-side `SystemRelativeTime` correlated with per-frame ROI
 state, plus paint-state transition events, is needed before calling this a
 workload bug, compositor repeat, or encoder issue.
+
+### CFR shutdown-boundary follow-up (2026-11-30)
+
+The 120-second 60-FPS synchronization run above recorded four missed slots
+after `stop_requested`, while the encoder reported available input capacity and
+no backpressure. Source inspection showed that the scheduler remained active
+until the disk monitor and capture/audio producers had stopped. The controller
+now suppresses regular CFR deadlines as soon as the session enters `Stopping`;
+the worker remains alive to drain queued media, and its existing final-pending-
+frame path remains available. A focused unit test covers recording, stopping,
+inactive-encoder, and final-frame-drain policy.
+
+Two exploratory hardware runs were made with this change. The first used the
+probe's in-process `motion` workload at 1280x720@60, 5 Mbps, for 35 seconds,
+with audio disabled. It ended incomplete with 88 missed slots during active
+recording (first at 0.642 s, last at 34.319 s), 2,010 video frames, and no
+encoder-capacity shortages or backpressure. The largest reported conversion
+submission was 6.373 ms. FFmpeg decoded the file, but strict cadence/FPS
+verification failed. This run shows a separate active-recording 60-FPS
+scheduling weakness; it must not be attributed to shutdown or hidden by the
+shutdown-boundary correction.
+
+The second used the independent frozen workload at 1280x720@60, 5 Mbps, for
+30 seconds, with loopback-only audio. It completed with 1,802 video frames,
+exact 60-FPS presentation cadence, zero missed slots, zero writer discards,
+4,805/4,805 writer packets, and successful full FFprobe/FFmpeg verification.
+The run manifest reports battery power (78% before and after), Power Saver,
+Battery Saver off, and a 60.005-Hz internal display. The recorder binary was
+from the local modified tree; the independent workload artifact was built from
+the clean `aae34af8e472d8ba3d46b05fa1121f9e495230c0` checkout. This is a
+successful exploratory battery run, not an official AC benchmark and not a
+matched before/after comparison. Raw media and diagnostics remain local.
+
+The focused scheduling policy change and the smoke result support stopping
+regular CFR deadline production at the stop boundary, but the 35-second run
+shows that active 60-FPS reliability still needs investigation. No general
+60-FPS reliability claim is made.

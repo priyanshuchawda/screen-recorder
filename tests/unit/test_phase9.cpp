@@ -170,6 +170,25 @@ TEST(M4FixedFramePacer, HoldsOriginFrameUntilOpeningSlotIsScheduled) {
     EXPECT_TRUE(sr::should_drain_capture_queue(true, false, false));
 }
 
+TEST(M4FixedFramePacer, StopsRegularCfrDeadlinesAtStopRequestButAllowsDrain) {
+    EXPECT_TRUE(sr::should_advance_cfr_schedule(true, true));
+    EXPECT_FALSE(sr::should_advance_cfr_schedule(true, false));
+    EXPECT_FALSE(sr::should_advance_cfr_schedule(false, true));
+
+    sr::FixedFramePacer pacer(60);
+    pacer.begin(0);
+    ASSERT_TRUE(pacer.output_due(0));
+    EXPECT_EQ(pacer.emit_due(0, true), 0);
+
+    // The next slot is due, but a stop request suppresses regular scheduling.
+    EXPECT_FALSE(sr::should_advance_cfr_schedule(true, false));
+    EXPECT_EQ(pacer.next_deadline(), 166'666);
+
+    // Once producers have stopped, the controller can still emit one final
+    // pending frame on the next CFR grid point through the drain path.
+    EXPECT_EQ(pacer.emit_next(true), 166'666);
+}
+
 TEST(M4FixedFramePacer, StartupVideoTimeoutRequiresMissingOriginAndElapsedLimit) {
     EXPECT_FALSE(sr::startup_video_timeout_elapsed(false, 19'999, 20'000));
     EXPECT_TRUE(sr::startup_video_timeout_elapsed(false, 20'000, 20'000));

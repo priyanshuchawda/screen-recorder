@@ -1828,7 +1828,9 @@ void SessionController::encode_loop() {
             ? (std::max)(int64_t{0}, sync_.now_pts() - media_origin_session_pts) : 0;
         const bool session_accepts_video = machine_.is_recording() || machine_.is_stopping();
         const bool encode_active = encode_running_.load(std::memory_order_acquire);
-        const bool scheduled_deadline_due = encode_active && pacer_.output_due(now_pts);
+        const bool scheduled_deadline_due =
+            should_advance_cfr_schedule(encode_active, machine_.is_recording()) &&
+            pacer_.output_due(now_pts);
         const bool final_pending_frame = !encode_active &&
                                          pending_video_frame.has_value();
         const bool video_due = session_accepts_video &&

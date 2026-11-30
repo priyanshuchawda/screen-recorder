@@ -17,6 +17,13 @@ inline constexpr bool should_drain_capture_queue(
     return !media_origin_selected || first_video_slot_scheduled || !opening_frame_pending;
 }
 
+// Stop requests end the regular CFR cadence immediately. The controller may
+// keep its worker alive to drain producer queues and submit a final pending
+// image, but shutdown work must not create new scheduled frame deadlines.
+inline constexpr bool should_advance_cfr_schedule(bool encode_active, bool recording) {
+    return encode_active && recording;
+}
+
 inline constexpr bool startup_video_timeout_elapsed(
     bool media_timeline_started, uint64_t elapsed_ms, uint64_t timeout_ms) noexcept {
     return !media_timeline_started && elapsed_ms >= timeout_ms;
