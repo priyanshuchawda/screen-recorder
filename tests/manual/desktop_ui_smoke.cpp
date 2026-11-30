@@ -1,0 +1,278 @@
+#include <windows.h>
+#include <dwmapi.h>
+
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+constexpr wchar_t kCoverClass[] = L"ScreenRecorderM0SyntheticCover";
+constexpr wchar_t kRecorderClass[] = L"ScreenRecorderClass";
+constexpr int kStartId = 1001;
+constexpr int kStopId = 1002;
+constexpr int kPauseId = 1003;
+constexpr COLORREF kCoverColor = RGB(48, 8, 80);
+
+LRESULT CALLBACK cover_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_ERASEBKGND) return 1;
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps{};
+        HDC dc = BeginPaint(hwnd, &ps);
+        HBRUSH brush = CreateSolidBrush(kCoverColor);
+        RECT rc{};
+        GetClientRect(hwnd, &rc);
+        FillRect(dc, &rc, brush);
+        DeleteObject(brush);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    if (msg == WM_CLOSE || msg == WM_DESTROY) {
+        if (msg == WM_DESTROY) PostQuitMessage(0);
+        else DestroyWindow(hwnd);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+struct WindowSearch {
+    DWORD pid = 0;
+    HWND found = nullptr;
+};
+
+BOOL CALLBACK find_window(HWND hwnd, LPARAM param) {
+    auto* search = reinterpret_cast<WindowSearch*>(param);
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != search->pid) return TRUE;
+    wchar_t class_name[128]{};
+    if (GetClassNameW(hwnd, class_name, _countof(class_name)) > 0 &&
+        wcscmp(class_name, kRecorderClass) == 0) {
+        search->found = hwnd;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+HWND wait_for_main_window(DWORD pid, DWORD timeout_ms) {
+    const ULONGLONG end = GetTickCount64() + timeout_ms;
+    while (GetTickCount64() < end) {
+        WindowSearch search{ pid, nullptr };
+        EnumWindows(find_window, reinterpret_cast<LPARAM>(&search));
+        if (search.found) return search.found;
+        Sleep(100);
+    }
+    return nullptr;
+}
+
+bool send_click(HWND parent, int id) {
+    HWND button = GetDlgItem(parent, id);
+    if (!button || !IsWindowEnabled(button)) return false;
+    wchar_t class_name[64]{};
+    if (GetClassNameW(button, class_name, _countof(class_name)) <= 0 ||
+        _wcsicmp(class_name, L"Button") != 0) return false;
+    DWORD_PTR ignored = 0;
+    return SendMessageTimeoutW(button, BM_CLICK, 0, 0,
+        SMTO_ABORTIFHUNG | SMTO_BLOCK, 30000, &ignored) != 0;
+}
+
+bool wait_enabled(HWND parent, int id, bool enabled, DWORD timeout_ms) {
+    const ULONGLONG end = GetTickCount64() + timeout_ms;
+    while (GetTickCount64() < end) {
+        HWND control = GetDlgItem(parent, id);
+        if (!IsWindow(parent) || !control) return false;
+        if ((IsWindowEnabled(control) != FALSE) == enabled) return true;
+        Sleep(100);
+    }
+    return false;
+}
+
+bool wait_caption(HWND parent, int id, const wchar_t* expected, DWORD timeout_ms) {
+    const ULONGLONG end = GetTickCount64() + timeout_ms;
+    while (GetTickCount64() < end) {
+        HWND control = GetDlgItem(parent, id);
+        if (!IsWindow(parent) || !control) return false;
+        wchar_t text[128]{};
+        DWORD_PTR copied = 0;
+        if (SendMessageTimeoutW(control, WM_GETTEXT, _countof(text),
+                reinterpret_cast<LPARAM>(text), SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                1000, &copied) && wcscmp(text, expected) == 0) return true;
+        Sleep(100);
+    }
+    return false;
+}
+
+bool wait_for_idle(HWND window) {
+    return wait_enabled(window, kStartId, true, 90000) &&
+           wait_enabled(window, kStopId, false, 5000);
+}
+
+std::vector<std::filesystem::path> mp4_files(const std::filesystem::path& dir) {
+    std::vector<std::filesystem::path> files;
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        if (it->is_regular_file(ec) && it->path().extension() == L".mp4" &&
+            it->path().filename().wstring().find(L".partial.") == std::wstring::npos)
+            files.push_back(it->path());
+    }
+    return files;
+}
+
+bool desktop_is_covered(HWND cover, int x, int y, int width, int height) {
+    RECT rc{};
+    if (!GetWindowRect(cover, &rc) || rc.left != x || rc.top != y ||
+        rc.right != x + width || rc.bottom != y + height) return false;
+    HDC screen = GetDC(nullptr);
+    if (!screen) return false;
+    const POINT points[] = {{x + 3, y + 3}, {x + width / 2, y + height / 2},
+                            {x + width - 4, y + height - 4}};
+    bool ok = true;
+    for (const auto& point : points) {
+        if (GetPixel(screen, point.x, point.y) != kCoverColor) ok = false;
+    }
+    ReleaseDC(nullptr, screen);
+    return ok;
+}
+
+bool run_recording(HWND window, bool exercise_pause, std::wstring& error) {
+    if (!send_click(window, kStartId)) { error = L"Start control unavailable or click failed"; return false; }
+    if (!wait_enabled(window, kStopId, true, 30000) ||
+        !wait_enabled(window, kPauseId, true, 30000)) {
+        error = L"Recorder did not enter active state";
+        return false;
+    }
+    if (exercise_pause) {
+        Sleep(1500);
+        if (!send_click(window, kPauseId) || !wait_caption(window, kPauseId, L"Resume", 10000)) {
+            error = L"Pause transition was not observed";
+            return false;
+        }
+        Sleep(1000);
+        if (!send_click(window, kPauseId) || !wait_caption(window, kPauseId, L"Pause", 10000)) {
+            error = L"Resume transition was not observed";
+            return false;
+        }
+    }
+    Sleep(2500);
+    if (!send_click(window, kStopId)) { error = L"Stop control unavailable or click failed"; return false; }
+    if (!wait_for_idle(window)) { error = L"Asynchronous stop did not return the UI to Idle"; return false; }
+    return true;
+}
+
+void best_effort_stop(HWND window) {
+    if (!window || !IsWindow(window)) return;
+    HWND stop = GetDlgItem(window, kStopId);
+    if (stop && IsWindowEnabled(stop)) send_click(window, kStopId);
+    wait_for_idle(window);
+}
+} // namespace
+
+int wmain(int argc, wchar_t** argv) {
+    if (argc != 3) {
+        fwprintf(stderr, L"usage: desktop_ui_smoke.exe <ScreenRecorderUiSmoke.exe> <empty-output-dir>\n");
+        return 2;
+    }
+    const std::filesystem::path app_path = std::filesystem::absolute(argv[1]);
+    const std::filesystem::path output_dir = std::filesystem::absolute(argv[2]);
+    std::error_code ec;
+    std::filesystem::create_directories(output_dir, ec);
+    if (ec || !std::filesystem::is_empty(output_dir, ec) || ec) {
+        fwprintf(stderr, L"output directory must exist or be creatable and empty\n");
+        return 2;
+    }
+
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = cover_proc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.hbrBackground = CreateSolidBrush(kCoverColor);
+    wc.lpszClassName = kCoverClass;
+    if (!RegisterClassExW(&wc)) return 3;
+
+    const int x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    const int y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    const int width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    const int height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    HWND cover = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        kCoverClass, L"Synthetic-only M0 UI test surface", WS_POPUP,
+        x, y, width, height, nullptr, nullptr, wc.hInstance, nullptr);
+    if (!cover) return 4;
+    SetWindowPos(cover, HWND_TOPMOST, x, y, width, height,
+        SWP_SHOWWINDOW | SWP_NOACTIVATE);
+    ShowWindow(cover, SW_SHOWNOACTIVATE);
+    UpdateWindow(cover);
+    DwmFlush();
+    Sleep(250);
+    if (!desktop_is_covered(cover, x, y, width, height)) {
+        fwprintf(stderr, L"synthetic cover did not verify across the virtual desktop; recording aborted\n");
+        DestroyWindow(cover);
+        return 5;
+    }
+
+    SetEnvironmentVariableW(L"SCREEN_RECORDER_UI_SMOKE_OUTPUT_DIR", output_dir.c_str());
+    std::wstring command = L"\"" + app_path.wstring() + L"\"";
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(app_path.c_str(), command.data(), nullptr, nullptr, FALSE,
+            CREATE_UNICODE_ENVIRONMENT, nullptr, app_path.parent_path().c_str(), &startup, &process)) {
+        fwprintf(stderr, L"CreateProcess failed: %lu\n", GetLastError());
+        DestroyWindow(cover);
+        return 6;
+    }
+
+    HWND main = wait_for_main_window(process.dwProcessId, 30000);
+    std::wstring error;
+    bool success = main && wait_enabled(main, kStartId, true, 30000);
+    std::vector<std::filesystem::path> first_files;
+    std::vector<std::filesystem::path> second_files;
+    if (success) success = run_recording(main, true, error);
+    if (success) first_files = mp4_files(output_dir);
+    if (success && first_files.size() != 1) {
+        error = L"first recording did not produce exactly one MP4";
+        success = false;
+    }
+    if (success) success = run_recording(main, false, error);
+    if (success) second_files = mp4_files(output_dir);
+    if (success && second_files.size() != 2) {
+        error = L"second recording did not produce exactly two MP4s total";
+        success = false;
+    }
+
+    if (!success) best_effort_stop(main);
+    if (main && IsWindow(main)) PostMessageW(main, WM_CLOSE, 0, 0);
+    const DWORD app_wait = WaitForSingleObject(process.hProcess, 15000);
+    if (app_wait == WAIT_TIMEOUT) {
+        success = false;
+        error = L"desktop app did not exit after WM_CLOSE; sending a final stop and close";
+        best_effort_stop(main);
+        if (main && IsWindow(main)) PostMessageW(main, WM_CLOSE, 0, 0);
+        if (WaitForSingleObject(process.hProcess, 10000) == WAIT_TIMEOUT) {
+            // The cover remains active until the app has exited, so this
+            // emergency cleanup cannot expose the underlying desktop.
+            TerminateProcess(process.hProcess, 99);
+            WaitForSingleObject(process.hProcess, 5000);
+        }
+    }
+
+    std::wofstream report(output_dir / L"desktop-ui-smoke-report.txt", std::ios::trunc);
+    report << L"result=" << (success ? L"passed" : L"failed") << L"\n"
+           << L"synthetic_cover_verified=1\n"
+           << L"camera_and_audio_capture=disabled_in_smoke_build\n"
+           << L"start_pause_resume_stop=complete_first_session=" << (first_files.size() == 1) << L"\n"
+           << L"second_recording_stop=complete_second_session=" << (second_files.size() == 2) << L"\n";
+    if (!error.empty()) report << L"error=" << error << L"\n";
+    for (const auto& file : second_files) {
+        report << L"mp4=" << file.filename().wstring() << L" bytes="
+               << std::filesystem::file_size(file, ec) << L"\n";
+    }
+    report.close();
+
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    DestroyWindow(cover);
+    UnregisterClassW(kCoverClass, wc.hInstance);
+    return success ? 0 : 1;
+}

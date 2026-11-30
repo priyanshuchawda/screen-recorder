@@ -1958,11 +1958,11 @@ void SessionController::encode_loop() {
 #endif
         const bool session_accepts_video = machine_.is_recording() || machine_.is_stopping();
         const bool encode_active = encode_running_.load(std::memory_order_acquire);
-        const bool scheduled_deadline_due =
+        const bool scheduled_deadline_candidate_due =
             should_advance_cfr_schedule(encode_active, machine_.is_recording()) &&
             pacer_.output_due(now_pts);
 #if defined(SR_LOCAL_RECORDING_PROBE)
-        if (scheduled_deadline_due) {
+        if (scheduled_deadline_candidate_due) {
             deadline_observation_lateness_timing.record(static_cast<uint64_t>(
                 (std::max)(int64_t{0}, now_pts - pacer_.next_deadline()) / 10));
         }
@@ -1970,10 +1970,10 @@ void SessionController::encode_loop() {
         const bool final_pending_frame = !encode_active &&
                                          pending_video_frame.has_value();
         const bool video_due = session_accepts_video &&
-                               (scheduled_deadline_due || final_pending_frame);
+                               (scheduled_deadline_candidate_due || final_pending_frame);
         bool encoder_has_capacity = encoder_->input_capacity_available();
         if (!encoder_has_capacity && session_accepts_video) {
-            if (scheduled_deadline_due) encoder_capacity_blocked_since_last_output = true;
+            if (scheduled_deadline_candidate_due) encoder_capacity_blocked_since_last_output = true;
             if (encoder_->register_input_capacity_waiter()) {
                 // Capacity opened between the initial check and waiter
                 // registration. Reevaluate now; no notification can be lost.
@@ -1993,7 +1993,13 @@ void SessionController::encode_loop() {
                     EncoderBackpressureMetrics::Clock::now());
             }
         }
-        const bool deadline_due = scheduled_deadline_due && encoder_has_capacity;
+        // Recheck and linearize ordinary frame admission against Stop. A slot
+        // observed due above is not admitted until capacity is available and
+        // this short state-machine lock confirms Recording. Stop can proceed
+        // immediately after admission; the already-admitted slot retains its
+        // pre-stop PTS and may finish without holding lifecycle locks.
+        const bool deadline_due = scheduled_deadline_candidate_due && encoder_has_capacity &&
+                                  machine_.try_begin_regular_video_submission();
         const bool final_frame_can_submit = final_pending_frame && encoder_has_capacity;
         if (session_accepts_video && (deadline_due || final_frame_can_submit)) {
             const bool has_new_frame = pending_video_frame.has_value();

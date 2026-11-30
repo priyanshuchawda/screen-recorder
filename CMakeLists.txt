@@ -108,6 +108,24 @@ add_executable(ScreenRecorder WIN32
 target_include_directories(ScreenRecorder PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(ScreenRecorder PRIVATE screen_recorder_core)
 
+# Local-only desktop UI smoke target. It exercises the real Win32 controls and
+# recording controller while overriding camera/audio/output settings only in
+# this process; it is excluded from normal builds and never writes user config.
+add_executable(ScreenRecorderUiSmoke WIN32 EXCLUDE_FROM_ALL
+    ${APP_SRC}
+)
+target_include_directories(ScreenRecorderUiSmoke PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_definitions(ScreenRecorderUiSmoke PRIVATE SR_LOCAL_DESKTOP_UI_SMOKE)
+target_link_libraries(ScreenRecorderUiSmoke PRIVATE screen_recorder_core)
+
+# Native Win32 driver for the isolated desktop UI smoke. It covers every
+# display with a synthetic topmost surface before launching the smoke target.
+add_executable(desktop_ui_smoke EXCLUDE_FROM_ALL
+    tests/manual/desktop_ui_smoke.cpp
+)
+target_compile_definitions(desktop_ui_smoke PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
+target_link_libraries(desktop_ui_smoke PRIVATE user32 gdi32 dwmapi)
+
 # Read-only M0 inventory probe. This queries the same preferred D3D11 adapter
 # and hardware encoder enumeration as the recorder without starting capture or
 # creating a recording file.

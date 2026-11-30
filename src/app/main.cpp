@@ -1032,6 +1032,17 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow)
 
     // Load persisted settings and apply to storage + encoder profile
     g_settings.load();
+#if defined(SR_LOCAL_DESKTOP_UI_SMOKE)
+    // The local desktop smoke target uses an isolated output directory and
+    // disables camera/audio capture without changing the user's settings file.
+    g_settings.camera_overlay_enabled = false;
+    wchar_t smoke_output_dir[MAX_PATH]{};
+    const DWORD smoke_output_length = GetEnvironmentVariableW(
+        L"SCREEN_RECORDER_UI_SMOKE_OUTPUT_DIR", smoke_output_dir, _countof(smoke_output_dir));
+    if (smoke_output_length > 0 && smoke_output_length < _countof(smoke_output_dir)) {
+        g_settings.output_dir = smoke_output_dir;
+    }
+#endif
     if (!g_settings.output_dir.empty()) {
         g_storage.setOutputDirectory(g_settings.output_dir);
     }
@@ -1067,6 +1078,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow)
             }
         }
     );
+#if defined(SR_LOCAL_DESKTOP_UI_SMOKE)
+    if (!g_controller.set_audio_sources_enabled(false, false)) {
+        SR_LOG_ERROR(L"Desktop UI smoke could not disable audio sources before recording.");
+        return 5;
+    }
+#endif
 
     WNDCLASSEXW wc{};
     wc.cbSize        = sizeof(wc);
