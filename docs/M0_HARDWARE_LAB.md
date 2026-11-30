@@ -1181,3 +1181,87 @@ timer and recorder trials therefore remain evidence for the earlier candidate,
 not for this QPC-deadline hardening. Production scheduling remains unchanged,
 and the high-resolution path remains probe-only pending clean hardware
 validation of motion, audio, lifecycle, CPU overhead, and frame reliability.
+
+#### Clean Release scheduler validation on the target laptop (2026-11-30)
+
+The QPC-deadline candidate was committed as `9337db46a8a01ee958003039729033e36ff74665`
+on `feat/m0-m4-integration`, then rebuilt in Release from a clean tree. Recorder
+SHA-256 was
+`db05e847094fc1b64727f64707b93f0e7569753a061396b3e1b1ebd37735ed02`; frozen
+workload SHA-256 was
+`1e10aaf6e480d608d98210068a40da50c1071b9a18810ab62c3596223352b77d`. All
+following campaigns were explicitly exploratory. Windows reported the
+Balanced plan, Battery power, and Battery Saver off; AC was disconnected.
+Battery fell from 71% to 63% across these short tests. These are not official
+AC reference results.
+
+The matched scheduler comparison used 1280x720 at 60 FPS, 5 Mbps, 35 seconds,
+the same clean binaries and static workload, no input audio, and the same
+Balanced/battery conditions. Three runs at 65% battery used the existing
+condition-variable path; three runs beginning at 64% used the opt-in
+high-resolution timer plus notification event:
+
+| Wait path | Complete runs | Missed CFR slots | Decoded FPS range | Deadline-wake lateness P95 bucket |
+| --- | ---: | ---: | ---: | ---: |
+| Condition variable | 0/3 | 94, 84, 91 | 57.31–57.60 | 32.768 ms |
+| High-resolution timer | 3/3 | 0, 0, 0 | 60.00 | 1.024 ms |
+
+The high-resolution path's P99 lateness bucket was 2.048 ms, with per-run
+maximum lateness of 3.674–5.251 ms. The condition-variable path's per-run
+maximum was 25.124–25.967 ms. Percentiles are histogram bucket upper bounds.
+The candidate therefore demonstrated a repeatable static 60 FPS reliability
+improvement under these battery conditions. This does not establish lower CPU
+or energy use: the condition-variable recordings were incomplete. Their
+normalized process CPU readings were 1.27–1.40%, compared with 1.81–2.13% for
+the successful high-resolution runs, and cannot be interpreted as a fair
+efficiency comparison.
+
+Additional high-resolution trials on the same clean Release build:
+
+| Workload | Audio mode | Runs | Missed slots | Median normalized recorder CPU | Media / source result |
+| --- | --- | ---: | --- | ---: | --- |
+| Static 720p60 | Disabled | 3/3 | 0 each | 1.86% | Full decode passed; silent AAC track present |
+| Static 720p60 | Loopback enabled, no playback | 3/3 | 0 each | 1.63% | Full decode passed; loopback reported 0 source packets |
+| Flash/tone workload, 720p60 recording, 30 Hz workload | Loopback only | 3/3 at 36 s | 0 each | 2.61% | 18/18 generated markers; loopback observed 3,604–3,606 packets; full decode passed |
+| Motion 720p60 | Disabled | 2/3 | 0, 0, 6 | 3.32% median of successful runs | One run was incomplete; its decoded video was 59.83 FPS |
+
+The first static run used `AudioExpectation=absent` and failed only because the
+recorder writes a continuous silent AAC stream when both input sources are
+disabled. That failed evidence is retained locally. Repeating with the
+container's actual expected AAC track produced the three successful results
+above; no verifier threshold was changed.
+
+The initial 35-second flash/tone campaign also produced a harness boundary
+failure: audio queued 18 markers through the 35-second endpoint while the
+visual scheduler reported 17 markers before stopping. All three files decoded
+and had zero missed CFR slots, but the run reports were correctly marked
+failed. Repeating for 36 seconds produced 18 expected and queued markers in
+each run and passed. This validates active digital loopback capture and
+recording integrity; the detector did not calculate decoded-content A/V
+offset. The visual reference remains GDI paint completion and the audio clock
+estimates queued render position, so this is not calibrated compositor or
+physical playback synchronization.
+
+The one failed motion run recorded six missed slots, no queue drops or writer
+losses, and two encoder input backpressure/recovery episodes (maximum wait
+1.089 ms). Miss events occurred after waits for encoder-capacity notifications
+with no CFR deadline armed while input capacity was unavailable. The preceding
+successful encode-call gaps were 32.860 ms and 111.586 ms; the MFT input
+processing P95 was in the 16.384 ms histogram bucket. These observations make
+encoder readiness and output cadence candidates for further investigation,
+but do not prove causality. The other two motion runs passed, so active 60 FPS
+motion reliability is still not established.
+
+Campaigns and raw MP4s, diagnostics, inventory snapshots and CSV files are
+preserved outside Git under the local `_diagnostics/m0-local-evidence`
+directory; none are tracked. The source tree remained clean during those
+runs. This machine reported approximately 63% battery at the end, Balanced
+plan, and Battery Saver off. No system power plan change was needed because
+Balanced was already active. No production scheduler switch, ETW trace, GPU
+engine, thermal or energy measurement was made in this continuation.
+
+M0 scheduler status: high-resolution QPC waiting remains probe-only. Static
+60 FPS battery reliability is supported by matched exploratory trials;
+motion reliability, same-controller lifecycle behavior, calibrated decoded
+A/V synchronization, matched AC validation and timer energy/CPU overhead
+remain open. Do not promote these battery runs to the official baseline.
