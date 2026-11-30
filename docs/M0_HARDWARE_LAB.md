@@ -913,3 +913,35 @@ The focused scheduling policy change and the smoke result support stopping
 regular CFR deadline production at the stop boundary, but the 35-second run
 shows that active 60-FPS reliability still needs investigation. No general
 60-FPS reliability claim is made.
+
+### Analysis of the 88-slot active-recording failure
+
+The preserved 35-second diagnostic was re-parsed event by event. All 88 miss
+events were single-slot misses and were observed before the stop request. They
+were spread through the run: 15/14/14/11/14/11/9 misses in successive 5-second
+windows. Inter-miss spacing had a 328 ms median (37 ms minimum, 1.491 s
+maximum), so the events were intermittent rather than confined to startup or
+shutdown. At the observation point, the scheduler was 16.713–29.876 ms past the
+last missed deadline (21.212 ms median, 28.662 ms P95). The previously reported
+4.545 ms median and 13.209 ms maximum are lateness relative to the subsequently
+emitted deadline, not relative to the missed deadline.
+
+Every miss reported encoder input capacity available, zero backpressure
+attempts, zero pending inputs, and a conversion submission maximum of 6.373 ms.
+The run ended with 941 captured frames, 2,010 accepted/encoded/written video
+frames, 88 missed slots, zero capture drops, and zero writer losses. Periodic
+writer samples show queue high-water mark 4 packets, 458 us maximum WriteSample
+latency and 256 us P95. These observations make encoder input saturation and
+the media-writer queue unlikely explanations for this run; they do not establish
+that GPU scheduling or all driver waits were idle.
+
+The diagnostic includes aggregate wake-source counts (941 capture, 2,010
+encoder-output, no audio notifications) and 1,196 timer-deadline wakeups, but it
+does not timestamp each requested deadline, wait return, queue-drain interval,
+or frame submission. It therefore cannot separate timer expiry delay from
+thread ready delay or controller work. A bounded in-memory timing summary and
+per-miss queue/previous-encode-call context have been compiled into the manual
+recording probe for the next controlled capture; the normal desktop build does
+not take the added QPC samples. No timer mechanism or thread priority has been
+changed. The current machine is on battery, so no new matched
+hardware matrix run was made during this analysis.
