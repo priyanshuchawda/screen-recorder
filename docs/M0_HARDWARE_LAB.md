@@ -1818,7 +1818,7 @@ ten-minute trial; battery motion reliability remains separately unresolved.
 
 ## M0 closure handoff (2026-12-01)
 
-**Status: closure candidate; ready for final independent review.** The M0
+**Status: closed with documented limitations.** The M0
 hardware inventory, measurement workflow, M4.1 integration, recording-path
 correctness fixes, baseline campaigns, and desktop runtime smoke are complete
 to the extent supported by the evidence below. The remaining defects and
@@ -1833,8 +1833,9 @@ recording is required to prepare this review.
 | --- | --- | ---: | ---: |
 | 640x360@15, 1 Mbps, static | 3 x 120 s, AC, Power Saver plan, Battery Saver off; clean Release provenance; 3/3 complete, strict verification and full decode pass; zero missed CFR slots and writer/capture losses | 0.890% | 149.1 / 129.9 MiB |
 | 1280x720@30, 5 Mbps, scrolling | 3 x 120 s, same AC campaign conditions; clean Release provenance; 3/3 complete, strict verification and full decode pass; zero missed CFR slots and writer/capture losses | 1.892% | 182.5 / 178.8 MiB |
-| 1920x1080@60, 10 Mbps, motion | 3 x 120 s, same AC campaign conditions; recorder media 3/3 complete and verified, zero recorder CFR misses or writer/capture losses; one workload run missed two requested updates, so whole-harness success was 2/3 | 2.888% | 226.4 / 216.8 MiB |
-| 1280x720@60, 5 Mbps, independent motion | Later AC/Balanced retest: 3 x 120 s with recorder CFR 0/0/0 and media 3/3; workload 2/3 due one missed update in a separate run | 1.35% | 181.5 / 176.2 MiB |
+| 1920x1080@60, 10 Mbps, motion | Original AC/Power Saver reference: 3 x 120 s; 3/3 full-harness successes, clean provenance, strict verification and full decode; zero missed CFR slots or writer/capture losses | 2.888% | 226.4 / 216.8 MiB |
+| 1920x1080@60, 10 Mbps, independent motion | Later AC/Balanced retest: 3 x 120 s; recorder media 3/3 complete with zero recorder CFR misses or writer/capture losses, but one workload run missed two requested updates (whole-harness success 2/3) | 1.53% | 225.7 / 215.0 MiB |
+| 1280x720@60, 5 Mbps, independent motion | Later AC/Balanced retest: 3 x 120 s; media and workload verification passed 3/3, zero recorder CFR misses or writer/capture losses | 1.35% | 181.5 / 176.2 MiB |
 
 CPU utilization and memory values are recorder-process measurements, not
 whole-system energy results. The static case encoded repeated CFR frames from
@@ -1855,9 +1856,10 @@ valid negative evidence despite successful AC groups.
 | A/V content and sustained recording evidence | Partial, documented | 165/165 markers in earlier reports and 300/300 in the ten-minute trial; low fitted drift, but six extra one-frame dark interruptions remain; physical display/speaker latency is out of scope |
 | Startup recovery, pause/resume, stop-paused and desktop UI flow | Validated in tested cases | Same-controller watchdog recovery probes and normal Release GUI Start/Pause/Resume/Stop/second-session smoke passed; installed application and shortcut were not replaced |
 | Concurrent stop/teardown race | Open follow-up | Deterministic state-machine admission test passes; complete controller/GPU/MFT stop interleaving has not been exercised |
-| Strict sustained 60 FPS reliability | Known limitation | Existing ten-minute 720p60 recording has one CFR gap at approximately 323.783 s; no cause established. Confirmation run skipped by instruction |
-| Battery motion reliability | Known limitation; carry into M5 | Three failed battery 720p60 runs and 413 missed slots; battery/AC trials were not fully matched and cause remains unproven. Do not claim battery 60 FPS motion is validated |
-| GPU engine, energy and thermal attribution | Limited, nonblocking | Quick Sync execution is verified; precise Video Encode utilization, package energy, thermal flags and recorder-attributable battery energy remain unavailable or incomplete |
+| Strict sustained 60 FPS reliability | Accepted known limitation; [issue #167](https://github.com/priyanshuchawda/screen-recorder/issues/167) | Existing ten-minute 720p60 recording has one CFR gap at approximately 323.783 s; no cause established. Confirmation run skipped by instruction |
+| Battery motion reliability | Accepted known limitation; carry into M5; [issue #168](https://github.com/priyanshuchawda/screen-recorder/issues/168) | Three failed battery 720p60 runs and 413 missed slots; battery/AC trials were not fully matched and cause remains unproven. Do not claim battery 60 FPS motion is validated |
+| GPU engine, energy and thermal attribution | Accepted measurement limitation; [issue #170](https://github.com/priyanshuchawda/screen-recorder/issues/170) | Quick Sync execution is verified; precise Video Encode utilization, package energy, thermal flags and recorder-attributable battery energy remain unavailable or incomplete |
+| Full-controller concurrent stop/teardown | Accepted validation gap; [issue #169](https://github.com/priyanshuchawda/screen-recorder/issues/169) | Deterministic admission test passes, but full controller/GPU/MFT teardown interleavings have not been exercised |
 
 ### Branch, provenance and review boundary
 
@@ -1865,8 +1867,8 @@ At the start of this closure-note update, branch `feat/m0-m4-integration` had
 a clean working tree and local HEAD matched `origin/feat/m0-m4-integration` at
 `fe60163375b9ce6c9ffdf812d5a2131d748d84fa`. A fresh fetch confirmed
 `origin/main` at `5162abd42ae13b9966b53d39c9051928d9ba9b0f` is an ancestor; the
-integration branch was 64 commits ahead and had not been merged. This final
-closure note is an additional documentation-only commit. Since production
+integration branch was 64 commits ahead and had not been merged. Subsequent
+closure-note corrections were documentation-only commits. Since production
 executable commit `75a02646d6b8283c7dd7573bb5f6795c96644dd8`, the only changed
 paths are this hardware report and `tests/manual/desktop_ui_smoke.cpp`; the
 production source is unchanged. The desktop binary SHA-256 and embedded commit
