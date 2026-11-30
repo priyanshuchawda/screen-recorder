@@ -185,7 +185,9 @@ public:
             if (!high_resolution_available_.load(std::memory_order_acquire)) {
                 result.fallback_used = true;
                 result.fallback_error = notification_event_create_error_ != ERROR_SUCCESS
-                    ? notification_event_create_error_ : timer_create_error_;
+                    ? notification_event_create_error_
+                    : (timer_create_error_ != ERROR_SUCCESS ? timer_create_error_
+                        : high_resolution_disable_error_.load(std::memory_order_acquire));
                 result.changed = wait_cv_until_qpc_deadline(lock, observed, deadline_qpc, result);
             } else {
                 high_resolution_waiter_active_ = true;
@@ -343,6 +345,16 @@ public:
         result.changed = generation_ != observed.generation;
         result.high_resolution_timer_available_at_return =
             high_resolution_available_.load(std::memory_order_acquire);
+        if (!result.high_resolution_timer_available_at_return &&
+            result.fallback_error == ERROR_SUCCESS) {
+            result.fallback_error = result.notification_signal_error != ERROR_SUCCESS
+                ? result.notification_signal_error
+                : (result.timer_cancel_error != ERROR_SUCCESS ? result.timer_cancel_error
+                    : result.wait_error);
+        }
+        if (result.fallback_error != ERROR_SUCCESS) {
+            high_resolution_disable_error_.store(result.fallback_error, std::memory_order_release);
+        }
         finish_probe_wait(result);
         return result;
     }
@@ -456,6 +468,7 @@ private:
     DWORD notification_event_create_error_ = ERROR_SUCCESS;
     DWORD timer_create_error_ = ERROR_SUCCESS;
     std::atomic<bool> high_resolution_available_{ false };
+    std::atomic<DWORD> high_resolution_disable_error_{ ERROR_SUCCESS };
     bool high_resolution_waiter_active_ = false;
 
     mutable std::mutex mutex_;

@@ -94,6 +94,26 @@ TEST(PipelineWakeProbe, ArmFailureFallsBackWithoutRestartingDeadline) {
     EXPECT_GE(result.wait_return_qpc, deadline);
 }
 
+TEST(PipelineWakeProbe, RepeatedFallbackRetainsRuntimeFailureReason) {
+    PipelineWakeSignal wake;
+    if (!wake.high_resolution_probe_wait_available()) GTEST_SKIP();
+    wake.fail_next_timer_arm_for_test();
+    auto observed = wake.probe_snapshot();
+    const auto first = wake.wait_for_change_high_resolution_probe(
+        observed, qpc_deadline_after(30ms));
+    ASSERT_TRUE(first.fallback_used);
+    ASSERT_EQ(first.fallback_error, ERROR_INVALID_FUNCTION);
+    EXPECT_FALSE(first.high_resolution_timer_available_at_return);
+
+    observed = wake.probe_snapshot();
+    const auto second = wake.wait_for_change_high_resolution_probe(
+        observed, qpc_deadline_after(30ms));
+    EXPECT_TRUE(second.fallback_used);
+    EXPECT_EQ(second.fallback_error, ERROR_INVALID_FUNCTION);
+    EXPECT_EQ(second.timer_create_error, ERROR_SUCCESS);
+    EXPECT_FALSE(second.high_resolution_timer_available_at_entry);
+}
+
 TEST(PipelineWakeProbe, WaitFailureFallsBackAndRecomputesDeadline) {
     PipelineWakeSignal wake;
     if (!wake.high_resolution_probe_wait_available()) GTEST_SKIP();

@@ -2302,7 +2302,8 @@ void SessionController::encode_loop() {
                 if (probe_wait.used_high_resolution_timer) ++high_resolution_timer_waits;
                 if (probe_wait.fallback_used) {
                     ++deadline_wait_fallbacks;
-                    last_deadline_fallback_error = probe_wait.fallback_error;
+                    if (probe_wait.fallback_error != ERROR_SUCCESS)
+                        last_deadline_fallback_error = probe_wait.fallback_error;
                 }
                 if (probe_wait.wait_error != ERROR_SUCCESS) {
                     ++deadline_wait_error_count;
@@ -2375,7 +2376,8 @@ void SessionController::encode_loop() {
                 if (wait_result.used_high_resolution_timer) ++high_resolution_timer_waits;
                 if (wait_result.fallback_used) {
                     ++deadline_wait_fallbacks;
-                    last_deadline_fallback_error = wait_result.fallback_error;
+                    if (wait_result.fallback_error != ERROR_SUCCESS)
+                        last_deadline_fallback_error = wait_result.fallback_error;
                 }
                 if (wait_result.wait_error != ERROR_SUCCESS) {
                     ++deadline_wait_error_count;

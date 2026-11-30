@@ -233,7 +233,7 @@ int wmain(int argc, wchar_t** argv) {
             L"Usage: recording_probe OUTPUT_DIRECTORY SECONDS [15] "
             L"[--pause-resume|--stop-paused] [--fps 30|60] "
             L"[--startup-delay-ms 1..1000] [--expect-drain-timeout] "
-            L"[--expect-startup-failure] "
+            L"[--expect-startup-failure] [--same-controller-second-session] "
             L"[--profile WIDTHxHEIGHT@FPS@BITRATE_BPS] "
             L"[--scenario static|fine-text|cursor|scrolling|coding|motion|av-sync] "
             L"[--audio-mode both|loopback-only|microphone-only|none] "
@@ -249,6 +249,7 @@ int wmain(int argc, wchar_t** argv) {
     bool fps_override = false;
     bool expect_drain_timeout = false;
     bool expect_startup_failure = false;
+    bool same_controller_second_session = false;
     uint32_t startup_delay_ms = 0;
     bool external_workload = false;
     bool microphone_enabled = true;
@@ -282,6 +283,9 @@ int wmain(int argc, wchar_t** argv) {
         } else if (wcscmp(argv[i], L"--expect-startup-failure") == 0 &&
                    !expect_startup_failure) {
             expect_startup_failure = true;
+        } else if (wcscmp(argv[i], L"--same-controller-second-session") == 0 &&
+                   !same_controller_second_session) {
+            same_controller_second_session = true;
         } else if (wcscmp(argv[i], L"--external-workload") == 0 && !external_workload) {
             external_workload = true;
         } else if (wcscmp(argv[i], L"--workload-start-signal") == 0 && i + 1 < argc && workload_start_signal.empty()) {
@@ -352,10 +356,13 @@ int wmain(int argc, wchar_t** argv) {
 #endif
     if (expect_startup_failure != suppress_capture_requested ||
         (expect_startup_failure && (expect_drain_timeout || startup_delay_requested ||
-                                    pause_resume_test || stop_paused_test))) {
+                                    pause_resume_test || stop_paused_test)) ||
+        (same_controller_second_session && expect_drain_timeout) ||
+        (same_controller_second_session && expect_startup_failure && seconds < 21)) {
         std::fwprintf(stderr,
             L"--expect-startup-failure requires SR_PROBE_SUPPRESS_CAPTURE_FRAMES=1 "
-            L"and excludes other fault scenarios.\n");
+            L"and excludes drain-timeout, startup-delay and pause scenarios; "
+            L"failure recovery needs at least 21 seconds.\n");
         return 2;
     }
     if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) return 3;
@@ -583,6 +590,70 @@ int wmain(int argc, wchar_t** argv) {
                 partial_path.replace(extension_position, std::size(final_extension) - 1,
                                      L".partial.mp4");
                 if (!verify_partial_media(partial_path)) result = 15;
+            }
+        }
+        if (same_controller_second_session) {
+            const std::wstring first_session_path = controller.output_path();
+            const auto first_session_outcome = controller.last_recording_outcome();
+            const bool first_outcome_valid = expect_startup_failure
+                ? first_session_outcome == sr::RecordingOutcome::FailedPartialKept
+                : first_session_outcome == sr::RecordingOutcome::Complete;
+            std::fwprintf(stdout,
+                L"event=same_controller_session index=1 outcome=%ls path=%ls\n",
+                sr::recording_outcome_name(first_session_outcome), first_session_path.c_str());
+            if (!first_outcome_valid) {
+                std::fwprintf(stderr, L"FAIL: first session outcome was not as expected for recovery.\n");
+                result = 16;
+            }
+            if (expect_startup_failure && !SetEnvironmentVariableW(
+                    L"SR_PROBE_SUPPRESS_CAPTURE_FRAMES", nullptr)) {
+                std::fwprintf(stderr, L"FAIL: could not disable first-session capture suppression.\n");
+                result = 17;
+            }
+
+            stop_requested.store(false, std::memory_order_release);
+            if (!controller.start()) {
+                std::fwprintf(stderr, L"FAIL: same-controller second session did not start.\n");
+                result = 18;
+            } else {
+                const std::wstring second_session_path = controller.output_path();
+                std::fwprintf(stdout, L"event=same_controller_session index=2 state=started path=%ls\n",
+                              second_session_path.c_str());
+                const ULONGLONG second_deadline = GetTickCount64() +
+                    static_cast<ULONGLONG>(seconds) * 1000;
+                bool second_quit = false;
+                while (!second_quit && !stop_requested.load(std::memory_order_acquire) &&
+                       GetTickCount64() < second_deadline) {
+                    MSG msg{};
+                    while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                        if (msg.message == WM_QUIT) { second_quit = true; break; }
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                    Sleep(10);
+                }
+                if (!controller.stop()) {
+                    std::fwprintf(stderr, L"FAIL: same-controller second session did not stop.\n");
+                    result = 19;
+                }
+                const auto second_outcome = controller.last_recording_outcome();
+                const auto second_diagnostics = sr::SessionDiagnostics::path_for_output(
+                    controller.output_path());
+                const bool diagnostics_present = std::filesystem::exists(
+                    std::filesystem::path(second_diagnostics));
+                const bool media_present = std::filesystem::exists(
+                    std::filesystem::path(second_session_path));
+                std::fwprintf(stdout,
+                    L"event=same_controller_session index=2 outcome=%ls media_present=%u diagnostics_present=%u path=%ls\n",
+                    sr::recording_outcome_name(second_outcome), media_present ? 1u : 0u,
+                    diagnostics_present ? 1u : 0u, second_session_path.c_str());
+                if (second_outcome != sr::RecordingOutcome::Complete || !media_present ||
+                    !diagnostics_present ||
+                    second_session_path == first_session_path) {
+                    std::fwprintf(stderr,
+                        L"FAIL: second same-controller session did not independently complete.\n");
+                    result = 20;
+                }
             }
         }
         std::fwprintf(stdout,

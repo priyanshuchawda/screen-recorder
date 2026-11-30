@@ -1528,3 +1528,68 @@ stop-boundary verification, and a long calibrated A/V trial remain open. Matched
 battery/AC resource attribution remains exploratory
 hardware characterization, not a reason to change timer or encoder behavior
 without new evidence. Raw recordings and ETLs remain local.
+
+#### Same-controller recovery and final local checks (2026-11-30)
+
+The local Release probe was rebuilt from the `9fe88d140169332cd119943666cb7a415f6a72d0`
+tree with the current uncommitted fallback-diagnostic and same-controller
+probe changes. Its build event correctly reports `working_tree=dirty`; these
+hardware results are exploratory and are not clean-provenance benchmarks.
+
+Two consecutive 8-second 640x360@15 static, no-audio sessions on one
+`SessionController` both completed. Each wrote 120 CFR frames, had zero missed
+slots, queue drops, writer losses or finalization failures, and reported the
+high-resolution timer available at session start and end. FFmpeg decoded both
+files successfully. A second same-instance test suppressed WGC delivery: the
+watchdog classified session 1 as `failed_partial_kept` after 20,243 ms from
+request (20,000 ms active timeout), with 75 suppressed callbacks and no audio
+queue loss. Session 2 then completed a 21-second 640x360@15 recording with 315
+encoded frames, zero missed slots/drops and successful full FFmpeg decoding.
+Its timer was available at both session boundaries. The deliberately failed
+first session remains a failure-path artifact, not a successful recording.
+
+The independent marker detector was run against existing generated references
+and passed zero, positive and negative offsets, known drift, missing/duplicate
+markers, timestamp offsets/AAC priming, and 15/60 FPS cases.
+
+A new 120-second requested 1280x720@60, 5-Mbps loopback-only A/V run was
+attempted as a smoke-class experiment from the dirty tree on AC/Balanced with
+Battery Saver off. It stopped after 40.733 seconds when the recorder's terminal
+capture-queue-loss guard fired: 1,240 captured frames, 2,444 encoded/written
+frames, 7 queue drops, zero missed CFR slots, zero writer loss, and reconciled
+writer accounting. Full FFmpeg decode and continuous stream timing passed, but
+the duration and complete-recording assertions failed. The independent
+workload logged 1,258 generated updates out of 3,600 requested, one missed
+update, and 21/21 scheduled tone markers. Independent decoded-media analysis
+matched 20/20 visible/audio markers: median signed/absolute offset +3.33 ms,
+P95 absolute error 20.5 ms, maximum 30.0 ms, linear-fit drift +27.81 ms/min,
+and detector uncertainty 18.33 ms. This short, incomplete trial is exploratory;
+its GDI visual timestamp limitation and detector uncertainty still apply. The
+recording and all raw diagnostics remain local under
+`m0-local-evidence/avsync-live-20261130/m0-final-120s-60fps/`.
+
+The subsequent short pause/resume plus second-session probe did not exercise
+that lifecycle: the recorder immediately reported `disk_space_low` in both
+sessions and preserved zero-byte partial files. At the follow-up check, C: had
+about 65 MiB free, below the recorder's 500-MB safety floor. No evidence files
+were deleted. Further recordings and long-duration tests were stopped to avoid
+writing into a critically low-space volume. Resolve disk capacity before
+retrying pause/resume, stop-while-paused, stop-boundary or ten-minute tests.
+
+The actual desktop GUI flow was not exercised. The user authorized screen
+content capture, but both available UI automation runtimes failed during
+initialization with `The system cannot find the path specified`, before a
+window could be selected or any UI action taken. The Release and Debug desktop
+executables build, but that is not runtime GUI validation. Do not modify the
+installed application or shortcut; resume GUI validation when the automation
+runtime is usable, using the local Release executable.
+
+Final local validation for these source changes: Release and Debug builds of
+`ScreenRecorder`, `recording_probe`, and test targets succeeded; full CTest
+passed 322/322 in each configuration. Existing C4324 bounded-queue alignment
+padding warnings remain. M0 stays open: the same-controller normal and
+watchdog-recovery paths passed on the probe, but pause/resume and stop-while-
+paused remain unverified due to the disk guard; actual desktop UI, stop-boundary
+hardware validation, and sustained calibrated A/V remain pending. The battery
+motion regression is still an unresolved limitation, and the incomplete
+120-second attempt above is preserved as a failure rather than excluded.
