@@ -23,6 +23,7 @@ public:
     using WriteCallback = std::function<bool(Packet&)>;
     using WorkerSetup = std::function<bool()>;
     using WorkerTeardown = std::function<void()>;
+    using ProgressCallback = std::function<void(uint64_t, uint64_t)>;
 
     explicit AsyncMediaWriter(const MediaQueueLimits& limits = MediaQueueLimits{})
         : queue_(limits) {}
@@ -40,7 +41,12 @@ public:
         samples_written_.store(0, std::memory_order_relaxed);
         write_failures_.store(0, std::memory_order_relaxed);
         drain_ms_.store(0, std::memory_order_relaxed);
+        drain_timed_out_.store(false, std::memory_order_relaxed);
         close_requested_ns_.store(0, std::memory_order_relaxed);
+        {
+            std::lock_guard completion_lock(completion_mutex_);
+            worker_drain_complete_ = false;
+        }
         failed_.store(false, std::memory_order_release);
         {
             std::lock_guard ready_lock(ready_mutex_);
@@ -80,7 +86,11 @@ public:
         return result;
     }
 
-    bool finish() {
+    // Bound queued-media draining. A synchronous vendor WriteSample call is
+    // not safely cancellable, so after the deadline the active call must still
+    // return before worker-owned COM objects can be torn down.
+    bool finish(std::chrono::milliseconds drain_timeout = std::chrono::seconds(15),
+                ProgressCallback progress = {}) {
         std::lock_guard operation_lock(operation_mutex_);
         {
             std::lock_guard lock(lifecycle_mutex_);
@@ -91,9 +101,44 @@ public:
             queue_.close();
             started_.store(false, std::memory_order_release);
         }
+        bool timed_out = false;
+        const auto deadline = std::chrono::steady_clock::now() + drain_timeout;
+        auto next_progress = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        {
+            std::unique_lock completion_lock(completion_mutex_);
+            while (!worker_drain_complete_) {
+                const auto wake_at = (std::min)(deadline, next_progress);
+                if (completion_cv_.wait_until(completion_lock, wake_at,
+                                              [this] { return worker_drain_complete_; })) {
+                    break;
+                }
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= deadline) {
+                    timed_out = true;
+                    drain_timed_out_.store(true, std::memory_order_release);
+                    failed_.store(true, std::memory_order_release);
+                    completion_lock.unlock();
+                    queue_.close_and_discard();
+                    completion_lock.lock();
+                    completion_cv_.wait(completion_lock, [this] { return worker_drain_complete_; });
+                    break;
+                }
+                if (progress && now >= next_progress) {
+                    const auto written = samples_written_.load(std::memory_order_relaxed);
+                    const auto accepted = samples_accepted_.load(std::memory_order_relaxed);
+                    next_progress = now + std::chrono::seconds(5);
+                    completion_lock.unlock();
+                    try { progress(written, accepted); } catch (...) {}
+                    completion_lock.lock();
+                }
+            }
+        }
+        // Drain is now bounded. Teardown still runs on the worker that owns
+        // Sink Writer; an uninterruptible sink Finalize/driver call can delay
+        // join and is deliberately not detached or force-terminated.
         if (worker_.joinable()) worker_.join();
         const auto state = snapshot();
-        return !state.failed && state.queue.packet_count == 0 &&
+        return !timed_out && !state.failed && state.queue.packet_count == 0 &&
                state.samples_accepted == state.samples_written &&
                state.queue.discarded_packets == 0;
     }
@@ -116,6 +161,7 @@ public:
         uint64_t drain_ms = 0;
         bool failed = false;
         bool started = false;
+        bool drain_timed_out = false;
     };
 
     Snapshot snapshot() const {
@@ -124,7 +170,8 @@ public:
                 write_failures_.load(std::memory_order_relaxed),
                 drain_ms_.load(std::memory_order_relaxed),
                 failed_.load(std::memory_order_acquire),
-                started_.load(std::memory_order_acquire)};
+                started_.load(std::memory_order_acquire),
+                drain_timed_out_.load(std::memory_order_acquire)};
     }
 
     bool failed() const { return failed_.load(std::memory_order_acquire); }
@@ -147,6 +194,7 @@ private:
                 write_failures_.fetch_add(1, std::memory_order_relaxed);
             }
             signal_worker_ready(false);
+            signal_worker_drain_complete();
             return;
         }
         signal_worker_ready(true);
@@ -169,12 +217,14 @@ private:
                 break;
             }
             samples_written_.fetch_add(1, std::memory_order_relaxed);
+            completion_cv_.notify_all();
         }
 
         int64_t drain_started = close_requested_ns_.load(std::memory_order_acquire);
         if (drain_started == 0) drain_started = now_ns();
         const uint64_t elapsed_ns = static_cast<uint64_t>((std::max)(int64_t{0}, now_ns() - drain_started));
         drain_ms_.store(elapsed_ns / 1'000'000, std::memory_order_release);
+        signal_worker_drain_complete();
 
         try {
             if (teardown) teardown();
@@ -182,6 +232,14 @@ private:
             failed_.store(true, std::memory_order_release);
             write_failures_.fetch_add(1, std::memory_order_relaxed);
         }
+    }
+
+    void signal_worker_drain_complete() {
+        {
+            std::lock_guard lock(completion_mutex_);
+            worker_drain_complete_ = true;
+        }
+        completion_cv_.notify_all();
     }
 
     void signal_worker_ready(bool succeeded) {
@@ -203,16 +261,20 @@ private:
     mutable std::mutex lifecycle_mutex_;
     std::mutex ready_mutex_;
     std::condition_variable ready_cv_;
+    std::mutex completion_mutex_;
+    std::condition_variable completion_cv_;
     std::thread worker_;
     std::atomic<uint64_t> samples_accepted_{0};
     std::atomic<uint64_t> samples_written_{0};
     std::atomic<uint64_t> write_failures_{0};
     std::atomic<uint64_t> drain_ms_{0};
+    std::atomic<bool> drain_timed_out_{false};
     std::atomic<int64_t> close_requested_ns_{0};
     std::atomic<bool> failed_{false};
     std::atomic<bool> started_{false};
     bool worker_ready_ = false;
     bool worker_setup_succeeded_ = false;
+    bool worker_drain_complete_ = true;
 };
 
 } // namespace sr

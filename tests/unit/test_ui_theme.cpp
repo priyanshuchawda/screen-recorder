@@ -90,6 +90,8 @@ TEST(UiThemeTest, MainWindowMinimumSizeAllowsResizableChrome) {
 }
 
 TEST(UiThemeTest, StatusVisualKeepsIdleQuiet) {
+    const sr::ui::StatusVisual default_visual{};
+    EXPECT_FALSE(default_visual.animated);
     const auto idle = sr::ui::status_visual(sr::ui::StatusTone::Idle, true);
 
     EXPECT_EQ(idle.accent, sr::ui::kStatusIdle);

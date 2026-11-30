@@ -152,3 +152,40 @@ TEST(AsyncMediaWriterTest, WorkerSetupFailureDiscardsQueuedMedia) {
     EXPECT_EQ(snapshot.samples_written, 0u);
 }
 
+TEST(AsyncMediaWriterTest, DrainDeadlineDiscardsQueuedPacketsButWaitsForActiveWriteOwnership) {
+    Writer writer({4, 64, 50'000'000});
+    std::promise<void> entered;
+    std::promise<void> unblock;
+    auto release = unblock.get_future().share();
+    std::atomic<unsigned> calls{0};
+    ASSERT_TRUE(writer.start([&](Writer::Packet&) {
+        if (calls.fetch_add(1) == 0) {
+            entered.set_value();
+            release.wait();
+        }
+        return true;
+    }));
+    ASSERT_EQ(writer.enqueue(make_packet(0)), sr::MediaQueueResult::Accepted);
+    ASSERT_EQ(entered.get_future().wait_for(2s), std::future_status::ready);
+    ASSERT_EQ(writer.enqueue(make_packet(1)), sr::MediaQueueResult::Accepted);
+    ASSERT_EQ(writer.enqueue(make_packet(2)), sr::MediaQueueResult::Accepted);
+
+    auto finish = std::async(std::launch::async, [&] {
+        return writer.finish(20ms);
+    });
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (!writer.snapshot().drain_timed_out && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(1ms);
+    }
+    ASSERT_TRUE(writer.snapshot().drain_timed_out);
+    EXPECT_EQ(finish.wait_for(0ms), std::future_status::timeout);
+
+    unblock.set_value();
+    EXPECT_EQ(finish.wait_for(2s), std::future_status::ready);
+    EXPECT_FALSE(finish.get());
+    const auto final = writer.snapshot();
+    EXPECT_EQ(final.samples_written, 1u);
+    EXPECT_EQ(final.queue.discarded_packets, 2u);
+    EXPECT_EQ(final.samples_accepted, 3u);
+}
+

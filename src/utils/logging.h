@@ -27,6 +27,16 @@ inline std::wstring& persistent_log_path() {
     return value;
 }
 
+inline std::wstring& persistent_log_session_id() {
+    static std::wstring value;
+    return value;
+}
+
+inline std::wstring current_persistent_log_session_id() {
+    std::lock_guard<std::mutex> lock(persistent_log_mutex());
+    return persistent_log_session_id();
+}
+
 inline bool write_persistent_log_line(const std::wstring& path,
                                       const std::wstring& line) {
     if (path.empty()) return false;
@@ -75,11 +85,20 @@ public:
             try {
                 SYSTEMTIME now{};
                 GetLocalTime(&now);
+                LARGE_INTEGER qpc{};
+                static const LONGLONG qpc_frequency = [] {
+                    LARGE_INTEGER value{};
+                    return QueryPerformanceFrequency(&value) ? value.QuadPart : 0LL;
+                }();
+                QueryPerformanceCounter(&qpc);
                 wchar_t timestamped[4096]{};
+                const std::wstring session_id = current_persistent_log_session_id();
                 _snwprintf_s(timestamped, _countof(timestamped), _TRUNCATE,
-                             L"%04u-%02u-%02u %02u:%02u:%02u.%03u %s",
+                             L"%04u-%02u-%02u %02u:%02u:%02u.%03u log_session_id=%s log_qpc_ticks=%lld log_qpc_frequency=%lld %s",
                              now.wYear, now.wMonth, now.wDay,
                              now.wHour, now.wMinute, now.wSecond, now.wMilliseconds,
+                             session_id.empty() ? L"unscoped" : session_id.c_str(),
+                             qpc.QuadPart, qpc_frequency,
                              line.c_str());
                 queue_.push_back({ path, timestamped });
             } catch (...) {
@@ -141,9 +160,11 @@ inline PersistentLogWriter& persistent_log_writer() {
     return *writer;
 }
 
-inline void set_persistent_log_path(const std::wstring& path) {
+inline void set_persistent_log_path(const std::wstring& path,
+                                    const std::wstring& session_id = L"") {
     std::lock_guard<std::mutex> lock(persistent_log_mutex());
     persistent_log_path() = path;
+    persistent_log_session_id() = session_id;
 }
 
 inline void clear_persistent_log_path() {

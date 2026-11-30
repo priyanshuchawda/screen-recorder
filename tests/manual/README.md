@@ -2,10 +2,10 @@
 
 The opt-in `recording_probe` exercises the production capture, microphone,
 loopback, encoder, and muxer on the current Windows device. Its small animated
-window provides a visible motion reference. It records the real desktop and
-microphone, so use a private disposable directory and do not publish the output.
-It never uploads a recording. The probe is not part of the default build or
-CTest run.
+window provides a visible motion reference. By default it records the real
+desktop and both audio sources, so use a private disposable directory and do
+not publish the output. It never uploads a recording. The probe is not part of
+the default build or CTest run.
 
 From the repository root in PowerShell:
 
@@ -16,6 +16,20 @@ New-Item -ItemType Directory -Path $probeOutput | Out-Null
 .\build\Release\recording_probe.exe $probeOutput 150 15
 ```
 
+For isolated audio-source checks, select `both`, `loopback-only`, or
+`microphone-only`. Disabled sources are not initialized or started. The
+production application continues to use both sources by default.
+
+```powershell
+.\build\Release\recording_probe.exe $probeOutput 20 `
+  --profile 640x360@15@1000000 --audio-mode loopback-only
+```
+
+For an active loopback check, play a known low-level digital signal through the
+selected Windows render endpoint during the recording, then verify nonzero
+loopback packet counts and the decoded AAC waveform. A valid AAC stream without
+the expected signal is not an active loopback pass.
+
 For hardware pause-path checks, add `--pause-resume` to pause for three seconds
 and then resume, or `--stop-paused` to request stop while paused. Use at least
 six seconds for either scenario; the probe requires a `complete` result.
@@ -25,6 +39,23 @@ six seconds for either scenario; the probe requires a `complete` result.
 .\build\Release\recording_probe.exe $probeOutput 30 15 --stop-paused
 ```
 
+To validate the one-time slow-start CFR bootstrap with real hardware encoding and
+an MP4, request a delay before the first GPU conversion. The delay is compiled
+only into the opt-in probe core. These runs record the desktop and microphone;
+use a private disposable output directory. Test 30 and 60 FPS separately:
+
+```powershell
+.\build\Release\recording_probe.exe $probeOutput 20 --fps 30 --startup-delay-ms 70
+.\build\Release\recording_probe.exe $probeOutput 20 --fps 60 --startup-delay-ms 500
+```
+
+The probe fails if the delay was not triggered or if the recording outcome is
+not `complete`. Check the diagnostics for `video_timeline_started` and
+`video_startup_hold_completed`, then use FFprobe to confirm consecutive video
+packet timestamps and nominal frame durations, with audio remaining on the
+shared session clock. Repeat with 70 ms at 60 FPS and 500 ms at 30 FPS if the
+first two runs pass.
+
 Keep the animated window visible and wait for the process to stop. The output
 path and counters are printed to the console; the diagnostics file is under
 `_diagnostics` in the supplied output directory. Check the entire video for
@@ -33,27 +64,56 @@ durations and packet timestamps with `ffprobe`. Check logs for stalled writes,
 queue drops, and the stop/finalize summary. A run without audible input does
 not establish microphone intelligibility or loopback quality.
 
-To exercise the watchdog with an injected audio-write delay, build
-the same probe and set the following variable only in the test shell before
-running it:
+To exercise audio-writer stall handling with an injected delay, build
+the same probe and set the following variables only in the test shell before
+running it. An 18-second stall is longer than the writer's 15-second queued-media
+drain deadline; expect a retained partial MP4 and use `--expect-drain-timeout`.
+Shorter injected stalls can be used to exercise the watchdog without asserting a
+drain timeout, but queue saturation can still trigger terminal media loss first.
 
 ```powershell
 $env:SR_PROBE_STALL_AUDIO = '1'
 $env:SR_PROBE_STALL_AUDIO_MS = '18000' # optional; 1–120000 ms, default 18000
-$env:SR_PROBE_STALL_AUDIO_AFTER_WRITES = '1' # optional; default first audio write
-.\build\Release\recording_probe.exe $probeOutput 60
+$env:SR_PROBE_STALL_AUDIO_AFTER_WRITES = '20' # let initial media reach the sink first
+.\build\Release\recording_probe.exe $probeOutput 60 --expect-drain-timeout
 Remove-Item Env:SR_PROBE_STALL_AUDIO
 Remove-Item Env:SR_PROBE_STALL_AUDIO_MS -ErrorAction SilentlyContinue
 Remove-Item Env:SR_PROBE_STALL_AUDIO_AFTER_WRITES -ErrorAction SilentlyContinue
 ```
 
 Pass `15` as the optional third argument to use the 360p/15 fps profile;
-omit it to use 1080p/60 fps. The watchdog should report `event=mux_write_stalled`, request a stop, and
-finalize after the injected delay returns. The delay is compiled only into a
+omit it to use 1080p/60 fps. If the active-write watchdog fires, diagnostics
+should report `event=recording_loss stage=watchdog_mux_write_stall`; a queue
+rejection can instead latch terminal loss before the watchdog fires. The probe
+should request a stop and finalize after the injected delay returns. The delay is compiled only into a
 separate probe-only copy of the recording core, never the production app. The
 probe exits with a failure if the requested injection was not actually triggered
-or if the finalized outcome is not `incomplete` for the injected stall (the
-bounded capture queue is expected to report the frames it could not retain).
-A normal run must report `complete`.
+or if its expected outcome is not observed. With `--expect-drain-timeout`, it
+requires `failed_partial_kept`, exact packet reconciliation and a decodable
+partial. Without that flag, it expects `incomplete`; queue saturation may still
+cause a drain timeout if the active write outlasts the drain deadline. A normal
+run must report `complete`.
 A permanently blocked operating-system call cannot be safely
 interrupted by this watchdog; the partial file may still require recovery.
+
+To exercise the writer's 15-second queued-media drain deadline, use disposable
+probe content and an injected delay of at least 18 seconds. The probe expects
+`failed_partial_kept`, checks for `writer_drain_timed_out=1`, and requires the
+diagnostics to satisfy `accepted = written + discarded`. It also requires a
+nonempty retained `.partial.mp4`, then probes and fully decodes it with FFprobe
+and FFmpeg. Ensure both executables are on `PATH` before this test:
+
+```powershell
+$env:SR_PROBE_STALL_AUDIO = '1'
+$env:SR_PROBE_STALL_AUDIO_MS = '18000'
+$env:SR_PROBE_STALL_AUDIO_AFTER_WRITES = '20'
+.\build\Release\recording_probe.exe $probeOutput 60 --fps 30 --expect-drain-timeout
+Remove-Item Env:SR_PROBE_STALL_AUDIO
+Remove-Item Env:SR_PROBE_STALL_AUDIO_MS
+Remove-Item Env:SR_PROBE_STALL_AUDIO_AFTER_WRITES
+```
+
+This verifies the queue-drain timeout, packet accounting, and best-effort
+partial-file recovery after the injected active write returns. It does not test safely interrupting a
+permanently hung operating-system or vendor-driver call; the worker remains
+joined and retains its COM resources until that call returns.

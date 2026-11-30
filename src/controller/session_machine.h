@@ -56,6 +56,15 @@ public:
         return state_;
     }
 
+    // Linearization point for an ordinary CFR video submission. A successful
+    // admission belongs to the recording timeline even if Stop transitions
+    // immediately afterward. The caller must release this method's lock
+    // before conversion or encoder work; no lifecycle lock spans GPU/MFT calls.
+    bool try_begin_regular_video_submission() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return state_ == SessionState::Recording;
+    }
+
     // Attempt a state transition. Returns true if valid, false if rejected
     bool transition(SessionEvent event) {
         SessionState old_state = SessionState::Idle;

@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "id": "motion",
+  "description": "Full-display dark field with a deterministic moving high-contrast shape.",
+  "minimum_duration_seconds": 30,
+  "workload_fps": 60,
+  "recording_profile": { "width": 1920, "height": 1080, "fps": 60, "bitrate_bps": 10000000 },
+  "audio_expectation": "required"
+}

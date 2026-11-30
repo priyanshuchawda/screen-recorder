@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://screen-recorder.invalid/schemas/scenario.schema.json",
+  "title": "Synthetic desktop workload scenario",
+  "type": "object",
+  "required": ["schema_version", "id", "description", "minimum_duration_seconds", "workload_fps", "recording_profile", "audio_expectation"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "id": { "enum": ["static", "fine-text", "cursor", "scrolling", "coding", "motion", "av-sync"] },
+    "description": { "type": "string" },
+    "minimum_duration_seconds": { "type": "integer", "minimum": 1 },
+    "workload_fps": { "type": "integer", "minimum": 0 },
+    "recording_profile": {
+      "type": "object", "required": ["width", "height", "fps", "bitrate_bps"],
+      "properties": { "width": { "type": "integer" }, "height": { "type": "integer" }, "fps": { "type": "integer" }, "bitrate_bps": { "type": "integer" } },
+      "additionalProperties": false
+    },
+    "audio_expectation": { "enum": ["required", "absent"] }
+  },
+  "additionalProperties": false
+}

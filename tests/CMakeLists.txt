@@ -13,6 +13,7 @@ FetchContent_MakeAvailable(googletest)
 
 # Collect all unit test sources
 file(GLOB_RECURSE UNIT_TEST_SRC CONFIGURE_DEPENDS unit/*.cpp)
+list(FILTER UNIT_TEST_SRC EXCLUDE REGEX ".*/test_pipeline_wake_probe\\.cpp$")
 
 if(UNIT_TEST_SRC)
     add_executable(unit_tests ${UNIT_TEST_SRC})
@@ -28,6 +29,19 @@ if(UNIT_TEST_SRC)
     include(GoogleTest)
     gtest_discover_tests(unit_tests)
 endif()
+
+# Compile the probe-only wait path in its own translation unit. Do not link
+# screen_recorder_core here: that target intentionally sees the production
+# header configuration without SR_LOCAL_RECORDING_PROBE.
+add_executable(pipeline_wake_probe_tests unit/test_pipeline_wake_probe.cpp)
+target_include_directories(pipeline_wake_probe_tests PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(pipeline_wake_probe_tests PRIVATE GTest::gtest_main)
+target_compile_definitions(pipeline_wake_probe_tests PRIVATE
+    SR_LOCAL_RECORDING_PROBE SR_PIPELINE_WAKE_TEST_HOOKS
+    WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE
+)
+include(GoogleTest)
+gtest_discover_tests(pipeline_wake_probe_tests DISCOVERY_TIMEOUT 30)
 
 # Integration tests (placeholder)
 file(GLOB_RECURSE INTEGRATION_TEST_SRC CONFIGURE_DEPENDS integration/*.cpp)

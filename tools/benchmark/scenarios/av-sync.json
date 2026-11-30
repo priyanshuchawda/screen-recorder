@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "id": "av-sync",
+  "description": "A QPC-scheduled bright desktop marker paired with a low-level 1 kHz default-render-endpoint tone every two seconds.",
+  "minimum_duration_seconds": 30,
+  "workload_fps": 30,
+  "recording_profile": { "width": 1280, "height": 720, "fps": 30, "bitrate_bps": 5000000 },
+  "audio_expectation": "required"
+}

@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <deque>
 #include <limits>
+#include <iterator>
 #include <mutex>
 #include <optional>
 #include <utility>
@@ -60,6 +61,8 @@ struct MediaQueueSnapshot {
     int64_t max_stream_span_100ns = 0;
     int64_t stream_span_high_watermark_100ns = 0;
     bool closed = false;
+    uint64_t video_discarded_packets = 0;
+    uint64_t audio_discarded_packets = 0;
 };
 
 // Thread-safe FIFO for immutable media samples. It never evicts accepted
@@ -170,6 +173,8 @@ public:
             closed_ = true;
             for (const auto& packet : queue_) {
                 ++discarded_packets_;
+                if (packet.stream == MediaStream::Video) ++video_discarded_packets_;
+                else ++audio_discarded_packets_;
                 discarded_bytes_ += packet.bytes;
                 discarded_allocated_bytes_ += packet.allocated_bytes
                     ? packet.allocated_bytes : packet.bytes;
@@ -195,6 +200,8 @@ public:
         total_allocated_bytes_high_watermark_ = 0;
         rejected_packets_ = 0;
         discarded_packets_ = 0;
+        video_discarded_packets_ = 0;
+        audio_discarded_packets_ = 0;
         discarded_bytes_ = 0;
         discarded_allocated_bytes_ = 0;
         stream_span_high_watermark_ = 0;
@@ -211,7 +218,8 @@ public:
                 active_payload_bytes_,
                 active_allocated_bytes_, rejected_packets_, discarded_packets_,
                 discarded_bytes_, discarded_allocated_bytes_, video, audio,
-                (std::max)(video, audio), stream_span_high_watermark_, closed_};
+                (std::max)(video, audio), stream_span_high_watermark_, closed_,
+                video_discarded_packets_, audio_discarded_packets_};
     }
 
 private:
@@ -243,8 +251,20 @@ private:
 
     std::optional<MediaPacket<Payload>> pop_locked(bool track_active = false) {
         if (queue_.empty()) return std::nullopt;
-        MediaPacket<Payload> packet = std::move(queue_.front());
-        queue_.pop_front();
+        // Preserve presentation-time interleaving across streams. Sink writers
+        // can stall one stream while waiting for the other; draining a burst of
+        // audio by arrival order can leave earlier video samples behind it.
+        auto earliest = queue_.begin();
+        bool saw_video = false;
+        bool saw_audio = false;
+        for (auto it = queue_.begin(); it != queue_.end(); ++it) {
+            bool& saw_stream = it->stream == MediaStream::Video ? saw_video : saw_audio;
+            if (saw_stream) continue;
+            saw_stream = true;
+            if (it->pts_100ns < earliest->pts_100ns) earliest = it;
+        }
+        MediaPacket<Payload> packet = std::move(*earliest);
+        queue_.erase(earliest);
         queued_bytes_ -= packet.bytes;
         const uint64_t allocated = packet.allocated_bytes ? packet.allocated_bytes : packet.bytes;
         queued_allocated_bytes_ -= allocated;
@@ -269,6 +289,8 @@ private:
     uint64_t total_allocated_bytes_high_watermark_ = 0;
     uint64_t rejected_packets_ = 0;
     uint64_t discarded_packets_ = 0;
+    uint64_t video_discarded_packets_ = 0;
+    uint64_t audio_discarded_packets_ = 0;
     uint64_t discarded_bytes_ = 0;
     uint64_t discarded_allocated_bytes_ = 0;
     int64_t stream_span_high_watermark_ = 0;

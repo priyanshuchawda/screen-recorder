@@ -2,6 +2,9 @@
 // Covers all valid transitions and invalid transition rejections
 
 #include <gtest/gtest.h>
+#include <atomic>
+#include <latch>
+#include <thread>
 #include "controller/session_machine.h"
 
 using sr::SessionMachine;
@@ -42,6 +45,38 @@ TEST_F(SessionMachineTest, RecordingToStopping) {
     machine.transition(SessionEvent::Start);
     EXPECT_TRUE(machine.transition(SessionEvent::Stop));
     EXPECT_EQ(machine.state(), SessionState::Stopping);
+}
+
+TEST_F(SessionMachineTest, StopBetweenRegularFrameAdmissionAndSubmissionIsLinearized) {
+    ASSERT_TRUE(machine.transition(SessionEvent::Start));
+
+    std::latch admitted(1);
+    std::latch allow_submission(1);
+    std::atomic<bool> slot_admitted{ false };
+    std::atomic<unsigned> submitted_slots{ 0 };
+
+    std::thread controller([&]() {
+        // This is the same gate used immediately before ordinary CFR
+        // submission. The latch creates the stop/admission interleaving
+        // deterministically without holding the machine mutex while blocked.
+        const bool admitted_before_stop = machine.try_begin_regular_video_submission();
+        slot_admitted.store(admitted_before_stop, std::memory_order_release);
+        admitted.count_down();
+        allow_submission.wait();
+        if (admitted_before_stop) {
+            submitted_slots.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+
+    admitted.wait();
+    const bool stop_transitioned = machine.transition(SessionEvent::Stop);
+    allow_submission.count_down();
+    controller.join();
+
+    EXPECT_TRUE(stop_transitioned);
+    EXPECT_TRUE(slot_admitted.load(std::memory_order_acquire));
+    EXPECT_EQ(submitted_slots.load(std::memory_order_relaxed), 1u);
+    EXPECT_FALSE(machine.try_begin_regular_video_submission());
 }
 
 TEST_F(SessionMachineTest, PausedToStopping) {

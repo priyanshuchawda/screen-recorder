@@ -27,13 +27,26 @@ public:
         uint32_t frames_captured = 0;
         uint32_t frames_encoded = 0;
         uint32_t frames_dropped = 0;
+        uint64_t video_scheduled_frame_drops = 0;
+        uint64_t video_unsubmitted_frames = 0;
         uint32_t capture_resize_failures = 0;
         uint32_t capture_texture_acquisition_failures = 0;
         uint32_t queue_drops = 0;
         uint32_t video_write_failures = 0;
+        uint64_t video_samples_not_written = 0;
+        uint64_t video_queue_rejections = 0;
+        uint64_t video_sink_write_failures = 0;
         uint32_t audio_queue_drops = 0;
         uint32_t audio_resampler_failures = 0;
         uint32_t audio_write_failures = 0;
+        uint64_t audio_sample_preparation_failures = 0;
+        uint64_t audio_samples_not_written = 0;
+        uint64_t audio_queue_rejections = 0;
+        uint64_t audio_sink_write_failures = 0;
+        uint64_t writer_discarded_packets = 0;
+        uint64_t writer_invalid_sample_rejections = 0;
+        uint32_t terminal_pipeline_failures = 0;
+        bool writer_drain_timed_out = false;
         uint32_t audio_source_start_failures = 0;
         uint64_t audio_mixer_dropped_packets = 0;
         uint64_t audio_mixer_rejected_packets = 0;
@@ -49,6 +62,15 @@ public:
         uint64_t encoder_inputs_accepted = 0;
         uint64_t encoder_outputs_produced = 0;
         uint64_t encoder_inputs_not_accepted = 0;
+        uint64_t encoder_input_backpressure_attempts = 0;
+        // Counts episodes ending with the async transform's explicit timeout
+        // HRESULT; this is not a controller-side five-second wait deadline.
+        uint64_t encoder_input_backpressure_timeouts = 0;
+        uint64_t encoder_input_backpressure_recoveries = 0;
+        uint64_t encoder_input_backpressure_cancellations = 0;
+        uint64_t encoder_input_backpressure_failures = 0;
+        uint64_t encoder_input_backpressure_max_wait_us = 0;
+        uint64_t encoder_input_backpressure_p95_wait_us = 0;
         uint64_t encoder_input_errors = 0;
         uint64_t encoder_inputs_deferred = 0;
         uint64_t encoder_inputs_abandoned = 0;
@@ -80,6 +102,8 @@ private:
     void append_line(const std::wstring& line) const;
 
     std::wstring path_;
+    std::wstring session_id_;
+    int64_t qpc_frequency_ = 0;
 };
 
 } // namespace sr

@@ -2,7 +2,6 @@ name: Windows CI
 
 on:
   push:
-    branches: [main]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -10,16 +9,21 @@ on:
 jobs:
   build-and-test:
     runs-on: windows-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        configuration: [Debug, Release]
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
       - name: Configure
-        run: cmake -B build -G "Visual Studio 18 2026" -A x64
+        run: cmake -S . -B build -G "Visual Studio 18 2026" -A x64
 
-      - name: Build Debug
-        run: cmake --build build --config Debug
+      - name: Build ${{ matrix.configuration }}
+        run: cmake --build build --config ${{ matrix.configuration }} --parallel
 
-      - name: Test Debug
-        run: ctest --test-dir build -C Debug --output-on-failure
+      - name: Test ${{ matrix.configuration }}
+        run: ctest --test-dir build -C ${{ matrix.configuration }} --output-on-failure -E integration_tests_NOT_BUILT
