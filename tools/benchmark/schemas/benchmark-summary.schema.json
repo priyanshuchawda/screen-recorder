@@ -8,7 +8,7 @@
     "schema_version": { "const": 1 },
     "campaign_id": { "type": "string", "minLength": 8, "maxLength": 64 },
     "run_class": { "enum": ["smoke", "exploratory", "official"] },
-    "scenario": { "enum": ["static", "fine-text", "cursor", "scrolling", "coding", "motion"] },
+    "scenario": { "enum": ["static", "fine-text", "cursor", "scrolling", "coding", "motion", "av-sync"] },
     "scenario_revision": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
     "repetitions": { "type": "integer", "minimum": 1 },
     "profile": { "type": "object", "required": ["width", "height", "fps", "bitrate_bps"], "properties": { "width": { "type": "integer", "minimum": 1 }, "height": { "type": "integer", "minimum": 1 }, "fps": { "type": "integer", "minimum": 1 }, "bitrate_bps": { "type": "integer", "minimum": 1 } }, "additionalProperties": false },

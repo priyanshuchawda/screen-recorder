@@ -59,6 +59,17 @@ function Write-Campaign([string]$name,[string]$commit,[string]$exeHash,[bool]$ex
 function Invoke-Compare([string]$base,[string]$candidate,[string]$label) { $out=Join-Path $tempRoot "$label-comparison.json";& $compareScript -BaselineSummary $base -CandidateSummary $candidate -OutputPath $out|Out-Null;return $out }
 function Assert-Fails([scriptblock]$action,[string]$name) { $failed=$false;try{& $action|Out-Null}catch{$failed=$true};if(-not $failed){throw "Adversarial case unexpectedly passed: $name"};Write-Output "PASS rejects $name" }
 try {
+    $avSyncSummary = [ordered]@{
+        schema_version=1; campaign_id='av-sync-schema-test'; run_class='exploratory'; scenario='av-sync'
+        scenario_revision=$scenarioRevision; repetitions=1; profile=[ordered]@{width=1280;height=720;fps=30;bitrate_bps=5000000}
+        all_runs_success=$true; successful_run_count=1; failed_run_count=0; comparison_eligible=$false
+        runs=@([ordered]@{run_id='av-sync-schema-run';result_path='local-result.json';success=$true;commit=('a'*40);executable_sha256=('4'*64)})
+    }
+    if (-not (Test-Json -Json ($avSyncSummary | ConvertTo-Json -Depth 8) -SchemaFile (Join-Path $PSScriptRoot 'schemas\benchmark-summary.schema.json'))) {
+        throw 'A valid av-sync campaign summary was rejected by the benchmark-summary schema.'
+    }
+    Write-Output 'PASS accepts av-sync campaign summaries'
+
     $validAccounting = Test-WriterPacketAccounting -Counters @{
         accepted=10;written=10;discarded=0;rejected=0;write_failures=0;invalid_samples=0;drain_timed_out=0
         video_accepted=4;video_written=4;video_discarded=0;video_queue_rejections=0;video_sink_write_failures=0

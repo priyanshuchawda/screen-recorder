@@ -48,10 +48,10 @@ identifiers in shared diagnostics.
 | --- | --- | --- |
 | M0.1 runtime inventory | Initial implementation verified locally | Adapter-associated encoder candidates are enumerated separately from production selection; not every codec profile has been negotiated/exercised |
 | M0.2 measurement integrity/provenance | Partial | Configuration-specific build metadata, tool/executable hashes, typed run schemas, clean-tree identity checks, bounded process timeouts and allowlist exports exist; full ETW correlation and logger queue-loss/truncation accounting remain |
-| M0.3 deterministic workloads/runner | Initial implementation | Separate-process scenes and QPC scheduling exist; offline detector calibration passes; the live flash/tone workload now uses an event-driven WASAPI renderer with IAudioClock timestamps and buffer-padding estimates. Visual evidence remains GDI paint timing, and the revised workload has not yet been hardware-run |
+| M0.3 deterministic workloads/runner | Hardware pilot exercised | Separate-process scenes and QPC scheduling exist; the live flash/tone workload uses event-driven WASAPI rendering and passed three 30-second hardware trials. Visual evidence remains GDI paint timing, so content sync is still provisional |
 | M0.4 ETW/CPU/GPU profiling | Pending | WPR/WPA/GPUView/VTune workflows are documented; no matched ETW trace analysis has been completed for this build |
 | M0.5 power/thermal/storage telemetry | Partial | Power plan, AC/battery and saver status are recorded for benchmark runs; watts, energy, CPU/GPU clocks, thermal flags and disk latency still need sensors/traces |
-| M0.6 independent media validation | Initial implementation strengthened | Explicit codec, resolution, duration, FPS and audio expectations; frame cadence, packet/audio gaps, app counters, full decode and SHA-256 are checked; synthetic detector calibration passes and live content offsets were measured, but calibrated source-sync validation remains |
+| M0.6 independent media validation | Initial implementation strengthened | Explicit codec, resolution, duration, FPS and audio expectations; frame cadence, packet/audio gaps, app counters, full decode and SHA-256 are checked; synthetic detector calibration and three clocked-tone hardware trials pass, but compositor timing and source-sync uncertainty remain |
 | M0.7 integrated reference baseline | Pending | Establish only after this branch is integrated with M4.1, with clean Release binaries and matched repeated runs |
 
 For H.264/HEVC resolution, frame rate and bitrate combinations, a profile is
@@ -799,6 +799,46 @@ workload binaries compile, and offline detector plus benchmark-integrity tests
 pass. No revised live audio or recording run was made during this change;
 device behavior and actual loopback timing remain to be validated in a later
 hardware session.
+
+### Clock-correlated WASAPI pilot (2026-11-30)
+
+After commit `3942e72ccf84e74f1947d94d8f610b2ed72f50e7` was rebuilt from a
+clean Release tree, the existing 30-second `av-sync` scenario was run three
+times on AC at 1280x720@30, 5 Mbps, loopback-only AAC. Windows reported the
+Power Saver plan, Battery Saver off, Intel hardware H.264 MFT, and a 48 kHz
+stereo 32-bit-float loopback stream. The workload render endpoint was also
+48 kHz stereo float; `IAudioClock::GetPosition` returned accurate QPC timestamps
+on every event callback.
+
+| Run | Outcome | Frames | CFR misses | Writer packets accepted/written/discarded | Tone/visual markers | Median signed offset (audio minus video) | Median absolute / P95 / max absolute | Drift estimate | Detector uncertainty |
+| --- | --- | ---: | ---: | --- | --- | ---: | --- | ---: | ---: |
+| 1 | Complete | 902 | 0 | 3908 / 3908 / 0 | 15 / 15 | +16.7 ms | 16.7 / 22.7 / 36.7 ms | +21.7 ms/min | 26.7 ms |
+| 2 | Complete | 902 | 0 | 3908 / 3908 / 0 | 15 / 15 | +6.7 ms | 6.7 / 9.7 / 16.7 ms | +2.1 ms/min | 26.7 ms |
+| 3 | Complete | 902 | 0 | 3908 / 3908 / 0 | 15 / 15 | +13.3 ms | 13.3 / 32.7 / 46.7 ms | -72.9 ms/min | 26.7 ms |
+
+All recordings passed the full media verifier and FFmpeg decode. Each had 902
+video frames, 3,006 audio blocks, no audio/video losses, and 30.0666 s video
+duration. Each decoded all 15 tones and 15 visual markers. Pooling the 45
+detected marker pairs gives a median signed offset of +6.7 ms, median absolute
+error of 13.3 ms, P95 absolute error of 26.7 ms and maximum of 46.7 ms. The
+run-to-run drift estimates are noisy on these 30-second samples and should not
+be interpreted as a stable drift measurement.
+
+The detector's stated 26.7 ms uncertainty excludes compositor scanout and
+audio-endpoint timing. The visual source still uses GDI paint completion, not
+WGC compositor presentation, so these are improved but **not yet calibrated
+end-to-end synchronization results**. No production timestamp correction is
+justified. The workload's own normalized CPU was 0.14–0.22%; recorder CPU was
+1.505–1.577%, with 181.8–182.0 MiB sampled peak private bytes. Battery readings
+rose from 61% to 63% while AC was connected; this is charge-level telemetry,
+not an energy measurement.
+
+The three per-run result files are valid and report clean provenance. The
+runner initially exited after those runs because
+`benchmark-summary.schema.json` omitted the new `av-sync` scenario from its
+scenario enum. This enum has now been corrected and a regression check added;
+the failed summary attempt is preserved in the local campaign's
+`runner-failure.json`, and the original media/results were not overwritten.
 
 ### Post-run inspection of live synchronization diagnostics
 
