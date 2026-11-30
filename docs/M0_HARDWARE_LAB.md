@@ -1718,4 +1718,3 @@ copy; start a brief recording on a synthetic-only desktop, pause, resume, stop,
 then start and stop a second recording. Independently decode both MP4s and
 inspect their production diagnostics. No screen recording was started in this
 continuation, and no assistance from the user is needed while that test runs.
-
