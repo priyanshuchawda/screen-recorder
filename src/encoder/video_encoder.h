@@ -85,6 +85,17 @@ public:
                       std::shared_ptr<TextureSurfaceLease> surface_lease = {},
                       bool synthetic = false);
 
+#ifdef SR_LOCAL_VFR_PROBE
+    // Experimental-only entry point. The normal recorder keeps the legacy
+    // fixed-FPS duration; this method exists only in the excluded VFR probe.
+    bool encode_frame_vfr_probe(ID3D11Texture2D* nv12_texture, int64_t pts,
+                                int64_t duration_100ns,
+                                ComPtr<IMFSample>& out_sample,
+                                std::shared_ptr<TextureSurfaceLease> surface_lease);
+    std::wstring active_mft_name_for_probe() const { return active_mft_name_; }
+    std::wstring active_mft_clsid_for_probe() const { return active_mft_clsid_; }
+#endif
+
     // Drain remaining frames from encoder
     bool flush(std::vector<AsyncEncodedOutput>& out_samples);
 
@@ -139,6 +150,12 @@ public:
         uint64_t frame_id = 0;
         int64_t pts = 0;
         bool synthetic = false;
+#ifdef SR_LOCAL_VFR_PROBE
+        int64_t mft_pts_before_normalization = -1;
+        int64_t mft_duration_before_normalization = -1;
+        HRESULT mft_pts_hr = E_PENDING;
+        HRESULT mft_duration_hr = E_PENDING;
+#endif
     };
 
     bool try_pop_async_output(AsyncEncodedOutput& output);
@@ -160,6 +177,7 @@ private:
     struct DeferredInput {
         ComPtr<IMFSample> sample;
         int64_t pts = 0;
+        int64_t duration_100ns = 0;
         uint64_t frame_id = 0;
         bool synthetic = false;
         bool force_keyframe = false;
@@ -177,6 +195,10 @@ private:
     void async_worker_loop();
     bool async_drain_to(std::vector<AsyncEncodedOutput>& out_samples, DWORD timeout_ms);
     bool stamp_output_sample(IMFSample* sample, int64_t fallback_pts);
+    bool encode_frame_impl(ID3D11Texture2D* nv12_texture, int64_t pts,
+                           ComPtr<IMFSample>& out_sample,
+                           std::shared_ptr<TextureSurfaceLease> surface_lease,
+                           bool synthetic, int64_t duration_100ns);
     void publish_configuration();
     void notify_pipeline(PipelineWakeSource source);
 
@@ -226,6 +248,7 @@ private:
     struct AcceptedFrameMetadata {
         uint64_t frame_id = 0;
         int64_t pts = 0;
+        int64_t duration_100ns = 0;
         bool synthetic = false;
         std::chrono::steady_clock::time_point accepted_at{};
     };
@@ -233,6 +256,11 @@ private:
     std::atomic<ULONGLONG> last_output_tick_ms_{ 0 };
     std::atomic<uint64_t> next_frame_id_{ 0 };
     std::deque<int64_t> pending_video_pts_;
+    std::deque<int64_t> pending_video_durations_;
+#ifdef SR_LOCAL_VFR_PROBE
+    std::wstring active_mft_name_;
+    std::wstring active_mft_clsid_;
+#endif
     std::atomic<uint64_t> pending_input_count_{ 0 };
     std::atomic<uint64_t> pending_input_high_watermark_{ 0 };
     std::atomic<uint64_t> pending_inputs_abandoned_{ 0 };

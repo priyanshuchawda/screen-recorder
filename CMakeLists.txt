@@ -135,6 +135,23 @@ target_include_directories(hardware_inventory_probe PRIVATE ${CMAKE_SOURCE_DIR}/
 target_compile_definitions(hardware_inventory_probe PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
 target_link_libraries(hardware_inventory_probe PRIVATE screen_recorder_core)
 
+# Local-only M4.2 feasibility experiment. This duplicates the core with a
+# compile-time-only explicit-duration entry point; the shipped app and normal
+# core retain their fixed-FPS API and behavior.
+add_library(screen_recorder_vfr_probe_core STATIC EXCLUDE_FROM_ALL ${SCREEN_RECORDER_CORE_SOURCES})
+add_dependencies(screen_recorder_vfr_probe_core refresh_build_info)
+target_include_directories(screen_recorder_vfr_probe_core PUBLIC ${CMAKE_SOURCE_DIR}/src PRIVATE ${SCREEN_RECORDER_GENERATED_DIR})
+target_compile_definitions(screen_recorder_vfr_probe_core PUBLIC SR_LOCAL_VFR_PROBE)
+target_link_libraries(screen_recorder_vfr_probe_core PUBLIC ${WIN_LIBS})
+
+add_executable(vfr_feasibility_probe EXCLUDE_FROM_ALL
+    tools/experimental/vfr_feasibility_probe.cpp
+)
+add_dependencies(vfr_feasibility_probe refresh_build_info)
+target_include_directories(vfr_feasibility_probe PRIVATE ${CMAKE_SOURCE_DIR}/src ${SCREEN_RECORDER_GENERATED_DIR})
+target_compile_definitions(vfr_feasibility_probe PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
+target_link_libraries(vfr_feasibility_probe PRIVATE screen_recorder_vfr_probe_core)
+
 install(TARGETS ScreenRecorder
     RUNTIME DESTINATION .
 )

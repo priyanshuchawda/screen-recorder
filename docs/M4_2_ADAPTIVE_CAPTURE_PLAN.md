@@ -1,0 +1,121 @@
+# M4.2 Adaptive Capture: Feasibility and Design
+
+Status: **M4.2.0 feasibility complete; production adaptive recording is not implemented.**
+
+The fixed-FPS recording path remains the default and production behavior. The local-only `vfr_feasibility_probe` target is excluded from normal builds and exercises explicit sample timing through the installed Intel Quick Sync encoder and the project's Media Foundation Sink Writer.
+
+## Findings
+
+The static benchmark opportunity is real: in an earlier 120-second static 360p15 recording, Windows Graphics Capture supplied only 1–3 new images while the fixed-rate path encoded about 1,800 frames. That is evidence of redundant submissions, not evidence that omitting them will produce a proportional CPU, GPU, or energy reduction.
+
+The 12-second feasibility workload uses a 1280x720 NV12 texture, a nominal 60 FPS / 5 Mbps H.264 profile, long unchanged-color intervals, and two one-second sections with content changes every 100 ms. It feeds continuous 10 ms silent PCM blocks to check audio packet continuity while video samples are sparse. It is a synthetic GPU texture workload; it does not use WGC or represent a measured screen recording.
+
+| Maximum refresh interval during static content | Video samples | Video packet durations observed | Video end | AAC packets | Full decode and 5 seek checks |
+| ---: | ---: | --- | ---: | ---: | --- |
+| 250 ms | 60 | 250 ms, 100 ms | 12.000 s | 563, continuous | Pass |
+| 500 ms | 40 | 500 ms, 100 ms | 12.000 s | 563, continuous | Pass |
+| 1,000 ms | 30 | 1,000 ms, 100 ms | 12.000 s | 563, continuous | Pass |
+| 2,000 ms | 26 | 2,000 ms, 1,000 ms, 100 ms | 12.000 s | 563, continuous | Pass |
+
+All four intervals passed in both Debug and Release on the local system. Each run used the Intel Quick Sync Video H.264 Encoder MFT, CLSID `{4BE8D3C0-0515-4A37-AD55-E4BAE19AF471}`, with NV12 input and asynchronous transform operation. The Release manifests identify `Intel(R) Iris(R) Xe Graphics` as the D3D11 adapter. The AC/Balanced state was observed for the Release reruns; the earlier Debug runs were exploratory and their power state was not retained in the probe JSON. All evidence is synthetic and local; no raw MP4, CSV, or ETL is committed.
+
+Probe manifests record base commit `03027e20f88074ce94c59893dd6ea978651b1532` and `build_tree_state=dirty`: the measurements were taken from the uncommitted M4.2.0 working tree. The results are useful experimental evidence, but are not clean-commit provenance.
+
+The first 250 ms attempt was rejected by the writer queue's existing bounded stream-span limit because the harness fed the complete timeline faster than the writer could drain. The probe was changed to apply backpressure to its feeder before queue span, packet count, or allocation limits were reached. The original failed output is retained locally. This harness correction does not change production queue limits.
+
+### What the encoder and muxer actually did
+
+Input presentation timestamps were preserved by the asynchronous Quick Sync transform in all recorded rows. However, its raw output sample duration was nominal 60 FPS (166,666 100 ns units) even when the input duration was 250 ms, 500 ms, 1 s, or 2 s. The experimental encoder therefore matches each output to its accepted input metadata and restores the explicit input duration before handing the sample to the Sink Writer. FFprobe then observed the intended variable packet durations and a continuous 12.000-second H.264 track. The AAC track was continuous and reported 12.010646 seconds, reflecting AAC packetization/padding; this is not a video duration error.
+
+This demonstrates that **this application's timestamp/duration handling plus this Intel MFT and Sink Writer combination** can produce decodable MP4 with the tested sparse timestamps. The independent verifier also decoded all video frames and checked average luma at five known points: the initial static image, two rapid changes, and two later scene changes; all checks passed in each successful Debug and Release file. It does not demonstrate that Quick Sync itself preserves variable durations, that every MFT/OS/player does so, or that long-duration playback, arbitrary seeking, B-frame reordering, or physical audio/video latency is correct. The probe's five seeks are short FFmpeg decode checks, not a broad player compatibility survey.
+
+Across the 312 successful input/output rows (four refresh configurations in Debug and Release), the recorded MFT output PTS and final mux-sample PTS matched input PTS exactly; raw MFT output duration remained 166,666 100 ns units. The MP4 packet durations matched the requested static refresh intervals and 100 ms rapid-update interval. FFmpeg reported 0.000 seconds video start/end error and successfully decoded all frames for every completed case.
+
+## Source audit
+
+| Area | Current fixed-FPS dependency and relevant code |
+| --- | --- |
+| Scheduling | `src/sync/frame_pacer.h`, `FixedFramePacer`; `src/controller/session_controller.cpp`, encode loop. Every due CFR slot emits a sample, reusing the retained texture when no new capture is available. |
+| Capture cadence and conversion | `src/capture/capture_engine.cpp`, `CaptureEngineImpl::apply_min_update_interval` and frame-arrival conversion. WGC `MinUpdateInterval` is already queried/applied when the runtime exposes it; unsupported or failed application falls back to software cadence. BGRA-to-NV12 conversion is GPU-backed. |
+| Encoder input/output timing | `src/encoder/video_encoder.cpp`, `VideoEncoder::encode_frame`, `async_worker_loop`, `stamp_output_sample`, and flush/drain; `src/encoder/video_encoder.h`, `DeferredInput` and asynchronous metadata. Input and output durations are currently derived from nominal FPS and asynchronous output metadata must remain paired with each accepted input. |
+| Audio advancement | `src/audio/audio_mixer.h`, `AudioTimelineMixer`; `src/controller/session_controller.cpp`, audio mixing loop. Audio blocks are currently advanced from the last paced video timestamp with a reorder margin. Sparse video must not starve audio or make audio cadence depend on visual changes. |
+| Muxing and interleaving | `src/storage/mux_writer.cpp`, `MuxWriter::enqueue_sample` and worker `WriteSample`; `src/storage/async_media_writer.h`. The writer reads sample timestamps/durations, uses nominal FPS only as a missing-duration fallback, and enforces bounded queue span/count/allocation. |
+| Pause, stop, keyframes | `src/controller/session_controller.cpp` pause/resume, stop and final drain paths; `src/encoder/video_encoder.cpp` keyframe request and encoder drain. Adaptive mode must preserve a common pause-aware media timeline, a final sample duration, bounded draining, and keyframe intervals expressed in media time rather than merely counting submitted samples. |
+| Verification | `tools/benchmark/` and current CFR verification are intentionally strict. VFR needs a separate verifier that understands variable durations and intentionally omitted unchanged frames. |
+
+## Platform/API implications
+
+- Media Foundation sample timestamps and durations describe presentation time and sample extent. A transform can buffer or alter samples, so downstream timestamps must be inspected rather than inferred from the input contract. See [Time Stamps and Durations](https://learn.microsoft.com/windows/win32/medfound/time-stamps-and-durations).
+- `IMFSinkWriter::WriteSample` may block under its default throttling behavior. Sparse video must still be interleaved with independently progressing audio, within the existing bounded queues. See [IMFSinkWriter::WriteSample](https://learn.microsoft.com/windows/win32/api/mfreadwrite/nf-mfreadwrite-imfsinkwriter-writesample).
+- WGC provides `MinUpdateInterval` on supported runtimes and has dirty-region APIs in newer contracts. The current runtime check for `MinUpdateInterval` is already present. Dirty-region mode and returned regions must be feature-detected and measured on the actual OS/GPU; reducing capture/conversion work is distinct from reducing encoder submissions. See [GraphicsCaptureSession.MinUpdateInterval](https://learn.microsoft.com/uwp/api/windows.graphics.capture.graphicscapturesession.minupdateinterval), [GraphicsCaptureSession.DirtyRegionMode](https://learn.microsoft.com/uwp/api/windows.graphics.capture.graphicscapturesession.dirtyregionmode), and [Direct3D11CaptureFrame.DirtyRegions](https://learn.microsoft.com/uwp/api/windows.graphics.capture.direct3d11captureframe.dirtyregions).
+- The Windows H.264 remux documentation describes a path that can derive duration from the declared frame rate. That is a reason to validate the exact transform chain and muxer combination, not to assume all Media Foundation paths preserve a caller-supplied duration. See [Use H.264/AVC remux](https://learn.microsoft.com/windows/win32/medfound/how-to-use-h-264-avc-remux-).
+- Do not add CPU readback or full-frame CPU hashing as a default change-detection mechanism. First evaluate WGC dirty regions and capture cadence. Any GPU comparison should be benchmarked for cost and correctness on the target adapter.
+
+## Proposed adaptive architecture
+
+Keep the current fixed-FPS mode unchanged and introduce an explicit opt-in policy interface. A policy decides when a visual sample is required; a timing layer owns its normalized PTS and duration. Do not make `FixedFramePacer` silently skip deadlines or weaken its strict CFR accounting.
+
+1. **Capture/change signal:** submit a changed image promptly after a WGC frame arrives. Coalesce obsolete queued captures as today, but never discard the opening frame or conceal a required visual update. Prefer WGC-reported dirty information where available; retain a bounded software fallback.
+2. **Static heartbeat:** while content is unchanged, submit a refresh/keyframe-support sample no later than a configured maximum interval. Evaluate 250, 500, 1,000, and 2,000 ms as policy settings; these probe values are not selected product defaults.
+3. **Explicit timing owner:** assign monotonically increasing media PTS and duration to every admitted video sample. A sample's end is bounded by the next visual sample, pause boundary, common stop cutoff, or maximum-refresh deadline. Carry that duration through async encoder metadata and restore it on the matching encoded output if the MFT emits only nominal duration. Reject timestamp regressions and account for every input/output pairing.
+4. **Independent audio clock:** advance audio from the pause-aware session clock and source timestamps, not from video sample count. Keep a bounded reorder window, use bounded silence generation only for defined gaps, and preserve continuous AAC timestamps while video is static.
+5. **Bounded queue/interleave:** preserve writer and encoder memory limits. Interleave audio and sparse video by normalized PTS; do not solve stalls by increasing queue sizes. Record changed samples, heartbeat samples, intentionally coalesced captures, true capture losses, MFT failures, and writer losses separately.
+6. **Lifecycle/fallback:** on pause, close the current video duration at the pause boundary and exclude paused time. On resume, request an immediate sample and keyframe. On stop, apply one shared cutoff and give the last video sample a finite, explicit duration; bound final catch-up and drain. Fall back to the existing fixed-FPS policy if adaptive timing or runtime support fails, without changing the default recording mode.
+7. **Keyframes and media semantics:** configure/test IDR cadence against elapsed media time and scene changes. Validate initial keyframe, long static intervals, rapid changes, seeking, and post-resume recovery.
+
+## Separate VFR verifier and acceptance gates
+
+Keep the current CFR verifier strict. Add an opt-in VFR verifier that checks:
+
+- monotonic PTS; positive explicit durations; no unexplained gaps/overlaps; track end agrees with the selected common stop cutoff within one container timebase unit;
+- audio continuity and duration independently of video sample cadence;
+- changed frames are represented promptly, heartbeat intervals remain within policy, and deliberately coalesced captures are distinguishable from missed required updates;
+- encoder accepted/output accounting, writer accepted/written/discarded/failed accounting, bounded queues, final drain, and full decode;
+- FFprobe packet timestamps/durations, FFmpeg full decode, seek/decode around long static intervals and scene changes, and playback checks on representative Windows players before production enablement;
+- pause/resume, stop while paused, early stop, long static, rapid motion, display mode change, and recovery/fallback scenarios.
+
+Before enabling adaptive mode beyond experimental opt-in, require repeatable clean Release runs with zero unexplained sample loss, no duration regression at pause/stop, independently verified A/V continuity, and matched fixed/adaptive measurements of recorder CPU, working set, encoder submissions, GPU activity where measurable, queue peaks, output size, startup/shutdown, and power/energy where a trustworthy meter exists. Report quality and resource results separately; do not infer energy savings from fewer encoded frames alone.
+
+## Reproduction
+
+From the repository root on a Windows x64 machine with the Windows SDK, Media Foundation, FFmpeg/FFprobe, and an available supported hardware H.264 MFT:
+
+```powershell
+cmake -S . -B build-m42-vfr -G "Visual Studio 18 2026" -A x64
+cmake --build build-m42-vfr --config Release --target vfr_feasibility_probe --parallel
+
+$out = Join-Path $env:USERPROFILE 'Videos\Recordings\m0-local-evidence\m4.2-vfr-feasibility'
+New-Item -ItemType Directory -Force $out | Out-Null
+foreach ($ms in 250, 500, 1000, 2000) {
+    $mp4 = Join-Path $out "vfr-$ms`ms.mp4"
+    .\build-m42-vfr\Release\vfr_feasibility_probe.exe --refresh-ms $ms $mp4
+    if ($LASTEXITCODE -ne 0) { throw "Probe failed at $ms ms" }
+    .\tools\experimental\verify_vfr_feasibility.ps1 -MediaPath $mp4
+    if ($LASTEXITCODE -ne 0) { throw "VFR verification failed at $ms ms" }
+}
+```
+
+The probe writes a per-sample CSV and a JSON summary beside each MP4. Keep these artifacts outside the repository; the JSON includes local media paths. The probe target is excluded from default builds and is not installed with `ScreenRecorder`.
+
+## M4.2 phase status
+
+| Phase | Status |
+| --- | --- |
+| M4.2.0 source/API audit and Quick Sync/MP4 feasibility | Complete for one local Intel Quick Sync + Sink Writer + FFmpeg configuration, with limitations above |
+| M4.2.1 adaptive scheduler policy | Not started; design review first |
+| M4.2.2 explicit durations in production pipeline | Not started |
+| M4.2.3 independent audio progression | Not started |
+| M4.2.4 WGC change/dirty-region optimizations | Not started |
+| M4.2.5 lifecycle and fallback correctness | Not started |
+| M4.2.6 player/seek compatibility | Not started |
+| M4.2.7 matched resource/energy comparison | Not started |
+| M4.2.8 production integration | Not started |
+
+## Local validation record
+
+- Windows x64, Visual Studio 18 2026, Windows SDK 10.0.26100.0.
+- Experimental probe target compiled in Debug and Release; normal `ScreenRecorder` app and all local test targets compiled in Debug and Release.
+- CTest: **323/323 passed in Debug** and **323/323 passed in Release**, including integration tests and the benchmark-integrity PowerShell test.
+- All eight completed Debug/Release media files passed the expanded VFR verifier, including full decode, five frame-content checks, video PTS/duration continuity, continuous AAC timestamps, and five seek/decode checks.
+- The Release hardware probe ran with AC online and Balanced plan active. The Debug probe's power state was not captured, so those runs are exploratory.
+- These measurements came from the uncommitted working tree based on `03027e20f88074ce94c59893dd6ea978651b1532`; probe manifests mark it dirty. No hosted CI, deployment, release publishing, installed-app change, or shortcut change was performed.
