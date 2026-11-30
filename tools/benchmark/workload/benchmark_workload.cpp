@@ -120,7 +120,8 @@ void draw_document(HDC dc, const RECT& rect, bool dark) {
 
 class AvSyncAudioRenderer {
 public:
-    bool start() {
+    bool start(bool continuous_pcm = false) {
+        continuous_pcm_ = continuous_pcm;
         ready_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         stop_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (!ready_event_ || !stop_event_) return false;
@@ -149,6 +150,7 @@ public:
     uint32_t buffer_frames() const { return buffer_frames_; }
     uint64_t clock_frequency() const { return clock_frequency_; }
     uint64_t rendered_markers() const { return rendered_markers_.load(); }
+    uint64_t rendered_frames() const { return rendered_frames_; }
     uint64_t inaccurate_clock_reads() const { return inaccurate_clock_reads_.load(); }
     const wchar_t* format_name() const { return format_name_; }
 
@@ -217,6 +219,7 @@ private:
         result_.store(hr);
         append_event(L"event=avsync_audio_renderer status=" +
             std::wstring(SUCCEEDED(hr) ? L"started" : L"failed") +
+            L" mode=" + std::wstring(continuous_pcm_ ? L"continuous_low_level_pcm" : L"scheduled_markers") +
             L" hresult=" + std::to_wstring(static_cast<uint32_t>(hr)) +
             L" sample_rate_hz=" + std::to_wstring(sample_rate_) +
             L" channels=" + std::to_wstring(channels_) +
@@ -249,8 +252,25 @@ private:
                 hr = render->GetBuffer(available, &data);
                 if (FAILED(hr)) break;
                 std::memset(data, 0, static_cast<size_t>(available) * format->nBlockAlign);
+                if (continuous_pcm_) {
+                    auto* floats = reinterpret_cast<float*>(data);
+                    auto* pcm16 = reinterpret_cast<int16_t*>(data);
+                    constexpr double kFrequencyHz = 440.0;
+                    constexpr double kAmplitude = 0.005;
+                    for (UINT32 frame = 0; frame < available; ++frame) {
+                        const double phase = 2.0 * 3.14159265358979323846 * kFrequencyHz *
+                            static_cast<double>(rendered_frames_ + frame) / sample_rate_;
+                        const double value = kAmplitude * std::sin(phase);
+                        for (uint32_t channel = 0; channel < channels_; ++channel) {
+                            const size_t sample_index = static_cast<size_t>(frame) * channels_ + channel;
+                            if (is_float) floats[sample_index] = static_cast<float>(value);
+                            else pcm16[sample_index] = static_cast<int16_t>(32767.0 * value);
+                        }
+                    }
+                    rendered_frames_ += available;
+                }
                 const int64_t origin_qpc = g_avsync_origin_qpc.load(std::memory_order_acquire);
-                if (origin_qpc > 0) {
+                if (!continuous_pcm_ && origin_qpc > 0) {
                     const int64_t origin_100ns = static_cast<int64_t>(
                         static_cast<long double>(origin_qpc) * 10'000'000.0L / g_frequency.QuadPart);
                     const int64_t first_marker_100ns = origin_100ns + 10'000'000LL;
@@ -324,9 +344,11 @@ private:
         result_.store(hr);
         if (client && client_started) client->Stop();
         wchar_t end_event[192]{};
-        swprintf_s(end_event, L"event=avsync_audio_renderer_end status=%ls hresult=%u tones_queued=%llu",
+        swprintf_s(end_event, L"event=avsync_audio_renderer_end status=%ls hresult=%u mode=%ls tones_queued=%llu rendered_frames=%llu",
             SUCCEEDED(hr) ? L"stopped" : L"failed", static_cast<uint32_t>(hr),
-            static_cast<unsigned long long>(rendered_markers_.load()));
+            continuous_pcm_ ? L"continuous_low_level_pcm" : L"scheduled_markers",
+            static_cast<unsigned long long>(rendered_markers_.load()),
+            static_cast<unsigned long long>(rendered_frames_));
         append_event(end_event);
         if (format) CoTaskMemFree(format);
         if (clock) clock->Release();
@@ -345,6 +367,8 @@ private:
     std::atomic<uint64_t> rendered_markers_{ 0 };
     std::atomic<uint64_t> inaccurate_clock_reads_{ 0 };
     uint64_t reported_marker_index_ = UINT64_MAX;
+    uint64_t rendered_frames_ = 0;
+    bool continuous_pcm_ = false;
     uint64_t clock_frequency_ = 0;
     uint32_t sample_rate_ = 0;
     uint32_t channels_ = 0;
@@ -443,6 +467,13 @@ int wmain(int argc, wchar_t** argv) {
         ((g_scenario != Scenario::Static && g_scenario != Scenario::FineText) && fps < 1)) return 2;
     g_fps = static_cast<uint32_t>(fps);
 
+    wchar_t continuous_pcm_value[16]{};
+    const DWORD continuous_pcm_length = GetEnvironmentVariableW(
+        L"SR_BENCHMARK_CONTINUOUS_PCM", continuous_pcm_value,
+        static_cast<DWORD>(std::size(continuous_pcm_value)));
+    const bool continuous_pcm = continuous_pcm_length > 0 &&
+        (wcscmp(continuous_pcm_value, L"1") == 0 || _wcsicmp(continuous_pcm_value, L"true") == 0);
+
     QueryPerformanceFrequency(&g_frequency);
     if (g_frequency.QuadPart <= 0) return 3;
     AvSyncAudioRenderer avsync_audio;
@@ -466,7 +497,7 @@ int wmain(int argc, wchar_t** argv) {
         0, 0, width, height, nullptr, nullptr, cls.hInstance, nullptr);
     if (!hwnd) return 5;
     UpdateWindow(hwnd);
-    if (g_scenario == Scenario::AvSync && !avsync_audio.start()) {
+    if ((g_scenario == Scenario::AvSync || continuous_pcm) && !avsync_audio.start(continuous_pcm)) {
         wchar_t failure[256]{};
         swprintf_s(failure, L"event=workload_error stage=wasapi_render_start hresult=%u",
             static_cast<uint32_t>(avsync_audio.result()));
@@ -590,6 +621,13 @@ int wmain(int argc, wchar_t** argv) {
         static_cast<unsigned long long>(generated), static_cast<unsigned long long>(g_paint_count),
         static_cast<unsigned long long>(missed), elapsed, g_frequency.QuadPart);
     append_event(event);
+    if (continuous_pcm) {
+        avsync_audio.stop();
+        swprintf_s(event, L"event=benchmark_audio_summary mode=continuous_low_level_pcm sample_rate_hz=%u channels=%u format=%ls frequency_hz=440 amplitude=0.005 rendered_frames=%llu",
+            avsync_audio.sample_rate(), avsync_audio.channels(), avsync_audio.format_name(),
+            static_cast<unsigned long long>(avsync_audio.rendered_frames()));
+        append_event(event);
+    }
     if (g_scenario == Scenario::AvSync) {
         avsync_audio.stop();
         swprintf_s(event, L"event=avsync_summary tones_queued=%llu expected_markers=%llu missed_markers=%llu renderer_status=%ls inaccurate_clock_reads=%llu sample_rate_hz=%u channels=%u format=%ls buffer_frames=%u clock_frequency=%llu tone_frequency_hz=1000 tone_duration_ms=100 flash_duration_ms=150 marker_period_ms=2000 visual_evidence=gdi_paint_completion_not_presentation audio_evidence=IAudioClock_QPC_100ns_and_current_padding_queued_not_physical_presentation",
