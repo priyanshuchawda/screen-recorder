@@ -165,6 +165,14 @@ target_include_directories(benchmark_workload PRIVATE ${SCREEN_RECORDER_GENERATE
 target_compile_definitions(benchmark_workload PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
 target_link_libraries(benchmark_workload PRIVATE user32 gdi32 ole32)
 
+# Standalone timing experiment for comparing wait primitives. This tool does
+# not change the recorder's production scheduler and is excluded from default
+# builds.
+add_executable(scheduler_wait_probe EXCLUDE_FROM_ALL
+    tools/benchmark/scheduler_wait_probe.cpp
+)
+target_compile_definitions(scheduler_wait_probe PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
+
 # Packaging
 set(CPACK_PACKAGE_NAME "ScreenRecorder")
 set(CPACK_PACKAGE_VENDOR "ScreenRecorder")

@@ -1043,3 +1043,111 @@ remained idle. The requested independent-static A/B cases (audio disabled,
 loopback idle, and continuous low-level PCM; two repetitions each), timer
 microbenchmark, and ETW correlation remain pending. No timer mechanism or
 production scheduling behavior has been changed, and no root cause is claimed.
+
+### 2026-11-30: static timeout and timer A/B (exploratory, AC/Balanced)
+
+The user authorized Balanced power and AC charging for short hardware
+experiments. Windows reported AC present (`GetSystemPowerStatus`,
+`ACLineStatus=1`), Balanced plan GUID
+`381b4222-f694-41f0-9685-ff5bb260df2e`, and Battery Saver off. The same
+recorder/workload executable hashes, 1280x720@60 profile, 5 Mbps, Windows
+Graphics Capture, hardware H.264 MFT, independent static workload, audio
+sources disabled, display timing, and power conditions were used for both
+controller campaigns. These were exploratory A/B runs built from a dirty
+diagnostic tree, not official baselines; the benchmark runner correctly
+reported provenance ineligible. All reports and MP4 files remain under the
+local diagnostics evidence directory.
+
+| Wait path | Run outcomes | Frames written | Missed CFR slots | Decoded FPS | Recorder CPU normalized |
+| --- | --- | --- | --- | --- | --- |
+| Existing condition-variable wait | 3 incomplete / 0 complete | 1,877; 1,880; 1,920 | 223; 220; 180 | 53.63; 53.71; 54.85 | 0.09%; 0.11%; 0.31% |
+| Probe-only high-resolution waitable timer + pipeline event | 3 complete / 0 incomplete | 2,098; 2,100; 2,100 | 0; 0; 0 | 60.00; 60.00; 60.00 | 1.51%; 1.79%; 2.08% |
+
+All six files decoded. Each high-resolution-path recording passed strict CFR
+media verification, reconciled 2,098–2,100 video samples and 3,496 audio
+samples with zero discards, and reported a complete recording outcome. The
+three existing-path runs were incomplete due to CFR misses, despite successful
+decoding. Both paths used the same recorder executable SHA-256
+`c04942ecea46d55548f03d7c6a6e8ea6fd277bb3c726ab1d08a5e7b091315d97` and
+workload executable SHA-256
+`8d365c854e85466f44cb24a1be379c1fe6f16d1d24e9c5daade8c2e7100eab71`.
+The runner marked provenance ineligible because the recorder was built from
+the diagnostic dirty tree while the inventory probe was clean. CPU differs
+because the existing wait path failed to produce all requested frames; the
+1.79% median on the high-resolution path is a complete 60 FPS workload and is
+not a valid estimate of timer-only overhead.
+
+The probe-only wait instrumentation reported deadline-wake P95 at an upper
+histogram bucket of 2,048 us for the high-resolution path, with a 1,861 us
+maximum in its first run. Existing-path missed-slot events recorded timeout
+returns after the requested deadline. No production wait code or desktop
+executable was changed. The opt-in mechanism uses a one-shot high-resolution
+waitable timer and an auto-reset event while preserving the generation
+counter; it is compiled only into `recording_probe` and activated only with
+`SR_PROBE_HIGH_RES_WAIT=1`.
+
+#### Timer-only QPC microbenchmark
+
+`scheduler_wait_probe.exe` compared an isolated millisecond-rounded condition
+variable, a standard one-shot waitable timer, and a high-resolution one-shot
+waitable timer. It used absolute QPC deadlines, 10-second trials, three
+repetitions per mode and frame rate, and randomized the three modes within
+each repetition. It ran on the same AC/Balanced conditions. Results below are
+the average of the three per-run quantiles; missed count is summed over the
+three trials (30 seconds of observation per cell).
+
+| FPS / wait method | Mean of run P50 lateness | Mean of run P95 lateness | Missed intervals / 30 s |
+| --- | ---: | ---: | ---: |
+| 15 / condition variable | 5.16 ms | 16.24 ms | 0 |
+| 15 / standard timer | 5.92 ms | 16.60 ms | 0 |
+| 15 / high-resolution timer | 0.394 ms | 0.780 ms | 0 |
+| 30 / condition variable | 9.98 ms | 19.75 ms | 0 |
+| 30 / standard timer | 7.30 ms | 16.84 ms | 0 |
+| 30 / high-resolution timer | 0.433 ms | 0.879 ms | 0 |
+| 60 / condition variable | 8.27 ms | 21.88 ms | 168 |
+| 60 / standard timer | 7.67 ms | 17.89 ms | 94 |
+| 60 / high-resolution timer | 0.441 ms | 0.886 ms | 0 |
+
+The largest high-resolution timer wake lateness at 60 FPS was 3.993 ms. A
+timer-only missed interval is counted when wake lateness reaches or exceeds
+the next frame interval. `GetThreadTimes` returned 15.625 ms-quantized values
+for these short, low-CPU trials, so the microbenchmark does not establish CPU
+overhead. The integrated recorder process CPU values above include capture,
+conversion, encoding, audio timeline, initialization, and shutdown work.
+
+#### CPU.light trace and event correlation
+
+The loss-free trace
+`CPUlight-static-disabled-720p60.etl` covers 46.6669385 seconds and reports
+zero lost buffers and zero lost events (`xperf -a tracestats`). The recording
+process was PID 13924 and the controller thread was TID 1912. `xperf -a
+cswitch -thread` reports 349,046 us cumulative CPU for that thread over the
+trace. `xperf -a readythread -list` contains 3,819 ready events for TID 1912;
+that list alone does not pair readiness with dispatch.
+
+For the first missed slot, the probe recorded a requested deadline at QPC
+109333485668 and timeout return at QPC 109333764183 (10 MHz), 27.852 ms late,
+with no pipeline notification source delta. A bounded `xperf -a dumper`
+window shows the controller thread transitioning from wait to ready and from
+ready to running in under one millisecond around the late return; the trace
+does not show 27.9 ms spent ready but unscheduled. It does not prove why the
+timed wait remained blocked until then, and this single event is not a complete
+ready-latency distribution. It supports testing the timer/wait path while
+leaving wait expiration, spurious wake/re-wait, and other timing interactions
+as possible causes. The ETL was collected on the existing condition-variable
+path, not the experimental high-resolution path.
+
+Commands included `wpr -status`, `wpr -profiledetails CPU.light`,
+`wpr -start CPU.light -filemode`, `wpr -stop <local-etl>`,
+`xperf -i <local-etl> -a tracestats`, `xperf -i <local-etl> -a cswitch
+-thread`, `xperf -i <local-etl> -a readythread -list`, and a bounded
+`xperf -i <local-etl> -a dumper -range <start-us> <end-us> -add_fieldnames`.
+The local WPA/Exporter dependency issue remains; this CPU.light trace was
+analyzed using xperf reports and a bounded event dump. No GPU-specific trace
+or GPU-engine utilization was collected in this experiment.
+
+The result justifies further matched validation of the probe-only wait path,
+including motion, audio notifications, pause, cancellation, and shutdown. It
+does not yet justify enabling the timer mechanism in the production desktop
+recorder. CPU from the two controller paths is not an isolated timer-overhead
+comparison because only the experimental path delivered the full frame count.

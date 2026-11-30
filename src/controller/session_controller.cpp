@@ -1491,6 +1491,13 @@ void SessionController::encode_loop() {
     uint64_t deadline_timeout_late = 0;
     uint64_t deadline_immediate_early = 0;
     uint64_t deadline_immediate_late = 0;
+    wchar_t high_resolution_wait_env[2]{};
+    const bool high_resolution_wait_requested =
+        GetEnvironmentVariableW(L"SR_PROBE_HIGH_RES_WAIT", high_resolution_wait_env,
+                                static_cast<DWORD>(std::size(high_resolution_wait_env))) == 1 &&
+        high_resolution_wait_env[0] == L'1';
+    const bool high_resolution_wait_enabled = high_resolution_wait_requested &&
+        pipeline_wake_->high_resolution_probe_wait_available();
     int64_t last_video_encode_call_qpc = 0;
     int64_t last_wait_return_qpc = 0;
     int64_t last_wait_return_for_observation_qpc = 0;
@@ -1529,6 +1536,13 @@ void SessionController::encode_loop() {
         return static_cast<uint64_t>(static_cast<long double>(end - begin) * 1'000'000.0L /
                                      static_cast<long double>(qpc_ticks_per_second));
     };
+    if (high_resolution_wait_requested) {
+        diagnostics_.write_event(std::wstring(L"event=probe_wait_mechanism mechanism=") +
+            (high_resolution_wait_enabled ? L"high_resolution_timer_plus_pipeline_event"
+                                          : L"condition_variable_fallback") +
+            L" timer_available=" +
+            (pipeline_wake_->high_resolution_probe_wait_available() ? L"true" : L"false"));
+    }
 #endif
     bool encoder_capacity_blocked_since_last_output = false;
     uint64_t scheduled_output_frames = 0;
@@ -2256,7 +2270,14 @@ void SessionController::encode_loop() {
 #if defined(SR_LOCAL_RECORDING_PROBE)
             LARGE_INTEGER wait_plan_qpc{};
             QueryPerformanceCounter(&wait_plan_qpc);
-            const auto probe_wait = pipeline_wake_->wait_for_change_probe(wake_probe_snapshot, sleep_for);
+            const auto probe_wait = high_resolution_wait_enabled
+                ? pipeline_wake_->wait_for_change_high_resolution_probe(wake_probe_snapshot, sleep_for)
+                : pipeline_wake_->wait_for_change_probe(wake_probe_snapshot, sleep_for);
+            if (probe_wait.wait_error != ERROR_SUCCESS) {
+                diagnostics_.write_event(L"event=probe_high_resolution_wait_error win32_error=" +
+                    std::to_wstring(probe_wait.wait_error) +
+                    L" fallback=condition_variable");
+            }
             const bool wake_notified = probe_wait.changed;
             const int64_t wait_end_qpc = probe_wait.wait_return_qpc;
             const bool immediate_generation_change = !probe_wait.blocked && probe_wait.changed;

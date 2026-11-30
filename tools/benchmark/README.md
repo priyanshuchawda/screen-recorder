@@ -177,3 +177,23 @@ any inaccurate timestamps, or the workload misses a marker. The encoded-media
 detector result is still exploratory: the visual source is GDI paint completion
 and WASAPI timestamps estimate queued output samples. This does not measure
 physical display scanout or speaker latency.
+
+### Probe-only scheduler timer experiment
+
+Build the isolated wait comparison utility with
+`cmake --build build-m0-m4 --config Release --target scheduler_wait_probe`.
+Run it as `scheduler_wait_probe.exe <cv|timer|highres> <15|30|60> <seconds>
+<repetition>`. It uses QPC deadlines and emits one JSON result. `highres`
+requires `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`; the utility reports an
+error instead of silently substituting another timer. Short trials can be too
+small for useful `GetThreadTimes` CPU accounting on Windows, so do not infer
+zero overhead from a reported zero CPU delta.
+
+The manual `recording_probe` contains a separate opt-in wait path for matched
+recording trials. Set `$env:SR_PROBE_HIGH_RES_WAIT='1'` in the parent
+PowerShell process before running `Invoke-Benchmark.ps1`, then remove it after
+the campaign. It waits on a one-shot high-resolution timer and the existing
+pipeline notification event. This option is compiled only into the local
+recording probe; it does not affect the desktop application or change its
+production scheduler. Keep such runs exploratory until clean provenance and
+matched reliability, quality, and resource comparisons are established.
