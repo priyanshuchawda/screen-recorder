@@ -1814,3 +1814,70 @@ the production source represented by that binary is unchanged from the
 reviewed candidate. The normal desktop runtime gate is now satisfied for this
 short lifecycle flow. Long-run strict CFR still failed once in the existing
 ten-minute trial; battery motion reliability remains separately unresolved.
+
+
+## M0 closure handoff (2026-12-01)
+
+**Status: closure candidate; ready for final independent review.** The M0
+hardware inventory, measurement workflow, M4.1 integration, recording-path
+correctness fixes, baseline campaigns, and desktop runtime smoke are complete
+to the extent supported by the evidence below. The remaining defects and
+measurement limits are retained as explicit follow-up items. The ten-minute
+confirmation recording is intentionally skipped; its existing strict-CFR
+failure is not waived or reclassified as a pass. No more benchmark or long
+recording is required to prepare this review.
+
+### Consolidated validated reference profiles
+
+| Reference group | Conditions and outcome | Median recorder CPU | Median peak private / working set |
+| --- | --- | ---: | ---: |
+| 640x360@15, 1 Mbps, static | 3 x 120 s, AC, Power Saver plan, Battery Saver off; clean Release provenance; 3/3 complete, strict verification and full decode pass; zero missed CFR slots and writer/capture losses | 0.890% | 149.1 / 129.9 MiB |
+| 1280x720@30, 5 Mbps, scrolling | 3 x 120 s, same AC campaign conditions; clean Release provenance; 3/3 complete, strict verification and full decode pass; zero missed CFR slots and writer/capture losses | 1.892% | 182.5 / 178.8 MiB |
+| 1920x1080@60, 10 Mbps, motion | 3 x 120 s, same AC campaign conditions; recorder media 3/3 complete and verified, zero recorder CFR misses or writer/capture losses; one workload run missed two requested updates, so whole-harness success was 2/3 | 2.888% | 226.4 / 216.8 MiB |
+| 1280x720@60, 5 Mbps, independent motion | Later AC/Balanced retest: 3 x 120 s with recorder CFR 0/0/0 and media 3/3; workload 2/3 due one missed update in a separate run | 1.35% | 181.5 / 176.2 MiB |
+
+CPU utilization and memory values are recorder-process measurements, not
+whole-system energy results. The static case encoded repeated CFR frames from
+one to three captured images; this is an M4.2 candidate opportunity, not a
+measured energy saving. Battery campaigns are exploratory and not comparable
+to the AC reference groups. The earlier battery 720p60 motion failures remain
+valid negative evidence despite successful AC groups.
+
+### Exit checklist
+
+| M0 deliverable | Closure status | Evidence boundary / follow-up |
+| --- | --- | --- |
+| Hardware inventory and runtime capability reporting | Complete | Dell i7-1255U / Iris Xe inventory observed; MFT candidates, negotiated profile and exercised hardware MFT are distinguished |
+| Integrated M0 + M4.1 production scheduler | Complete for review | Production QPC deadline wait integrated with safe fallback and bounded diagnostics; no global timer-resolution request or busy wait |
+| Independent workload, provenance and strict benchmark validation | Complete | Frozen independent workload and campaign manifests used; preserve the noted battery inventory-provenance mismatch |
+| Encoder, writer, quiet audio and common media origin | Validated in tested cases | Quick Sync H.264 exercised; active loopback and writer drain fixes passed their documented probes |
+| Repeated reference performance profiles | Complete with scope limits | AC 360p15, 720p30 and 1080p60 groups above; later AC 720p60 retest; no matched idle/workload-only system-energy attribution |
+| A/V content and sustained recording evidence | Partial, documented | 165/165 markers in earlier reports and 300/300 in the ten-minute trial; low fitted drift, but six extra one-frame dark interruptions remain; physical display/speaker latency is out of scope |
+| Startup recovery, pause/resume, stop-paused and desktop UI flow | Validated in tested cases | Same-controller watchdog recovery probes and normal Release GUI Start/Pause/Resume/Stop/second-session smoke passed; installed application and shortcut were not replaced |
+| Concurrent stop/teardown race | Open follow-up | Deterministic state-machine admission test passes; complete controller/GPU/MFT stop interleaving has not been exercised |
+| Strict sustained 60 FPS reliability | Known limitation | Existing ten-minute 720p60 recording has one CFR gap at approximately 323.783 s; no cause established. Confirmation run skipped by instruction |
+| Battery motion reliability | Known limitation; carry into M5 | Three failed battery 720p60 runs and 413 missed slots; battery/AC trials were not fully matched and cause remains unproven. Do not claim battery 60 FPS motion is validated |
+| GPU engine, energy and thermal attribution | Limited, nonblocking | Quick Sync execution is verified; precise Video Encode utilization, package energy, thermal flags and recorder-attributable battery energy remain unavailable or incomplete |
+
+### Branch, provenance and review boundary
+
+At the start of this closure-note update, branch `feat/m0-m4-integration` had
+a clean working tree and local HEAD matched `origin/feat/m0-m4-integration` at
+`fe60163375b9ce6c9ffdf812d5a2131d748d84fa`. A fresh fetch confirmed
+`origin/main` at `5162abd42ae13b9966b53d39c9051928d9ba9b0f` is an ancestor; the
+integration branch was 64 commits ahead and had not been merged. This final
+closure note is an additional documentation-only commit. Since production
+executable commit `75a02646d6b8283c7dd7573bb5f6795c96644dd8`, the only changed
+paths are this hardware report and `tests/manual/desktop_ui_smoke.cpp`; the
+production source is unchanged. The desktop binary SHA-256 and embedded commit
+are recorded above.
+The full Debug and Release suites each passed 323/323 at `75a0264`; the later
+changes were the local UI helper and documentation. The helper was rebuilt and
+executed, and the production Release executable completed the short GUI flow.
+
+Raw MP4s, ETLs, manifests, and detailed diagnostics remain local and were not
+added to Git. No further long recordings or benchmarks were run for this
+closure handoff. M0 is submitted for final independent acceptance; merge into
+`main` and M4.2 implementation wait for that review. After acceptance, move to
+M4.2 adaptive capture/encoding. Carry battery motion reliability into M5 along
+with deeper GPU, CPU, memory, power, and energy optimization work.
