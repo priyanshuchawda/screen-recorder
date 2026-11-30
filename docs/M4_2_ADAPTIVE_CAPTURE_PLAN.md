@@ -102,7 +102,7 @@ The probe writes a per-sample CSV and a JSON summary beside each MP4. Keep these
 | Phase | Status |
 | --- | --- |
 | M4.2.0 source/API audit and Quick Sync/MP4 feasibility | Complete for one local Intel Quick Sync + Sink Writer + FFmpeg configuration, with limitations above |
-| M4.2.1 adaptive scheduler policy | Not started; design review first |
+| M4.2.1 adaptive scheduler policy | Implemented as an isolated, deterministic policy; not connected to production |
 | M4.2.2 explicit durations in production pipeline | Not started |
 | M4.2.3 independent audio progression | Not started |
 | M4.2.4 WGC change/dirty-region optimizations | Not started |
@@ -110,6 +110,67 @@ The probe writes a per-sample CSV and a JSON summary beside each MP4. Keep these
 | M4.2.6 player/seek compatibility | Not started |
 | M4.2.7 matched resource/energy comparison | Not started |
 | M4.2.8 production integration | Not started |
+
+## M4.2.1 policy implementation and live-ordering constraint
+
+`src/sync/adaptive_frame_pacer.h` contains a pure policy class. It leaves
+`FixedFramePacer` and the production recording path unchanged. The policy owns
+the active sample timing record (frame identity, source PTS, scheduled PTS,
+optional finalized duration, sample kind, and lifecycle epoch); callers own
+textures, encoder samples, clocks, and writer queues.
+
+The policy preserves the opening image, schedules changes no faster than its
+configured maximum FPS, emits a bounded static heartbeat, coalesces deferred
+changes to the newest capture, and emits at most one sample per call after a
+late wake. It rejects duplicate/regressing source timestamps, reports missed
+refresh intervals, and asks the caller to resolve pending encoder work before
+pause or stop. Callers provide pause-aware media timestamps; resume starts a new
+epoch without adding paused wall time. A capture delivered late can retain its
+monotonic source PTS and be deferred to the next legal output time. This is a
+policy prototype, not a complete live frame/encoder owner.
+
+### Duration ownership decision
+
+The preferred experiment—encode each visual change promptly, retain its
+compressed output until the next visual boundary, then set its final duration—
+is **not yet demonstrated safe with the current live writer**. The bounded
+writer orders samples by PTS among packets currently queued, but it has no
+watermark for video that has been encoded and is still pending duration
+finalization. Its consumer can therefore dequeue later-PTS audio before an
+earlier-PTS compressed video sample is submitted. A deterministic queue test
+reproduces that arrival ordering. The batch feasibility probe cannot expose
+this because it prebuilds and globally sorts the complete audio/video event
+list before enqueueing it.
+
+Before using compressed-output retention, a live design must add a bounded
+cross-stream admission watermark (or equivalent reorder stage) so the writer
+cannot pass an unresolved video PTS. It must also retain bounded output sample
+ownership and handle encoder output reordering by frame identity. No live
+hardware interleaving test has yet established those properties. Holding one
+raw GPU frame until the next boundary remains a fallback candidate, but its
+texture-lease lifetime and capture-pool pressure also need measurement. M4.2.1
+therefore selects neither strategy for production.
+
+### Local validation
+
+- 22 `AdaptiveFramePacer` deterministic tests pass in Debug. They cover opening
+  frames, static and change cadence, 15/30/60 Hz arrivals, irregular timing,
+  coalescing, encoder unavailability, late delivery, pause/resume, stop,
+  overflow, and a simulated 24-hour static interval without catch-up bursts.
+- `BoundedMediaQueueTest.CannotOrderAgainstVideoThatHasNotBeenSubmittedYet`
+  captures the unresolved live interleaving constraint; it does not claim a
+  production defect or hardware writer failure.
+- The initial duplicate generated test definitions were removed after the
+  first expanded build caught them. The final focused Debug scheduler suite
+  passed.
+- On 2026-12-01, the complete Visual Studio Debug and Release builds succeeded,
+  including `ScreenRecorder.exe`, and CTest passed **346/346 in Debug** and
+  **346/346 in Release**. The 23 added tests are included in those totals.
+- Release build emitted existing MSVC C4324 padding warnings in
+  `src/utils/bounded_queue.h`; no build errors occurred.
+- No M4.2 production code, fixed-FPS behavior, installed application, or
+  shortcut was changed. No live hardware recording or energy measurement was
+  performed in this phase.
 
 ## Local validation record
 

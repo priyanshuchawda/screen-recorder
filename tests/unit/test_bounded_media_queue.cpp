@@ -140,6 +140,26 @@ TEST(BoundedMediaQueueTest, DrainsAcceptedStreamsInPresentationTimestampOrder) {
     }
 }
 
+TEST(BoundedMediaQueueTest, CannotOrderAgainstVideoThatHasNotBeenSubmittedYet) {
+    Queue queue({8, 100, 50'000'000});
+    ASSERT_EQ(queue.try_push(packet(sr::MediaStream::Audio, 1, 10, 0, 100'000)),
+              sr::MediaQueueResult::Accepted);
+
+    // A writer consumer may dequeue this audio while the compressed video
+    // sample is held pending its next-frame duration boundary.
+    auto already_consumed = queue.try_pop();
+    ASSERT_TRUE(already_consumed.has_value());
+    EXPECT_EQ(already_consumed->stream, sr::MediaStream::Audio);
+
+    ASSERT_EQ(queue.try_push(packet(sr::MediaStream::Video, 2, 10, 0, 250'000)),
+              sr::MediaQueueResult::Accepted);
+    auto late_video = queue.try_pop();
+    ASSERT_TRUE(late_video.has_value());
+    EXPECT_EQ(late_video->stream, sr::MediaStream::Video);
+    EXPECT_LT(late_video->pts_100ns, already_consumed->pts_100ns +
+                                      already_consumed->duration_100ns);
+}
+
 TEST(BoundedMediaQueueTest, DiscardOnFailureIsExplicitAndWakesWaiter) {
     Queue queue({4, 100, 50'000'000});
     ASSERT_EQ(queue.try_push(packet(sr::MediaStream::Video, 1, 20, 0, 10'000'000)),
