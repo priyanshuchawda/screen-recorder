@@ -1301,3 +1301,50 @@ Current conclusion: the source-level lost-wake opportunity is closed, but the
 motion missed-slot cause and long encode-call gaps are not resolved. Repeat
 the matched motion trial on AC with the corrected clean Release build and
 retain a focused trace if a miss recurs.
+
+#### Post-fix exploratory motion check (2026-11-30)
+
+After commit `4e0695d22452a59701686c861a5f93c9215a11a4`, the Release recorder
+was rebuilt with clean embedded provenance. A three-run independent motion
+campaign at 1280x720, 60 FPS, 5 Mbps, 35 seconds, audio disabled used the
+high-resolution timer path on Balanced battery power. The source tree was
+clean. Recorder SHA-256 was
+`e1b2660c2e5e8d0dac06173bd97dc8acc6347de86988feda0b3f2609fc410852`; the
+frozen workload SHA-256 remained
+`1e10aaf6e480d608d98210068a40da50c1071b9a18810ab62c3596223352b77d`.
+Windows reported Battery power, Battery Saver off, and the Balanced plan.
+
+| Run | Missed CFR slots | Decoded FPS | Frames | Normalized recorder CPU | Battery during run | Strict result |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 1 | 104 | 57.03 | 1,995 | 4.19% | 35% to 34% | Failed FPS/CFR |
+| 2 | 215 | 53.86 | 1,886 | 3.77% | 34% to 33% | Failed FPS/CFR |
+| 3 | 94 | 57.31 | 2,007 | 4.10% | 33% to 32% | Failed FPS/CFR |
+
+All three files had complete packet timestamps and passed FFmpeg decoding;
+the benchmark correctly rejected them for expected-FPS/CFR failures. No run
+was dropped from the failure count. The probe reported the high-resolution
+timer as available in each run.
+
+At missed-slot events, the largest observed encoder-capacity backpressure
+waits were 169.462 ms, 106.735 ms, and 111.660 ms. The largest intervals
+between successful encode calls were 227.288 ms, 167.007 ms, and 159.690 ms.
+The largest conversion-submission latency snapshots were 82.890 ms,
+76.498 ms, and 150.690 ms. Per-run maximum timeout wake lateness was
+197.714 ms, 151.241 ms, and 122.658 ms, despite P95 timeout lateness remaining
+in the 1.024 ms bucket. These counters identify long-tail events but do not
+attribute them to a single stage; no ETW trace was collected for this campaign.
+
+The source-level final-wait registration fix is therefore not a motion
+reliability fix by itself. These runs show substantial capacity stalls,
+conversion-submission outliers, and occasional long timeout returns under
+this battery workload. They do not establish whether the primary cause is
+GPU-driver synchronization, encoder readiness, controller scheduling, or an
+interaction among them. The prior 1/3 failure battery campaign and this 0/3
+campaign also differed in run conditions over time, so their pass rates are
+not an isolated A/B comparison of the code change.
+
+At the end of this short campaign Windows reported 30% battery and
+discharging. No further hardware trials were run. AC motion validation and a
+focused, loss-free scheduling/GPU trace remain required before production
+scheduler conclusions. Keep these runs exploratory; they are not a new
+official baseline.
