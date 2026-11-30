@@ -1770,7 +1770,47 @@ GUI evidence only, not an official performance result. The synthetic capture
 test does not validate user-selected microphone or loopback audio.
 
 M0 remains open. The unexplained single CFR gap in the prior ten-minute trial,
-the separately documented battery motion failures, long-run synchronization
-follow-up, and full production-executable GUI validation remain tracked. Do
-not treat the deterministic admission test as proof that all concurrent stop
-and hardware teardown interleavings are resolved.
+the separately documented battery motion failures, and full-controller
+concurrent stop/teardown validation remain tracked. Do not treat the
+deterministic admission test as proof that all hardware interleavings are
+resolved.
+
+
+#### Production desktop executable smoke and resource reconciliation (2026-12-01)
+
+The original resource evidence was re-read from the local
+`final-clean-120s-60fps` and `final-clean-10min-60fps` manifests and
+`resource-samples.csv` files. The two runs do not have duplicate CPU values:
+the 120-second manifest reports 14.84375 process CPU seconds and 1.009%
+normalized CPU; the 600-second manifest reports 104.953125 seconds and
+1.455%. Their resource CSVs contain 121 and 593 samples respectively. The
+last sampled cumulative CPU values are 14.78125 s and 104.796875 s because the
+last one-second sample precedes process exit; each manifest's final process
+CPU measurement is the authoritative campaign total. Normalization is process
+CPU divided by elapsed wall time and 12 logical processors. The corrected
+table above is consistent with the source manifests; no measurement change
+was needed in this continuation.
+
+The clean local Release production executable was exercised in the interactive
+Windows session without replacing the installed application or changing the
+shortcut. A temporary full-virtual-desktop synthetic cover passed a 5x5 pixel
+grid check before the test and before the UI actions. Using the normal persisted
+settings (720p30, camera overlay enabled, production microphone and loopback
+defaults), the native controls completed Start, Pause, Resume, Stop, followed
+by a second Start and Stop. Both sessions report `status=complete`, Intel
+Quick Sync H.264, successful microphone and loopback startup, zero scheduled
+video drops, zero audio loss, zero writer loss/discard, and successful encoder
+drain and finalization. FFmpeg decoded both MP4s with exit code 0. They contain
+1280x720 H.264 and 48 kHz stereo AAC. This was a brief functional check on
+battery, not an official performance or audio-quality test. Recordings remain
+local; no audio or camera content was exported. The settings file SHA-256 was
+identical before and after the run, and the settings file was not edited.
+
+The production executable SHA-256 was
+`1AEE5A8A0319212233AA258D2B3F1938E4DE3E395C7CA5DE6DA706F49DCF078A`; its
+embedded source commit was `75a02646d6b8283c7dd7573bb5f6795c96644dd8`.
+The later `1032b8f` commit changed only the test helper and documentation, so
+the production source represented by that binary is unchanged from the
+reviewed candidate. The normal desktop runtime gate is now satisfied for this
+short lifecycle flow. Long-run strict CFR still failed once in the existing
+ten-minute trial; battery motion reliability remains separately unresolved.
