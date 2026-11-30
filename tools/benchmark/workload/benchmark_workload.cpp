@@ -256,47 +256,64 @@ private:
                     const int64_t first_marker_100ns = origin_100ns + 10'000'000LL;
                     constexpr int64_t tone_duration_100ns = 1'000'000LL;
                     constexpr int64_t marker_period_100ns = 20'000'000LL;
+                    const long double first_output_position = static_cast<long double>(device_position) +
+                        static_cast<long double>(padding) * clock_frequency_ / sample_rate_;
+                    const int64_t buffer_start_100ns = static_cast<int64_t>(qpc_100ns) +
+                        static_cast<int64_t>((first_output_position - device_position) *
+                            10'000'000.0L / clock_frequency_);
+                    const int64_t buffer_last_sample_100ns = buffer_start_100ns +
+                        static_cast<int64_t>(static_cast<uint64_t>(available - 1) * 10'000'000ULL / sample_rate_);
                     auto* floats = reinterpret_cast<float*>(data);
                     auto* pcm16 = reinterpret_cast<int16_t*>(data);
-                    for (UINT32 frame = 0; frame < available; ++frame) {
-                        const uint64_t buffered_frames = static_cast<uint64_t>(padding) + frame;
-                        const long double output_device_position = static_cast<long double>(device_position) +
-                            static_cast<long double>(buffered_frames) * clock_frequency_ / sample_rate_;
-                        const long double output_offset_100ns =
-                            (output_device_position - device_position) * 10'000'000.0L / clock_frequency_;
-                        const int64_t sample_qpc_100ns = static_cast<int64_t>(qpc_100ns) +
-                            static_cast<int64_t>(output_offset_100ns);
-                        if (sample_qpc_100ns < first_marker_100ns) continue;
-                        const uint64_t marker_index = static_cast<uint64_t>(
-                            (sample_qpc_100ns - first_marker_100ns) / marker_period_100ns);
-                        const int64_t marker_start = first_marker_100ns +
-                            static_cast<int64_t>(marker_index) * marker_period_100ns;
-                        const int64_t tone_offset = sample_qpc_100ns - marker_start;
-                        if (tone_offset < 0 || tone_offset >= tone_duration_100ns) continue;
-                        if (reported_marker_index_ != marker_index) {
-                            reported_marker_index_ = marker_index;
-                            ++rendered_markers_;
-                            const int64_t target_qpc = origin_qpc +
-                                static_cast<int64_t>(g_frequency.QuadPart) +
-                                static_cast<int64_t>(marker_index) * 2 * g_frequency.QuadPart;
-                            wchar_t marker_event[512]{};
-                            swprintf_s(marker_event,
-                                L"event=avsync_audio_marker marker_id=%llu target_qpc=%lld target_qpc_100ns=%lld device_position=%llu clock_frequency=%llu clock_qpc_100ns=%llu estimated_output_qpc_100ns=%lld first_tone_sample_offset_us=%lld padding_frames=%u clock_read=%ls",
-                                static_cast<unsigned long long>(marker_index + 1), target_qpc,
-                                marker_start,
-                                static_cast<unsigned long long>(device_position),
-                                static_cast<unsigned long long>(clock_frequency_),
-                                static_cast<unsigned long long>(qpc_100ns), sample_qpc_100ns,
-                                (sample_qpc_100ns - marker_start) / 10, padding,
-                                clock_result == S_OK ? L"accurate" : L"inaccurate");
-                            append_event(marker_event);
-                        }
-                        const double phase = 2.0 * 3.14159265358979323846 * 1000.0 *
-                            static_cast<double>(tone_offset) / 10'000'000.0;
-                        for (uint32_t channel = 0; channel < channels_; ++channel) {
-                            const size_t sample_index = static_cast<size_t>(frame) * channels_ + channel;
-                            if (is_float) floats[sample_index] = static_cast<float>(0.04 * std::sin(phase));
-                            else pcm16[sample_index] = static_cast<int16_t>(1310.0 * std::sin(phase));
+                    if (buffer_last_sample_100ns >= first_marker_100ns) {
+                        const uint64_t first_marker_index = buffer_start_100ns > first_marker_100ns
+                            ? static_cast<uint64_t>((buffer_start_100ns - first_marker_100ns) / marker_period_100ns) : 0;
+                        const uint64_t last_marker_index = static_cast<uint64_t>(
+                            (buffer_last_sample_100ns - first_marker_100ns) / marker_period_100ns);
+                        for (uint64_t marker_index = first_marker_index; marker_index <= last_marker_index; ++marker_index) {
+                            const int64_t marker_start = first_marker_100ns +
+                                static_cast<int64_t>(marker_index) * marker_period_100ns;
+                            const int64_t marker_end = marker_start + tone_duration_100ns;
+                            const uint64_t first_frame = marker_start > buffer_start_100ns
+                                ? static_cast<uint64_t>((marker_start - buffer_start_100ns) * sample_rate_ +
+                                    10'000'000LL - 1) / 10'000'000ULL : 0;
+                            const uint64_t end_frame = marker_end > buffer_start_100ns
+                                ? static_cast<uint64_t>((marker_end - buffer_start_100ns) * sample_rate_ +
+                                    10'000'000LL - 1) / 10'000'000ULL : 0;
+                            const uint64_t first = (std::min)(first_frame, static_cast<uint64_t>(available));
+                            const uint64_t end = (std::min)(end_frame, static_cast<uint64_t>(available));
+                            if (first >= end) continue;
+                            if (reported_marker_index_ != marker_index) {
+                                reported_marker_index_ = marker_index;
+                                ++rendered_markers_;
+                                const int64_t target_qpc = origin_qpc +
+                                    static_cast<int64_t>(g_frequency.QuadPart) +
+                                    static_cast<int64_t>(marker_index) * 2 * g_frequency.QuadPart;
+                                wchar_t marker_event[512]{};
+                                swprintf_s(marker_event,
+                                    L"event=avsync_audio_marker marker_id=%llu target_qpc=%lld target_qpc_100ns=%lld device_position=%llu clock_frequency=%llu clock_qpc_100ns=%llu estimated_output_qpc_100ns=%lld first_tone_sample_offset_us=%lld padding_frames=%u clock_read=%ls",
+                                    static_cast<unsigned long long>(marker_index + 1), target_qpc,
+                                    marker_start,
+                                    static_cast<unsigned long long>(device_position),
+                                    static_cast<unsigned long long>(clock_frequency_),
+                                    static_cast<unsigned long long>(qpc_100ns),
+                                    buffer_start_100ns + static_cast<int64_t>(first * 10'000'000ULL / sample_rate_),
+                                    (buffer_start_100ns + static_cast<int64_t>(first * 10'000'000ULL / sample_rate_) - marker_start) / 10,
+                                    padding,
+                                    clock_result == S_OK ? L"accurate" : L"inaccurate");
+                                append_event(marker_event);
+                            }
+                            for (uint64_t frame = first; frame < end; ++frame) {
+                                const int64_t sample_qpc_100ns = buffer_start_100ns +
+                                    static_cast<int64_t>(frame * 10'000'000ULL / sample_rate_);
+                                const double phase = 2.0 * 3.14159265358979323846 * 1000.0 *
+                                    static_cast<double>(sample_qpc_100ns - marker_start) / 10'000'000.0;
+                                for (uint32_t channel = 0; channel < channels_; ++channel) {
+                                    const size_t sample_index = static_cast<size_t>(frame) * channels_ + channel;
+                                    if (is_float) floats[sample_index] = static_cast<float>(0.04 * std::sin(phase));
+                                    else pcm16[sample_index] = static_cast<int16_t>(1310.0 * std::sin(phase));
+                                }
+                            }
                         }
                     }
                 }
