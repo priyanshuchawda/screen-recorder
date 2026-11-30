@@ -1021,3 +1021,25 @@ the local `_diagnostics` evidence directory and are not part of the repository.
 The next useful timing capture must distinguish timeout returns from
 notification returns and correlate the relevant wait return with each missed
 deadline before any timer change is considered.
+
+### 2026-11-30: wait-source instrumentation refinement (hardware run deferred)
+
+The local probe-only instrumentation was extended to distinguish a condition-
+variable timeout, a notification received after blocking, and a generation
+change observed before blocking. For deadline-armed waits it separately counts
+early and on/after-deadline returns by source. It records QPC plan, wait-entry,
+wait-return, and subsequent deadline-observation times, source notification
+deltas, controller thread ID, and the four most recent entries in a bounded
+eight-entry history when a CFR miss is reported. An unavailable previous encode
+timestamp now has an explicit availability flag. The production desktop build's
+wait path is unchanged; only the manual recording probe uses the added path.
+
+The existing `CPU.light` profile was inspected and is available for a focused
+scheduling trace. No new ETL was collected: the laptop was at 32% and discharging
+before the Debug/Release validation; after that validation Windows reported
+26% and discharging. The battery floor was crossed, so no recording matrix or
+trace was started. This is an environment constraint, not a test result. WPR
+remained idle. The requested independent-static A/B cases (audio disabled,
+loopback idle, and continuous low-level PCM; two repetitions each), timer
+microbenchmark, and ETW correlation remain pending. No timer mechanism or
+production scheduling behavior has been changed, and no root cause is claimed.

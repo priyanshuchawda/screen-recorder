@@ -21,6 +21,7 @@
 #include <thread>
 #include <chrono>
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <system_error>
 #include <dxgi1_4.h>
@@ -1483,15 +1484,46 @@ void SessionController::encode_loop() {
     uint64_t deadline_wait_early_returns = 0;
     uint64_t pipeline_wait_notifications = 0;
     uint64_t pipeline_wait_timeouts = 0;
+    uint64_t immediate_generation_changes = 0;
+    uint64_t deadline_notification_early = 0;
+    uint64_t deadline_notification_late = 0;
+    uint64_t deadline_timeout_early = 0;
+    uint64_t deadline_timeout_late = 0;
+    uint64_t deadline_immediate_early = 0;
+    uint64_t deadline_immediate_late = 0;
     int64_t last_video_encode_call_qpc = 0;
     int64_t last_wait_return_qpc = 0;
+    int64_t last_wait_return_for_observation_qpc = 0;
     const int64_t qpc_ticks_per_second = QPCClock::instance().frequency();
     StageTimingCounters controller_wait_timing;
     StageTimingCounters controller_wait_to_loop_timing;
     StageTimingCounters deadline_wake_lateness_timing;
+    StageTimingCounters deadline_notification_lateness_timing;
+    StageTimingCounters deadline_timeout_lateness_timing;
+    StageTimingCounters deadline_immediate_lateness_timing;
+    StageTimingCounters wait_plan_to_entry_timing;
+    StageTimingCounters wait_return_to_deadline_observation_timing;
     StageTimingCounters controller_pre_deadline_work_timing;
     StageTimingCounters capture_queue_drain_timing;
     StageTimingCounters deadline_observation_lateness_timing;
+    struct WaitHistoryEntry {
+        int64_t requested_deadline_qpc = 0;
+        int64_t plan_qpc = 0;
+        int64_t entry_qpc = 0;
+        int64_t return_qpc = 0;
+        DWORD controller_thread_id = 0;
+        uint64_t generation_at_return = 0;
+        bool blocked = false;
+        bool changed = false;
+        bool deadline_armed = false;
+        std::array<uint64_t, static_cast<std::size_t>(PipelineWakeSource::Count)> source_deltas{};
+    };
+    constexpr std::size_t kWaitHistoryCapacity = 8;
+    std::array<WaitHistoryEntry, kWaitHistoryCapacity> wait_history{};
+    std::size_t wait_history_next = 0;
+    std::size_t wait_history_count = 0;
+    WaitHistoryEntry last_preceding_wait{};
+    bool have_preceding_wait = false;
     const auto qpc_delta_us = [qpc_ticks_per_second](int64_t begin, int64_t end) -> uint64_t {
         if (qpc_ticks_per_second <= 0 || end <= begin) return 0;
         return static_cast<uint64_t>(static_cast<long double>(end - begin) * 1'000'000.0L /
@@ -1748,7 +1780,11 @@ void SessionController::encode_loop() {
             last_wait_return_qpc = 0;
         }
 #endif
+#if defined(SR_LOCAL_RECORDING_PROBE)
+        const auto wake_probe_snapshot = pipeline_wake_->probe_snapshot();
+#else
         const uint64_t observed_wake_generation = pipeline_wake_->generation();
+#endif
         drain_async_outputs();
         if (output_failure_reported_.load(std::memory_order_acquire)) break;
         if (pacer_reset_requested_.exchange(false, std::memory_order_acq_rel)) {
@@ -1879,6 +1915,11 @@ void SessionController::encode_loop() {
 #if defined(SR_LOCAL_RECORDING_PROBE)
         LARGE_INTEGER deadline_observation_qpc{};
         QueryPerformanceCounter(&deadline_observation_qpc);
+        if (last_wait_return_for_observation_qpc > 0) {
+            wait_return_to_deadline_observation_timing.record(qpc_delta_us(
+                last_wait_return_for_observation_qpc, deadline_observation_qpc.QuadPart));
+            last_wait_return_for_observation_qpc = 0;
+        }
         const int64_t now_pts = media_origin_session_pts >= 0
             ? (std::max)(int64_t{0}, sync_.to_pts(deadline_observation_qpc.QuadPart) - media_origin_session_pts) : 0;
         controller_pre_deadline_work_timing.record(qpc_delta_us(
@@ -1956,6 +1997,49 @@ void SessionController::encode_loop() {
 #if defined(SR_LOCAL_RECORDING_PROBE)
                 LARGE_INTEGER missed_event_qpc{};
                 QueryPerformanceCounter(&missed_event_qpc);
+                const bool previous_encode_call_available = last_video_encode_call_qpc > 0;
+                std::wstring preceding_wait = L"preceding_wait_available=";
+                preceding_wait += have_preceding_wait ? L"1" : L"0";
+                if (have_preceding_wait) {
+                    preceding_wait += L" preceding_wait_kind=";
+                    preceding_wait += !last_preceding_wait.blocked ? L"immediate" :
+                        (last_preceding_wait.changed ? L"notification" : L"timeout");
+                    preceding_wait += L" preceding_wait_deadline_qpc=" +
+                        std::to_wstring(last_preceding_wait.requested_deadline_qpc);
+                    preceding_wait += L" preceding_wait_deadline_armed=" +
+                        std::to_wstring(last_preceding_wait.deadline_armed ? 1 : 0);
+                    preceding_wait += L" preceding_wait_plan_qpc=" +
+                        std::to_wstring(last_preceding_wait.plan_qpc);
+                    preceding_wait += L" preceding_wait_entry_qpc=" +
+                        std::to_wstring(last_preceding_wait.entry_qpc);
+                    preceding_wait += L" preceding_wait_return_qpc=" +
+                        std::to_wstring(last_preceding_wait.return_qpc);
+                    preceding_wait += L" preceding_wait_thread_id=" +
+                        std::to_wstring(last_preceding_wait.controller_thread_id);
+                    preceding_wait += L" preceding_wait_source_deltas_capture=" +
+                        std::to_wstring(last_preceding_wait.source_deltas[static_cast<std::size_t>(PipelineWakeSource::CaptureFrame)]) +
+                        L"_mic=" + std::to_wstring(last_preceding_wait.source_deltas[static_cast<std::size_t>(PipelineWakeSource::MicrophoneAudio)]) +
+                        L"_loopback=" + std::to_wstring(last_preceding_wait.source_deltas[static_cast<std::size_t>(PipelineWakeSource::LoopbackAudio)]) +
+                        L"_encoder_output=" + std::to_wstring(last_preceding_wait.source_deltas[static_cast<std::size_t>(PipelineWakeSource::EncoderOutput)]) +
+                        L"_encoder_capacity=" + std::to_wstring(last_preceding_wait.source_deltas[static_cast<std::size_t>(PipelineWakeSource::EncoderInputCapacity)]) +
+                        L"_encoder_failure=" + std::to_wstring(last_preceding_wait.source_deltas[static_cast<std::size_t>(PipelineWakeSource::EncoderFailure)]) +
+                        L"_lifecycle=" + std::to_wstring(last_preceding_wait.source_deltas[static_cast<std::size_t>(PipelineWakeSource::Lifecycle)]) +
+                        L" preceding_wait_history_count=" + std::to_wstring(wait_history_count);
+                }
+                std::wstring recent_waits = L" recent_waits=";
+                const std::size_t recent_count = (std::min)(wait_history_count, std::size_t{4});
+                const std::size_t first_recent = (wait_history_next + kWaitHistoryCapacity - recent_count) %
+                    kWaitHistoryCapacity;
+                for (std::size_t i = 0; i < recent_count; ++i) {
+                    const auto& wait = wait_history[(first_recent + i) % kWaitHistoryCapacity];
+                    if (i) recent_waits += L";";
+                    recent_waits += (!wait.blocked ? L"immediate" :
+                        (wait.changed ? L"notify" : L"timeout"));
+                    recent_waits += L"," + std::to_wstring(wait.deadline_armed ? 1 : 0) +
+                        L"," + std::to_wstring(wait.requested_deadline_qpc) +
+                        L"," + std::to_wstring(wait.return_qpc) +
+                        L"," + std::to_wstring(wait.controller_thread_id);
+                }
 #endif
                 diagnostics_.write_event(L"event=video_deadline_slots_missed count=" +
                     std::to_wstring(skipped_slots.count) +
@@ -1968,9 +2052,12 @@ void SessionController::encode_loop() {
 #if defined(SR_LOCAL_RECORDING_PROBE)
                     L" last_missed_deadline_lateness_100ns=" +
                     std::to_wstring((std::max)(int64_t{0}, now_pts - skipped_slots.last_deadline_pts)) +
+                    L" previous_encode_call_available=" +
+                    std::to_wstring(previous_encode_call_available ? 1 : 0) +
                     L" since_last_successful_encode_call_us=" +
-                    std::to_wstring(qpc_delta_us(last_video_encode_call_qpc,
-                                                 missed_event_qpc.QuadPart)) +
+                    std::to_wstring(previous_encode_call_available
+                        ? qpc_delta_us(last_video_encode_call_qpc, missed_event_qpc.QuadPart) : 0) +
+                    L" " + preceding_wait + recent_waits +
                     L" capture_queue_depth=" + std::to_wstring(frame_queue_->size()) +
                     L" microphone_queue_depth=" + std::to_wstring(audio_queue_->size()) +
                     L" loopback_queue_depth=" + std::to_wstring(loopback_queue_->size()) +
@@ -2167,19 +2254,62 @@ void SessionController::encode_loop() {
                 sleep_for = power_check_wait;
             }
 #if defined(SR_LOCAL_RECORDING_PROBE)
-            LARGE_INTEGER wait_start_qpc{};
-            QueryPerformanceCounter(&wait_start_qpc);
-#endif
-            const bool wake_notified = pipeline_wake_->wait_for_change(observed_wake_generation, sleep_for);
-#if defined(SR_LOCAL_RECORDING_PROBE)
-            LARGE_INTEGER wait_end_qpc{};
-            QueryPerformanceCounter(&wait_end_qpc);
-            controller_wait_timing.record(qpc_delta_us(
-                wait_start_qpc.QuadPart, wait_end_qpc.QuadPart));
+            LARGE_INTEGER wait_plan_qpc{};
+            QueryPerformanceCounter(&wait_plan_qpc);
+            const auto probe_wait = pipeline_wake_->wait_for_change_probe(wake_probe_snapshot, sleep_for);
+            const bool wake_notified = probe_wait.changed;
+            const int64_t wait_end_qpc = probe_wait.wait_return_qpc;
+            const bool immediate_generation_change = !probe_wait.blocked && probe_wait.changed;
+            if (immediate_generation_change) ++immediate_generation_changes;
+            WaitHistoryEntry history{};
+            history.requested_deadline_qpc = requested_deadline_qpc;
+            history.plan_qpc = wait_plan_qpc.QuadPart;
+            history.entry_qpc = probe_wait.wait_entry_qpc;
+            history.return_qpc = probe_wait.wait_return_qpc;
+            history.controller_thread_id = GetCurrentThreadId();
+            history.generation_at_return = probe_wait.generation_at_return;
+            history.blocked = probe_wait.blocked;
+            history.changed = probe_wait.changed;
+            history.deadline_armed = frame_deadline_can_wake;
+            for (std::size_t i = 0; i < history.source_deltas.size(); ++i) {
+                history.source_deltas[i] = probe_wait.notifications[i] >= wake_probe_snapshot.notifications[i]
+                    ? probe_wait.notifications[i] - wake_probe_snapshot.notifications[i] : 0;
+            }
+            wait_history[wait_history_next] = history;
+            wait_history_next = (wait_history_next + 1) % kWaitHistoryCapacity;
+            wait_history_count = (std::min)(wait_history_count + 1, kWaitHistoryCapacity);
+            last_preceding_wait = history;
+            have_preceding_wait = true;
+            if (history.entry_qpc > 0 && history.plan_qpc > 0) {
+                wait_plan_to_entry_timing.record(qpc_delta_us(history.plan_qpc, history.entry_qpc));
+            }
+            if (frame_deadline_can_wake && requested_deadline_qpc > 0 && probe_wait.wait_return_qpc > 0) {
+                const bool late = probe_wait.wait_return_qpc >= requested_deadline_qpc;
+                if (!probe_wait.blocked && probe_wait.changed) {
+                    if (late) ++deadline_immediate_late; else ++deadline_immediate_early;
+                    if (late) deadline_immediate_lateness_timing.record(
+                        qpc_delta_us(requested_deadline_qpc, probe_wait.wait_return_qpc));
+                } else if (probe_wait.blocked && !probe_wait.changed) {
+                    if (late) ++deadline_timeout_late; else ++deadline_timeout_early;
+                    if (late) deadline_timeout_lateness_timing.record(
+                        qpc_delta_us(requested_deadline_qpc, probe_wait.wait_return_qpc));
+                } else if (probe_wait.blocked && probe_wait.changed && late) {
+                    ++deadline_notification_late;
+                    deadline_notification_lateness_timing.record(
+                        qpc_delta_us(requested_deadline_qpc, probe_wait.wait_return_qpc));
+                } else if (probe_wait.blocked && probe_wait.changed) {
+                    ++deadline_notification_early;
+                }
+                if (!late) ++deadline_wait_early_returns; else ++deadline_wait_late_returns;
+                if (late) deadline_wake_lateness_timing.record(
+                    qpc_delta_us(requested_deadline_qpc, probe_wait.wait_return_qpc));
+                last_wait_return_for_observation_qpc = probe_wait.wait_return_qpc;
+            }
+            controller_wait_timing.record(qpc_delta_us(history.plan_qpc, wait_end_qpc));
 #endif
             if (wake_notified) {
 #if defined(SR_LOCAL_RECORDING_PROBE)
-                ++pipeline_wait_notifications;
+                if (probe_wait.blocked) ++pipeline_wait_notifications;
 #endif
                 ++controller_wakeups;
             } else {
@@ -2192,16 +2322,9 @@ void SessionController::encode_loop() {
 #if defined(SR_LOCAL_RECORDING_PROBE)
             if (frame_deadline_can_wake && requested_deadline_qpc > 0) {
                 ++deadline_wait_arms;
-                last_wait_return_qpc = wait_end_qpc.QuadPart;
-                if (wait_end_qpc.QuadPart < requested_deadline_qpc) {
-                    ++deadline_wait_early_returns;
-                } else {
-                    ++deadline_wait_late_returns;
-                    deadline_wake_lateness_timing.record(qpc_delta_us(
-                        requested_deadline_qpc, wait_end_qpc.QuadPart));
-                }
+                last_wait_return_qpc = wait_end_qpc;
             } else {
-                last_wait_return_qpc = wait_end_qpc.QuadPart;
+                last_wait_return_qpc = wait_end_qpc;
             }
 #endif
         }
@@ -2233,13 +2356,26 @@ void SessionController::encode_loop() {
     const auto wait_timing = controller_wait_timing.snapshot();
     const auto wait_to_loop_timing = controller_wait_to_loop_timing.snapshot();
     const auto wake_lateness_timing = deadline_wake_lateness_timing.snapshot();
+    const auto notification_lateness_timing = deadline_notification_lateness_timing.snapshot();
+    const auto timeout_lateness_timing = deadline_timeout_lateness_timing.snapshot();
+    const auto immediate_lateness_timing = deadline_immediate_lateness_timing.snapshot();
+    const auto plan_to_entry_timing = wait_plan_to_entry_timing.snapshot();
+    const auto return_to_observation_timing = wait_return_to_deadline_observation_timing.snapshot();
     const auto pre_deadline_work_timing = controller_pre_deadline_work_timing.snapshot();
     const auto capture_drain_timing = capture_queue_drain_timing.snapshot();
     const auto deadline_observation_timing = deadline_observation_lateness_timing.snapshot();
     diagnostics_.write_event(L"event=controller_deadline_timing wait_arms=" +
         std::to_wstring(deadline_wait_arms) + L" wait_notifications=" +
         std::to_wstring(pipeline_wait_notifications) + L" wait_timeouts=" +
-        std::to_wstring(pipeline_wait_timeouts) + L" early_returns_before_deadline=" +
+        std::to_wstring(pipeline_wait_timeouts) + L" immediate_generation_changes=" +
+        std::to_wstring(immediate_generation_changes) + L" deadline_immediate_early=" +
+        std::to_wstring(deadline_immediate_early) + L" deadline_immediate_late=" +
+        std::to_wstring(deadline_immediate_late) + L" deadline_notification_early=" +
+        std::to_wstring(deadline_notification_early) + L" deadline_notification_late=" +
+        std::to_wstring(deadline_notification_late) + L" deadline_timeout_early=" +
+        std::to_wstring(deadline_timeout_early) + L" deadline_timeout_late=" +
+        std::to_wstring(deadline_timeout_late) + L" recent_wait_history_capacity=" +
+        std::to_wstring(kWaitHistoryCapacity) + L" early_returns_before_deadline=" +
         std::to_wstring(deadline_wait_early_returns) + L" returns_at_or_after_deadline=" +
         std::to_wstring(deadline_wait_late_returns) + L" wait_duration_samples=" +
         std::to_wstring(wait_timing.samples) + L" wait_duration_p50_us=" +
@@ -2251,7 +2387,22 @@ void SessionController::encode_loop() {
         std::to_wstring(wake_lateness_timing.p50_upper_us) + L" deadline_wake_lateness_p95_us=" +
         std::to_wstring(wake_lateness_timing.p95_upper_us) + L" deadline_wake_lateness_p99_us=" +
         std::to_wstring(wake_lateness_timing.p99_upper_us) + L" deadline_wake_lateness_max_us=" +
-        std::to_wstring(wake_lateness_timing.max_us) + L" wait_to_loop_samples=" +
+        std::to_wstring(wake_lateness_timing.max_us) + L" notification_late_samples=" +
+        std::to_wstring(notification_lateness_timing.samples) + L" notification_late_p95_us=" +
+        std::to_wstring(notification_lateness_timing.p95_upper_us) + L" notification_late_max_us=" +
+        std::to_wstring(notification_lateness_timing.max_us) + L" timeout_late_samples=" +
+        std::to_wstring(timeout_lateness_timing.samples) + L" timeout_late_p95_us=" +
+        std::to_wstring(timeout_lateness_timing.p95_upper_us) + L" timeout_late_max_us=" +
+        std::to_wstring(timeout_lateness_timing.max_us) + L" immediate_late_samples=" +
+        std::to_wstring(immediate_lateness_timing.samples) + L" immediate_late_p95_us=" +
+        std::to_wstring(immediate_lateness_timing.p95_upper_us) + L" immediate_late_max_us=" +
+        std::to_wstring(immediate_lateness_timing.max_us) + L" wait_plan_to_entry_samples=" +
+        std::to_wstring(plan_to_entry_timing.samples) + L" wait_plan_to_entry_p95_us=" +
+        std::to_wstring(plan_to_entry_timing.p95_upper_us) + L" wait_plan_to_entry_max_us=" +
+        std::to_wstring(plan_to_entry_timing.max_us) + L" wait_return_to_observation_samples=" +
+        std::to_wstring(return_to_observation_timing.samples) + L" wait_return_to_observation_p95_us=" +
+        std::to_wstring(return_to_observation_timing.p95_upper_us) + L" wait_return_to_observation_max_us=" +
+        std::to_wstring(return_to_observation_timing.max_us) + L" wait_to_loop_samples=" +
         std::to_wstring(wait_to_loop_timing.samples) + L" wait_to_loop_p95_us=" +
         std::to_wstring(wait_to_loop_timing.p95_upper_us) + L" wait_to_loop_max_us=" +
         std::to_wstring(wait_to_loop_timing.max_us) + L" pre_deadline_work_samples=" +
