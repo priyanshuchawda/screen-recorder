@@ -126,17 +126,42 @@ bool desktop_is_covered(HWND cover, int x, int y, int width, int height) {
         rc.right != x + width || rc.bottom != y + height) return false;
     HDC screen = GetDC(nullptr);
     if (!screen) return false;
-    const POINT points[] = {{x + 3, y + 3}, {x + width / 2, y + height / 2},
-                            {x + width - 4, y + height - 4}};
     bool ok = true;
-    for (const auto& point : points) {
-        if (GetPixel(screen, point.x, point.y) != kCoverColor) ok = false;
+    for (int row = 0; row < 5; ++row) {
+        const int py = row == 0 ? y + 2 :
+            (row == 4 ? y + height - 3 : y + (row * height) / 4);
+        for (int column = 0; column < 5; ++column) {
+            const int px = column == 0 ? x + 2 :
+                (column == 4 ? x + width - 3 : x + (column * width) / 4);
+            const COLORREF pixel = GetPixel(screen, px, py);
+            if (pixel != kCoverColor) {
+                ok = false;
+                fwprintf(stderr, L"cover mismatch at (%d,%d): expected #%06lX got #%06lX\n",
+                    px, py, static_cast<unsigned long>(kCoverColor),
+                    static_cast<unsigned long>(pixel));
+            }
+        }
     }
     ReleaseDC(nullptr, screen);
     return ok;
 }
 
-bool run_recording(HWND window, bool exercise_pause, std::wstring& error) {
+bool raise_and_verify_cover(HWND cover, int x, int y, int width, int height) {
+    if (!SetWindowPos(cover, HWND_TOPMOST, x, y, width, height,
+            SWP_SHOWWINDOW | SWP_NOACTIVATE)) return false;
+    InvalidateRect(cover, nullptr, TRUE);
+    UpdateWindow(cover);
+    DwmFlush();
+    Sleep(80);
+    return desktop_is_covered(cover, x, y, width, height);
+}
+
+bool run_recording(HWND window, HWND cover, int x, int y, int width, int height,
+                   bool exercise_pause, std::wstring& error) {
+    if (!raise_and_verify_cover(cover, x, y, width, height)) {
+        error = L"synthetic cover was not topmost immediately before start";
+        return false;
+    }
     if (!send_click(window, kStartId)) { error = L"Start control unavailable or click failed"; return false; }
     if (!wait_enabled(window, kStopId, true, 30000) ||
         !wait_enabled(window, kPauseId, true, 30000)) {
@@ -145,17 +170,29 @@ bool run_recording(HWND window, bool exercise_pause, std::wstring& error) {
     }
     if (exercise_pause) {
         Sleep(1500);
+        if (!raise_and_verify_cover(cover, x, y, width, height)) {
+            error = L"synthetic cover lost coverage before pause";
+            return false;
+        }
         if (!send_click(window, kPauseId) || !wait_caption(window, kPauseId, L"Resume", 10000)) {
             error = L"Pause transition was not observed";
             return false;
         }
         Sleep(1000);
+        if (!raise_and_verify_cover(cover, x, y, width, height)) {
+            error = L"synthetic cover lost coverage before resume";
+            return false;
+        }
         if (!send_click(window, kPauseId) || !wait_caption(window, kPauseId, L"Pause", 10000)) {
             error = L"Resume transition was not observed";
             return false;
         }
     }
     Sleep(2500);
+    if (!raise_and_verify_cover(cover, x, y, width, height)) {
+        error = L"synthetic cover lost coverage before stop";
+        return false;
+    }
     if (!send_click(window, kStopId)) { error = L"Stop control unavailable or click failed"; return false; }
     if (!wait_for_idle(window)) { error = L"Asynchronous stop did not return the UI to Idle"; return false; }
     return true;
@@ -225,16 +262,19 @@ int wmain(int argc, wchar_t** argv) {
 
     HWND main = wait_for_main_window(process.dwProcessId, 30000);
     std::wstring error;
-    bool success = main && wait_enabled(main, kStartId, true, 30000);
+    bool success = main && wait_enabled(main, kStartId, true, 30000) &&
+        raise_and_verify_cover(cover, x, y, width, height);
+    if (!success && error.empty())
+        error = L"synthetic cover or recorder window failed validation before recording";
     std::vector<std::filesystem::path> first_files;
     std::vector<std::filesystem::path> second_files;
-    if (success) success = run_recording(main, true, error);
+    if (success) success = run_recording(main, cover, x, y, width, height, true, error);
     if (success) first_files = mp4_files(output_dir);
     if (success && first_files.size() != 1) {
         error = L"first recording did not produce exactly one MP4";
         success = false;
     }
-    if (success) success = run_recording(main, false, error);
+    if (success) success = run_recording(main, cover, x, y, width, height, false, error);
     if (success) second_files = mp4_files(output_dir);
     if (success && second_files.size() != 2) {
         error = L"second recording did not produce exactly two MP4s total";

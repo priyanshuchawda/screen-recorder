@@ -1718,3 +1718,59 @@ copy; start a brief recording on a synthetic-only desktop, pause, resume, stop,
 then start and stop a second recording. Independently decode both MP4s and
 inspect their production diagnostics. No screen recording was started in this
 continuation, and no assistance from the user is needed while that test runs.
+
+
+#### Native desktop UI smoke and CFR stop-admission validation (2026-12-01)
+
+The regular CFR stop-boundary race now has an explicit state-machine
+linearization point. `SessionMachine::try_begin_regular_video_submission()`
+checks and admits a regular slot while holding the state mutex briefly; GPU and
+MFT work proceeds after releasing the mutex. A slot admitted before the Stop
+transition may complete using its pre-stop PTS. A slot attempting admission
+after Stop is rejected. The final pending-frame drain remains a separate path.
+The latch-based regression
+`SessionMachineTest.StopBetweenRegularFrameAdmissionAndSubmissionIsLinearized`
+forces Stop between admission and the simulated submit, verifies the admitted
+slot can complete, and verifies subsequent regular admission is rejected. It
+does not emulate a full controller, GPU, or MFT execution race. The existing
+full Debug and Release CTest runs at commit `75a02646d6b8283c7dd7573bb5f6795c96644dd8`
+both passed 323/323 tests.
+
+A local Release-only `ScreenRecorderUiSmoke` build exercised the native
+Win32 application controls using `desktop_ui_smoke.exe`: Start, Pause, Resume,
+Stop, then a second Start and Stop. The helper identifies the child process
+window by PID and class, clicks the existing button controls, waits for their
+enabled/caption states, and leaves the installed recorder and shortcut
+untouched. This test target uses the same application UI and handlers but
+compile-time disables microphone, loopback, and camera capture and redirects
+output to a dedicated local evidence directory; it is not a run of the normal
+production executable with the user's persisted camera setting.
+
+The first stricter cover attempt aborted before launching the app when its
+whole-desktop pixel check failed. A subsequent run reasserted the opaque
+synthetic cover and passed 5x5 virtual-desktop coverage checks before each
+recording and UI transition. It produced two recordings in
+`m0-local-evidence/desktop-ui-smoke-75a0264-r3/`. Both diagnostics report
+`session_stop status=complete`, Intel Quick Sync H.264, zero missed CFR slots,
+zero video/audio losses, zero writer discards, and successful encoder drain and
+finalization. Full FFmpeg decode returned exit code 0 for both MP4s. Each has
+1280x720 H.264 at 30 FPS and silent AAC (mean/max decoded volume -91 dB, as
+expected with audio capture disabled). The first is about 5.09 seconds and the
+second about 3.07 seconds. One-second decoded-frame samples had whole-frame and
+bottom-30-pixel mean luma of 35.01 and 35 respectively throughout both files,
+consistent with the synthetic purple cover; this is a sampled content check,
+not a frame-by-frame forensic proof. The previous failed cover attempt is
+preserved locally and was not treated as a recording result.
+
+The persisted `%APPDATA%\\ScreenRecorder\\settings.ini` SHA-256 after the run
+is `947F490641110541693E1D56E6F7E218F98195C2C6745B0B5F22D658CC0D8E1F`, equal
+to the recorded pre-run hash. No persistent recorder setting changed. The test
+was on battery (`power=Battery` in both session diagnostics) and is functional
+GUI evidence only, not an official performance result. The synthetic capture
+test does not validate user-selected microphone or loopback audio.
+
+M0 remains open. The unexplained single CFR gap in the prior ten-minute trial,
+the separately documented battery motion failures, long-run synchronization
+follow-up, and full production-executable GUI validation remain tracked. Do
+not treat the deterministic admission test as proof that all concurrent stop
+and hardware teardown interleavings are resolved.
