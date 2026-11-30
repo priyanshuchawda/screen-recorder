@@ -1593,3 +1593,72 @@ paused remain unverified due to the disk guard; actual desktop UI, stop-boundary
 hardware validation, and sustained calibrated A/V remain pending. The battery
 motion regression is still an unresolved limitation, and the incomplete
 120-second attempt above is preserved as a failure rather than excluded.
+
+#### Clean-provenance recovery and A/V runs (2026-11-30)
+
+After evidence storage recovered, clean Release binaries were rebuilt from
+commit `ba17b9dacffbe058dc7d443dc5183f52c2765ea8` (`working_tree=clean`). The
+following new local evidence supersedes the earlier dirty-tree and low-disk
+attempts for the listed cases; raw MP4s and detailed diagnostics remain outside
+Git.
+
+Same-controller lifecycle probes:
+
+- Missing-video watchdog followed by recovery: session 1 ended as the expected
+  `failed_partial_kept` after 20,535 ms from request (20,533 ms active against
+  the 20,000 ms active timeout); four WGC callbacks were suppressed and no
+  audio queue drops occurred. Session 2 on the same controller completed at
+  640x360@15 with 315 encoded frames, zero drops/writer losses, and successful
+  full FFmpeg decode.
+- Pause/resume followed by a second session: pause and resume were observed;
+  both sessions completed. The second session wrote 180 frames with no loss.
+  Both resulting MP4 files independently decoded with FFmpeg exit code 0.
+- Stop while paused: completed 640x360@15 output with 90 frames and zero
+  drops; full FFmpeg decode passed.
+
+Clean 120-second digital A/V trial: 1280x720@60, 5 Mbps, loopback-only,
+Balanced plan, AC, Battery Saver off, commit above, Release binaries, and no
+ETW instrumentation. The complete recording measured 120.042646 s, contained
+7,202 video frames at 60 FPS, had zero CFR gaps, zero missed slots, zero queue
+drops and zero writer losses, and passed full FFmpeg decoding. CPU time was
+104.95 s (1.455% normalized across 12 logical processors); sampled peak private
+bytes were 191,090,688 and peak working set was 186,765,312 bytes. The marker
+analysis matched 60 audio/video pairs; it also reported three video-only
+transitions, which remain unexplained and were not filtered away. Median signed
+offset was -6.667 ms, median absolute error 6.667 ms, P95 absolute error 10 ms,
+maximum 23.333 ms, fitted drift -5.99 ms/min, and detector uncertainty 18.333
+ms. Container A/V start offset was 0 ms and end offset 9.329 ms. This is
+digital synthetic-content timing; visual timing is GDI/frame-quantized, and
+physical display, speaker, or microphone latency was not measured.
+
+Clean 10-minute digital A/V trial: same 1280x720@60, 5 Mbps loopback-only
+profile, Balanced plan, AC, Battery Saver off, clean Release commit, and no ETW
+instrumentation. The container duration was 600.021313 s; all 36,000 frames
+were written, audio/video start offset was 0 ms and end offset 4.663 ms. Full
+FFmpeg decode, audio continuity, packet accounting, and all media checks passed
+except strict CFR cadence: one 33.333 ms gap at approximately 323.783 s
+produced 59.9983 FPS and an `incomplete` outcome. There were no capture queue
+drops, writer losses, encoder backpressure events, or terminal failure. The
+single miss followed a loopback notification wait; the event recorded a 35.509
+ms gap since the previous successful encode call, but no encoder backpressure
+or queued capture at that point. This correlation does not establish the
+cause. The workload requested 600 seconds and reported 600.01665 seconds of
+measured media time. CPU time was 104.95 s (1.455% normalized), sampled peak
+private memory 182.2 MiB and working set 178.1 MiB; writer queue high-water was
+3, with 96,001/96,001 packets accepted/written and none discarded.
+
+The ten-minute decoded-marker analysis found 303 video transitions, 300 audio
+markers and 300 matched pairs, plus three unexplained video-only transitions.
+Median signed and absolute offset were about +20 ms, P95 23.333 ms, maximum
+50 ms, fitted drift -0.031 ms/min, and detector uncertainty 18.334 ms. This
+does not measure physical audiovisual latency. Preserve the extra transitions
+as an unresolved detector/source finding.
+
+The latest desktop application UI run remains blocked: both available UI
+automation runtimes failed before selecting a window with a native-pipe
+initialization error. No desktop UI action or recording was performed. GUI
+start/pause/resume/stop validation therefore remains open; the probe lifecycle
+results above do not substitute for it. Stop-boundary race validation and
+battery-dependent motion reliability also remain open. Do not close M0 based
+only on these successful probes; the ten-minute strict-CFR failure is retained
+as a reliability failure.
