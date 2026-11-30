@@ -1348,3 +1348,23 @@ discharging. No further hardware trials were run. AC motion validation and a
 focused, loss-free scheduling/GPU trace remain required before production
 scheduler conclusions. Keep these runs exploratory; they are not a new
 official baseline.
+
+#### AC/Balanced motion validation after the capacity-handshake correction (2026-11-30)
+
+The capacity-handshake correction was committed in `4e0695d22452a59701686c861a5f93c9215a11a4`; the report-only commit at the start of this campaign was `147adccc21ee9599a68e556e0cffef32459abe49`. Release binaries were built from a clean tree at the latter commit. Windows inventory snapshots at the beginning and end of runs reported AC power, the Balanced plan (`381b4222-f694-41f0-9685-ff5bb260df2e`), and Battery Saver off. The machine was charging. Battery percentage increased during the campaigns; those changes are not energy measurements.
+
+All runs used the opt-in high-resolution wait path, the frozen independent motion workload, Windows Graphics Capture, hardware H.264 MFT, and disabled microphone and loopback audio. The recorder executable SHA-256 was `9f4bd496340a989b18f94c7ed6d82158e0e8d99c7428cc2a59046edb9dccaa4a`; the independent workload SHA-256 was `1e10aaf6e480d608d98210068a40da50c1071b9a18810ab62c3596223352b77d`. Source provenance was clean and matched commit `147adccc21ee9599a68e556e0cffef32459abe49`; the workload artifact retained its separately recorded clean Release provenance. The workload scenario revision was `f611ef74143f7468a9425c548daf956cc8cb6782dc4207661a81236e8ecb4b6e`.
+
+| Recording profile | Runs | Recorder CFR misses | Decoded FPS | Recorder outcome and media validation | Workload result | Median recorder CPU | Median peak private / working set |
+| --- | ---: | --- | --- | --- | ---: | ---: | ---: |
+| 1280x720, 60 FPS, 5 Mbps, 35 s | 3 | 0, 0, 0 | 60.00 each | 3/3 complete; full media verification passed | 3/3 complete; 2,100 updates each, no misses | 1.74% | 181.5 / 176.0 MiB |
+| 1280x720, 60 FPS, 5 Mbps, 120 s | 3 | 0, 0, 0 | 60.00 each | 3/3 complete; full media verification passed | 3/3 complete; 7,200 updates each, no misses | 1.35% | 181.5 / 176.2 MiB |
+| 1920x1080, 60 FPS, 10 Mbps, 120 s | 3 | 0, 0, 0 | 60.00 each | 3/3 complete; full media verification passed | 2/3 complete; one run generated 7,198/7,200 updates (2 missed), other two generated all updates | 1.53% | 225.7 / 215.0 MiB |
+
+The complete-recording frame counts were 2,100/2,101/2,099 at 720p35s, 7,201/7,200/7,201 at 720p120s, and 7,201/7,201/7,200 at 1080p120s. Recorder writer discards and CFR misses were zero in every run. At 1080p, all three recorder outputs completed and decoded at 60.00 FPS, but the benchmark harness correctly marked the first run unsuccessful because the workload generator missed two requested updates. Thus recorder/media correctness was 3/3; whole-harness success was 2/3. Do not count this as a fully successful 1080p benchmark campaign.
+
+Maximum timeout-wake lateness observed per run was 0.954–1.108 ms for the 35-second 720p runs, 2.042–10.513 ms for 120-second 720p runs, and 4.442–13.494 ms for the 1080p runs. None produced a recorder CFR miss. These are maxima from the probe's timeout-wake measurements, not a complete causal attribution of controller scheduling or GPU execution.
+
+This AC campaign did not reproduce the severe recorder motion failures seen in the earlier battery campaigns: the corrected candidate completed all 720p and 1080p recordings with no recorder CFR misses or writer losses. It does not prove that battery operation caused the earlier failures. The battery and AC trials were not matched in charge, temperature, background activity, and time; no CPU/GPU clock, thermal, GPU-engine, or ETW scheduling trace was collected here. At 1080p one workload-only update miss remains an independent harness reliability issue. The high-resolution scheduler is still opt-in and probe-only; production scheduling behavior was not changed.
+
+Raw campaign manifests, diagnostics, resource samples, and recordings remain in the local evidence directory and are not committed. Matched idle/workload-only controls, battery-versus-AC comparison, focused GPU/CPU trace analysis, decoded-content A/V synchronization, lifecycle recovery, and production scheduler validation remain open. These exploratory results do not replace or revise the earlier official reference campaigns.
