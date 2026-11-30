@@ -945,3 +945,79 @@ recording probe for the next controlled capture; the normal desktop build does
 not take the added QPC samples. No timer mechanism or thread priority has been
 changed. The current machine is on battery, so no new matched
 hardware matrix run was made during this analysis.
+
+### 2026-11-30: 720p60 scheduler isolation (exploratory)
+
+Five initial 35-second cases were run from a clean Release build at commit
+`506723251c463acf970cfa46a3542de0a52adeb2`; cases with failures and their
+controls were repeated. All used 1280x720, 60 FPS, 5 Mbps, the Power Saver
+plan, Battery Saver off, and the internal 1920x1080 display at 60.005 Hz.
+Power was battery throughout; charge readings fell from 63% to 52%. These
+single-run/repeat smoke experiments are exploratory, not official performance
+comparisons. No system power or scheduling settings were changed.
+
+| Case | Workload / audio | Run results | Strict media result |
+| --- | --- | --- | --- |
+| A | In-process motion, sources disabled | 35 and 4 missed slots; both incomplete | Both MP4 files fully decoded |
+| B | Independent motion, sources disabled | 6 misses/incomplete, then 0/complete | First failed CFR; repeat passed |
+| C | In-process motion, loopback enabled | 4 and 4 missed slots; both incomplete | Both MP4 files fully decoded |
+| D | Independent motion, loopback enabled | 0 and 0; both complete | Both passed CFR and full verification |
+| E | Independent static, sources disabled | 15 and 12 missed slots; both incomplete | Both failed CFR; full decode passed |
+
+All runs used the same Release recorder binary. The valid independent-workload
+runs used workload SHA-256
+`04e65788c2e62b67b825efc5e815b32c77987d0ad09d299e7cad85ff6fa04ac6`; their
+inventory, recorder, and workload provenance matched. An earlier B attempt
+with a stale inventory binary was preserved but excluded. The first A attempt
+also used a stale, dirty probe binary and is excluded from the table.
+
+The independent motion workload requested, generated, and paint-completed
+2,100 updates in 35 seconds with zero reported missed updates. GDI paint
+completion is not compositor presentation. The independent static workload
+completed one paint update. The in-process motion workload completed about
+1,110–1,130 paints over 36 seconds (about 31 updates per second), so it is not
+the same rendering load as the independent 60-update-per-second workload.
+Loopback-only runs initialized and started loopback successfully; disabled-source
+runs disabled both microphone and loopback. The muxer still wrote generated
+silent AAC blocks in disabled-source runs, so those runs contain no claim about
+captured audio activity.
+
+Across the clean runs, capture-drop and writer-loss counters remained zero and
+writer accounting reconciled. The failed outcomes were due to CFR deadline
+misses; they were not decode failures. Encoded video counts were 2,063–2,104
+frames. Independent-workload CPU was approximately 0.44–0.55% normalized for
+motion and 0.02–0.03% for static; this is workload-process CPU, not total-system
+cost.
+
+The probe timing summary showed deadline-observation maxima of about 16.9–30.8
+ms in the in-process motion runs and 17.2 ms in the static runs. Their
+deadline-wake-lateness P95 values were upper histogram buckets of 16.384 ms;
+the corresponding maxima were 16.9–25.3 ms for in-process motion and 17.2 ms
+for static. Wait-return-to-loop-entry P95 was at most 4 microseconds, and
+pre-deadline controller-work P95 was at most 64 microseconds. These summaries
+are bucket upper bounds, and the wake-lateness histogram combines timeout and
+pipeline-notification returns. They cannot identify whether the late return was
+a timer timeout, a delayed notification, or OS scheduling. The controller's
+post-wait work and capture-queue drain measurements were short in these runs;
+they do not explain the late observation by themselves.
+
+The outcomes do not isolate one cause. In-process motion missed slots with and
+without loopback; independent motion without sources failed once and passed on
+repeat; loopback independent motion passed twice; static without sources failed
+twice. Workload update rates differ between in-process and independent modes.
+The results are compatible with wake timing contributing, but do not prove timer
+granularity or audio notifications caused the misses. No wait mechanism, thread
+priority, or production scheduling behavior was changed.
+
+One separate WPR CPU-profile run was attempted around an in-process motion
+recording. `wpr -status` was idle before collection; `wpr -start CPU -filemode`
+and `wpr -stop` succeeded, but WPR reported 157,443 lost events and instructed
+that the trace be recorded again. The 731,906,048-byte ETL is retained locally
+but excluded from timing conclusions and was not analyzed. WPR was stopped and
+idle afterward. A smaller or better-buffered scheduling trace is still needed.
+
+Raw recordings, diagnostics, benchmark JSON, and the event-loss ETL remain in
+the local `_diagnostics` evidence directory and are not part of the repository.
+The next useful timing capture must distinguish timeout returns from
+notification returns and correlate the relevant wait return with each missed
+deadline before any timer change is considered.
