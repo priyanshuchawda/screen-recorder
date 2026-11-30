@@ -2306,6 +2306,8 @@ void SessionController::encode_loop() {
                 last_wait_return_for_observation_qpc = probe_wait.wait_return_qpc;
             }
             controller_wait_timing.record(qpc_delta_us(history.plan_qpc, wait_end_qpc));
+#else
+            const bool wake_notified = pipeline_wake_->wait_for_change(observed_wake_generation, sleep_for);
 #endif
             if (wake_notified) {
 #if defined(SR_LOCAL_RECORDING_PROBE)
