@@ -1621,8 +1621,8 @@ Balanced plan, AC, Battery Saver off, commit above, Release binaries, and no
 ETW instrumentation. The complete recording measured 120.042646 s, contained
 7,202 video frames at 60 FPS, had zero CFR gaps, zero missed slots, zero queue
 drops and zero writer losses, and passed full FFmpeg decoding. CPU time was
-104.95 s (1.455% normalized across 12 logical processors); sampled peak private
-bytes were 191,090,688 and peak working set was 186,765,312 bytes. The marker
+14.844 s (1.009% normalized across 12 logical processors); sampled peak private
+bytes were 190,881,792 and peak working set was 186,523,648 bytes. The marker
 analysis matched 60 audio/video pairs; it also reported three video-only
 transitions, which remain unexplained and were not filtered away. Median signed
 offset was -6.667 ms, median absolute error 6.667 ms, P95 absolute error 10 ms,
@@ -1662,3 +1662,60 @@ results above do not substitute for it. Stop-boundary race validation and
 battery-dependent motion reliability also remain open. Do not close M0 based
 only on these successful probes; the ten-minute strict-CFR failure is retained
 as a reliability failure.
+
+
+#### Focused audit of 10-minute miss and A/V evidence (2026-11-30)
+
+The original benchmark manifests and resource-sample CSVs were checked against
+the summary values. The earlier paragraph accidentally copied the 10-minute
+CPU total into the 120-second result. Correct values from the manifests are:
+
+| Run | Process CPU time | Normalized CPU | Peak private bytes | Peak working-set bytes |
+| --- | ---: | ---: | ---: | ---: |
+| 120-second 720p60 | 14.84375 s | 1.009% | 190,881,792 | 186,523,648 |
+| 600-second 720p60 | 104.953125 s | 1.455% | 191,090,688 | 186,765,312 |
+
+The 120-second resource CSV contains 121 samples and the 600-second CSV 593
+samples; the corresponding final cumulative CPU readings agree with their
+benchmark manifests. The process CPU sampler excludes the workload process.
+
+The 10-minute strict-CFR miss remains one event at approximately 323.783 s.
+Its diagnostic records a preceding loopback-notification wait, a 20.8875 ms
+wait-return lateness relative to the frame deadline, and a 35.509 ms gap from
+the prior successful encode call. At that observation, encoder capacity was
+available, encoder queue depth and capture queue depth were zero, no encoder
+backpressure was active, and the loopback queue depth was two. This locates the
+miss but does not identify why the controller observed it late; no causal fix
+is justified from this single event.
+
+The three extra visual detections in each recording were localized by checking
+the decoded ROI luma around the detector timestamps. In each case, the intended
+150 ms bright flash contains a single dark decoded frame followed by another
+bright frame, which the threshold detector counts as a second rising edge:
+
+- 120-second run: around 29.133 s, 35.133 s, and 37.100 s.
+- 600-second run: around 89.033 s, 91.067 s, and 479.067 s.
+
+This confirms a one-frame dark interruption in the recorded ROI for those six
+markers; it does not establish whether the transient originated in workload
+painting, desktop composition/capture, or later frame handling. The extra
+transitions are therefore retained as unmatched visual events, not dismissed
+as detector false positives. Existing estimates remain based on 60/60 and
+300/300 matched pairs respectively, with the documented 18.33 ms measurement
+uncertainty and GDI/frame quantization limitation.
+
+The deterministic stop-boundary policy unit test
+`M4FixedFramePacer.StopsRegularCfrDeadlinesAtStopRequestButAllowsDrain`
+checks that regular CFR scheduling stops after the recording-state gate while
+permitting the existing final pending-frame drain. It does not exercise a
+concurrent stop arriving between the controller state check and encode
+submission. That race remains open; no threaded stop-boundary hardware test was
+run in this battery-only continuation.
+
+Desktop UI validation remains a short manual check when desired: open the
+locally built Release `ScreenRecorder.exe` without replacing the installed
+copy; start a brief recording on a synthetic-only desktop, pause, resume, stop,
+then start and stop a second recording. Independently decode both MP4s and
+inspect their production diagnostics. No screen recording was started in this
+continuation, and no assistance from the user is needed while that test runs.
+
