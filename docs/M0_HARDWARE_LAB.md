@@ -1368,3 +1368,71 @@ Maximum timeout-wake lateness observed per run was 0.954–1.108 ms for the 35-s
 This AC campaign did not reproduce the severe recorder motion failures seen in the earlier battery campaigns: the corrected candidate completed all 720p and 1080p recordings with no recorder CFR misses or writer losses. It does not prove that battery operation caused the earlier failures. The battery and AC trials were not matched in charge, temperature, background activity, and time; no CPU/GPU clock, thermal, GPU-engine, or ETW scheduling trace was collected here. At 1080p one workload-only update miss remains an independent harness reliability issue. The high-resolution scheduler is still opt-in and probe-only; production scheduling behavior was not changed.
 
 Raw campaign manifests, diagnostics, resource samples, and recordings remain in the local evidence directory and are not committed. Matched idle/workload-only controls, battery-versus-AC comparison, focused GPU/CPU trace analysis, decoded-content A/V synchronization, lifecycle recovery, and production scheduler validation remain open. These exploratory results do not replace or revise the earlier official reference campaigns.
+
+#### Independent diagnostic ZIP audit and production deadline wait (2026-11-30)
+
+The independent review of `screen-recorder-m0-review.zip` corrected two
+interpretations. The three battery motion MP4s all passed full FFmpeg decoding;
+their benchmark runs failed the expected-FPS/CFR assertions. Their manifests
+also report `provenance_matches=false` because the inventory executable
+provenance did not match, so these remain exploratory rather than official
+baseline evidence. One battery workload update was missed in run 3. The ZIP
+README was corrected to preserve these distinctions; raw diagnostics and
+recordings were not modified. Its CPU.light report belongs to an earlier static
+AC test and cannot explain the battery motion stalls.
+
+The diagnostic audit found 413 missed CFR slots across the three battery
+motion runs. Of these, 340 slots in 152 events followed a wait with an encoder
+capacity notification and no armed CFR timer; 73 slots in 12 events followed a
+deadline timeout. This is temporal correlation, not proof that encoder
+processing alone caused the losses. Final encoder queue-residence P95 upper
+buckets were 65.536, 131.072, and 65.536 ms; ProcessInput P95 upper buckets
+were 16.384, 32.768, and 16.384 ms. The maximum final capacity wait was
+460.939 ms in the first run. Writer losses were zero and all files decoded.
+The system was under approximately 93-94% memory load on both AC and battery,
+so memory load by itself does not explain the power-condition difference.
+
+The high-resolution QPC deadline wait was promoted from probe-only into the
+shared `PipelineWakeSignal` path used by the production controller. It is used
+only when a CFR frame deadline can wake the controller; queue-capacity waits,
+idle/pause states, and other notification waits continue using the
+generation-protected condition variable. Timer/event creation or arm failure
+falls back to a condition-variable wait recomputed against the same absolute
+QPC deadline. The existing opt-in recording-probe switch remains useful for
+its A/B diagnostics. Production no longer rounds the CFR deadline to whole
+milliseconds before choosing its wait path.
+
+The focused production API test first failed to compile because the production
+deadline wait did not exist, then passed after implementation. A second test
+checks that a pipeline notification interrupts a one-second absolute deadline.
+All 12 probe timer/concurrency tests also passed, including stale signals,
+notification/timer races, injected failures, finite fallback, and concurrent
+producers. Full CTest suites passed 320/320 in Debug and 320/320 in Release;
+the desktop application, recording probe, unit tests, integration tests, and
+probe-wait tests built in both configurations.
+
+Exploratory hardware runs were made from a dirty Release tree after the change.
+Windows reported AC connected and the Balanced plan at the start; the battery
+charge was 67%. The post-run power-status check reported AC connected,
+Battery Saver off, and 76% charge. All use the in-process synthetic motion
+window, 1280x720 at 60 FPS, 5 Mbps, 35 seconds, and disabled input audio.
+The probe opted into the same shared QPC timer/event wait implementation.
+
+| Run | Captured frames | CFR frames | Missed slots | Dropped/writer losses | Outcome |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Pause/resume lifecycle | 11 | 539 | 0 | 0 | Complete; strict probe/media validation passed |
+| Stop while paused | 2 | 479 | 0 | 0 | Complete; strict probe/media validation passed |
+| Motion 1 | 1,063 | 2,100 | 0 | 0 | Complete; full verification passed |
+| Motion 2 | 1,073 | 2,100 | 0 | 0 | Complete; full verification passed |
+| Motion 3 | 1,101 | 2,099 | 0 | 0 | Complete; full verification passed |
+
+Each motion run reported hardware encoder mode, zero input backpressure,
+zero queue/writer loss, and zero missed deadlines. These runs demonstrate the
+timer-integrated probe path on this AC session; they are not a clean-provenance
+benchmark, not the frozen independent workload, and not a controlled comparison
+with the prior failed battery trials. The desktop binary built with the
+production wait path, but the physical recordings were made through the local
+probe harness. The battery-specific MFT/GPU/system-resource cause remains
+unresolved, as do matched AC/battery tests, focused motion ETW/GPU traces,
+same-controller recovery after startup failure, and long-duration calibrated
+A/V synchronization. No power-plan or affinity settings were changed.

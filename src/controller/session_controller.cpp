@@ -1478,6 +1478,7 @@ void SessionController::encode_loop() {
     uint64_t controller_wakeups = 0;
     uint64_t controller_video_deadline_wakeups = 0;
     uint64_t controller_power_check_wakeups = 0;
+    const int64_t qpc_ticks_per_second = QPCClock::instance().frequency();
 #if defined(SR_LOCAL_RECORDING_PROBE)
     uint64_t deadline_wait_arms = 0;
     uint64_t deadline_wait_late_returns = 0;
@@ -1501,7 +1502,6 @@ void SessionController::encode_loop() {
     int64_t last_video_encode_call_qpc = 0;
     int64_t last_wait_return_qpc = 0;
     int64_t last_wait_return_for_observation_qpc = 0;
-    const int64_t qpc_ticks_per_second = QPCClock::instance().frequency();
     StageTimingCounters controller_wait_timing;
     StageTimingCounters controller_wait_to_loop_timing;
     StageTimingCounters deadline_wake_lateness_timing;
@@ -2226,9 +2226,7 @@ void SessionController::encode_loop() {
         // so arrivals during processing wake immediately without lost signals.
         if (encode_running_.load(std::memory_order_acquire) || pending_video_frame) {
             bool frame_deadline_can_wake = false;
-#if defined(SR_LOCAL_RECORDING_PROBE)
             int64_t requested_deadline_qpc = 0;
-#endif
             auto sleep_for = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::hours(24));
             // The frame submission above can consume the final deferred-input
@@ -2241,15 +2239,10 @@ void SessionController::encode_loop() {
                 machine_.is_recording() && pacer_.started() &&
                 encoder_->register_input_capacity_waiter();
             if (deadline_capacity_available) {
-#if defined(SR_LOCAL_RECORDING_PROBE)
                 LARGE_INTEGER deadline_plan_qpc{};
-                QueryPerformanceCounter(&deadline_plan_qpc);
-                const int64_t timeline_now_pts = media_origin_session_pts >= 0
+                const bool have_deadline_clock = QueryPerformanceCounter(&deadline_plan_qpc) != FALSE;
+                const int64_t timeline_now_pts = have_deadline_clock && media_origin_session_pts >= 0
                     ? (std::max)(int64_t{0}, sync_.to_pts(deadline_plan_qpc.QuadPart) - media_origin_session_pts) : 0;
-#else
-                const int64_t timeline_now_pts = media_origin_session_pts >= 0
-                    ? (std::max)(int64_t{0}, sync_.now_pts() - media_origin_session_pts) : 0;
-#endif
                 const int64_t remaining_100ns = pacer_.next_deadline() - timeline_now_pts;
                 if (remaining_100ns <= 0) {
                     // Work is already due; reevaluate rather than sleeping on
@@ -2260,12 +2253,12 @@ void SessionController::encode_loop() {
                 const auto until_deadline = std::chrono::milliseconds(
                     (remaining_100ns + 9'999) / 10'000);
                 sleep_for = (std::max)(std::chrono::milliseconds(1), until_deadline);
-                frame_deadline_can_wake = true;
-#if defined(SR_LOCAL_RECORDING_PROBE)
-                requested_deadline_qpc = deadline_plan_qpc.QuadPart +
-                    static_cast<int64_t>(static_cast<long double>(remaining_100ns) *
-                                         static_cast<long double>(qpc_ticks_per_second) / 10'000'000.0L);
-#endif
+                frame_deadline_can_wake = have_deadline_clock && qpc_ticks_per_second > 0;
+                if (frame_deadline_can_wake) {
+                    requested_deadline_qpc = deadline_plan_qpc.QuadPart +
+                        static_cast<int64_t>(static_cast<long double>(remaining_100ns) *
+                                             static_cast<long double>(qpc_ticks_per_second) / 10'000'000.0L);
+                }
             }
             const ULONGLONG until_power_check_ms =
                 now_ms >= last_power_check_ms + kPowerCheckIntervalMs
@@ -2339,7 +2332,10 @@ void SessionController::encode_loop() {
             }
             controller_wait_timing.record(qpc_delta_us(history.plan_qpc, wait_end_qpc));
 #else
-            const bool wake_notified = pipeline_wake_->wait_for_change(observed_wake_generation, sleep_for);
+            const bool wake_notified = frame_deadline_can_wake && requested_deadline_qpc > 0
+                ? pipeline_wake_->wait_for_change_until_qpc_deadline(
+                    observed_wake_generation, requested_deadline_qpc)
+                : pipeline_wake_->wait_for_change(observed_wake_generation, sleep_for);
 #endif
             if (wake_notified) {
 #if defined(SR_LOCAL_RECORDING_PROBE)

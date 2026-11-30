@@ -10,6 +10,7 @@
 #include <gtest/gtest.h>
 #include <windows.h>
 #include <chrono>
+#include <future>
 #include <thread>
 #include <vector>
 
@@ -368,6 +369,42 @@ TEST(M4PipelineWake, NotificationBeforeWaitIsNotLost) {
     const auto observed = wake.generation();
     wake.notify();
     EXPECT_TRUE(wake.wait_for_change(observed, std::chrono::milliseconds(0)));
+}
+
+TEST(M4PipelineWake, ProductionDeadlineWaitUsesAbsoluteQpcDeadline) {
+    sr::PipelineWakeSignal wake;
+    LARGE_INTEGER now{};
+    LARGE_INTEGER frequency{};
+    ASSERT_TRUE(QueryPerformanceCounter(&now));
+    ASSERT_TRUE(QueryPerformanceFrequency(&frequency));
+    const int64_t deadline = now.QuadPart + frequency.QuadPart / 20;
+
+    const bool changed = wake.wait_for_change_until_qpc_deadline(
+        wake.generation(), deadline);
+    LARGE_INTEGER returned{};
+    ASSERT_TRUE(QueryPerformanceCounter(&returned));
+
+    EXPECT_FALSE(changed);
+    EXPECT_GE(returned.QuadPart, deadline);
+}
+
+TEST(M4PipelineWake, ProductionDeadlineWaitStillHonorsPipelineNotifications) {
+    sr::PipelineWakeSignal wake;
+    LARGE_INTEGER now{};
+    LARGE_INTEGER frequency{};
+    ASSERT_TRUE(QueryPerformanceCounter(&now));
+    ASSERT_TRUE(QueryPerformanceFrequency(&frequency));
+    const int64_t deadline = now.QuadPart + frequency.QuadPart;
+    const uint64_t observed = wake.generation();
+    auto waiter = std::async(std::launch::async, [&] {
+        return wake.wait_for_change_until_qpc_deadline(observed, deadline);
+    });
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    wake.notify(sr::PipelineWakeSource::Lifecycle);
+
+    ASSERT_EQ(waiter.wait_for(std::chrono::milliseconds(250)), std::future_status::ready);
+    EXPECT_TRUE(waiter.get());
 }
 
 TEST(M4PipelineWake, QueuePushNotifiesSharedConsumer) {
