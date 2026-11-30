@@ -466,10 +466,16 @@ for ($runIndex = 1; $runIndex -le $Repetitions; $runIndex++) {
     if ($avsyncSummaryLine) {
         foreach ($match in [regex]::Matches($avsyncSummaryLine,'(?:^|\s)([A-Za-z0-9_]+)=(\S+)')) { $avsyncSummaryValues[$match.Groups[1].Value] = $match.Groups[2].Value }
     }
-    $avsyncMarkersSubmitted = Get-EventInteger $avsyncSummaryValues 'submitted_tones'
+    $avsyncMarkersQueued = Get-EventInteger $avsyncSummaryValues 'tones_queued'
+    $avsyncExpectedMarkers = Get-EventInteger $avsyncSummaryValues 'expected_markers'
     $avsyncMarkersMissed = Get-EventInteger $avsyncSummaryValues 'missed_markers'
+    $avsyncInaccurateClockReads = Get-EventInteger $avsyncSummaryValues 'inaccurate_clock_reads'
+    $avsyncRendererStatus = Get-EventValue $avsyncSummaryLine 'renderer_status'
     $avsyncMarkersValid = ($Scenario -ne 'av-sync' -or
-        ($null -ne $avsyncMarkersSubmitted -and $avsyncMarkersSubmitted -gt 0 -and $avsyncMarkersMissed -eq 0))
+        ($null -ne $avsyncMarkersQueued -and $null -ne $avsyncExpectedMarkers -and
+         $avsyncExpectedMarkers -gt 0 -and $avsyncMarkersQueued -eq $avsyncExpectedMarkers -and
+         $avsyncMarkersMissed -eq 0 -and $avsyncInaccurateClockReads -eq 0 -and
+         $avsyncRendererStatus -eq 'success'))
     $workloadElapsed = 0.0
     $workloadElapsedValue = if ($workloadSummaryValues.ContainsKey('elapsed_seconds')) { $workloadSummaryValues.elapsed_seconds } else { $null }
     $workloadElapsedValid = $null -ne $workloadElapsedValue -and [double]::TryParse([string]$workloadElapsedValue,[Globalization.NumberStyles]::Float,[Globalization.CultureInfo]::InvariantCulture,[ref]$workloadElapsed)
@@ -560,7 +566,9 @@ for ($runIndex = 1; $runIndex -le $Repetitions; $runIndex++) {
             requested_updates = $workloadRequested; generated_updates = $workloadGenerated; paint_completions = $workloadPresented
             presentation_evidence = 'gdi_paint_completion_only'
             missed_updates = $workloadMissed; elapsed_seconds = if ($workloadElapsedValid) { $workloadElapsed } else { $null }
-            avsync_markers_submitted = $avsyncMarkersSubmitted; avsync_markers_missed = $avsyncMarkersMissed
+            avsync_tones_queued = $avsyncMarkersQueued; avsync_markers_expected = $avsyncExpectedMarkers
+            avsync_markers_missed = $avsyncMarkersMissed; avsync_clock_inaccurate_reads = $avsyncInaccurateClockReads
+            avsync_renderer_status = $avsyncRendererStatus
             cpu_seconds = [math]::Round($workloadCpuEnd,6); normalized_cpu_percent = if ($null -ne $workloadNormalizedCpu) { [math]::Round($workloadNormalizedCpu,3) } else { $null }
             private_bytes_sampled_peak = $workloadPrivatePeak; working_set_bytes_sampled_peak = $workloadWorkingPeak
             events_path = $workloadEventsPath; stdout_path = $workloadStdoutPath; stderr_path = $workloadStderrPath
@@ -593,7 +601,7 @@ for ($runIndex = 1; $runIndex -le $Repetitions; $runIndex++) {
         limitations = @('A run is exploratory unless it satisfies the matched environment and repetition requirements for an official campaign.',
             'Recorder and workload process CPU/memory are reported separately; this runner does not attribute DWM or driver work to either process.',
             'GPU engine utilization, battery energy, thermal state and physical disk latency require paired ETW/sensor traces.',
-            'Live flash/tone content offsets are exploratory because GDI paint and PlaySound submission are not actual compositor/audio-device presentation timestamps.')
+            'Live flash/tone content offsets remain exploratory: visual timing is GDI paint completion and WASAPI clock timestamps estimate queued render samples, not physical or compositor presentation.')
         validation = [ordered]@{ complete_recording_outcome = $outcomeComplete; mandatory_counters_present = $mandatoryCountersPresent
             writer_accounting_reconciles = ($writerAccountingValid -and $streamAccountingValid); writer_loss_free = $writerLossFree
             recording_loss_free = $sessionLossFree; provenance_matches = $provenanceMatches; workload_summary_valid = $workloadSummaryValid

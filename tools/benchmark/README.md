@@ -152,12 +152,17 @@ recording campaign. Keep generated references and reports local.
 ### Live QPC marker workload
 
 The `av-sync` independent workload pairs a white desktop flash with a low-level
-1 kHz tone every two seconds. The workload records scheduled/trigger/submission
-QPC values, missed markers and GDI paint completion. GDI paint completion is
-not compositor presentation, and `PlaySoundW` submission is not the audio
-device presentation clock. Use the `--audio-mode loopback-only` recording
-probe option (exposed as `-AudioMode loopback-only` by the benchmark runner) to
-avoid microphone acoustic latency when measuring digital loopback content.
+1 kHz tone every two seconds. Audio is generated in a separate event-driven,
+shared-mode WASAPI render stream. The workload records the endpoint mix format,
+IAudioClock position/frequency and QPC timestamp, current buffer padding, and
+the estimated QPC time of the tone samples queued for rendering. This is a
+clock-correlated estimate of queued digital samples, not proof of physical
+speaker presentation. Visual timing currently records QPC at GDI paint
+completion, not compositor presentation. Hardware synchronization runs remain
+exploratory until visual compositor/capture timing is calibrated against these
+WASAPI events. Use the `--audio-mode loopback-only` recording probe option
+(exposed as `-AudioMode loopback-only` by the benchmark runner) to avoid
+microphone acoustic latency when measuring digital loopback content.
 Analyze the resulting MP4 without rebasing its streams:
 
 ```powershell
@@ -166,8 +171,9 @@ python .\tools\benchmark\av_sync.py analyze `
   --report .\av-sync-analysis.json
 ```
 
-An `av-sync` benchmark run is invalid if no tone markers were submitted or the
-workload missed any scheduled markers. The encoded-media detector result is
-still exploratory until source timing is calibrated against actual compositor
-and WASAPI device-clock timestamps; it does not measure physical display or
-speaker latency.
+An `av-sync` benchmark run is invalid if queued tone markers do not match the
+expected marker count, the renderer fails, `IAudioClock::GetPosition` reports
+any inaccurate timestamps, or the workload misses a marker. The encoded-media
+detector result is still exploratory: the visual source is GDI paint completion
+and WASAPI timestamps estimate queued output samples. This does not measure
+physical display scanout or speaker latency.

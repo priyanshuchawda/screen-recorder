@@ -48,7 +48,7 @@ identifiers in shared diagnostics.
 | --- | --- | --- |
 | M0.1 runtime inventory | Initial implementation verified locally | Adapter-associated encoder candidates are enumerated separately from production selection; not every codec profile has been negotiated/exercised |
 | M0.2 measurement integrity/provenance | Partial | Configuration-specific build metadata, tool/executable hashes, typed run schemas, clean-tree identity checks, bounded process timeouts and allowlist exports exist; full ETW correlation and logger queue-loss/truncation accounting remain |
-| M0.3 deterministic workloads/runner | Initial implementation | Separate-process scenes and QPC scheduling exist; offline detector calibration and a short live flash/tone workload exist, but its PlaySound/GDI timestamps are not device/compositor presentation clocks |
+| M0.3 deterministic workloads/runner | Initial implementation | Separate-process scenes and QPC scheduling exist; offline detector calibration passes; the live flash/tone workload now uses an event-driven WASAPI renderer with IAudioClock timestamps and buffer-padding estimates. Visual evidence remains GDI paint timing, and the revised workload has not yet been hardware-run |
 | M0.4 ETW/CPU/GPU profiling | Pending | WPR/WPA/GPUView/VTune workflows are documented; no matched ETW trace analysis has been completed for this build |
 | M0.5 power/thermal/storage telemetry | Partial | Power plan, AC/battery and saver status are recorded for benchmark runs; watts, energy, CPU/GPU clocks, thermal flags and disk latency still need sensors/traces |
 | M0.6 independent media validation | Initial implementation strengthened | Explicit codec, resolution, duration, FPS and audio expectations; frame cadence, packet/audio gaps, app counters, full decode and SHA-256 are checked; synthetic detector calibration passes and live content offsets were measured, but calibrated source-sync validation remains |
@@ -777,6 +777,28 @@ remain outside Git. This short trial exposed a strict deadline reliability
 issue: two runs had exactly one missed slot at 30 FPS. It is preserved for
 focused investigation; queues and deadline thresholds were not changed. Raw
 MP4s, diagnostics, inventory output and analysis JSON remain local.
+
+### WASAPI timing revision for the synchronization workload (2026-11-30)
+
+After reviewing the uncalibrated results above, the independent workload's
+`PlaySoundW` path was replaced with a dedicated shared-mode, event-driven
+WASAPI render client. It generates the low-level 1 kHz markers on a continuous
+sample timeline and records the endpoint mix format, `IAudioClock` device
+position/frequency/QPC timestamp, `GetCurrentPadding` value, and estimated QPC
+time of samples queued for rendering. The benchmark accepts the AV-sync case
+only when queued tone markers equal the expected count, the renderer reports
+success, `IAudioClock::GetPosition` never reports an inaccurate timestamp, and
+no visual workload marker was missed.
+
+This clock correlation estimates queued digital samples. It does not establish
+physical speaker presentation. The visual marker still records GDI paint
+completion rather than compositor presentation, so the prior +260 to +283 ms
+encoded-content offsets remain historical, uncalibrated observations and must
+not be used to adjust production timestamps. The revised Debug and Release
+workload binaries compile, and offline detector plus benchmark-integrity tests
+pass. No revised live audio or recording run was made during this change;
+device behavior and actual loopback timing remain to be validated in a later
+hardware session.
 
 ### Post-run inspection of live synchronization diagnostics
 

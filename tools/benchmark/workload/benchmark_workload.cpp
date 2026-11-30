@@ -1,13 +1,18 @@
 // Synthetic full-screen desktop workload for controlled recorder measurements.
 // It runs in a separate process so its CPU time can be reported independently.
 #include <windows.h>
-#include <mmsystem.h>
+#include <audioclient.h>
+#include <ksmedia.h>
+#include <mmdeviceapi.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "build_info.h"
@@ -20,11 +25,12 @@ uint64_t g_update_index = 0;
 uint64_t g_paint_count = 0;
 LARGE_INTEGER g_frequency{};
 std::wstring g_event_path;
+std::mutex g_event_mutex;
 bool g_avsync_flash_active = false;
 uint64_t g_avsync_marker_id = 0;
 uint64_t g_avsync_painted_marker_id = 0;
 int64_t g_avsync_flash_end_qpc = 0;
-std::vector<uint8_t> g_avsync_tone_wav;
+std::atomic<int64_t> g_avsync_origin_qpc{ 0 };
 
 std::wstring scenario_name() {
     switch (g_scenario) {
@@ -53,6 +59,7 @@ bool touch(const std::wstring& path) {
 }
 
 void append_event(const std::wstring& text) {
+    std::lock_guard<std::mutex> lock(g_event_mutex);
     HANDLE file = CreateFileW(g_event_path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
         nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return;
@@ -111,43 +118,222 @@ void draw_document(HDC dc, const RECT& rect, bool dark) {
     DeleteObject(body);
 }
 
-void build_avsync_tone() {
-    constexpr uint32_t sample_rate = 48000;
-    constexpr uint16_t channels = 2;
-    constexpr uint16_t bits_per_sample = 16;
-    constexpr uint32_t sample_count = sample_rate / 10; // 100 ms, low-level 1 kHz tone.
-    constexpr uint32_t data_bytes = sample_count * channels * (bits_per_sample / 8);
-    g_avsync_tone_wav.assign(44 + data_bytes, 0);
-    auto put16 = [](std::vector<uint8_t>& out, size_t offset, uint16_t value) {
-        out[offset] = static_cast<uint8_t>(value & 0xff);
-        out[offset + 1] = static_cast<uint8_t>((value >> 8) & 0xff);
-    };
-    auto put32 = [](std::vector<uint8_t>& out, size_t offset, uint32_t value) {
-        out[offset] = static_cast<uint8_t>(value & 0xff);
-        out[offset + 1] = static_cast<uint8_t>((value >> 8) & 0xff);
-        out[offset + 2] = static_cast<uint8_t>((value >> 16) & 0xff);
-        out[offset + 3] = static_cast<uint8_t>((value >> 24) & 0xff);
-    };
-    std::memcpy(g_avsync_tone_wav.data(), "RIFF", 4);
-    put32(g_avsync_tone_wav, 4, 36 + data_bytes);
-    std::memcpy(g_avsync_tone_wav.data() + 8, "WAVEfmt ", 8);
-    put32(g_avsync_tone_wav, 16, 16);
-    put16(g_avsync_tone_wav, 20, 1);
-    put16(g_avsync_tone_wav, 22, channels);
-    put32(g_avsync_tone_wav, 24, sample_rate);
-    put32(g_avsync_tone_wav, 28, sample_rate * channels * (bits_per_sample / 8));
-    put16(g_avsync_tone_wav, 32, channels * (bits_per_sample / 8));
-    put16(g_avsync_tone_wav, 34, bits_per_sample);
-    std::memcpy(g_avsync_tone_wav.data() + 36, "data", 4);
-    put32(g_avsync_tone_wav, 40, data_bytes);
-    for (uint32_t i = 0; i < sample_count; ++i) {
-        const auto sample = static_cast<int16_t>(2200.0 * std::sin(2.0 * 3.14159265358979323846 * 1000.0 * i / sample_rate));
-        const uint16_t bits = static_cast<uint16_t>(sample);
-        const size_t offset = 44 + static_cast<size_t>(i) * channels * 2;
-        put16(g_avsync_tone_wav, offset, bits);
-        put16(g_avsync_tone_wav, offset + 2, bits);
+class AvSyncAudioRenderer {
+public:
+    bool start() {
+        ready_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        stop_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!ready_event_ || !stop_event_) return false;
+        worker_ = std::thread([this] { run(); });
+        const DWORD ready_wait = WaitForSingleObject(ready_event_, 5000);
+        if (ready_wait != WAIT_OBJECT_0) {
+            stop();
+            const DWORD error = ready_wait == WAIT_TIMEOUT ? ERROR_TIMEOUT : GetLastError();
+            result_.store(HRESULT_FROM_WIN32(error ? error : ERROR_GEN_FAILURE));
+            return false;
+        }
+        return SUCCEEDED(result_.load());
     }
-}
+
+    void stop() {
+        if (stop_event_) SetEvent(stop_event_);
+        if (worker_.joinable()) worker_.join();
+        if (ready_event_) { CloseHandle(ready_event_); ready_event_ = nullptr; }
+        if (stop_event_) { CloseHandle(stop_event_); stop_event_ = nullptr; }
+    }
+
+    ~AvSyncAudioRenderer() { stop(); }
+    HRESULT result() const { return result_.load(); }
+    uint32_t sample_rate() const { return sample_rate_; }
+    uint32_t channels() const { return channels_; }
+    uint32_t buffer_frames() const { return buffer_frames_; }
+    uint64_t clock_frequency() const { return clock_frequency_; }
+    uint64_t rendered_markers() const { return rendered_markers_.load(); }
+    uint64_t inaccurate_clock_reads() const { return inaccurate_clock_reads_.load(); }
+    const wchar_t* format_name() const { return format_name_; }
+
+private:
+    void run() {
+        HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        if (FAILED(hr)) {
+            result_.store(hr);
+            SetEvent(ready_event_);
+            return;
+        }
+
+        IMMDeviceEnumerator* enumerator = nullptr;
+        IMMDevice* device = nullptr;
+        IAudioClient* client = nullptr;
+        IAudioRenderClient* render = nullptr;
+        IAudioClock* clock = nullptr;
+        WAVEFORMATEX* format = nullptr;
+        HANDLE audio_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        bool is_float = false;
+        bool is_pcm16 = false;
+        bool client_started = false;
+
+        if (!audio_event) {
+            const DWORD error = GetLastError();
+            hr = HRESULT_FROM_WIN32(error ? error : ERROR_NOT_ENOUGH_MEMORY);
+        }
+        if (SUCCEEDED(hr)) hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+            __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&enumerator));
+        if (SUCCEEDED(hr)) hr = enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device);
+        if (SUCCEEDED(hr)) hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+            reinterpret_cast<void**>(&client));
+        if (SUCCEEDED(hr)) hr = client->GetMixFormat(&format);
+        if (SUCCEEDED(hr) && format) {
+            sample_rate_ = format->nSamplesPerSec;
+            channels_ = format->nChannels;
+            is_float = format->wFormatTag == WAVE_FORMAT_IEEE_FLOAT && format->wBitsPerSample == 32;
+            is_pcm16 = format->wFormatTag == WAVE_FORMAT_PCM && format->wBitsPerSample == 16;
+            if (format->wFormatTag == WAVE_FORMAT_EXTENSIBLE &&
+                format->cbSize >= sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX)) {
+                const auto* extended = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(format);
+                is_float = IsEqualGUID(extended->SubFormat, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT) != FALSE;
+                is_pcm16 = IsEqualGUID(extended->SubFormat, KSDATAFORMAT_SUBTYPE_PCM) &&
+                    format->wBitsPerSample == 16;
+            }
+            if (!sample_rate_ || !channels_ || !format->nBlockAlign || (!is_float && !is_pcm16)) {
+                hr = AUDCLNT_E_UNSUPPORTED_FORMAT;
+            } else {
+                wcscpy_s(format_name_, is_float ? L"float32" : L"pcm16");
+            }
+        }
+        if (SUCCEEDED(hr)) hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 0, 0, format, nullptr);
+        if (SUCCEEDED(hr)) hr = client->GetBufferSize(&buffer_frames_);
+        if (SUCCEEDED(hr)) hr = client->SetEventHandle(audio_event);
+        if (SUCCEEDED(hr)) hr = client->GetService(__uuidof(IAudioRenderClient),
+            reinterpret_cast<void**>(&render));
+        if (SUCCEEDED(hr)) hr = client->GetService(__uuidof(IAudioClock),
+            reinterpret_cast<void**>(&clock));
+        if (SUCCEEDED(hr)) hr = clock->GetFrequency(&clock_frequency_);
+        if (SUCCEEDED(hr) && !clock_frequency_) hr = AUDCLNT_E_INVALID_SIZE;
+        if (SUCCEEDED(hr)) {
+            hr = client->Start();
+            client_started = SUCCEEDED(hr);
+        }
+        result_.store(hr);
+        append_event(L"event=avsync_audio_renderer status=" +
+            std::wstring(SUCCEEDED(hr) ? L"started" : L"failed") +
+            L" hresult=" + std::to_wstring(static_cast<uint32_t>(hr)) +
+            L" sample_rate_hz=" + std::to_wstring(sample_rate_) +
+            L" channels=" + std::to_wstring(channels_) +
+            L" format=" + format_name_ +
+            L" buffer_frames=" + std::to_wstring(buffer_frames_) +
+            L" clock_frequency=" + std::to_wstring(clock_frequency_) +
+            L" timing=IAudioClock_QPC_100ns_and_current_padding");
+        SetEvent(ready_event_);
+
+        if (SUCCEEDED(hr)) {
+            HANDLE waits[] = { stop_event_, audio_event };
+            while (true) {
+                const DWORD wait = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+                if (wait == WAIT_OBJECT_0) break;
+                if (wait != WAIT_OBJECT_0 + 1) {
+                    hr = HRESULT_FROM_WIN32(GetLastError());
+                    break;
+                }
+                UINT32 padding = 0;
+                hr = client->GetCurrentPadding(&padding);
+                if (FAILED(hr) || padding > buffer_frames_) break;
+                const UINT32 available = buffer_frames_ - padding;
+                if (!available) continue;
+                UINT64 device_position = 0;
+                UINT64 qpc_100ns = 0;
+                const HRESULT clock_result = clock->GetPosition(&device_position, &qpc_100ns);
+                if (FAILED(clock_result)) { hr = clock_result; break; }
+                if (clock_result == S_FALSE) ++inaccurate_clock_reads_;
+                BYTE* data = nullptr;
+                hr = render->GetBuffer(available, &data);
+                if (FAILED(hr)) break;
+                std::memset(data, 0, static_cast<size_t>(available) * format->nBlockAlign);
+                const int64_t origin_qpc = g_avsync_origin_qpc.load(std::memory_order_acquire);
+                if (origin_qpc > 0) {
+                    const int64_t origin_100ns = static_cast<int64_t>(
+                        static_cast<long double>(origin_qpc) * 10'000'000.0L / g_frequency.QuadPart);
+                    const int64_t first_marker_100ns = origin_100ns + 10'000'000LL;
+                    constexpr int64_t tone_duration_100ns = 1'000'000LL;
+                    constexpr int64_t marker_period_100ns = 20'000'000LL;
+                    auto* floats = reinterpret_cast<float*>(data);
+                    auto* pcm16 = reinterpret_cast<int16_t*>(data);
+                    for (UINT32 frame = 0; frame < available; ++frame) {
+                        const uint64_t buffered_frames = static_cast<uint64_t>(padding) + frame;
+                        const long double output_device_position = static_cast<long double>(device_position) +
+                            static_cast<long double>(buffered_frames) * clock_frequency_ / sample_rate_;
+                        const long double output_offset_100ns =
+                            (output_device_position - device_position) * 10'000'000.0L / clock_frequency_;
+                        const int64_t sample_qpc_100ns = static_cast<int64_t>(qpc_100ns) +
+                            static_cast<int64_t>(output_offset_100ns);
+                        if (sample_qpc_100ns < first_marker_100ns) continue;
+                        const uint64_t marker_index = static_cast<uint64_t>(
+                            (sample_qpc_100ns - first_marker_100ns) / marker_period_100ns);
+                        const int64_t marker_start = first_marker_100ns +
+                            static_cast<int64_t>(marker_index) * marker_period_100ns;
+                        const int64_t tone_offset = sample_qpc_100ns - marker_start;
+                        if (tone_offset < 0 || tone_offset >= tone_duration_100ns) continue;
+                        if (reported_marker_index_ != marker_index) {
+                            reported_marker_index_ = marker_index;
+                            ++rendered_markers_;
+                            const int64_t target_qpc = origin_qpc +
+                                static_cast<int64_t>(g_frequency.QuadPart) +
+                                static_cast<int64_t>(marker_index) * 2 * g_frequency.QuadPart;
+                            wchar_t marker_event[512]{};
+                            swprintf_s(marker_event,
+                                L"event=avsync_audio_marker marker_id=%llu target_qpc=%lld target_qpc_100ns=%lld device_position=%llu clock_frequency=%llu clock_qpc_100ns=%llu estimated_output_qpc_100ns=%lld first_tone_sample_offset_us=%lld padding_frames=%u clock_read=%ls",
+                                static_cast<unsigned long long>(marker_index + 1), target_qpc,
+                                marker_start,
+                                static_cast<unsigned long long>(device_position),
+                                static_cast<unsigned long long>(clock_frequency_),
+                                static_cast<unsigned long long>(qpc_100ns), sample_qpc_100ns,
+                                (sample_qpc_100ns - marker_start) / 10, padding,
+                                clock_result == S_OK ? L"accurate" : L"inaccurate");
+                            append_event(marker_event);
+                        }
+                        const double phase = 2.0 * 3.14159265358979323846 * 1000.0 *
+                            static_cast<double>(tone_offset) / 10'000'000.0;
+                        for (uint32_t channel = 0; channel < channels_; ++channel) {
+                            const size_t sample_index = static_cast<size_t>(frame) * channels_ + channel;
+                            if (is_float) floats[sample_index] = static_cast<float>(0.04 * std::sin(phase));
+                            else pcm16[sample_index] = static_cast<int16_t>(1310.0 * std::sin(phase));
+                        }
+                    }
+                }
+                hr = render->ReleaseBuffer(available, 0);
+                if (FAILED(hr)) break;
+            }
+        }
+        result_.store(hr);
+        if (client && client_started) client->Stop();
+        wchar_t end_event[192]{};
+        swprintf_s(end_event, L"event=avsync_audio_renderer_end status=%ls hresult=%u tones_queued=%llu",
+            SUCCEEDED(hr) ? L"stopped" : L"failed", static_cast<uint32_t>(hr),
+            static_cast<unsigned long long>(rendered_markers_.load()));
+        append_event(end_event);
+        if (format) CoTaskMemFree(format);
+        if (clock) clock->Release();
+        if (render) render->Release();
+        if (client) client->Release();
+        if (device) device->Release();
+        if (enumerator) enumerator->Release();
+        if (audio_event) CloseHandle(audio_event);
+        CoUninitialize();
+    }
+
+    HANDLE ready_event_ = nullptr;
+    HANDLE stop_event_ = nullptr;
+    std::thread worker_;
+    std::atomic<HRESULT> result_{ E_PENDING };
+    std::atomic<uint64_t> rendered_markers_{ 0 };
+    std::atomic<uint64_t> inaccurate_clock_reads_{ 0 };
+    uint64_t reported_marker_index_ = UINT64_MAX;
+    uint64_t clock_frequency_ = 0;
+    uint32_t sample_rate_ = 0;
+    uint32_t channels_ = 0;
+    uint32_t buffer_frames_ = 0;
+    wchar_t format_name_[16] = L"unavailable";
+};
 
 void draw_avsync_marker(HDC dc) {
     RECT marker{ 16, 16, 112, 112 };
@@ -242,7 +428,7 @@ int wmain(int argc, wchar_t** argv) {
 
     QueryPerformanceFrequency(&g_frequency);
     if (g_frequency.QuadPart <= 0) return 3;
-    if (g_scenario == Scenario::AvSync) build_avsync_tone();
+    AvSyncAudioRenderer avsync_audio;
     wchar_t build[4096]{};
     swprintf_s(build, L"event=hardware_build commit=%s working_tree=%s compiler=%s configuration=%s windows_sdk=%s target_arch=%s configured_flags=%s binary_role=benchmark_workload",
         SR_BUILD_COMMIT, SR_BUILD_TREE_STATE, SR_BUILD_COMPILER_TOKEN, SR_BUILD_CONFIGURATION,
@@ -263,6 +449,14 @@ int wmain(int argc, wchar_t** argv) {
         0, 0, width, height, nullptr, nullptr, cls.hInstance, nullptr);
     if (!hwnd) return 5;
     UpdateWindow(hwnd);
+    if (g_scenario == Scenario::AvSync && !avsync_audio.start()) {
+        wchar_t failure[256]{};
+        swprintf_s(failure, L"event=workload_error stage=wasapi_render_start hresult=%u",
+            static_cast<uint32_t>(avsync_audio.result()));
+        append_event(failure);
+        DestroyWindow(hwnd);
+        return 9;
+    }
     if (!touch(ready_path)) { DestroyWindow(hwnd); return 6; }
     wchar_t event[512]{};
     swprintf_s(event, L"event=workload_ready pid=%lu scenario=%s workload_fps=%u display_pixels=%dx%d",
@@ -276,17 +470,21 @@ int wmain(int argc, wchar_t** argv) {
         Sleep(10);
     }
     if (!exists(start_path)) { DestroyWindow(hwnd); append_event(L"event=workload_exit reason=start_timeout_or_cancel"); return 7; }
-    append_event(L"event=workload_started clock=QPC");
-
     const uint64_t nominal_updates = g_fps ? static_cast<uint64_t>(g_fps) * duration_seconds : 1;
     uint64_t requested = nominal_updates, generated = 1, missed = 0;
     if (g_fps == 0) { requested = 1; generated = 1; }
     LARGE_INTEGER now{};
     QueryPerformanceCounter(&now);
     int64_t start_ticks = now.QuadPart;
+    if (g_scenario == Scenario::AvSync) {
+        g_avsync_origin_qpc.store(start_ticks, std::memory_order_release);
+    }
+    wchar_t started_event[256]{};
+    swprintf_s(started_event, L"event=workload_started clock=QPC start_qpc=%lld qpc_frequency=%lld",
+        start_ticks, g_frequency.QuadPart);
+    append_event(started_event);
     int64_t next_slot = 1;
     int64_t next_avsync_marker = start_ticks + g_frequency.QuadPart;
-    uint64_t avsync_markers_submitted = 0;
     uint64_t avsync_markers_missed = 0;
     LARGE_INTEGER end_time{};
     end_time.QuadPart = start_ticks + static_cast<int64_t>(duration_seconds) * g_frequency.QuadPart;
@@ -317,19 +515,12 @@ int wmain(int argc, wchar_t** argv) {
                 if (lateness_ticks <= g_frequency.QuadPart / 4) {
                     g_avsync_flash_active = true;
                     g_avsync_flash_end_qpc = now.QuadPart + (g_frequency.QuadPart * 150) / 1000;
-                    const BOOL tone_submitted = PlaySoundW(
-                        reinterpret_cast<LPCWSTR>(g_avsync_tone_wav.data()), nullptr,
-                        SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
-                    LARGE_INTEGER tone_submit_qpc{};
-                    QueryPerformanceCounter(&tone_submit_qpc);
                     wchar_t marker_event[512]{};
-                    swprintf_s(marker_event, L"event=avsync_marker marker_id=%llu scheduled_qpc=%lld trigger_qpc=%lld tone_submission_qpc=%lld qpc_frequency=%lld lateness_us=%lld tone_status=%s audio_api=PlaySound_default_render_endpoint",
+                    swprintf_s(marker_event, L"event=avsync_visual_marker marker_id=%llu target_qpc=%lld trigger_qpc=%lld qpc_frequency=%lld lateness_us=%lld flash_duration_ms=150 audio_timing=independent_IAudioClock_render_timeline",
                         static_cast<unsigned long long>(g_avsync_marker_id), scheduled_qpc, now.QuadPart,
-                        tone_submit_qpc.QuadPart, g_frequency.QuadPart,
-                        static_cast<long long>(lateness_ticks * 1'000'000LL / g_frequency.QuadPart),
-                        tone_submitted ? L"submitted" : L"failed");
+                        g_frequency.QuadPart,
+                        static_cast<long long>(lateness_ticks * 1'000'000LL / g_frequency.QuadPart));
                     append_event(marker_event);
-                    if (tone_submitted) ++avsync_markers_submitted;
                     InvalidateRect(hwnd, nullptr, FALSE);
                 } else {
                     ++avsync_markers_missed;
@@ -383,9 +574,16 @@ int wmain(int argc, wchar_t** argv) {
         static_cast<unsigned long long>(missed), elapsed, g_frequency.QuadPart);
     append_event(event);
     if (g_scenario == Scenario::AvSync) {
-        swprintf_s(event, L"event=avsync_summary submitted_tones=%llu missed_markers=%llu tone_frequency_hz=1000 tone_duration_ms=100 flash_duration_ms=150 marker_period_ms=2000 visual_evidence=gdi_paint_completion_not_presentation audio_evidence=PlaySound_submission_timestamps_not_device_clock",
-            static_cast<unsigned long long>(avsync_markers_submitted),
-            static_cast<unsigned long long>(avsync_markers_missed));
+        avsync_audio.stop();
+        swprintf_s(event, L"event=avsync_summary tones_queued=%llu expected_markers=%llu missed_markers=%llu renderer_status=%ls inaccurate_clock_reads=%llu sample_rate_hz=%u channels=%u format=%ls buffer_frames=%u clock_frequency=%llu tone_frequency_hz=1000 tone_duration_ms=100 flash_duration_ms=150 marker_period_ms=2000 visual_evidence=gdi_paint_completion_not_presentation audio_evidence=IAudioClock_QPC_100ns_and_current_padding_queued_not_physical_presentation",
+            static_cast<unsigned long long>(avsync_audio.rendered_markers()),
+            static_cast<unsigned long long>(g_avsync_marker_id),
+            static_cast<unsigned long long>(avsync_markers_missed),
+            SUCCEEDED(avsync_audio.result()) ? L"success" : L"failure",
+            static_cast<unsigned long long>(avsync_audio.inaccurate_clock_reads()),
+            avsync_audio.sample_rate(), avsync_audio.channels(), avsync_audio.format_name(),
+            avsync_audio.buffer_frames(),
+            static_cast<unsigned long long>(avsync_audio.clock_frequency()));
         append_event(event);
     }
     DestroyWindow(hwnd);
