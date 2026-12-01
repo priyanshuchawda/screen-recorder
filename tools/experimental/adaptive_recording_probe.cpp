@@ -169,6 +169,27 @@ std::wstring join_ids(const std::vector<uint64_t>& ids) {
     return result.empty() ? L"none" : result;
 }
 
+const wchar_t* frame_status_name(sr::AdaptiveFrameStatus status) {
+    switch (status) {
+    case sr::AdaptiveFrameStatus::Scheduled: return L"scheduled";
+    case sr::AdaptiveFrameStatus::Deferred: return L"deferred";
+    case sr::AdaptiveFrameStatus::Coalesced: return L"coalesced";
+    case sr::AdaptiveFrameStatus::NoChange: return L"no_change";
+    case sr::AdaptiveFrameStatus::NoDueSample: return L"no_due_sample";
+    case sr::AdaptiveFrameStatus::DuplicateTimestamp: return L"duplicate_timestamp";
+    case sr::AdaptiveFrameStatus::RegressingTimestamp: return L"regressing_timestamp";
+    case sr::AdaptiveFrameStatus::InvalidTimestamp: return L"invalid_timestamp";
+    case sr::AdaptiveFrameStatus::InvalidBoundary: return L"invalid_boundary";
+    case sr::AdaptiveFrameStatus::InvalidConfiguration: return L"invalid_configuration";
+    case sr::AdaptiveFrameStatus::EncoderUnavailable: return L"encoder_unavailable";
+    case sr::AdaptiveFrameStatus::FutureCapture: return L"future_capture";
+    case sr::AdaptiveFrameStatus::Paused: return L"paused";
+    case sr::AdaptiveFrameStatus::Stopped: return L"stopped";
+    case sr::AdaptiveFrameStatus::InvalidState: return L"invalid_state";
+    }
+    return L"unknown";
+}
+
 bool write_ready(Coordinator& coordinator, sr::MuxWriter& writer, uint64_t& written,
                  std::map<uint64_t, sr::AdaptiveVideoSampleTiming>& timing_by_id) {
     while (auto ready = coordinator.take_ready()) {
@@ -300,6 +321,11 @@ int wmain(int argc, wchar_t** argv) {
     uint64_t cancelled_capture_count = 0, cancelled_submission_count = 0;
     std::vector<uint64_t> cancelled_capture_ids, cancelled_submission_ids;
     int64_t first_video_pts = -1, last_video_end_pts = -1, max_sample_duration = 0;
+    int64_t last_capture_source_pts = -1, last_capture_media_pts = -1;
+    int64_t last_capture_clock_media_pts = -1, last_scheduled_video_pts = -1;
+    int64_t coordinator_pending_before_cancel = -1;
+    int stop_status_code = -1;
+    std::wstring stop_status_name = L"not_called";
     int64_t first_audio_pts = -1, last_audio_end_pts = -1;
     sr::AdaptiveSourceRetention<SourceFrame> retained_sources;
     std::map<uint64_t, sr::AdaptiveVideoSampleTiming> timing_by_id;
@@ -374,6 +400,7 @@ int wmain(int argc, wchar_t** argv) {
             }
             retained_sources.activate(source);
             if (first_video_pts < 0) first_video_pts = update.scheduled->pts_100ns;
+            last_scheduled_video_pts = update.scheduled->pts_100ns;
             ++adaptive_submissions;
             if (update.scheduled->kind == sr::AdaptiveFrameKind::StaticHeartbeat)
                 ++heartbeat_submissions;
@@ -467,17 +494,23 @@ int wmain(int argc, wchar_t** argv) {
                 if (failed) break;
             }
             if (source_pts < origin_session_pts) continue;
+            const int64_t now_media_pts = (std::max)(int64_t{0},
+                clock.now_pts() - origin_session_pts);
             auto source = std::make_shared<SourceFrame>();
             source->id = ++capture_id;
             source->texture = std::move(frame->texture);
             source->lease = std::move(frame->surface_lease);
             const int64_t media_pts = source_pts - origin_session_pts;
+            last_capture_source_pts = source_pts;
+            last_capture_media_pts = media_pts;
+            last_capture_clock_media_pts = now_media_pts;
             const auto update = pacer.observe_capture(source->id, media_pts, true,
-                encoder.input_capacity_available());
+                encoder.input_capacity_available(), now_media_pts);
             if (update.status == sr::AdaptiveFrameStatus::Scheduled) {
                 handle_update(update, source);
             } else if (update.status == sr::AdaptiveFrameStatus::Deferred ||
                        update.status == sr::AdaptiveFrameStatus::Coalesced ||
+                       update.status == sr::AdaptiveFrameStatus::FutureCapture ||
                        update.status == sr::AdaptiveFrameStatus::EncoderUnavailable) {
                 if (!retained_sources.active() && !retained_sources.opening() &&
                     update.status == sr::AdaptiveFrameStatus::EncoderUnavailable) {
@@ -546,6 +579,8 @@ int wmain(int argc, wchar_t** argv) {
     process_audio_packets();
     if (origin_session_pts >= 0) {
         const auto stopped = pacer.stop(media_cutoff);
+        stop_status_code = static_cast<int>(stopped.status);
+        stop_status_name = frame_status_name(stopped.status);
         cancelled_capture_count += stopped.cancelled_captures;
         cancelled_submission_count += stopped.cancelled_submissions;
         cancelled_capture_ids.insert(cancelled_capture_ids.end(),
@@ -555,8 +590,12 @@ int wmain(int argc, wchar_t** argv) {
         for (const auto id : stopped.cancelled_capture_ids) {
             retained_sources.cancel_capture(id);
         }
-        if (!stopped.cancelled_submission_ids.empty()) fail(L"zero_duration_video_submission_cancelled");
-        if (stopped.finalized) handle_update(stopped);
+        if (stopped.status != sr::AdaptiveFrameStatus::Stopped) {
+            fail(L"pacer_stop_rejected");
+        } else {
+            if (!stopped.cancelled_submission_ids.empty()) fail(L"zero_duration_video_submission_cancelled");
+            if (stopped.finalized) handle_update(stopped);
+        }
         if (audio_clock.stop(media_cutoff) != sr::AdaptiveAudioTimelineStatus::Ok) fail(L"audio_stop_boundary");
     }
     std::vector<sr::VideoEncoder::AsyncEncodedOutput> drained;
@@ -581,6 +620,7 @@ int wmain(int argc, wchar_t** argv) {
         const auto pending = coordinator.cancel_submission(id, coordinator.epoch());
         if (pending.cancelled) timing_by_id.erase(id);
     }
+    coordinator_pending_before_cancel = static_cast<int64_t>(coordinator.pending_samples());
     if (coordinator.pending_samples() != 0) {
         fail(L"unresolved_coordinator_samples_after_drain");
         for (const auto& pending : coordinator.cancel_all()) {
@@ -672,7 +712,15 @@ int wmain(int argc, wchar_t** argv) {
                 << ", \"last_video_end_pts\": " << last_video_end_pts
                 << ", \"first_audio_pts\": " << first_audio_pts
                 << ", \"last_audio_end_pts\": " << last_audio_end_pts
-                << ", \"max_video_sample_duration_100ns\": " << max_sample_duration << "},\n";
+                << ", \"max_video_sample_duration_100ns\": " << max_sample_duration
+                << ", \"last_capture_source_pts\": " << last_capture_source_pts
+                << ", \"last_capture_media_pts\": " << last_capture_media_pts
+                << ", \"last_capture_clock_media_pts\": " << last_capture_clock_media_pts
+                << ", \"last_scheduled_video_pts\": " << last_scheduled_video_pts
+                << ", \"pacer_stop_status_code\": " << stop_status_code
+                << ", \"pacer_stop_status\": "; json_string(diagnostic_file, stop_status_name);
+            diagnostic_file << ", \"coordinator_pending_before_cancel\": "
+                << coordinator_pending_before_cancel << "},\n";
             diagnostic_file << "  \"capture\": {\"wgc_frame_arrived_callbacks\": " << capture.wgc_frame_arrived_callbacks()
                 << ", \"wgc_frames_acquired\": " << capture.wgc_frames_acquired()
                 << ", \"converted_frames\": " << capture.frames_captured()
@@ -765,6 +813,7 @@ int wmain(int argc, wchar_t** argv) {
             diagnostic_file << ", \"cancelled_submission_count\": " << cancelled_submission_count
                 << ", \"cancelled_submission_ids\": "; json_string(diagnostic_file, join_ids(cancelled_submission_ids));
             diagnostic_file << ", \"coordinator_pending_after_drain\": " << coordinator.pending_samples()
+                << ", \"coordinator_pending_before_cancel\": " << coordinator_pending_before_cancel
                 << ", \"coordinator_failures\": " << coordinator_failures
                 << ", \"retained_allocation_peak_bytes\": " << coordinator.retained_bytes_high_watermark() << "},\n";
             diagnostic_file << "  \"writer\": {\"samples_enqueued\": " << writer_stats.samples_enqueued

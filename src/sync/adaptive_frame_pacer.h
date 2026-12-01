@@ -27,6 +27,7 @@ enum class AdaptiveFrameStatus : uint8_t {
     InvalidBoundary,
     InvalidConfiguration,
     EncoderUnavailable,
+    FutureCapture,
     Paused,
     Stopped,
     InvalidState,
@@ -104,11 +105,15 @@ public:
 
     AdaptiveFrameUpdate observe_capture(uint64_t source_capture_id, int64_t source_pts_100ns,
                                         bool content_changed,
-                                        bool encoder_capacity_available = true) {
+                                        bool encoder_capacity_available = true,
+                                        int64_t clock_pts_100ns =
+                                            (std::numeric_limits<int64_t>::max)()) {
         if (!valid_) return {AdaptiveFrameStatus::InvalidConfiguration};
         if (stopped_) return {AdaptiveFrameStatus::Stopped};
         if (paused_) return {AdaptiveFrameStatus::Paused};
-        if (source_pts_100ns < 0) return {AdaptiveFrameStatus::InvalidTimestamp};
+        if (source_pts_100ns < 0 || clock_pts_100ns < 0)
+            return {AdaptiveFrameStatus::InvalidTimestamp};
+        const bool capture_is_future = source_pts_100ns > clock_pts_100ns;
         if (last_capture_pts_) {
             if (source_pts_100ns == *last_capture_pts_) {
                 return {AdaptiveFrameStatus::DuplicateTimestamp};
@@ -124,6 +129,10 @@ public:
 
         if (!active_ && !pending_opening_) {
             Candidate opening{source_capture_id, source_pts_100ns, AdaptiveFrameKind::Opening};
+            if (capture_is_future) {
+                pending_opening_ = opening;
+                return {AdaptiveFrameStatus::FutureCapture};
+            }
             if (!encoder_capacity_available) {
                 pending_opening_ = opening;
                 return {AdaptiveFrameStatus::EncoderUnavailable};
@@ -135,7 +144,9 @@ public:
 
         Candidate change{source_capture_id, source_pts_100ns, AdaptiveFrameKind::ContentChange};
         if (pending_opening_) {
-            return defer_change(change);
+            auto update = defer_change(change);
+            if (capture_is_future) update.status = AdaptiveFrameStatus::FutureCapture;
+            return update;
         }
 
         if (!active_) return {AdaptiveFrameStatus::InvalidState};
@@ -144,8 +155,10 @@ public:
             return {AdaptiveFrameStatus::InvalidBoundary};
         }
 
-        if (!encoder_capacity_available || source_pts_100ns < earliest) {
-            return defer_change(change, !encoder_capacity_available);
+        if (capture_is_future || !encoder_capacity_available || source_pts_100ns < earliest) {
+            auto update = defer_change(change, !encoder_capacity_available);
+            if (capture_is_future) update.status = AdaptiveFrameStatus::FutureCapture;
+            return update;
         }
         const bool replaces_deferred = pending_change_.has_value();
         if (replaces_deferred) {
@@ -166,8 +179,10 @@ public:
         if (stopped_) return {AdaptiveFrameStatus::Stopped};
         if (paused_) return {AdaptiveFrameStatus::Paused};
         if (now_pts_100ns < 0) return {AdaptiveFrameStatus::InvalidTimestamp};
-        if ((last_clock_pts_ && now_pts_100ns < *last_clock_pts_) ||
-            (latest_capture_pts_ && now_pts_100ns < *latest_capture_pts_)) {
+        // A WGC compositor timestamp may be slightly ahead of the controller's
+        // current clock. Such a capture remains deferred until its own PTS;
+        // only regression of the scheduler clock itself is invalid.
+        if (last_clock_pts_ && now_pts_100ns < *last_clock_pts_) {
             return {AdaptiveFrameStatus::RegressingTimestamp};
         }
         last_clock_pts_ = now_pts_100ns;
@@ -180,6 +195,9 @@ public:
         }
 
         if (pending_opening_) {
+            if (now_pts_100ns < pending_opening_->source_pts_100ns) {
+                return {AdaptiveFrameStatus::NoDueSample};
+            }
             const Candidate opening = *pending_opening_;
             pending_opening_.reset();
             return schedule(opening, opening.source_pts_100ns,

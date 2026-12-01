@@ -69,6 +69,39 @@ def analyze(document: dict[str, Any], max_heartbeat_ms: int, max_fps: int,
     heartbeat = Decimal(max_heartbeat_ms) / Decimal(1000)
     frame = Decimal(1) / Decimal(max_fps)
 
+    # The adaptive probe uses low-delay H.264 without B-frame reordering and
+    # AAC. Validate timestamps in demux order before sorting PTS intervals for
+    # gap/overlap analysis; sorting first would hide decode-order regressions.
+    stream_order: dict[str, Any] = {}
+    timestamp_order_errors: list[dict[str, Any]] = []
+    for stream_idx, label in ((video_idx, "video"), (audio_idx, "audio")):
+        previous_pts: Decimal | None = None
+        previous_dts: Decimal | None = None
+        count = 0
+        for packet_index, packet in enumerate(packets):
+            if int(packet.get("stream_index", -1)) != stream_idx:
+                continue
+            pts, dts = dec(packet.get("pts_time")), dec(packet.get("dts_time"))
+            if pts is None or dts is None:
+                timestamp_order_errors.append({"stream": label, "packet_index": packet_index,
+                                               "error": "missing_pts_or_dts"})
+                continue
+            if previous_pts is not None and pts <= previous_pts:
+                timestamp_order_errors.append({"stream": label, "packet_index": packet_index,
+                    "error": "non_increasing_pts_in_demux_order", "previous": str(previous_pts),
+                    "current": str(pts)})
+            if previous_dts is not None and dts <= previous_dts:
+                timestamp_order_errors.append({"stream": label, "packet_index": packet_index,
+                    "error": "non_increasing_dts_in_demux_order", "previous": str(previous_dts),
+                    "current": str(dts)})
+            previous_pts, previous_dts = pts, dts
+            count += 1
+        stream_order[label] = {"packets_checked": count,
+                               "strict_pts_order": not any(e["stream"] == label and "pts" in e["error"]
+                                                           for e in timestamp_order_errors),
+                               "strict_dts_order": not any(e["stream"] == label and "dts" in e["error"]
+                                                           for e in timestamp_order_errors)}
+
     def intervals(rows: list[tuple[Decimal, Decimal]], eps: Decimal, label: str):
         gaps, overlaps = [], []
         for (pts, duration), (next_pts, _) in zip(rows, rows[1:]):
@@ -99,7 +132,10 @@ def analyze(document: dict[str, Any], max_heartbeat_ms: int, max_fps: int,
     if audio_start > around or audio_priming > aac_packet + around:
         boundary_errors["audio_start_vs_common_origin_or_aac_priming"] = str(audio_start)
     if stop_cutoff is not None:
-        if abs(video_end - stop_cutoff) > frame + vround:
+        # The live scheduler owns final sample duration. Allow only MP4 timebase
+        # serialization ticks here; one video frame of overrun can hide a real
+        # stop-boundary violation.
+        if abs(video_end - stop_cutoff) > vround:
             boundary_errors["video_end_vs_stop_cutoff"] = str(video_end - stop_cutoff)
         # The mixer submits complete 10 ms PCM blocks. AAC may add one encoded
         # access unit of trailing padding, but a complete missing AAC packet must
@@ -122,7 +158,10 @@ def analyze(document: dict[str, Any], max_heartbeat_ms: int, max_fps: int,
         "max_video_sample_seconds": str(max_video_duration),
         "video_gaps_or_heartbeat_violations": video_gaps, "video_overlaps": video_overlaps,
         "audio_gaps": ag, "audio_overlaps": ao, "boundary_errors": boundary_errors,
-        "valid": not (video_gaps or video_overlaps or ag or ao or boundary_errors),
+        "stream_timestamp_order": stream_order,
+        "timestamp_order_errors": timestamp_order_errors,
+        "valid": not (video_gaps or video_overlaps or ag or ao or boundary_errors or
+                      timestamp_order_errors),
     }
     return result
 
@@ -409,12 +448,12 @@ def _marker_check(document: dict[str, Any], media: Path, ffmpeg: str,
 def run_self_tests() -> None:
     doc = {"streams": [{"index": 0, "codec_type": "video", "r_frame_rate": "60/1", "time_base": "1/60000"},
                        {"index": 1, "codec_type": "audio", "sample_rate": "48000", "time_base": "1/48000"}],
-           "packets": [{"stream_index": 0, "pts_time": "0", "duration_time": "0.5"},
-                       {"stream_index": 0, "pts_time": "0.5", "duration_time": "0.5"},
-                       {"stream_index": 1, "pts_time": "-0.021333", "duration_time": "0.021333"},
-                       {"stream_index": 1, "pts_time": "0", "duration_time": "0.021333"},
-                       {"stream_index": 1, "pts_time": "0.021333", "duration_time": "0.021333"},
-                       {"stream_index": 1, "pts_time": "0.042666", "duration_time": "0.021333"}]}
+           "packets": [{"stream_index": 0, "pts_time": "0", "dts_time": "0", "duration_time": "0.5"},
+                       {"stream_index": 0, "pts_time": "0.5", "dts_time": "0.5", "duration_time": "0.5"},
+                       {"stream_index": 1, "pts_time": "-0.021333", "dts_time": "-0.021333", "duration_time": "0.021333"},
+                       {"stream_index": 1, "pts_time": "0", "dts_time": "0", "duration_time": "0.021333"},
+                       {"stream_index": 1, "pts_time": "0.021333", "dts_time": "0.021333", "duration_time": "0.021333"},
+                       {"stream_index": 1, "pts_time": "0.042666", "dts_time": "0.042666", "duration_time": "0.021333"}]}
     assert analyze(doc, 500, 60)["valid"]
     gap = json.loads(json.dumps(doc)); gap["packets"][1]["pts_time"] = "1"
     assert not analyze(gap, 500, 60)["valid"]
@@ -427,10 +466,17 @@ def run_self_tests() -> None:
     audio_pts = [Decimal("-0.021333") + Decimal(i) * Decimal(1024) / Decimal(48000) for i in range(48)]
     for i, pts in enumerate(audio_pts):
         duration = min(Decimal(1024) / Decimal(48000), Decimal(1) - pts)
-        boundary["packets"].append({"stream_index": 1, "pts_time": str(pts), "duration_time": str(duration)})
+        boundary["packets"].append({"stream_index": 1, "pts_time": str(pts), "dts_time": str(pts),
+                                     "duration_time": str(duration)})
     assert analyze(boundary, 500, 60, Decimal("1"))["valid"]
     truncated = json.loads(json.dumps(boundary)); truncated["packets"].pop()
     assert not analyze(truncated, 500, 60, Decimal("1"))["valid"]
+    non_monotonic_dts = json.loads(json.dumps(doc))
+    non_monotonic_dts["packets"][1]["dts_time"] = "0"
+    assert not analyze(non_monotonic_dts, 500, 60)["valid"]
+    over_cutoff = json.loads(json.dumps(boundary))
+    over_cutoff["packets"][1]["duration_time"] = "0.5026"
+    assert not analyze(over_cutoff, 500, 60, Decimal("1"))["valid"]
     # Explicit decoded marker detector fixtures: a 3-frame flash and known 1 kHz pulse.
     hits = _detect_visual_transitions([16.0, 200.0, 200.0, 16.0, 16.0, 200.0],
                                       [Decimal(i) / 60 for i in range(6)])
@@ -471,7 +517,7 @@ def run_self_tests() -> None:
             encoding="utf-8")
         sidecar = _parse_diagnostics(diagnostics_file)
         assert sidecar["clock_anchor_qpc"] == 1000 and sidecar["media_stop_cutoff_pts"] == 60_000_000
-    print("adaptive verifier self-tests: 15/15 passed (packet integrity, marker IDs, paint parsing, sidecar/QPC units, missing/ambiguous markers, AV threshold)")
+    print("adaptive verifier self-tests: 17/17 passed (packet integrity, strict per-stream PTS/DTS order, stop cutoff, marker IDs, paint parsing, sidecar/QPC units, missing/ambiguous markers, AV threshold)")
 
 
 def main() -> int:
@@ -518,9 +564,21 @@ def main() -> int:
     except (ValueError, KeyError, TypeError, json.JSONDecodeError, OSError) as exc:
         print(f"adaptive verification failed: {exc}", file=sys.stderr); return 1
     if not args.skip_decode:
-        decoded = subprocess.run([args.ffmpeg, "-v", "error", "-xerror", "-i", str(args.media), "-f", "null", "NUL"], check=False)
+        # vfr output mode prevents the null muxer from quantizing sparse sample
+        # timestamps to its guessed CFR cadence during the decode-only check.
+        decoded = subprocess.run([args.ffmpeg, "-v", "warning", "-xerror", "-i", str(args.media),
+                                  "-fps_mode", "vfr", "-f", "null", "NUL"],
+                                 check=False, capture_output=True, text=True)
+        warnings = [line.strip() for line in decoded.stderr.splitlines() if line.strip()]
+        timestamp_warnings = [line for line in warnings if re.search(
+            r"(?:non[- ]?monoton|\b(?:pts|dts|timestamp)\b.*(?:invalid|error|backward|decreas)|(?:invalid|error|backward|decreas).*\b(?:pts|dts|timestamp)\b)",
+            line, re.IGNORECASE)]
         result["full_decode_passed"] = decoded.returncode == 0
-        result["valid"] = result["valid"] and decoded.returncode == 0
+        result["ffmpeg_decode"] = {"exit_code": decoded.returncode,
+                                   "fps_mode": "vfr",
+                                   "warnings": warnings,
+                                   "timestamp_warnings": timestamp_warnings}
+        result["valid"] = result["valid"] and decoded.returncode == 0 and not timestamp_warnings
     print(json.dumps(result, indent=2))
     return 0 if result["valid"] else 1
 

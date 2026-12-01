@@ -563,8 +563,8 @@ comparison. Raw MP4s and structured sidecars remain local in
 
 | Trial | Probe result | WGC callbacks / converted | Dirty metadata | Empty / nonempty | Skipped conversions | Written video/audio | Independent verification |
 | --- | --- | ---: | --- | ---: | ---: | ---: | --- |
-| ReportOnly, no skip | Failed final drain: `unresolved_coordinator_samples_after_drain` | 62 / 62 | Supported and applied; all 62 available | 0 / 62; reported area coverage 100% | 0 | 61 / 608 | Full decode and strict packet/boundary/content checks passed; all 3 marker IDs matched; max decoded AV offset 23.383 ms |
-| ReportOnly + skip empty | Probe complete | 60 / 60 | Supported and applied; all 60 available | 0 / 60; reported area coverage 100% | 0 | 60 / 609 | Full decode passed; strict verifier failed at 80.067 ms maximum decoded AV offset (40 ms threshold); FFmpeg logged two non-monotonic DTS warnings |
+| ReportOnly, no skip | Failed final drain: `unresolved_coordinator_samples_after_drain` | 62 / 62 | Supported and applied; all 62 available | 0 / 62; reported area coverage 100% | 0 | 61 / 608 | Full decode passed. The prior verifier passed with its frame-sized stop tolerance; M4.2.5 recheck fails strict cutoff by +2.6027 ms. AV marker max 23.383 ms |
+| ReportOnly + skip empty | Probe complete | 60 / 60 | Supported and applied; all 60 available | 0 / 60; reported area coverage 100% | 0 | 60 / 609 | Full decode passed; strict verifier fails at 80.067 ms maximum decoded AV offset (40 ms threshold) |
 
 Neither trial exercised the empty-region skip branch: this changing marker
 workload produced nonempty, full-frame dirty metadata on every acquired frame.
@@ -574,15 +574,60 @@ cannot establish a GPU or energy benefit. The first MP4's video ended at
 cancelled during failed final drain. Its final sidecar reports zero pending
 coordinator entries after that cancellation. The second MP4 ended at its
 6.0902283 s cutoff with no cancellation. Both had zero capture drops and writer
-losses, and a peak of two leased NV12 surfaces. Preserve both results and
-investigate the stop/drain classification and the second trial's marker/DTS
-failure before another comparison. Do not widen verifier thresholds.
+losses, and a peak of two leased NV12 surfaces. Preserve both results and do
+not widen verifier thresholds.
 
 Runtime checks confirmed the WGC dirty-region properties were available and
 `ReportOnly` was applied on this Windows build. The implementation continues
 to convert complete frames for nonempty, invalid, unavailable or ambiguous
 metadata; partial rendering remains unimplemented. Keep filtering opt-in and
 the production CFR path unchanged.
+
+### M4.2.5 lifecycle and timestamp review (2026-12-01)
+
+Reprocessed both saved MP4s with FFprobe packet data and the stricter verifier.
+All 61 video + 285 AAC packets in the ReportOnly file and all 60 video + 286 AAC
+packets in the skip-empty file have strictly increasing PTS and DTS in demux
+order. Thus no stream packet DTS regression was found. The two earlier FFmpeg
+warnings came from the decode-only null output using its default frame-sync
+mode; running the same full decode with `-fps_mode vfr` produces no warnings.
+The verifier now uses VFR output mode, captures all FFmpeg warnings separately
+from decode exit status, and independently checks per-stream PTS/DTS order.
+
+The stricter cutoff check allows only two stream timebase ticks. It reclassifies
+the ReportOnly file as invalid: video ends at 6.082983 s versus cutoff
+6.0803803 s (+2.6027 ms). The old sidecar establishes 62 encoder inputs and
+outputs, 61 written video samples, and cancellation of submission 62 after
+drain; it does not contain `pacer.stop()` status or the final source PTS, so the
+exact return status cannot be reconstructed. The data are consistent with a
+capture timestamp admitted slightly ahead of the controller clock and a
+resulting invalid stop boundary, but that cause is not proven for this saved
+run. The skip-empty file ends at its cutoff. Its only failed verifier gate is
+decoded-content AV alignment: marker 2 has video at 3.049933 s and audio at
+3.130000 s (+80.067 ms); markers 1 and 3 differ by about 10 ms. Packet ordering
+and VFR-mode decoding pass. Available evidence does not isolate whether the
+single-marker offset came from workload/render timing, capture, audio timeline,
+or detector behavior.
+
+The experimental pacer now holds source captures whose mapped PTS is ahead of
+the current shared clock and schedules them only once the clock reaches that
+PTS. This keeps a future capture from prematurely closing the previous sample.
+The probe now checks and records the `pacer.stop()` status, last capture/source
+and controller-clock PTS, last scheduled PTS, and coordinator pending count
+before cancellation as well as after it. Invalid stop status is preserved as
+the first failure. Deterministic tests cover future capture scheduling and stop
+before a future capture; the verifier fixtures cover demux-order PTS/DTS
+regression and stop overrun beyond container precision. These code changes have
+not yet been validated in a new hardware recording.
+
+Local validation: adaptive probe and unit tests build in Debug and Release;
+full CTest passes **393/393 in Debug** and **393/393 in Release**. Verifier
+self-tests pass **17/17**. Existing MSVC C4324 alignment-padding warnings remain.
+The next hardware check should be one short clean Release trial on AC/Balanced,
+with dirty-region filtering disabled; do not repeat the dirty-region A/B yet.
+The final preflight found AC disconnected at 28% battery on Balanced, so no
+additional recording was run; hardware validation of the lifecycle correction
+remains pending an AC session.
 
 ## M4.2.0 feasibility validation record (historical)
 

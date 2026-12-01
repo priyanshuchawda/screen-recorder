@@ -26,6 +26,39 @@ TEST(AdaptiveFramePacer, OpeningFrameIsScheduledWithoutASecondCapture) {
     EXPECT_FALSE(update.scheduled->duration_100ns.has_value());
 }
 
+TEST(AdaptiveFramePacer, FutureCaptureWaitsUntilItsTimestampBeforeScheduling) {
+    auto pacer = make_pacer(60, 1'000);
+    ASSERT_TRUE(pacer.observe_capture(1, 0, false, true, 0).scheduled.has_value());
+
+    const auto future = pacer.observe_capture(2, 250 * kMs, true, true, 240 * kMs);
+    EXPECT_EQ(future.status, sr::AdaptiveFrameStatus::FutureCapture);
+    EXPECT_FALSE(future.scheduled.has_value());
+    EXPECT_EQ(pacer.next_deadline_pts(), std::optional<int64_t>(250 * kMs));
+    EXPECT_EQ(pacer.advance(249 * kMs).status, sr::AdaptiveFrameStatus::NoDueSample);
+    const auto due = pacer.advance(250 * kMs);
+    ASSERT_TRUE(due.scheduled.has_value());
+    EXPECT_EQ(due.scheduled->source_capture_id, 2u);
+    EXPECT_EQ(due.scheduled->pts_100ns, 250 * kMs);
+    ASSERT_TRUE(due.finalized.has_value());
+    EXPECT_EQ(due.finalized->duration_100ns, 250 * kMs);
+}
+
+TEST(AdaptiveFramePacer, StopBeforeFutureCaptureCancelsItAndClosesAtCutoff) {
+    auto pacer = make_pacer(60, 1'000);
+    ASSERT_TRUE(pacer.observe_capture(1, 0, false, true, 0).scheduled.has_value());
+    EXPECT_EQ(pacer.observe_capture(2, 700 * kMs, true, true, 600 * kMs).status,
+              sr::AdaptiveFrameStatus::FutureCapture);
+
+    const auto stopped = pacer.stop(650 * kMs);
+    EXPECT_EQ(stopped.status, sr::AdaptiveFrameStatus::Stopped);
+    ASSERT_TRUE(stopped.finalized.has_value());
+    EXPECT_EQ(stopped.finalized->duration_100ns, 650 * kMs);
+    EXPECT_EQ(stopped.finalized->pts_100ns + *stopped.finalized->duration_100ns, 650 * kMs);
+    ASSERT_EQ(stopped.cancelled_capture_ids.size(), 1u);
+    EXPECT_EQ(stopped.cancelled_capture_ids.front(), 2u);
+    EXPECT_TRUE(pacer.stopped());
+}
+
 TEST(AdaptiveFramePacer, StaticContentProducesBoundedHeartbeatDurations) {
     auto pacer = make_pacer();
     ASSERT_TRUE(pacer.observe_capture(1, 0, false).scheduled.has_value());
