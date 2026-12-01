@@ -9,6 +9,7 @@
 #include <d3d11.h>
 #include <wrl/client.h>
 #include <atomic>
+#include <cstddef>
 #include <functional>
 #include <memory>
 #include "utils/render_frame.h"
@@ -117,6 +118,11 @@ public:
     // Capture dimensions (valid after initialize)
     uint32_t width()  const { return capture_width_; }
     uint32_t height() const { return capture_height_; }
+
+    // Read-only NV12 pool pressure for local diagnostics. These counters
+    // reflect leases held by queued frames, the adaptive probe, and encoder.
+    size_t nv12_surface_pool_capacity() const noexcept;
+    size_t nv12_surface_pool_available() const noexcept;
 
 private:
     bool initialize_impl(ID3D11Device* device,

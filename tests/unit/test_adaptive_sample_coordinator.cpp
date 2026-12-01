@@ -44,6 +44,22 @@ TEST(AdaptiveSampleCoordinator, ReleasesOnlyAfterOutputAndDurationArrive) {
     EXPECT_EQ(coordinator.retained_bytes(), 0u);
 }
 
+TEST(AdaptiveSampleCoordinator, DurationFinalizationMakesAlreadyEncodedOutputImmediatelyReady) {
+    auto coordinator = make_coordinator();
+    ASSERT_EQ(coordinator.register_submission(timing(1, 1, 0), 0),
+              sr::AdaptiveSampleCoordinatorStatus::Accepted);
+    auto payload = std::make_shared<int>(9);
+    ASSERT_EQ(coordinator.accept_output(1, 1, 0, payload, 8, 5),
+              sr::AdaptiveSampleCoordinatorStatus::Accepted);
+
+    EXPECT_EQ(coordinator.finalize_duration(1, 1, 20, 10),
+              sr::AdaptiveSampleCoordinatorStatus::Ready);
+    const auto ready = coordinator.take_ready();
+    ASSERT_TRUE(ready.has_value());
+    EXPECT_EQ(ready->timing.submission_id, 1u);
+    EXPECT_EQ(coordinator.pending_samples(), 0u);
+}
+
 TEST(AdaptiveSampleCoordinator, SupportsOutputBeforeDurationFinalization) {
     auto coordinator = make_coordinator();
     ASSERT_EQ(coordinator.register_submission(timing(1, 1, 10), 0),

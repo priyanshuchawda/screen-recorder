@@ -1,4 +1,6 @@
 #include <gtest/gtest.h>
+#include <cstdint>
+#include <limits>
 
 #include "audio/adaptive_audio_progression.h"
 
@@ -47,4 +49,21 @@ TEST(AdaptiveAudioProgression, StopClampsTheFinalWatermarkAndSupportsPausedStop)
     ASSERT_EQ(paused_audio.stop(500), sr::AdaptiveAudioTimelineStatus::Ok);
     EXPECT_EQ(paused_audio.safe_watermark(10'000, 10'000), 500);
     EXPECT_EQ(paused_audio.stop_cutoff_pts(), 500);
+}
+
+TEST(AdaptiveAudioProgression, AdmissionHorizonExcludesReorderMargin) {
+    sr::AdaptiveAudioProgression audio(300'000);
+    // The complete 10 ms block fits within the lead limit. The 30 ms reorder
+    // margin moves only the clock wake deadline, not the admission boundary.
+    EXPECT_EQ(audio.next_block_wakeup_pts(0, 100'000, 100'000), 400'000);
+    EXPECT_FALSE(audio.next_block_wakeup_pts(0, 100'001, 100'000).has_value());
+}
+
+TEST(AdaptiveAudioProgression, BlockDeadlineRejectsOverflowAndInvalidDurations) {
+    sr::AdaptiveAudioProgression audio(300'000);
+    EXPECT_FALSE(audio.next_block_wakeup_pts(0, 0, 100).has_value());
+    EXPECT_FALSE(audio.next_block_wakeup_pts(0, 1, -1).has_value());
+    EXPECT_FALSE(audio.next_block_wakeup_pts(
+        (std::numeric_limits<int64_t>::max)() - 1, 2,
+        (std::numeric_limits<int64_t>::max)()).has_value());
 }

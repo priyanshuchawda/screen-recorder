@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <vector>
 
 namespace sr {
 
@@ -56,6 +57,8 @@ struct AdaptiveFrameUpdate {
     uint64_t missed_refresh_deadlines = 0;
     uint64_t cancelled_captures = 0;
     uint64_t cancelled_submissions = 0;
+    std::vector<uint64_t> cancelled_capture_ids;
+    std::vector<uint64_t> cancelled_submission_ids;
 };
 
 // Pure scheduling policy. It does not own textures, encoder samples, clocks, or
@@ -224,8 +227,10 @@ public:
         cancel_pending(update);
         if (active_) {
             if (cutoff_pts_100ns == active_->pts_100ns) {
+                const auto submission_id = active_->submission_id;
                 active_.reset();
                 ++update.cancelled_submissions;
+                update.cancelled_submission_ids.push_back(submission_id);
             } else {
                 auto finalized = close_active(cutoff_pts_100ns);
                 if (!finalized) return {AdaptiveFrameStatus::InvalidBoundary};
@@ -274,8 +279,10 @@ public:
         cancel_pending(update);
         if (active_) {
             if (cutoff_pts_100ns == active_->pts_100ns) {
+                const auto submission_id = active_->submission_id;
                 active_.reset();
                 ++update.cancelled_submissions;
+                update.cancelled_submission_ids.push_back(submission_id);
             } else {
                 auto finalized = close_active(cutoff_pts_100ns);
                 if (!finalized) return {AdaptiveFrameStatus::InvalidBoundary};
@@ -378,12 +385,14 @@ private:
         return update;
     }
 
-    void cancel_pending(AdaptiveFrameUpdate& update) noexcept {
+    void cancel_pending(AdaptiveFrameUpdate& update) {
         if (pending_opening_) {
+            update.cancelled_capture_ids.push_back(pending_opening_->source_capture_id);
             pending_opening_.reset();
             ++update.cancelled_captures;
         }
         if (pending_change_) {
+            update.cancelled_capture_ids.push_back(pending_change_->source_capture_id);
             pending_change_.reset();
             ++update.cancelled_captures;
         }

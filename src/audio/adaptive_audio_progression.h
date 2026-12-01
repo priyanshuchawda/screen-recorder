@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <optional>
 
 namespace sr {
@@ -28,6 +29,24 @@ public:
     bool paused() const noexcept { return paused_at_pts_.has_value(); }
     bool stopped() const noexcept { return stopped_; }
     std::optional<int64_t> stop_cutoff_pts() const noexcept { return stop_cutoff_pts_; }
+
+    // Returns the shared-clock deadline at which a complete PCM block is safe
+    // after reordering. Admission is checked against the block end before the
+    // reorder margin is added; the margin is not media duration or lead.
+    std::optional<int64_t> next_block_wakeup_pts(int64_t next_block_pts,
+                                                 int64_t block_duration,
+                                                 int64_t admission_limit) const noexcept {
+        if (!valid_ || next_block_pts < 0 || block_duration <= 0 || admission_limit < 0 ||
+            next_block_pts > (std::numeric_limits<int64_t>::max)() - block_duration) {
+            return std::nullopt;
+        }
+        const int64_t block_end = next_block_pts + block_duration;
+        if (block_end > admission_limit ||
+            block_end > (std::numeric_limits<int64_t>::max)() - reorder_margin_100ns_) {
+            return std::nullopt;
+        }
+        return block_end + reorder_margin_100ns_;
+    }
 
     AdaptiveAudioTimelineStatus begin(int64_t common_session_origin_pts) noexcept {
         if (!valid_) return AdaptiveAudioTimelineStatus::InvalidState;

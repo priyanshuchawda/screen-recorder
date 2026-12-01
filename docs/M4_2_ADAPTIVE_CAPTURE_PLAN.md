@@ -368,23 +368,47 @@ dirty-region change detection is not used. A 500 ms heartbeat is selected for
 this first trial. The probe carries scheduler submission IDs explicitly through
 the encoder and rejects unknown or timestamp-mismatched outputs. It measures
 the encoder buffer allocation capacity (not just compressed payload length)
-against the retained-memory bound, retains at most the active and deferred
-capture surface, and reports capture/audio drops, silence, sample counts,
-durations, writer queue peaks, and final accounting. The normal desktop app and
-fixed-FPS controller path are not linked to this opt-in probe mode.
+against the retained-memory bound, and separately retains the active image, a
+deferred opening image, and the latest coalesced content change. It samples
+actual NV12 pool capacity and availability to report peak leased surfaces. The
+probe also reports exact cancelled capture/submission IDs, stream end PTS,
+capture/audio drops, silence, sample counts, writer queue peaks, and reconciled
+writer accounting. The normal desktop app and fixed-FPS controller path are
+not linked to this opt-in probe mode.
 
 Rebuild and run locally from an interactive Windows session:
 
 ```powershell
-cmake --build build-m42-vfr --config Release --target adaptive_recording_probe --parallel 1
+cmake --build build-m42-vfr-vs18 --config Release --target adaptive_recording_probe --parallel 1
 $out = Join-Path $env:USERPROFILE 'Videos\Recordings\m4.2-live-local-evidence\adaptive-recording'
 New-Item -ItemType Directory -Force $out | Out-Null
 $mp4 = Join-Path $out 'wgc-loopback-500ms.mp4'
-.\build-m42-vfr\Release\adaptive_recording_probe.exe --output $mp4
+.\build-m42-vfr-vs18\Release\adaptive_recording_probe.exe --output $mp4
 if ($LASTEXITCODE -ne 0) { throw 'Adaptive WGC recording failed' }
-ffmpeg -v error -xerror -i $mp4 -f null NUL
-ffprobe -v error -show_streams -show_packets -select_streams v:0,a:0 -of json $mp4
+python .\tools\experimental\verify_adaptive_recording.py $mp4 --max-heartbeat-ms 500
 ```
+
+The adaptive verifier is separate from the strict CFR verifier. It reads both
+streams in one FFprobe invocation, preserves their reported presentation
+timestamps, checks positive packet durations, bounds video sample duration and
+uncovered video gaps by the configured heartbeat plus the nominal frame
+quantum, checks audio packet continuity against one AAC packet plus 1 ms, and
+checks final A/V end alignment against one nominal video frame plus one AAC
+packet. It also performs a full FFmpeg decode. Run its deterministic fixture
+checks with:
+
+```powershell
+python .\tools\experimental\verify_adaptive_recording.py --self-test
+```
+
+The common stop cutoff is captured before signaling or stopping capture/audio
+producers, so teardown latency cannot extend either stream. Audio block-end
+admission is compared to the coordinator horizon separately from the 30 ms
+WASAPI reorder margin used to schedule the audio watermark. Encoder capacity is
+check-or-registered before either the video-deadline or audio-deadline wait.
+Drain routes every output, writes all samples whose output and duration are
+ready, and only then checks for unresolved coordinator entries; remaining
+entries are explicitly cancelled by identity and make the probe fail.
 
 The probe records for the workload's six-second run, keeps the MP4 and
 workload/diagnostic output local, and requires WGC permission, a loopback
@@ -397,13 +421,20 @@ correctness for this new path. Run the short probe on AC or when charge is above
 the floor, then independently verify video/audio packet timelines and full
 decode before treating M4.2.3 hardware integration as validated.
 
-Local validation for this implementation: the excluded adaptive recording
+Local validation for the preceding implementation: the excluded adaptive recording
 probe built in Debug and Release; full local CTest passed **377/377 in Debug**
 and **377/377 in Release**. The focused adaptive/audio subset passed **53/53**
 in Debug. Compilation emitted the existing MSVC `C4324` padding warnings for
 cache-line-aligned bounded queues; no build errors occurred. These are software
 validation results only; the actual WGC/loopback MP4 and source-timestamp checks
 remain pending.
+
+For the M4.2.3 pre-hardware correction revision, the adaptive probe and full
+solution built locally in Debug and Release. CTest passed **382/382 in Debug**
+and **382/382 in Release**; the separate adaptive verifier fixture checks passed
+**3/3**. No WGC/loopback recording was run for this revision. These software
+checks do not establish real surface-pool behavior, live audio continuity, or
+MP4 correctness; hardware integration remains pending.
 
 ## M4.2.0 feasibility validation record (historical)
 

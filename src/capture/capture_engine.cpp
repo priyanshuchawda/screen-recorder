@@ -527,6 +527,19 @@ bool CaptureEngine::is_wgc_supported() {
 CaptureEngine::CaptureEngine()  = default;
 CaptureEngine::~CaptureEngine() { stop(); }
 
+size_t CaptureEngine::nv12_surface_pool_capacity() const noexcept {
+    return impl_ ? impl_->nv12_slots.size() : 0;
+}
+
+size_t CaptureEngine::nv12_surface_pool_available() const noexcept {
+    if (!impl_) return 0;
+    size_t available = 0;
+    for (const auto& slot : impl_->nv12_slots) {
+        if (slot && slot->available.load(std::memory_order_acquire)) ++available;
+    }
+    return available;
+}
+
 bool CaptureEngine::initialize(ID3D11Device* device,
                                 ID3D11DeviceContext* context,
                                 FrameQueue* queue,

@@ -25,6 +25,7 @@
 #include "encoder/video_encoder.h"
 #include "storage/mux_writer.h"
 #include "sync/adaptive_frame_pacer.h"
+#include "sync/adaptive_source_retention.h"
 #include "sync/adaptive_sample_coordinator.h"
 #include "sync/sync_manager.h"
 #include "utils/pipeline_wake_signal.h"
@@ -118,6 +119,15 @@ bool sample_storage_bytes(IMFSample* sample, uint64_t& payload, uint64_t& alloca
         allocation += maximum;
     }
     return allocation != 0;
+}
+
+std::wstring join_ids(const std::vector<uint64_t>& ids) {
+    std::wstring result;
+    for (const auto id : ids) {
+        if (!result.empty()) result += L",";
+        result += std::to_wstring(id);
+    }
+    return result.empty() ? L"none" : result;
 }
 
 bool write_ready(Coordinator& coordinator, sr::MuxWriter& writer, uint64_t& written,
@@ -229,8 +239,13 @@ int wmain(int argc, wchar_t** argv) {
     uint64_t audio_written = 0, loopback_packets_count = 0, coordinator_failures = 0;
     uint64_t adaptive_submissions = 0, heartbeat_submissions = 0, change_submissions = 0;
     uint64_t source_surface_hold_peak = 0;
+    const size_t surface_pool_capacity = capture.nv12_surface_pool_capacity();
+    size_t min_surface_pool_available = surface_pool_capacity;
+    uint64_t cancelled_capture_count = 0, cancelled_submission_count = 0;
+    std::vector<uint64_t> cancelled_capture_ids, cancelled_submission_ids;
     int64_t first_video_pts = -1, last_video_end_pts = -1, max_sample_duration = 0;
-    std::shared_ptr<SourceFrame> active, deferred;
+    int64_t first_audio_pts = -1, last_audio_end_pts = -1;
+    sr::AdaptiveSourceRetention<SourceFrame> retained_sources;
     std::map<uint64_t, sr::AdaptiveVideoSampleTiming> timing_by_id;
     std::deque<sr::AudioPacket> audio_preroll;
     int64_t origin_session_pts = -1;
@@ -238,9 +253,21 @@ int wmain(int argc, wchar_t** argv) {
     std::wstring failure_reason;
 
     auto fail = [&](const wchar_t* reason) { failed = true; failure_reason = reason; };
+    auto sample_surface_pool = [&] {
+        min_surface_pool_available = (std::min)(min_surface_pool_available,
+            capture.nv12_surface_pool_available());
+    };
+    auto update_surface_hold_peak = [&] {
+        source_surface_hold_peak = (std::max)(source_surface_hold_peak,
+            static_cast<uint64_t>(retained_sources.held_capture_ids().size()));
+        sample_surface_pool();
+    };
     auto write_audio = [&](const sr::MixedAudioBlock& block) {
         ComPtr<IMFSample> sample;
         if (FAILED(create_audio_output(block, sample)) || !writer.write_audio(sample.Get())) return false;
+        if (first_audio_pts < 0) first_audio_pts = block.pts;
+        last_audio_end_pts = block.pts + static_cast<int64_t>(block.frames) *
+            kTicksPerSecond / sr::AudioTimelineMixer::kOutputRate;
         ++audio_written; return true;
     };
     auto submit_scheduled = [&](const sr::AdaptiveVideoSampleTiming& timing,
@@ -254,7 +281,11 @@ int wmain(int argc, wchar_t** argv) {
                 timing.pts_100ns, 10'000'000LL / kFps, source->lease)) {
             const auto cancelled = coordinator.cancel_submission(timing.submission_id, timing.epoch);
             ++coordinator_failures;
-            (void)cancelled;
+            if (cancelled.cancelled) {
+                ++cancelled_submission_count;
+                cancelled_submission_ids.push_back(cancelled.cancelled->submission_id);
+                timing_by_id.erase(timing.submission_id);
+            }
             fail(L"encoder_admission"); return;
         }
         ++encoded_inputs;
@@ -272,23 +303,23 @@ int wmain(int argc, wchar_t** argv) {
                 *update.finalized->duration_100ns);
             last_video_end_pts = update.finalized->pts_100ns +
                 *update.finalized->duration_100ns;
+            if (!write_ready(coordinator, writer, video_written, timing_by_id)) {
+                fail(L"video_mux_after_duration_finalize"); return;
+            }
         }
         if (update.scheduled) {
             auto source = current && current->id == update.scheduled->source_capture_id
-                ? current : (active && active->id == update.scheduled->source_capture_id
-                    ? active : deferred);
+                ? current : retained_sources.find(update.scheduled->source_capture_id);
             if (!source || source->id != update.scheduled->source_capture_id) {
                 fail(L"scheduled_source_missing"); return;
             }
-            active = source;
-            if (deferred && deferred->id == source->id) deferred.reset();
+            retained_sources.activate(source);
             if (first_video_pts < 0) first_video_pts = update.scheduled->pts_100ns;
             ++adaptive_submissions;
             if (update.scheduled->kind == sr::AdaptiveFrameKind::StaticHeartbeat)
                 ++heartbeat_submissions;
             else ++change_submissions;
-            source_surface_hold_peak = (std::max)(source_surface_hold_peak,
-                static_cast<uint64_t>((active ? 1 : 0) + (deferred ? 1 : 0)));
+            update_surface_hold_peak();
             submit_scheduled(*update.scheduled, source);
         }
     };
@@ -352,7 +383,13 @@ int wmain(int argc, wchar_t** argv) {
 
     LARGE_INTEGER qpc_freq{}; QueryPerformanceFrequency(&qpc_freq);
     const ULONGLONG run_deadline = GetTickCount64() + (kDurationSeconds + 8) * 1000;
-    while (!failed && GetTickCount64() < run_deadline && WaitForSingleObject(process.hProcess, 0) != WAIT_OBJECT_0) {
+    int64_t stop_session_cutoff = -1;
+    while (!failed && GetTickCount64() < run_deadline) {
+        if (WaitForSingleObject(process.hProcess, 0) == WAIT_OBJECT_0) {
+            stop_session_cutoff = clock.now_pts();
+            break;
+        }
+        sample_surface_pool();
         const auto wake_snapshot = wake->probe_snapshot();
         process_audio_packets();
         while (auto frame = frames.try_pop()) {
@@ -379,16 +416,24 @@ int wmain(int argc, wchar_t** argv) {
                 encoder.input_capacity_available());
             if (update.status == sr::AdaptiveFrameStatus::Scheduled) {
                 handle_update(update, source);
-                deferred.reset();
             } else if (update.status == sr::AdaptiveFrameStatus::Deferred ||
                        update.status == sr::AdaptiveFrameStatus::Coalesced ||
                        update.status == sr::AdaptiveFrameStatus::EncoderUnavailable) {
-                deferred = std::move(source);
+                if (!retained_sources.active() && !retained_sources.opening() &&
+                    update.status == sr::AdaptiveFrameStatus::EncoderUnavailable) {
+                    if (!retained_sources.retain_opening(std::move(source))) {
+                        fail(L"opening_source_retention"); break;
+                    }
+                } else {
+                    retained_sources.retain_change(std::move(source));
+                }
+                update_surface_hold_peak();
             } else if (update.status != sr::AdaptiveFrameStatus::NoChange) {
                 fail(L"capture_schedule"); break;
             }
         }
         if (failed) break;
+        sample_surface_pool();
         if (!drain_outputs()) break;
         process_audio_packets();
         if (origin_session_pts >= 0) {
@@ -402,12 +447,16 @@ int wmain(int argc, wchar_t** argv) {
         if (coordinator.has_expired(clock.now_pts())) fail(L"unresolved_video_expired");
         if (failed) break;
 
+        // Atomically observe capacity or register for its next transition before
+        // choosing either a video or independent audio wait.
+        const bool capacity_ready = encoder.register_input_capacity_waiter();
         int64_t deadline_pts = origin_session_pts >= 0 ? pacer.next_deadline_pts(
-            encoder.input_capacity_available()).value_or(-1) : -1;
+            capacity_ready).value_or(-1) : -1;
         if (origin_session_pts >= 0) {
-            const int64_t audio_due = mixer.next_block_pts_100ns() + kAudioBlockTicks + kReorderMargin;
-            if (audio_due <= coordinator.audio_admission_limit_100ns() &&
-                (deadline_pts < 0 || audio_due < deadline_pts)) deadline_pts = audio_due;
+            const auto audio_due = audio_clock.next_block_wakeup_pts(
+                mixer.next_block_pts_100ns(), kAudioBlockTicks,
+                coordinator.audio_admission_limit_100ns());
+            if (audio_due && (deadline_pts < 0 || *audio_due < deadline_pts)) deadline_pts = *audio_due;
         }
         if (deadline_pts >= 0 && qpc_freq.QuadPart > 0) {
             const int64_t now_media = (std::max)(int64_t{0}, clock.now_pts() - origin_session_pts);
@@ -418,7 +467,6 @@ int wmain(int argc, wchar_t** argv) {
                 static_cast<long double>(rem) * qpc_freq.QuadPart / kTicksPerSecond);
             (void)wake->wait_for_change_high_resolution_probe(wake_snapshot, qpc_deadline);
         } else {
-            if (!encoder.input_capacity_available()) (void)encoder.register_input_capacity_waiter();
             const ULONGLONG now_ms = GetTickCount64();
             const auto until_watchdog = std::chrono::milliseconds(
                 now_ms < run_deadline ? run_deadline - now_ms : 1);
@@ -427,16 +475,27 @@ int wmain(int argc, wchar_t** argv) {
     }
 
     const bool workload_completed = WaitForSingleObject(process.hProcess, 0) == WAIT_OBJECT_0;
+    if (stop_session_cutoff < 0) stop_session_cutoff = clock.now_pts();
     if (!workload_completed && !failed) fail(L"workload_timeout");
     if (origin_session_pts < 0 && !failed) fail(L"no_opening_video_frame");
-    if (!touch(stop)) fail(L"workload_stop_signal");
-    capture.stop(); audio.stop();
-    const int64_t session_cutoff = clock.now_pts();
     const int64_t media_cutoff = origin_session_pts >= 0
-        ? (std::max)(int64_t{0}, session_cutoff - origin_session_pts) : 0;
+        ? (std::max)(int64_t{0}, stop_session_cutoff - origin_session_pts) : 0;
+    if (!touch(stop)) fail(L"workload_stop_signal");
+    sample_surface_pool();
+    capture.stop(); audio.stop();
     process_audio_packets();
     if (origin_session_pts >= 0) {
         const auto stopped = pacer.stop(media_cutoff);
+        cancelled_capture_count += stopped.cancelled_captures;
+        cancelled_submission_count += stopped.cancelled_submissions;
+        cancelled_capture_ids.insert(cancelled_capture_ids.end(),
+            stopped.cancelled_capture_ids.begin(), stopped.cancelled_capture_ids.end());
+        cancelled_submission_ids.insert(cancelled_submission_ids.end(),
+            stopped.cancelled_submission_ids.begin(), stopped.cancelled_submission_ids.end());
+        for (const auto id : stopped.cancelled_capture_ids) {
+            retained_sources.cancel_capture(id);
+        }
+        if (!stopped.cancelled_submission_ids.empty()) fail(L"zero_duration_video_submission_cancelled");
         if (stopped.finalized) handle_update(stopped);
         if (audio_clock.stop(media_cutoff) != sr::AdaptiveAudioTimelineStatus::Ok) fail(L"audio_stop_boundary");
     }
@@ -456,9 +515,19 @@ int wmain(int argc, wchar_t** argv) {
         }
         ++encoded_outputs;
     }
-    if (!encoder_drained || coordinator.pending_samples() != 0 ||
-        !write_ready(coordinator, writer, video_written, timing_by_id)) {
-        fail(L"encoder_or_coordinator_drain");
+    if (!encoder_drained) fail(L"encoder_drain");
+    if (!write_ready(coordinator, writer, video_written, timing_by_id)) fail(L"video_mux_final_drain");
+    for (const auto id : cancelled_submission_ids) {
+        const auto pending = coordinator.cancel_submission(id, coordinator.epoch());
+        if (pending.cancelled) timing_by_id.erase(id);
+    }
+    if (coordinator.pending_samples() != 0) {
+        fail(L"unresolved_coordinator_samples_after_drain");
+        for (const auto& pending : coordinator.cancel_all()) {
+            ++cancelled_submission_count;
+            cancelled_submission_ids.push_back(pending.submission_id);
+            timing_by_id.erase(pending.submission_id);
+        }
     }
     // Drain only complete PCM blocks within the shared stop cutoff and the
     // bounded interleave horizon; never synthesize past the requested end.
@@ -478,6 +547,15 @@ int wmain(int argc, wchar_t** argv) {
     if (frame_drops != 0) fail(L"capture_queue_loss");
     if (audio.queue_drops() != 0) fail(L"loopback_queue_loss");
     if (writer_stats.failed || writer_stats.write_failures != 0) fail(L"writer_loss");
+    if (encoded_inputs != encoded_outputs) fail(L"encoder_accounting_mismatch");
+    if (writer_stats.video_samples_enqueued != writer_stats.video_samples_written ||
+        writer_stats.audio_samples_enqueued != writer_stats.audio_samples_written ||
+        writer_stats.samples_enqueued != writer_stats.samples_written ||
+        writer_stats.video_samples_written != video_written ||
+        writer_stats.audio_samples_written != audio_written ||
+        writer_stats.samples_written != video_written + audio_written) {
+        fail(L"writer_accounting_mismatch");
+    }
     DWORD workload_exit = 0; GetExitCodeProcess(process.hProcess, &workload_exit);
     if (workload_exit != 0) fail(L"workload_failed");
     close_workload();
@@ -489,23 +567,44 @@ int wmain(int argc, wchar_t** argv) {
         << L" battery_percent=" << static_cast<unsigned>(power.BatteryLifePercent)
         << L" duration_seconds=" << kDurationSeconds << L" heartbeat_ms=500 fps=" << kFps
         << L" captured=" << capture.frames_captured() << L" capture_drops=" << frame_drops
+        << L" capture_conversion_drops=" << capture.frames_dropped()
+        << L" capture_queue_drops=" << capture.queue_drops()
         << L" audio_packets=" << loopback_packets_count << L" encoded_inputs=" << encoded_inputs
         << L" encoded_outputs=" << encoded_outputs << L" video_written=" << video_written
         << L" adaptive_submissions=" << adaptive_submissions
         << L" change_submissions=" << change_submissions
         << L" heartbeat_submissions=" << heartbeat_submissions
+        << L" coalesced_captures=" << pacer.coalesced_capture_count()
+        << L" missed_refresh_deadlines=" << pacer.missed_refresh_deadline_count()
         << L" first_video_pts=" << first_video_pts << L" last_video_end_pts=" << last_video_end_pts
+        << L" first_audio_pts=" << first_audio_pts << L" last_audio_end_pts=" << last_audio_end_pts
         << L" max_sample_duration_100ns=" << max_sample_duration
         << L" audio_written=" << audio_written
         << L" generated_silence_frames=" << mixer_stats.generated_silence_frames
         << L" late_audio_frames=" << mixer_stats.late_packet_frames
         << L" audio_mixer_drops=" << mixer_stats.dropped_packets
         << L" source_surface_hold_peak=" << source_surface_hold_peak
+        << L" surface_pool_capacity=" << surface_pool_capacity
+        << L" surface_pool_min_available=" << min_surface_pool_available
+        << L" surface_pool_peak_leased=" << (surface_pool_capacity - min_surface_pool_available)
+        << L" cancelled_captures=" << cancelled_capture_count
+        << L" cancelled_capture_ids=" << join_ids(cancelled_capture_ids)
+        << L" cancelled_submissions=" << cancelled_submission_count
+        << L" cancelled_submission_ids=" << join_ids(cancelled_submission_ids)
+        << L" coordinator_pending_after_drain=" << coordinator.pending_samples()
         << L" coordinator_failures=" << coordinator_failures
         << L" retained_allocation_peak_bytes=" << coordinator.retained_bytes_high_watermark()
         << L" writer_losses=" << writer_stats.write_failures
+        << L" writer_samples_enqueued=" << writer_stats.samples_enqueued
+        << L" writer_samples_written=" << writer_stats.samples_written
+        << L" writer_video_enqueued=" << writer_stats.video_samples_enqueued
         << L" writer_video_written=" << writer_stats.video_samples_written
+        << L" writer_audio_enqueued=" << writer_stats.audio_samples_enqueued
         << L" writer_audio_written=" << writer_stats.audio_samples_written
+        << L" writer_video_rejections=" << writer_stats.video_queue_rejections
+        << L" writer_audio_rejections=" << writer_stats.audio_queue_rejections
+        << L" writer_sink_failures=" << (writer_stats.video_sink_write_failures +
+            writer_stats.audio_sink_write_failures)
         << L" writer_queue_peak_samples=" << writer_stats.queue.packet_high_watermark
         << L" writer_queue_peak_bytes=" << writer_stats.queue.queued_bytes_high_watermark
         << L" writer_max_call_us=" << writer_stats.write_max_us

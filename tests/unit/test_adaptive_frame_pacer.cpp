@@ -308,6 +308,8 @@ TEST(AdaptiveFramePacer, StopCancelsPendingCaptureWhenEncoderIsUnavailable) {
     const auto stopped = pacer.stop(100'000);
     EXPECT_EQ(stopped.status, sr::AdaptiveFrameStatus::Stopped);
     EXPECT_EQ(stopped.cancelled_captures, 1u);
+    ASSERT_EQ(stopped.cancelled_capture_ids.size(), 1u);
+    EXPECT_EQ(stopped.cancelled_capture_ids.front(), 2u);
     EXPECT_TRUE(pacer.stopped());
     ASSERT_TRUE(stopped.finalized.has_value());
     EXPECT_EQ(stopped.finalized->duration_100ns, 100'000);
@@ -324,6 +326,8 @@ TEST(AdaptiveFramePacer, StopBeforeNextLegalSampleCancelsInsteadOfExtendingTimel
     ASSERT_TRUE(stopped.finalized.has_value());
     EXPECT_EQ(stopped.finalized->duration_100ns, 100'000);
     EXPECT_EQ(stopped.cancelled_captures, 1u);
+    ASSERT_EQ(stopped.cancelled_capture_ids.size(), 1u);
+    EXPECT_EQ(stopped.cancelled_capture_ids.front(), 2u);
     EXPECT_EQ(stopped.status, sr::AdaptiveFrameStatus::Stopped);
     EXPECT_FALSE(stopped.scheduled.has_value());
 }
@@ -336,6 +340,8 @@ TEST(AdaptiveFramePacer, StopBeforeFirstFrameCancelsOpeningAndEndsWithoutVideo) 
     const auto stopped = pacer.stop(100'000);
     EXPECT_EQ(stopped.status, sr::AdaptiveFrameStatus::Stopped);
     EXPECT_EQ(stopped.cancelled_captures, 1u);
+    ASSERT_EQ(stopped.cancelled_capture_ids.size(), 1u);
+    EXPECT_EQ(stopped.cancelled_capture_ids.front(), 1u);
     EXPECT_FALSE(stopped.finalized.has_value());
     EXPECT_FALSE(stopped.scheduled.has_value());
     EXPECT_TRUE(pacer.stopped());
@@ -349,6 +355,8 @@ TEST(AdaptiveFramePacer, StopAtAdmittedSampleBoundaryCancelsZeroDurationSubmissi
     EXPECT_EQ(stopped.status, sr::AdaptiveFrameStatus::Stopped);
     EXPECT_FALSE(stopped.finalized.has_value());
     EXPECT_EQ(stopped.cancelled_submissions, 1u);
+    ASSERT_EQ(stopped.cancelled_submission_ids.size(), 1u);
+    EXPECT_EQ(stopped.cancelled_submission_ids.front(), 1u);
     EXPECT_TRUE(pacer.stopped());
 }
 
@@ -363,6 +371,8 @@ TEST(AdaptiveFramePacer, StopAtNewSampleBoundaryCancelsThatZeroDurationSubmissio
     EXPECT_EQ(stopped.status, sr::AdaptiveFrameStatus::Stopped);
     EXPECT_FALSE(stopped.finalized.has_value());
     EXPECT_EQ(stopped.cancelled_submissions, 1u);
+    ASSERT_EQ(stopped.cancelled_submission_ids.size(), 1u);
+    EXPECT_EQ(stopped.cancelled_submission_ids.front(), 2u);
 }
 
 TEST(AdaptiveFramePacer, StopWhilePausedUsesThePauseMediaCutoff) {
