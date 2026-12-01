@@ -67,6 +67,7 @@ public:
         LatencyHistogram::Snapshot async_process_input_us{};
         LatencyHistogram::Snapshot async_process_output_us{};
         LatencyHistogram::Snapshot async_accept_to_output_us{};
+        uint64_t input_queue_high_watermark = 0;
     };
 
     VideoEncoder()  = default;
@@ -138,6 +139,7 @@ public:
             input_accounting_errors_.load(std::memory_order_relaxed)
         };
         snapshot.async_need_input_events = async_scheduler_->need_input_events_received();
+        snapshot.input_queue_high_watermark = async_scheduler_->input_queue_high_water();
         snapshot.async_have_output_events = async_scheduler_->have_output_events_received();
         snapshot.async_worker_wakeups = async_worker_wakeups_.load(std::memory_order_relaxed);
         snapshot.async_output_queue_high_watermark = async_scheduler_->output_high_water();

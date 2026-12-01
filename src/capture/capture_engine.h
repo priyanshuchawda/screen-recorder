@@ -66,6 +66,15 @@ public:
     bool start();
     void stop();
 
+    // Local adaptive-capture experiment only. Call after initialize and before
+    // start; normal desktop capture never requests dirty-region metadata.
+    bool configure_wgc_dirty_regions_report_only_for_experiment(bool enabled,
+                                                                 bool skip_empty_frames = false);
+    bool wgc_empty_dirty_region_skip_requested() const { return wgc_empty_dirty_region_skip_requested_.load(std::memory_order_relaxed); }
+    uint64_t wgc_empty_dirty_region_frames_skipped() const { return wgc_empty_dirty_region_frames_skipped_.load(std::memory_order_relaxed); }
+    uint64_t wgc_cursor_state_forced_conversions() const { return wgc_cursor_state_forced_conversions_.load(std::memory_order_relaxed); }
+    uint64_t wgc_cursor_state_query_failures() const { return wgc_cursor_state_query_failures_.load(std::memory_order_relaxed); }
+
     // T039: Register a callback fired when the D3D11 device is lost.
     // The controller should stop capture and optionally attempt re-initialization.
     void set_device_lost_callback(DeviceLostCallback cb) { device_lost_cb_ = std::move(cb); }
@@ -83,6 +92,23 @@ public:
     uint64_t system_relative_pre_session_rejections() const { return system_relative_pre_session_rejections_.load(std::memory_order_relaxed); }
     bool wgc_min_update_interval_supported() const { return wgc_min_update_interval_supported_.load(std::memory_order_relaxed); }
     bool wgc_min_update_interval_applied() const { return wgc_min_update_interval_applied_.load(std::memory_order_relaxed); }
+    bool wgc_dirty_region_session_property_supported() const { return wgc_dirty_region_session_property_supported_.load(std::memory_order_relaxed); }
+    bool wgc_dirty_region_frame_properties_supported() const { return wgc_dirty_region_frame_properties_supported_.load(std::memory_order_relaxed); }
+    bool wgc_dirty_region_report_only_requested() const { return wgc_dirty_region_report_only_requested_.load(std::memory_order_relaxed); }
+    bool wgc_dirty_region_report_only_applied() const { return wgc_dirty_region_report_only_applied_.load(std::memory_order_relaxed); }
+    int32_t wgc_dirty_region_configuration_hresult() const { return wgc_dirty_region_configuration_hresult_.load(std::memory_order_relaxed); }
+    uint64_t wgc_frame_arrived_callbacks() const { return wgc_frame_arrived_callbacks_.load(std::memory_order_relaxed); }
+    uint64_t wgc_frames_acquired() const { return wgc_frames_acquired_.load(std::memory_order_relaxed); }
+    uint64_t wgc_dirty_metadata_available_frames() const { return wgc_dirty_metadata_available_frames_.load(std::memory_order_relaxed); }
+    uint64_t wgc_dirty_metadata_unavailable_frames() const { return wgc_dirty_metadata_unavailable_frames_.load(std::memory_order_relaxed); }
+    uint64_t wgc_dirty_metadata_failure_frames() const { return wgc_dirty_metadata_failure_frames_.load(std::memory_order_relaxed); }
+    uint64_t wgc_dirty_mode_mismatch_frames() const { return wgc_dirty_mode_mismatch_frames_.load(std::memory_order_relaxed); }
+    uint64_t wgc_dirty_empty_region_frames() const { return wgc_dirty_empty_region_frames_.load(std::memory_order_relaxed); }
+    uint64_t wgc_dirty_nonempty_region_frames() const { return wgc_dirty_nonempty_region_frames_.load(std::memory_order_relaxed); }
+    uint64_t wgc_dirty_rectangles_total() const { return wgc_dirty_rectangles_total_.load(std::memory_order_relaxed); }
+    uint64_t wgc_dirty_invalid_rectangles() const { return wgc_dirty_invalid_rectangles_.load(std::memory_order_relaxed); }
+    uint64_t wgc_dirty_area_sum_pixels() const { return wgc_dirty_area_sum_pixels_.load(std::memory_order_relaxed); }
+    uint64_t wgc_dirty_frame_area_sum_pixels() const { return wgc_dirty_frame_area_sum_pixels_.load(std::memory_order_relaxed); }
     uint64_t conversion_submission_samples() const { return conversion_submission_samples_.load(std::memory_order_relaxed); }
     uint64_t conversion_submission_total_us() const { return conversion_submission_total_us_.load(std::memory_order_relaxed); }
     uint64_t conversion_submission_max_us() const { return conversion_submission_max_us_.load(std::memory_order_relaxed); }
@@ -105,6 +131,21 @@ public:
         qpc_timestamp_fallback_frames_.store(0, std::memory_order_relaxed);
         system_relative_pause_rejections_.store(0, std::memory_order_relaxed);
         system_relative_pre_session_rejections_.store(0, std::memory_order_relaxed);
+        wgc_frame_arrived_callbacks_.store(0, std::memory_order_relaxed);
+        wgc_frames_acquired_.store(0, std::memory_order_relaxed);
+        wgc_dirty_metadata_available_frames_.store(0, std::memory_order_relaxed);
+        wgc_dirty_metadata_unavailable_frames_.store(0, std::memory_order_relaxed);
+        wgc_dirty_metadata_failure_frames_.store(0, std::memory_order_relaxed);
+        wgc_dirty_mode_mismatch_frames_.store(0, std::memory_order_relaxed);
+        wgc_dirty_empty_region_frames_.store(0, std::memory_order_relaxed);
+        wgc_dirty_nonempty_region_frames_.store(0, std::memory_order_relaxed);
+        wgc_dirty_rectangles_total_.store(0, std::memory_order_relaxed);
+        wgc_dirty_invalid_rectangles_.store(0, std::memory_order_relaxed);
+        wgc_dirty_area_sum_pixels_.store(0, std::memory_order_relaxed);
+        wgc_dirty_frame_area_sum_pixels_.store(0, std::memory_order_relaxed);
+        wgc_empty_dirty_region_frames_skipped_.store(0, std::memory_order_relaxed);
+        wgc_cursor_state_forced_conversions_.store(0, std::memory_order_relaxed);
+        wgc_cursor_state_query_failures_.store(0, std::memory_order_relaxed);
         conversion_submission_samples_.store(0, std::memory_order_relaxed);
         conversion_submission_total_us_.store(0, std::memory_order_relaxed);
         conversion_submission_max_us_.store(0, std::memory_order_relaxed);
@@ -155,6 +196,27 @@ private:
     std::atomic<uint64_t> system_relative_pre_session_rejections_{ 0 };
     std::atomic<bool> wgc_min_update_interval_supported_{ false };
     std::atomic<bool> wgc_min_update_interval_applied_{ false };
+    std::atomic<bool> wgc_dirty_region_session_property_supported_{ false };
+    std::atomic<bool> wgc_dirty_region_frame_properties_supported_{ false };
+    std::atomic<bool> wgc_dirty_region_report_only_requested_{ false };
+    std::atomic<bool> wgc_dirty_region_report_only_applied_{ false };
+    std::atomic<int32_t> wgc_dirty_region_configuration_hresult_{ 0 };
+    std::atomic<bool> wgc_empty_dirty_region_skip_requested_{ false };
+    std::atomic<uint64_t> wgc_empty_dirty_region_frames_skipped_{ 0 };
+    std::atomic<uint64_t> wgc_cursor_state_forced_conversions_{ 0 };
+    std::atomic<uint64_t> wgc_cursor_state_query_failures_{ 0 };
+    std::atomic<uint64_t> wgc_frame_arrived_callbacks_{ 0 };
+    std::atomic<uint64_t> wgc_frames_acquired_{ 0 };
+    std::atomic<uint64_t> wgc_dirty_metadata_available_frames_{ 0 };
+    std::atomic<uint64_t> wgc_dirty_metadata_unavailable_frames_{ 0 };
+    std::atomic<uint64_t> wgc_dirty_metadata_failure_frames_{ 0 };
+    std::atomic<uint64_t> wgc_dirty_mode_mismatch_frames_{ 0 };
+    std::atomic<uint64_t> wgc_dirty_empty_region_frames_{ 0 };
+    std::atomic<uint64_t> wgc_dirty_nonempty_region_frames_{ 0 };
+    std::atomic<uint64_t> wgc_dirty_rectangles_total_{ 0 };
+    std::atomic<uint64_t> wgc_dirty_invalid_rectangles_{ 0 };
+    std::atomic<uint64_t> wgc_dirty_area_sum_pixels_{ 0 };
+    std::atomic<uint64_t> wgc_dirty_frame_area_sum_pixels_{ 0 };
     std::atomic<uint64_t> conversion_submission_samples_{ 0 };
     std::atomic<uint64_t> conversion_submission_total_us_{ 0 };
     std::atomic<uint64_t> conversion_submission_max_us_{ 0 };

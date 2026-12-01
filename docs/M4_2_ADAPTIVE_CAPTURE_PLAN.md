@@ -386,9 +386,65 @@ $mp4 = Join-Path $out 'wgc-loopback-500ms.mp4'
 .\tools\experimental\Run-AdaptiveRecordingProbe.ps1 `
   -ProbePath .\build-m42-vfr-vs18\Release\adaptive_recording_probe.exe -OutputPath $mp4
 python .\tools\experimental\verify_adaptive_recording.py $mp4 --max-fps 60 `
-  --max-heartbeat-ms 500 --diagnostics "$mp4.diagnostics.txt" `
+  --max-heartbeat-ms 500 --max-av-offset-ms 40 --diagnostics "$mp4.diagnostics.json" `
   --workload-events "$mp4.workload.log"
 ```
+
+To inspect WGC metadata without changing capture output, pass
+`-ReportDirtyRegions` to `Run-AdaptiveRecordingProbe.ps1`. The local-only
+`-SkipEmptyDirtyRegions` option additionally enables the experimental filter:
+it skips an NV12 surface acquisition and `VideoProcessorBlt` only when the
+frame exposes valid empty metadata in `ReportOnly` mode. The opening image is
+always converted. Invalid, unavailable, failed or differently-modeled metadata
+falls back to full conversion. Nonempty metadata is treated as a full-frame
+update; no partial-frame reconstruction is attempted. A pending change remains
+set across cadence-rejected captures and is cleared only after a complete
+conversion. Cursor position, visibility and shape changes force conversion, as
+do resize/recreation and the 500 ms conversion heartbeat. This remains an
+experimental assumption until the matched hardware comparison validates the
+actual runtime behavior and decoded marker preservation.
+
+The probe's `<mp4>.diagnostics.json` is written directly by the native process
+using a temporary file and atomic rename; it does not depend on stdout capture.
+It records build identity, power status at start/end, timestamps, negotiated
+profile, WGC callback/frame/conversion counts, dirty-region support and region
+statistics, capture and audio drops, surface-pool samples, encoder/MFT queue and
+latency summaries, adaptive cancellations, mixer accounting, writer totals and
+queue peaks, and finalization state. `dirty_area_sum_coverage_ratio_capped` is
+the sum of reported rectangle areas divided by total frame area and capped at
+1; overlapping rectangles can therefore overstate true union coverage. The
+probe records callback arrival separately from successful WGC frame acquisition
+and full BGRA-to-NV12 conversion.
+
+The verifier pairs each decoded flash/tone with the unique expected marker ID,
+using paint-completion QPC for video reference and estimated output QPC for
+audio. Missing/duplicate source IDs, missing or ambiguous decoded markers,
+extra transitions, workload-reported missed markers, and reference frequency
+mismatches fail verification. Both QPC tick and absolute QPC-100ns forms are
+converted to media seconds before filtering against the stop boundary. The
+default decoded-content A/V acceptance gate is a maximum absolute marker offset
+of 40 ms (`--max-av-offset-ms`); this is an engineering pilot threshold and
+does not claim physical screen/speaker synchronization. The marker association
+window (250 ms by default) is used only to recover marker identity from content;
+it does not relax the A/V alignment gate.
+
+The installed Windows SDK 10.0.26100.0 projects `GraphicsCaptureSession.DirtyRegionMode`,
+`Direct3D11CaptureFrame.DirtyRegions`, and the frame's `DirtyRegionMode`; the
+runtime API is separately detected with `ApiInformation`. Microsoft Learn lists
+`ReportOnly` and `ReportAndRender` values but does not document enough semantics
+on those property pages to justify partial rendering. This experiment uses only
+`ReportOnly`, checks the mode reported by each frame, and keeps full-image
+conversion for every reported change. `ReportAndRender` and dirty-rectangle
+reconstruction remain out of scope.
+
+Deterministic local tests cover unsupported/unavailable/failed/mismatched
+metadata, empty/nonempty/invalid regions, opening-image preservation, resize
+fallback, accumulated changes, cursor changes, heartbeat refresh, marker-ID
+matching, ambiguity/missing detections, QPC unit normalization and the A/V
+threshold. The recorded prior MP4 was rechecked with the corrected verifier: its
+three marker IDs match, maximum decoded-content offset is 16.833 ms, and packet
+integrity/full decoding still pass. No new hardware recording has been made for
+this revision yet.
 
 The adaptive verifier is separate from the strict CFR verifier. Pass the
 configured maximum FPS explicitly; it does not infer tolerance from FFprobe's

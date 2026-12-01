@@ -10,6 +10,7 @@ import re
 import struct
 import subprocess
 import sys
+import tempfile
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
@@ -126,8 +127,18 @@ def analyze(document: dict[str, Any], max_heartbeat_ms: int, max_fps: int,
     return result
 
 
-def _parse_kv_file(path: Path) -> dict[str, str]:
+def _parse_diagnostics(path: Path) -> dict[str, Any]:
     text = path.read_text(encoding="utf-8-sig", errors="replace")
+    if path.suffix.lower() == ".json":
+        document = json.loads(text)
+        if not isinstance(document, dict):
+            raise ValueError("diagnostics JSON root must be an object")
+        # Keep the marker verifier's stable field names while the sidecar groups
+        # run-clock and media-boundary values under a timing object.
+        if isinstance(document.get("timing"), dict):
+            document.update(document["timing"])
+        return document
+    # Keep old local trial bundles readable while new probes write JSON directly.
     line = next((line for line in text.splitlines() if "event=adaptive_recording_probe_result" in line), "")
     return {k: v for k, v in re.findall(r"([\w]+)=([^\s]+)", line)}
 
@@ -136,9 +147,25 @@ def _events(path: Path) -> list[dict[str, str]]:
     parsed = []
     for line in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
         fields = dict(re.findall(r"([\w]+)=([^\s]+)", line))
-        if fields.get("event") in {"avsync_visual_marker", "avsync_audio_marker", "avsync_marker_missed"}:
+        if fields.get("event") in {"avsync_visual_marker", "avsync_visual_paint",
+                                     "avsync_audio_marker", "avsync_marker_missed"}:
             parsed.append(fields)
     return parsed
+
+
+def _qpc_ticks_to_media_seconds(qpc_ticks: int, anchor_qpc: int, frequency: int,
+                                origin_session_pts_100ns: Decimal) -> Decimal:
+    if frequency <= 0:
+        raise ValueError("QPC frequency must be positive")
+    relative_100ns = (Decimal(qpc_ticks - anchor_qpc) * Decimal(10_000_000) /
+                      Decimal(frequency))
+    return (relative_100ns - origin_session_pts_100ns) / Decimal(10_000_000)
+
+
+def _absolute_qpc_100ns_to_media_seconds(timestamp_100ns: Decimal, anchor_qpc: int,
+                                          frequency: int, origin_session_pts_100ns: Decimal) -> Decimal:
+    anchor_100ns = Decimal(anchor_qpc) * Decimal(10_000_000) / Decimal(frequency)
+    return (timestamp_100ns - anchor_100ns - origin_session_pts_100ns) / Decimal(10_000_000)
 
 
 def _run(command: list[str], *, binary: bool = False):
@@ -197,23 +224,71 @@ def _detect_audio_tones(media: Path, ffmpeg: str, sample_rate: int, channels: in
     return _detect_tones_in_mono(mono, sample_rate, start)
 
 
+def _match_by_identity(expected: list[tuple[int, Decimal]], observed: list[Decimal],
+                       association_window: Decimal, tie_epsilon: Decimal):
+    assignments: dict[int, Decimal] = {}
+    missing = {identity for identity, _ in expected}
+    extra: list[str] = []
+    ambiguous: list[dict[str, Any]] = []
+    expected_ids = [identity for identity, _ in expected]
+    if len(expected_ids) != len(set(expected_ids)):
+        return assignments, sorted(missing), [str(x) for x in observed], [
+            {"reason": "duplicate_expected_identity", "marker_ids": expected_ids}]
+    for at in observed:
+        ranked = sorted((abs(at - target), identity) for identity, target in expected)
+        if not ranked or ranked[0][0] > association_window:
+            extra.append(str(at))
+            continue
+        tied = [identity for distance, identity in ranked
+                if abs(distance - ranked[0][0]) <= tie_epsilon]
+        if len(tied) != 1:
+            ambiguous.append({"observed_seconds": str(at), "candidate_marker_ids": tied,
+                              "nearest_distance_seconds": str(ranked[0][0])})
+            continue
+        identity = tied[0]
+        if identity in assignments:
+            ambiguous.append({"observed_seconds": str(at), "candidate_marker_ids": [identity],
+                              "reason": "duplicate_observation_for_marker"})
+            extra.append(str(at))
+            continue
+        assignments[identity] = at
+        missing.discard(identity)
+    return assignments, sorted(missing), extra, ambiguous
+
+
+def _av_alignment_summary(pairs: list[dict[str, Any]], threshold: Decimal) -> dict[str, Any]:
+    offsets = [abs(Decimal(pair["signed_audio_minus_video_seconds"])) for pair in pairs]
+    ordered = sorted(offsets)
+    p95_index = max(0, math.ceil(0.95 * len(ordered)) - 1) if ordered else None
+    maximum = ordered[-1] if ordered else None
+    return {"acceptance_threshold_seconds": str(threshold),
+            "matched_marker_pairs": len(pairs),
+            "maximum_absolute_offset_seconds": str(maximum) if maximum is not None else None,
+            "within_threshold": bool(ordered) and maximum <= threshold,
+            "offsets": [str(value) for value in offsets]}
+
+
 def _marker_check(document: dict[str, Any], media: Path, ffmpeg: str,
-                  diagnostics: dict[str, str], events_path: Path, max_fps: int) -> dict[str, Any]:
+                  diagnostics: dict[str, Any], events_path: Path, max_fps: int,
+                  max_av_offset_ms: int, marker_match_window_ms: int) -> dict[str, Any]:
     required = ["clock_anchor_qpc", "clock_qpc_frequency", "media_origin_session_pts", "media_stop_cutoff_pts"]
     if any(k not in diagnostics for k in required):
         raise ValueError("diagnostics lack common QPC origin/stop metadata")
     anchor_qpc, freq = int(diagnostics["clock_anchor_qpc"]), int(diagnostics["clock_qpc_frequency"])
-    origin, cutoff = Decimal(diagnostics["media_origin_session_pts"]), Decimal(diagnostics["media_stop_cutoff_pts"])
-    anchor_abs_100ns = Decimal(anchor_qpc) * Decimal(10_000_000) / Decimal(freq)
+    # Probe timestamps are 100 ns values; convert once to media seconds here.
+    origin_100ns = Decimal(diagnostics["media_origin_session_pts"])
+    cutoff = Decimal(diagnostics["media_stop_cutoff_pts"]) / Decimal(10_000_000)
 
     def qpc_to_pts(qpc: int) -> Decimal:
-        absolute_100ns = Decimal(qpc) * Decimal(10_000_000) / Decimal(freq)
-        return (absolute_100ns - anchor_abs_100ns - origin) / Decimal(10_000_000)
+        return _qpc_ticks_to_media_seconds(qpc, anchor_qpc, freq, origin_100ns)
 
     ev = _events(events_path)
-    visuals = sorted((e for e in ev if e["event"] == "avsync_visual_marker"), key=lambda e: int(e["marker_id"]))
-    audios = sorted((e for e in ev if e["event"] == "avsync_audio_marker"), key=lambda e: int(e["marker_id"]))
-    paints = {int(e["marker_id"]): e for e in ev if e["event"] == "avsync_visual_paint"}
+    visuals = [e for e in ev if e["event"] == "avsync_visual_marker"]
+    audios = [e for e in ev if e["event"] == "avsync_audio_marker"]
+    paints_by_id: dict[int, list[dict[str, str]]] = {}
+    for event in ev:
+        if event["event"] == "avsync_visual_paint":
+            paints_by_id.setdefault(int(event["marker_id"]), []).append(event)
     visual_stream = next(s for s in document["streams"] if s["codec_type"] == "video")
     audio_stream = next(s for s in document["streams"] if s["codec_type"] == "audio")
     frame_pts = [dec(f.get("best_effort_timestamp_time")) for f in document.get("frames", [])
@@ -228,36 +303,61 @@ def _marker_check(document: dict[str, Any], media: Path, ffmpeg: str,
     tone_hits = _detect_audio_tones(media, ffmpeg, int(audio_stream.get("sample_rate", 48000)),
                                     int(audio_stream.get("channels", 2)), audio_start)
     expected_visual = []
+    missing_visual_reference: list[int] = []
     for event in visuals:
         marker_id = int(event["marker_id"])
-        reference_qpc = paints.get(marker_id, {}).get(
-            "paint_completion_qpc", event.get("trigger_qpc", event["target_qpc"]))
+        paint_events = paints_by_id.get(marker_id, [])
+        if (len(paint_events) != 1 or
+            (paint_events and int(paint_events[0].get("qpc_frequency", freq)) != freq)):
+            missing_visual_reference.append(marker_id)
+            continue
+        reference_qpc = paint_events[0]["paint_completion_qpc"]
         expected_visual.append((marker_id, qpc_to_pts(int(reference_qpc))))
+    missing_audio_reference = [int(e["marker_id"]) for e in audios
+                               if "estimated_output_qpc_100ns" not in e]
     expected_audio = [(int(e["marker_id"]),
-                       (Decimal(e["estimated_output_qpc_100ns"]) - anchor_abs_100ns - origin) /
-                       Decimal(10_000_000))
+                       _absolute_qpc_100ns_to_media_seconds(
+                           Decimal(e["estimated_output_qpc_100ns"]), anchor_qpc, freq, origin_100ns))
                       for e in audios if "estimated_output_qpc_100ns" in e]
     expected_visual = [(i, pts) for i, pts in expected_visual if 0 <= pts <= cutoff]
     expected_audio = [(i, pts) for i, pts in expected_audio if 0 <= pts <= cutoff]
-
-    def ordered_match(expected, observed, tolerance: Decimal):
-        pairs, out_of_tolerance = [], 0
-        for (identity, pts), at in zip(expected, observed):
-            error = at - pts
-            within = abs(error) <= tolerance
-            if not within:
-                out_of_tolerance += 1
-            pairs.append({"marker_id": identity, "expected_seconds": str(pts),
-                          "observed_seconds": str(at), "signed_error_seconds": str(error),
-                          "within_tolerance": within})
-        return pairs, max(0, len(expected) - len(observed)), max(0, len(observed) - len(expected)), out_of_tolerance
+    visual_event_ids = [int(event["marker_id"]) for event in visuals]
+    audio_event_ids = [int(event["marker_id"]) for event in audios]
+    event_identity_mismatch = sorted(set(visual_event_ids) ^ set(audio_event_ids))
+    duplicate_visual_event_ids = sorted(i for i in set(visual_event_ids) if visual_event_ids.count(i) > 1)
+    duplicate_audio_event_ids = sorted(i for i in set(audio_event_ids) if audio_event_ids.count(i) > 1)
     visual_tolerance = Decimal(2) / Decimal(max_fps)
     audio_tolerance = Decimal(1024) / Decimal(int(audio_stream.get("sample_rate", 48000))) + Decimal("0.010")
-    vp, vm, vx, vlate = ordered_match(expected_visual, visual_hits, visual_tolerance)
-    ap, am, ax, alate = ordered_match(expected_audio, tone_hits, audio_tolerance)
+    association_window = Decimal(marker_match_window_ms) / Decimal(1000)
+    tie_epsilon = max(visual_tolerance, Decimal("0.001"))
+    visual_by_id, vm_ids, vx, vambiguous = _match_by_identity(
+        expected_visual, visual_hits, association_window, tie_epsilon)
+    audio_by_id, am_ids, ax, aambiguous = _match_by_identity(
+        expected_audio, tone_hits, association_window, max(audio_tolerance, Decimal("0.001")))
+    vm, am = len(vm_ids), len(am_ids)
+    vp, ap = [], []
+    vlate = alate = 0
+    for identity, pts in expected_visual:
+        if identity not in visual_by_id: continue
+        at = visual_by_id[identity]; error = at - pts
+        within = abs(error) <= visual_tolerance
+        if not within: vlate += 1
+        vp.append({"marker_id": identity, "expected_seconds": str(pts),
+                   "observed_seconds": str(at), "signed_error_seconds": str(error),
+                   "within_source_tolerance": within, "reference": "gdi_paint_completion_qpc"})
+    for identity, pts in expected_audio:
+        if identity not in audio_by_id: continue
+        at = audio_by_id[identity]; error = at - pts
+        within = abs(error) <= audio_tolerance
+        if not within: alate += 1
+        ap.append({"marker_id": identity, "expected_seconds": str(pts),
+                   "observed_seconds": str(at), "signed_error_seconds": str(error),
+                   "within_source_tolerance": within})
     av_content_pairs = []
-    for i, (video_at, audio_at) in enumerate(zip(visual_hits, tone_hits)):
-        marker_id = int(visuals[i]["marker_id"]) if i < len(visuals) else i + 1
+    visual_expected_ids = {identity for identity, _ in expected_visual}
+    audio_expected_ids = {identity for identity, _ in expected_audio}
+    for marker_id in sorted(visual_expected_ids & audio_expected_ids & visual_by_id.keys() & audio_by_id.keys()):
+        video_at, audio_at = visual_by_id[marker_id], audio_by_id[marker_id]
         av_content_pairs.append({"marker_id": marker_id, "video_seconds": str(video_at),
                                  "audio_seconds": str(audio_at),
                                  "signed_audio_minus_video_seconds": str(audio_at - video_at)})
@@ -270,23 +370,40 @@ def _marker_check(document: dict[str, Any], media: Path, ffmpeg: str,
                       "maximum_absolute_seconds": str(av_abs[-1])}
     # Visual timing includes display/compositor frame quantization and GDI workload
     # trigger uncertainty. Report the source distinction rather than claim physical AV sync.
-    return {"visual_marker_source": "decoded WGC-captured ROI; target time is workload QPC trigger",
+    av_threshold = Decimal(max_av_offset_ms) / Decimal(1000)
+    av_alignment = _av_alignment_summary(av_content_pairs, av_threshold)
+    av_alignment["p95_absolute_offset_seconds"] = (
+        str(av_abs[max(0, math.ceil(0.95 * len(av_abs)) - 1)]) if av_abs else None)
+    identity_failures = bool(vm or vx or am or ax or vambiguous or aambiguous or missing_visual_reference)
+    missed_events = [int(e["marker_id"]) for e in ev if e["event"] == "avsync_marker_missed"]
+    identity_failures = identity_failures or bool(
+        event_identity_mismatch or duplicate_visual_event_ids or duplicate_audio_event_ids or
+        missing_audio_reference)
+    return {"visual_marker_source": "decoded WGC-captured ROI; matched by marker ID to unique GDI paint-completion QPC",
             "audio_marker_source": "decoded WASAPI loopback tone; expected time uses IAudioClock estimated output QPC",
             "visual_expected": len(expected_visual), "visual_detected": len(visual_hits),
-            "visual_matched": len(vp), "visual_missing": vm, "visual_extra": vx,
-            "visual_tolerance_seconds": str(visual_tolerance), "visual_out_of_tolerance": vlate,
+            "visual_matched": len(vp), "visual_missing": vm, "visual_missing_ids": vm_ids,
+            "visual_extra": vx, "visual_ambiguous": vambiguous,
+            "visual_reference_missing_or_ambiguous_ids": missing_visual_reference,
+            "audio_reference_missing_ids": missing_audio_reference,
+            "source_event_identity_mismatch_ids": event_identity_mismatch,
+            "duplicate_visual_source_event_ids": duplicate_visual_event_ids,
+            "duplicate_audio_source_event_ids": duplicate_audio_event_ids,
+            "visual_source_tolerance_seconds": str(visual_tolerance),
+            "marker_identity_association_window_seconds": str(association_window),
+            "visual_out_of_source_tolerance": vlate,
             "visual_pairs": vp,
             "audio_expected": len(expected_audio), "audio_detected": len(tone_hits),
-            "audio_matched": len(ap), "audio_missing": am, "audio_extra": ax,
-            "audio_tolerance_seconds": str(audio_tolerance), "audio_out_of_tolerance": alate,
+            "audio_matched": len(ap), "audio_missing": am, "audio_missing_ids": am_ids,
+            "audio_extra": ax, "audio_ambiguous": aambiguous,
+            "audio_source_tolerance_seconds": str(audio_tolerance), "audio_out_of_source_tolerance": alate,
             "audio_pairs": ap,
+            "workload_missed_marker_ids": missed_events,
             "decoded_content_av_pairs": av_content_pairs,
             "decoded_content_av_offset_summary": av_summary,
+            "decoded_content_av_acceptance": av_alignment,
             "timing_uncertainty": "visual reference is GDI paint completion, not compositor presentation; include WGC timestamp, frame quantization, AAC packetization and IAudioClock uncertainty; not physical display/speaker latency",
-            # Source-reference offset is diagnostic because GDI paint completion and
-            # IAudioClock's queued-output estimate have distinct source uncertainty.
-            # The verifier gates on marker presence/identity counts and packet integrity.
-            "valid": vm == 0 and vx == 0 and am == 0 and ax == 0}
+            "valid": not identity_failures and not missed_events and av_alignment["within_threshold"]}
 
 
 def run_self_tests() -> None:
@@ -324,7 +441,37 @@ def run_self_tests() -> None:
     tone_hits = _detect_tones_in_mono(pcm, rate, Decimal(0))
     assert len(tone_hits) == 1 and abs(tone_hits[0] - Decimal(1)) <= Decimal("0.01")
     assert not _detect_tones_in_mono([0.0] * rate, rate, Decimal(0))
-    print("adaptive verifier self-tests: 8/8 passed (gaps, overlap, missing packet, truncation, AAC priming, visual/audio markers)")
+    expected = [(11, Decimal("1")), (22, Decimal("3")), (33, Decimal("5"))]
+    matched, missing, extra, ambiguous = _match_by_identity(
+        expected, [Decimal("5.01"), Decimal("1.01")], Decimal("0.2"), Decimal("0.001"))
+    assert matched == {11: Decimal("1.01"), 33: Decimal("5.01")} and missing == [22] and not extra and not ambiguous
+    _, _, _, ambiguous = _match_by_identity(
+        [(1, Decimal("1")), (2, Decimal("1"))], [Decimal("1")], Decimal("0.2"), Decimal("0.001"))
+    assert ambiguous
+    good_pairs = [{"signed_audio_minus_video_seconds": "0.02"}]
+    bad_pairs = [{"signed_audio_minus_video_seconds": "0.041"}]
+    assert _av_alignment_summary(good_pairs, Decimal("0.040"))["within_threshold"]
+    assert not _av_alignment_summary(bad_pairs, Decimal("0.040"))["within_threshold"]
+    normalized_visual = _qpc_ticks_to_media_seconds(25_000, 1000, 1000, Decimal(30_000_000))
+    normalized_audio = _absolute_qpc_100ns_to_media_seconds(
+        Decimal(250_000_000), 1000, 1000, Decimal(30_000_000))
+    assert normalized_visual == normalized_audio == Decimal("21")
+    with tempfile.TemporaryDirectory() as tmp:
+        events_file = Path(tmp) / "markers.log"
+        events_file.write_text(
+            "event=avsync_visual_marker marker_id=7 target_qpc=1000\n"
+            "event=avsync_visual_paint marker_id=7 paint_completion_qpc=1010\n",
+            encoding="utf-8")
+        parsed = _events(events_file)
+        assert [entry["event"] for entry in parsed] == ["avsync_visual_marker", "avsync_visual_paint"]
+        diagnostics_file = Path(tmp) / "probe.diagnostics.json"
+        diagnostics_file.write_text(json.dumps({"timing": {
+            "clock_anchor_qpc": 1000, "clock_qpc_frequency": 1000,
+            "media_origin_session_pts": 20, "media_stop_cutoff_pts": 60_000_000}}),
+            encoding="utf-8")
+        sidecar = _parse_diagnostics(diagnostics_file)
+        assert sidecar["clock_anchor_qpc"] == 1000 and sidecar["media_stop_cutoff_pts"] == 60_000_000
+    print("adaptive verifier self-tests: 15/15 passed (packet integrity, marker IDs, paint parsing, sidecar/QPC units, missing/ambiguous markers, AV threshold)")
 
 
 def main() -> int:
@@ -332,6 +479,10 @@ def main() -> int:
     parser.add_argument("media", nargs="?", type=Path)
     parser.add_argument("--max-fps", type=int)
     parser.add_argument("--max-heartbeat-ms", type=int, default=500)
+    parser.add_argument("--max-av-offset-ms", type=int, default=40,
+                        help="maximum accepted absolute decoded-content A/V offset")
+    parser.add_argument("--marker-match-window-ms", type=int, default=250,
+                        help="maximum distance from source reference when assigning decoded marker IDs")
     parser.add_argument("--diagnostics", type=Path)
     parser.add_argument("--workload-events", type=Path)
     parser.add_argument("--self-test", action="store_true")
@@ -341,8 +492,9 @@ def main() -> int:
     args = parser.parse_args()
     if args.self_test:
         run_self_tests(); return 0
-    if not args.media or not args.max_fps or args.max_fps <= 0 or args.max_heartbeat_ms <= 0:
-        parser.error("media, positive --max-fps, and positive --max-heartbeat-ms are required")
+    if (not args.media or not args.max_fps or args.max_fps <= 0 or args.max_heartbeat_ms <= 0 or
+        args.max_av_offset_ms < 0 or args.marker_match_window_ms <= 0):
+        parser.error("media, positive --max-fps, positive --max-heartbeat-ms, nonnegative --max-av-offset-ms, and positive --marker-match-window-ms are required")
     if bool(args.diagnostics) != bool(args.workload_events):
         parser.error("--diagnostics and --workload-events must be supplied together")
     probe = subprocess.run([args.ffprobe, "-v", "error", "-show_streams", "-show_packets", "-show_frames", "-of", "json", str(args.media)],
@@ -355,11 +507,12 @@ def main() -> int:
             combined = document.pop("packets_and_frames")
             document["packets"] = [item for item in combined if item.get("type") == "packet"]
             document["frames"] = [item for item in combined if item.get("type") == "frame"]
-        diag = _parse_kv_file(args.diagnostics) if args.diagnostics else {}
+        diag = _parse_diagnostics(args.diagnostics) if args.diagnostics else {}
         cutoff = Decimal(diag["media_stop_cutoff_pts"]) / Decimal(10_000_000) if diag else None
         result = analyze(document, args.max_heartbeat_ms, args.max_fps, cutoff)
         if args.diagnostics:
-            marker_result = _marker_check(document, args.media, args.ffmpeg, diag, args.workload_events, args.max_fps)
+            marker_result = _marker_check(document, args.media, args.ffmpeg, diag, args.workload_events,
+                                          args.max_fps, args.max_av_offset_ms, args.marker_match_window_ms)
             result["markers"] = marker_result
             result["valid"] = result["valid"] and marker_result["valid"]
     except (ValueError, KeyError, TypeError, json.JSONDecodeError, OSError) as exc:

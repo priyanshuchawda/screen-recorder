@@ -12,7 +12,9 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "audio/adaptive_audio_progression.h"
@@ -62,6 +64,43 @@ struct SourceFrame {
 bool touch(const fs::path& path) {
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     return static_cast<bool>(out);
+}
+
+std::string to_utf8(std::wstring_view value) {
+    if (value.empty()) return {};
+    const int required = WideCharToMultiByte(CP_UTF8, 0, value.data(),
+        static_cast<int>(value.size()), nullptr, 0, nullptr, nullptr);
+    if (required <= 0) return {};
+    std::string result(static_cast<size_t>(required), '\0');
+    if (WideCharToMultiByte(CP_UTF8, 0, value.data(), static_cast<int>(value.size()),
+        result.data(), required, nullptr, nullptr) != required) return {};
+    return result;
+}
+
+std::string json_escape(std::string_view value) {
+    std::string result;
+    result.reserve(value.size() + 8);
+    constexpr char hex[] = "0123456789abcdef";
+    for (const unsigned char ch : value) {
+        switch (ch) {
+        case '"': result += "\\\""; break;
+        case '\\': result += "\\\\"; break;
+        case '\b': result += "\\b"; break;
+        case '\f': result += "\\f"; break;
+        case '\n': result += "\\n"; break;
+        case '\r': result += "\\r"; break;
+        case '\t': result += "\\t"; break;
+        default:
+            if (ch < 0x20) {
+                result += "\\u00"; result += hex[ch >> 4]; result += hex[ch & 0x0f];
+            } else result += static_cast<char>(ch);
+        }
+    }
+    return result;
+}
+
+void json_string(std::ostream& out, std::wstring_view value) {
+    out << '"' << json_escape(to_utf8(value)) << '"';
 }
 
 bool launch_workload(const fs::path& executable, const fs::path& directory,
@@ -145,9 +184,20 @@ bool write_ready(Coordinator& coordinator, sr::MuxWriter& writer, uint64_t& writ
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
-    if (argc != 3 || wcscmp(argv[1], L"--output") != 0) {
-        std::wcerr << L"Usage: adaptive_recording_probe.exe --output <local.mp4>\n";
+    bool report_dirty_regions = false;
+    bool skip_empty_dirty_regions = false;
+    if (argc < 3 || wcscmp(argv[1], L"--output") != 0) {
+        std::wcerr << L"Usage: adaptive_recording_probe.exe --output <local.mp4> [--report-dirty-regions] [--skip-empty-dirty-regions]\n";
         return 2;
+    }
+    for (int index = 3; index < argc; ++index) {
+        if (wcscmp(argv[index], L"--report-dirty-regions") == 0) report_dirty_regions = true;
+        else if (wcscmp(argv[index], L"--skip-empty-dirty-regions") == 0) {
+            report_dirty_regions = true; skip_empty_dirty_regions = true;
+        } else {
+            std::wcerr << L"Unknown option: " << argv[index] << L"\n";
+            return 2;
+        }
     }
     const fs::path output(argv[2]);
     const fs::path directory = output.parent_path().empty() ? fs::current_path() : output.parent_path();
@@ -192,6 +242,12 @@ int wmain(int argc, wchar_t** argv) {
     sr::CaptureEngine capture;
     if (!capture.initialize(hardware.d3d_device.Get(), hardware.d3d_context.Get(), &frames,
             sr::RecordingResolution{1280, 720}, kFps)) { close_workload(); return 9; }
+    if (report_dirty_regions) {
+        // A missing runtime property is preserved as an explicit unsupported
+        // result in the sidecar; capture conservatively remains full-frame.
+        (void)capture.configure_wgc_dirty_regions_report_only_for_experiment(
+            true, skip_empty_dirty_regions);
+    }
     capture.set_sync_manager(&clock);
     capture.set_sync_anchor_100ns(clock.anchor_100ns());
     sr::AudioEngine audio;
@@ -544,6 +600,8 @@ int wmain(int argc, wchar_t** argv) {
     }
     const bool writer_finalized = writer.finalize();
     if (!writer_finalized) fail(L"writer_finalize");
+    const auto encoder_stats = encoder.diagnostics_snapshot();
+    const auto audio_runtime = audio.runtime_info();
     encoder.shutdown(); audio.shutdown();
     const uint64_t frame_drops = capture.frames_dropped() + capture.queue_drops();
     const auto mixer_stats = mixer.stats();
@@ -569,24 +627,175 @@ int wmain(int argc, wchar_t** argv) {
     if (ec) fail(L"workload_log_preservation");
 
     const fs::path diagnostics = output.parent_path() /
-        (output.filename().wstring() + L".diagnostics.txt");
-    std::wofstream diagnostic_file(diagnostics, std::ios::trunc);
+        (output.filename().wstring() + L".diagnostics.json");
+    const fs::path diagnostics_tmp = diagnostics.wstring() + L".tmp";
     const wchar_t* failure_text = failure_reason.empty() ? L"none" : failure_reason.c_str();
-    if (diagnostic_file) {
-        diagnostic_file << L"event=adaptive_recording_probe_result outcome=" << (failed ? L"failed" : L"complete")
-            << L" failure=" << failure_text << L" build_commit=" << SR_BUILD_COMMIT
-            << L" tree_state=" << SR_BUILD_TREE_STATE
-            << L" clock_anchor_qpc=" << clock_anchor_qpc
-            << L" clock_qpc_frequency=" << qpc_freq.QuadPart
-            << L" media_origin_session_pts=" << origin_session_pts
-            << L" media_stop_cutoff_pts=" << media_cutoff
-            << L" duration_seconds=" << kDurationSeconds << L" fps=" << kFps
-            << L" heartbeat_ms=500 workload_events_file=" << workload_log.filename().wstring() << L"\n";
-        diagnostic_file.flush();
-        if (!diagnostic_file) fail(L"diagnostics_write");
-    } else {
-        fail(L"diagnostics_open");
+    SYSTEM_POWER_STATUS power_end{}; GetSystemPowerStatus(&power_end);
+    const auto conversion_latency = capture.conversion_submission_latency();
+    const uint64_t dirty_frame_area = capture.wgc_dirty_frame_area_sum_pixels();
+    const double dirty_coverage = dirty_frame_area == 0 ? 0.0 :
+        (std::min)(1.0, static_cast<double>(capture.wgc_dirty_area_sum_pixels()) /
+                         static_cast<double>(dirty_frame_area));
+    bool diagnostics_ok = false;
+    {
+        std::ofstream diagnostic_file(diagnostics_tmp, std::ios::binary | std::ios::trunc);
+        if (diagnostic_file) {
+            diagnostic_file << "{\n  \"schema_version\": 2,\n  \"event\": \"adaptive_recording_probe_result\",\n  \"outcome\": ";
+            json_string(diagnostic_file, failed ? L"failed" : L"complete");
+            diagnostic_file << ",\n  \"failure\": "; json_string(diagnostic_file, failure_text);
+            diagnostic_file << ",\n  \"build_commit\": "; json_string(diagnostic_file, SR_BUILD_COMMIT);
+            diagnostic_file << ",\n  \"tree_state\": "; json_string(diagnostic_file, SR_BUILD_TREE_STATE);
+            diagnostic_file << ",\n  \"workload_events_file\": "; json_string(diagnostic_file, workload_log.filename().wstring());
+            diagnostic_file << ",\n  \"output_file\": "; json_string(diagnostic_file, output.filename().wstring());
+            diagnostic_file << ",\n  \"power\": {\"ac_line_status_start\": " << static_cast<unsigned>(power.ACLineStatus)
+                << ", \"battery_percent_start\": " << static_cast<unsigned>(power.BatteryLifePercent)
+                << ", \"system_status_flag_start\": " << static_cast<unsigned>(power.SystemStatusFlag)
+                << ", \"ac_line_status_end\": " << static_cast<unsigned>(power_end.ACLineStatus)
+                << ", \"battery_percent_end\": " << static_cast<unsigned>(power_end.BatteryLifePercent)
+                << ", \"system_status_flag_end\": " << static_cast<unsigned>(power_end.SystemStatusFlag) << "},\n";
+            diagnostic_file << "  \"configuration\": {\"width\": " << encoder.output_width()
+                << ", \"height\": " << encoder.output_height()
+                << ", \"requested_max_fps\": " << kFps
+                << ", \"actual_encoder_fps\": " << encoder.output_fps()
+                << ", \"requested_bitrate_bps\": " << kBitrate
+                << ", \"actual_encoder_bitrate_bps\": " << encoder.output_bitrate()
+                << ", \"heartbeat_ms\": 500"
+                << ", \"duration_seconds_requested\": " << kDurationSeconds
+                << ", \"dirty_region_report_only_requested\": " << (report_dirty_regions ? "true" : "false")
+                << ", \"skip_empty_dirty_regions_requested\": " << (skip_empty_dirty_regions ? "true" : "false")
+                << "},\n";
+            diagnostic_file << "  \"timing\": {\"clock_anchor_qpc\": " << clock_anchor_qpc
+                << ", \"clock_qpc_frequency\": " << qpc_freq.QuadPart
+                << ", \"media_origin_session_pts\": " << origin_session_pts
+                << ", \"media_stop_cutoff_pts\": " << media_cutoff
+                << ", \"first_video_pts\": " << first_video_pts
+                << ", \"last_video_end_pts\": " << last_video_end_pts
+                << ", \"first_audio_pts\": " << first_audio_pts
+                << ", \"last_audio_end_pts\": " << last_audio_end_pts
+                << ", \"max_video_sample_duration_100ns\": " << max_sample_duration << "},\n";
+            diagnostic_file << "  \"capture\": {\"wgc_frame_arrived_callbacks\": " << capture.wgc_frame_arrived_callbacks()
+                << ", \"wgc_frames_acquired\": " << capture.wgc_frames_acquired()
+                << ", \"converted_frames\": " << capture.frames_captured()
+                << ", \"frames_dropped\": " << capture.frames_dropped()
+                << ", \"queue_drops\": " << capture.queue_drops()
+                << ", \"cadence_rejections\": " << capture.cadence_rejections()
+                << ", \"texture_acquisition_failures\": " << capture.texture_acquisition_failures()
+                << ", \"resize_failures\": " << capture.resize_failures()
+                << ", \"frame_queue_peak\": " << frames.high_watermark()
+                << ", \"surface_pool_capacity\": " << surface_pool_capacity
+                << ", \"surface_pool_min_available\": " << min_surface_pool_available
+                << ", \"surface_pool_peak_leased\": " << (surface_pool_capacity - min_surface_pool_available)
+                << ", \"source_surface_hold_peak\": " << source_surface_hold_peak
+                << ", \"conversion_samples\": " << conversion_latency.samples
+                << ", \"conversion_latency_total_us\": " << capture.conversion_submission_total_us()
+                << ", \"conversion_latency_max_us\": " << capture.conversion_submission_max_us()
+                << ", \"conversion_latency_p50_upper_us\": " << conversion_latency.p50_upper_us
+                << ", \"conversion_latency_p95_upper_us\": " << conversion_latency.p95_upper_us
+                << ", \"conversion_latency_p99_upper_us\": " << conversion_latency.p99_upper_us << "},\n";
+            diagnostic_file << "  \"wgc\": {\"min_update_interval_supported\": "
+                << (capture.wgc_min_update_interval_supported() ? "true" : "false")
+                << ", \"min_update_interval_applied\": " << (capture.wgc_min_update_interval_applied() ? "true" : "false")
+                << ", \"dirty_region_session_property_supported\": " << (capture.wgc_dirty_region_session_property_supported() ? "true" : "false")
+                << ", \"dirty_region_frame_properties_supported\": " << (capture.wgc_dirty_region_frame_properties_supported() ? "true" : "false")
+                << ", \"dirty_region_report_only_requested\": " << (capture.wgc_dirty_region_report_only_requested() ? "true" : "false")
+                << ", \"dirty_region_report_only_applied\": " << (capture.wgc_dirty_region_report_only_applied() ? "true" : "false")
+                << ", \"dirty_region_configuration_hresult\": " << capture.wgc_dirty_region_configuration_hresult()
+                << ", \"dirty_metadata_available_frames\": " << capture.wgc_dirty_metadata_available_frames()
+                << ", \"dirty_metadata_unavailable_frames\": " << capture.wgc_dirty_metadata_unavailable_frames()
+                << ", \"dirty_metadata_failure_frames\": " << capture.wgc_dirty_metadata_failure_frames()
+                << ", \"dirty_mode_mismatch_frames\": " << capture.wgc_dirty_mode_mismatch_frames()
+                << ", \"dirty_empty_region_frames\": " << capture.wgc_dirty_empty_region_frames()
+                << ", \"dirty_nonempty_region_frames\": " << capture.wgc_dirty_nonempty_region_frames()
+                << ", \"dirty_rectangles_total\": " << capture.wgc_dirty_rectangles_total()
+                << ", \"dirty_invalid_rectangles\": " << capture.wgc_dirty_invalid_rectangles()
+                << ", \"dirty_rect_area_sum_pixels\": " << capture.wgc_dirty_area_sum_pixels()
+                << ", \"dirty_frame_area_sum_pixels\": " << dirty_frame_area
+                << ", \"dirty_area_sum_coverage_ratio_capped\": " << dirty_coverage
+                << ", \"empty_dirty_region_skip_requested\": " << (capture.wgc_empty_dirty_region_skip_requested() ? "true" : "false")
+                << ", \"empty_dirty_region_frames_skipped\": " << capture.wgc_empty_dirty_region_frames_skipped()
+                << ", \"cursor_state_forced_conversions\": " << capture.wgc_cursor_state_forced_conversions()
+                << ", \"cursor_state_query_failures\": " << capture.wgc_cursor_state_query_failures()
+                << "},\n";
+            diagnostic_file << "  \"audio\": {\"source\": \"loopback\", \"native_sample_rate_hz\": " << audio_runtime.native_rate_hz
+                << ", \"channels\": " << audio_runtime.channels
+                << ", \"bits_per_sample\": " << audio_runtime.bits_per_sample
+                << ", \"is_float\": " << (audio_runtime.is_float ? "true" : "false")
+                << ", \"buffer_frames\": " << audio_runtime.buffer_frames
+                << ", \"current_engine_rate_hz\": " << audio_runtime.current_engine_rate_hz
+                << ", \"current_engine_channels\": " << audio_runtime.current_engine_channels
+                << ", \"packets_dequeued\": " << loopback_packets_count
+                << ", \"endpoint_packets_observed\": " << audio_runtime.packets_observed
+                << ", \"queue_drops\": " << audio.queue_drops()
+                << ", \"resampler_failures\": " << audio.resampler_failures()
+                << ", \"discontinuities\": " << audio.discontinuities()
+                << ", \"estimated_missing_duration_100ns\": " << audio.estimated_missing_duration_100ns()
+                << ", \"blocks_written\": " << audio_written
+                << ", \"generated_silence_blocks\": " << mixer_stats.generated_silence_blocks
+                << ", \"generated_silence_frames\": " << mixer_stats.generated_silence_frames
+                << ", \"late_packet_frames\": " << mixer_stats.late_packet_frames
+                << ", \"mixer_dropped_packets\": " << mixer_stats.dropped_packets
+                << ", \"mixer_rejected_packets\": " << mixer_stats.rejected_packets
+                << ", \"loopback_queue_peak_packets\": " << loopback_packets.high_watermark()
+                << ", \"mixer_loopback_peak_packets\": " << mixer_stats.loopback_high_water_packets
+                << ", \"mixer_loopback_peak_bytes\": " << mixer_stats.loopback_high_water_bytes << "},\n";
+            diagnostic_file << "  \"encoder\": {\"mode\": " << static_cast<unsigned>(encoder.mode())
+                << ", \"input_calls\": " << encoded_inputs << ", \"output_samples\": " << encoded_outputs
+                << ", \"mft_inputs_offered\": " << encoder_stats.input_samples_offered
+                << ", \"mft_inputs_accepted\": " << encoder_stats.input_samples_accepted
+                << ", \"mft_inputs_not_accepted\": " << encoder_stats.input_samples_not_accepted
+                << ", \"mft_input_retries\": " << encoder_stats.input_samples_retried
+                << ", \"mft_output_samples\": " << encoder_stats.output_samples_produced
+                << ", \"input_queue_peak\": " << encoder_stats.input_queue_high_watermark
+                << ", \"pending_input_peak\": " << encoder_stats.pending_inputs_high_watermark
+                << ", \"async_output_queue_peak\": " << encoder_stats.async_output_queue_high_watermark
+                << ", \"async_need_input_events\": " << encoder_stats.async_need_input_events
+                << ", \"async_have_output_events\": " << encoder_stats.async_have_output_events
+                << ", \"input_queue_residence_p95_upper_us\": " << encoder_stats.async_input_queue_residence_us.p95_upper_us
+                << ", \"process_input_p95_upper_us\": " << encoder_stats.async_process_input_us.p95_upper_us
+                << ", \"process_output_p95_upper_us\": " << encoder_stats.async_process_output_us.p95_upper_us
+                << ", \"accept_to_output_p95_upper_us\": " << encoder_stats.async_accept_to_output_us.p95_upper_us << "},\n";
+            diagnostic_file << "  \"adaptive\": {\"submissions\": " << adaptive_submissions
+                << ", \"change_submissions\": " << change_submissions
+                << ", \"heartbeat_submissions\": " << heartbeat_submissions
+                << ", \"coalesced_captures\": " << pacer.coalesced_capture_count()
+                << ", \"missed_refresh_deadlines\": " << pacer.missed_refresh_deadline_count()
+                << ", \"cancelled_capture_count\": " << cancelled_capture_count
+                << ", \"cancelled_capture_ids\": ";
+            json_string(diagnostic_file, join_ids(cancelled_capture_ids));
+            diagnostic_file << ", \"cancelled_submission_count\": " << cancelled_submission_count
+                << ", \"cancelled_submission_ids\": "; json_string(diagnostic_file, join_ids(cancelled_submission_ids));
+            diagnostic_file << ", \"coordinator_pending_after_drain\": " << coordinator.pending_samples()
+                << ", \"coordinator_failures\": " << coordinator_failures
+                << ", \"retained_allocation_peak_bytes\": " << coordinator.retained_bytes_high_watermark() << "},\n";
+            diagnostic_file << "  \"writer\": {\"samples_enqueued\": " << writer_stats.samples_enqueued
+                << ", \"samples_written\": " << writer_stats.samples_written
+                << ", \"video_enqueued\": " << writer_stats.video_samples_enqueued
+                << ", \"video_written\": " << writer_stats.video_samples_written
+                << ", \"audio_enqueued\": " << writer_stats.audio_samples_enqueued
+                << ", \"audio_written\": " << writer_stats.audio_samples_written
+                << ", \"losses\": " << writer_stats.write_failures
+                << ", \"queue_rejections\": " << writer_stats.video_queue_rejections + writer_stats.audio_queue_rejections
+                << ", \"sink_failures\": " << writer_stats.video_sink_write_failures + writer_stats.audio_sink_write_failures
+                << ", \"queue_peak_samples\": " << writer_stats.queue.packet_high_watermark
+                << ", \"queue_peak_bytes\": " << writer_stats.queue.queued_bytes_high_watermark
+                << ", \"write_latency_max_us\": " << writer_stats.write_max_us
+                << ", \"write_latency_p95_upper_us\": " << writer_stats.write_latency.p95_upper_us
+                << ", \"drain_ms\": " << writer_stats.writer_drain_ms
+                << ", \"drain_timed_out\": " << (writer_stats.writer_drain_timed_out ? "true" : "false")
+                << ", \"finalize_ms\": " << writer_stats.sink_finalize_ms
+                << ", \"finalized\": " << (writer_finalized ? "true" : "false")
+                << ", \"final_file_bytes\": " << writer_stats.final_file_bytes << "},\n";
+            diagnostic_file << "  \"verification\": {\"probe_internal_outcome_complete\": " << (!failed ? "true" : "false")
+                << ", \"workload_exit_code\": " << workload_exit << "}\n}\n";
+            diagnostic_file.flush();
+            diagnostics_ok = static_cast<bool>(diagnostic_file);
+        }
     }
+    if (diagnostics_ok) {
+        fs::rename(diagnostics_tmp, diagnostics, ec);
+        diagnostics_ok = !ec;
+    }
+    if (!diagnostics_ok) fail(L"diagnostics_write");
     std::wcout << L"event=adaptive_recording_probe_result outcome=" << (failed ? L"failed" : L"complete")
         << L" failure=" << failure_text << L" build_commit=" << SR_BUILD_COMMIT
         << L" tree_state=" << SR_BUILD_TREE_STATE << L" power="
