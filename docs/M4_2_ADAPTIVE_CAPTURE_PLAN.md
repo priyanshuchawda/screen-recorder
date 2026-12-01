@@ -121,8 +121,8 @@ and is not a benchmark or production recording path.
 | M4.2.2 bounded sample coordinator and live timing probe | Implemented and exercised in short synthetic hardware trials; production timing integration not started |
 | M4.2.3 independent audio progression and WGC/loopback experiment | First six-second WGC/loopback run passed packet, marker-count, boundary, and decode checks; single-run evidence only |
 | M4.2.4 WGC change/dirty-region research | Runtime capability confirmed; no conversion savings demonstrated; optimization deferred to M5 |
-| M4.2.5 lifecycle and fallback correctness | Scheduler corrections and opt-in probe pause/resume path implemented; local tests pass, hardware confirmation pending AC |
-| M4.2.6 player/seek compatibility | Not started |
+| M4.2.5 lifecycle and fallback correctness | Pause/resume and paused-stop feasibility recorded; early-pause queued-frame race corrected; clean post-fix hardware confirmation pending AC |
+| M4.2.6 player/seek compatibility | FFmpeg/FFprobe and VLC smoke checks pass on saved short files; browser/WMP coverage and long-static seek behavior remain unverified |
 | M4.2.7 matched resource/energy comparison | Not started |
 | M4.2.8 production integration | Not started |
 
@@ -685,29 +685,64 @@ clean-provenance evidence.
 The first stop-while-paused hardware attempt finalized a partial file but was
 misclassified as `workload_timeout`; diagnostics showed the workload process
 still active when its exit code was sampled, before the later shutdown wait.
-That artifact is preserved. The probe now records
-`intentional_stop_while_paused`, signals the workload stop file, waits for the
-workload process to exit before sampling its code, and records the paused-exit
-state. A repeat on AC/Balanced produced an intentionally incomplete outcome
-with `pause_triggered=true`, `stopped_while_paused=true`, and the shared media
-clock paused at exit. It wrote/drained 88/88 encoder outputs and video samples,
-515 audio samples, with zero writer losses or unresolved coordinator entries;
-the writer finalized and the workload exited with code 0. The separate VFR
-verifier passed full decode, per-stream PTS/DTS order, cutoff checks, no gaps or
-overlaps, no FFmpeg timestamp warnings, and 3 marker pairs with 17.067 ms
-maximum decoded-content A/V offset. The overall probe outcome remains failed
-by design because this is a deliberately stopped partial recording. Its sidecar
-was captured while the stop-classification fix was uncommitted and marks the
-tree dirty; the raw result is useful exploratory lifecycle evidence.
+That artifact is preserved. A repeat on AC/Balanced produced the same valid
+partial-media behavior, with 88/88 encoder outputs and video samples, 515 audio
+samples, zero writer losses or unresolved coordinator entries, successful
+writer finalization, and workload exit code 0. The VFR verifier passed full
+decode, per-stream PTS/DTS order, cutoff checks, no gaps or overlaps, no FFmpeg
+timestamp warnings, and 3 marker pairs with 17.067 ms maximum decoded-content
+A/V offset. Its older sidecar reports `failed` with the intentional-stop reason.
+The follow-up outcome model now distinguishes `stopped_successfully` from
+`complete` and `failed`; focused tests ensure a subsequent real pipeline failure
+still takes precedence. The saved hardware run predates that classification
+change, so clean hardware confirmation of the new outcome label remains open.
 
-Local validation after the probe corrections: the Release and Debug
-`adaptive_recording_probe` targets built, and full CTest passed **396/396 in
-Debug** and **396/396 in Release**. MSVC emitted the existing C4324
-alignment-padding warnings in `bounded_queue.h`. The stop-while-paused
-classification and process-exit handling were also exercised by the hardware
-probe; the main desktop adaptive path remains disabled. No hosted CI,
-deployment, installed-app change, or shortcut change was performed. MP4,
-sidecar, and workload evidence remain in the local external evidence folder.
+A clean-build trial with pause at 2,500 ms exposed a separate race: a WGC frame
+already queued when pause began was passed to the paused pacer, producing
+`capture_schedule`. It was not an encoder, writer, queue-capacity, or media
+finalization failure; the partial MP4 decoded and its stream timestamps and
+markers passed the VFR verifier, but the probe correctly remained failed. The
+probe now discards and counts any capture-queue item drained while pause is
+active, and skips normal pacer/audio advancement until resume. This correction
+is committed, but AC went offline before the post-fix early-pause hardware
+confirmation. The failed clean-build MP4 and sidecar are preserved.
+
+Local validation after the outcome and queued-capture corrections: the Debug
+and Release `unit_tests` and `adaptive_recording_probe` targets built; full
+CTest passed **399/399 in Debug** and **399/399 in Release**. MSVC emitted the
+existing C4324 alignment-padding warnings in `bounded_queue.h`. The main desktop
+adaptive path remains disabled. No hosted CI, deployment, installed-app
+change, or shortcut change was performed. MP4, sidecar, and workload evidence
+remain in the local external evidence folder.
+
+## M4.2.6 saved-file playback and seeking checks
+
+The existing short adaptive files were reused; no additional recording was
+made for these checks. FFprobe reports H.264 video and AAC audio, both starting
+at zero. The complete normal file is about 6.08 s, the pause/resume file about
+5.65 s, and the stopped-while-paused file about 5.16 s. The deliberately failed
+2.5 s early-pause trial also finalized to a decodable partial MP4. The strict
+adaptive verifier passed all four files for full decode, packet boundaries,
+stream ordering, stop cutoff, and marker checks; the early-pause file's media
+validity does not change its failed probe outcome (`capture_schedule`).
+
+Fifteen targeted FFmpeg seek-and-decode operations returned a frame: four on
+the normal file, five around the pause/resume file including 5.2 s and 5.5 s,
+four on the paused-stop file, and three on the early-pause partial. VLC 3.0.24
+was available and its dummy-interface play-and-exit smoke returned exit code 0
+on the normal, pause/resume, and paused-stop files. This confirms the VLC
+decoder path exited cleanly; it was not a visual GUI review. Windows Media
+Player was not found on the machine. Chrome is installed, but the local
+headless-DOM smoke returned no DOM output, so browser playback is unverified.
+
+The normal 6.07 s clip has one keyframe at 0 s. The pause/resume clip has
+keyframes at 0 and 5.1507 s, the latter at the resume boundary; the paused-stop
+clip has keyframes at 0 and 4.533 s. These short samples prove initial keyframe
+availability and resume keyframe emission in the tested file, not bounded
+keyframe spacing over long static intervals or editor compatibility. GOP policy
+was not changed. Clean post-fix pause/resume with audio/visual markers after
+resume is still pending an AC session; the previous 5.15 s pause trial did not
+place markers after resume.
 
 ## M4.2.0 feasibility validation record (historical)
 
