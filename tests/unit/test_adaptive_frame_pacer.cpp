@@ -20,7 +20,7 @@ TEST(AdaptiveFramePacer, OpeningFrameIsScheduledWithoutASecondCapture) {
 
     ASSERT_EQ(update.status, sr::AdaptiveFrameStatus::Scheduled);
     ASSERT_TRUE(update.scheduled.has_value());
-    EXPECT_EQ(update.scheduled->frame_id, 7u);
+    EXPECT_EQ(update.scheduled->source_capture_id, 7u);
     EXPECT_EQ(update.scheduled->kind, sr::AdaptiveFrameKind::Opening);
     EXPECT_EQ(update.scheduled->pts_100ns, 0);
     EXPECT_FALSE(update.scheduled->duration_100ns.has_value());
@@ -36,6 +36,7 @@ TEST(AdaptiveFramePacer, StaticContentProducesBoundedHeartbeatDurations) {
     EXPECT_EQ(heartbeat.finalized->duration_100ns, 250 * kMs);
     EXPECT_EQ(heartbeat.scheduled->pts_100ns, 250 * kMs);
     EXPECT_EQ(heartbeat.scheduled->kind, sr::AdaptiveFrameKind::StaticHeartbeat);
+    EXPECT_NE(heartbeat.finalized->submission_id, heartbeat.scheduled->submission_id);
 
     const auto stopped = pacer.stop(500 * kMs);
     ASSERT_TRUE(stopped.finalized.has_value());
@@ -56,6 +57,30 @@ TEST(AdaptiveFramePacer, CaptureAtFifteenThirtyAndSixtyFpsIsNotOverThrottled) {
         }
         EXPECT_EQ(pacer.stop(duration).status, sr::AdaptiveFrameStatus::Stopped);
     }
+}
+
+TEST(AdaptiveFramePacer, FractionalSixtyFpsIntervalsDoNotAccumulateRoundingDrift) {
+    auto pacer = make_pacer(60, 2'000);
+    ASSERT_TRUE(pacer.observe_capture(17, 0, false).scheduled.has_value());
+
+    ASSERT_EQ(pacer.observe_capture(18, 1, true).status,
+              sr::AdaptiveFrameStatus::Deferred);
+    auto deadline = pacer.next_deadline_pts();
+    ASSERT_EQ(deadline, std::optional<int64_t>(166'666));
+    ASSERT_TRUE(pacer.advance(*deadline).scheduled.has_value());
+    ASSERT_EQ(pacer.observe_capture(19, 166'667, true).status,
+              sr::AdaptiveFrameStatus::Deferred);
+    deadline = pacer.next_deadline_pts();
+    ASSERT_EQ(deadline, std::optional<int64_t>(333'333));
+    ASSERT_TRUE(pacer.advance(*deadline).scheduled.has_value());
+    ASSERT_EQ(pacer.observe_capture(20, 333'334, true).status,
+              sr::AdaptiveFrameStatus::Deferred);
+    deadline = pacer.next_deadline_pts();
+    ASSERT_EQ(deadline, std::optional<int64_t>(500'000));
+    const auto last = pacer.advance(*deadline);
+    ASSERT_TRUE(last.scheduled.has_value());
+    EXPECT_EQ(last.scheduled->submission_id, 4u);
+    EXPECT_EQ(last.scheduled->source_capture_id, 20u);
 }
 
 TEST(AdaptiveFramePacer, IrregularChangesKeepMonotonicPtsAndFinalizeEachSample) {
@@ -86,7 +111,7 @@ TEST(AdaptiveFramePacer, TooFastChangeBurstCoalescesToLatestAtNextLegalTime) {
     ASSERT_TRUE(due.finalized.has_value());
     ASSERT_TRUE(due.scheduled.has_value());
     EXPECT_EQ(due.finalized->duration_100ns, 166'666);
-    EXPECT_EQ(due.scheduled->frame_id, 3u);
+    EXPECT_EQ(due.scheduled->source_capture_id, 3u);
     EXPECT_EQ(due.scheduled->source_pts_100ns, 120'000);
     EXPECT_EQ(due.scheduled->pts_100ns, 166'666);
 }
@@ -99,13 +124,13 @@ TEST(AdaptiveFramePacer, ImmediateChangeReplacesAnOlderDeferredChange) {
 
     const auto admitted = pacer.observe_capture(3, 200'000, true);
     ASSERT_TRUE(admitted.scheduled.has_value());
-    EXPECT_EQ(admitted.scheduled->frame_id, 3u);
+    EXPECT_EQ(admitted.scheduled->source_capture_id, 3u);
     EXPECT_EQ(admitted.coalesced_captures, 1u);
 
     EXPECT_EQ(pacer.advance(300'000).status, sr::AdaptiveFrameStatus::NoDueSample);
     const auto stopped = pacer.stop(400'000);
     ASSERT_TRUE(stopped.finalized.has_value());
-    EXPECT_EQ(stopped.finalized->frame_id, 3u);
+    EXPECT_EQ(stopped.finalized->source_capture_id, 3u);
 }
 
 TEST(AdaptiveFramePacer, UnchangedArrivalsDoNotGenerateSamplesBeforeHeartbeat) {
@@ -168,7 +193,7 @@ TEST(AdaptiveFramePacer, AcceptsMonotonicCaptureDeliveredAfterClockAdvanced) {
     const auto admitted = pacer.advance(416'667);
     ASSERT_TRUE(admitted.scheduled.has_value());
     EXPECT_EQ(admitted.scheduled->source_pts_100ns, 240'000);
-    EXPECT_EQ(admitted.scheduled->pts_100ns, 416'666);
+    EXPECT_EQ(admitted.scheduled->pts_100ns, 416'667);
 }
 
 TEST(AdaptiveFramePacer, DefersOpeningAndChangesWhenEncoderCapacityIsUnavailable) {
@@ -183,13 +208,13 @@ TEST(AdaptiveFramePacer, DefersOpeningAndChangesWhenEncoderCapacityIsUnavailable
 
     const auto opening = pacer.advance(250'000, true);
     ASSERT_TRUE(opening.scheduled.has_value());
-    EXPECT_EQ(opening.scheduled->frame_id, 1u);
+    EXPECT_EQ(opening.scheduled->source_capture_id, 1u);
     EXPECT_EQ(opening.scheduled->kind, sr::AdaptiveFrameKind::Opening);
 
     const auto changed = pacer.advance(250'000, true);
     ASSERT_TRUE(changed.finalized.has_value());
     ASSERT_TRUE(changed.scheduled.has_value());
-    EXPECT_EQ(changed.scheduled->frame_id, 3u);
+    EXPECT_EQ(changed.scheduled->source_capture_id, 3u);
     EXPECT_EQ(changed.scheduled->pts_100ns, 200'000);
 }
 
@@ -218,6 +243,35 @@ TEST(AdaptiveFramePacer, PauseClosesCurrentSampleAndResumeStartsNewEpoch) {
     EXPECT_EQ(resumed.scheduled->kind, sr::AdaptiveFrameKind::Resume);
     EXPECT_EQ(resumed.scheduled->epoch, 2u);
     EXPECT_EQ(resumed.scheduled->pts_100ns, 100 * kMs);
+    EXPECT_EQ(resumed.scheduled->source_capture_id, paused.finalized->source_capture_id);
+    EXPECT_NE(resumed.scheduled->submission_id, paused.finalized->submission_id);
+}
+
+TEST(AdaptiveFramePacer, PauseCancelsDeferredCaptureAtItsCutoff) {
+    auto pacer = make_pacer(60, 1'000);
+    ASSERT_TRUE(pacer.observe_capture(1, 0, false).scheduled.has_value());
+    ASSERT_EQ(pacer.observe_capture(2, 50'000, true).status,
+              sr::AdaptiveFrameStatus::Deferred);
+
+    const auto paused = pacer.pause(100'000);
+    EXPECT_EQ(paused.status, sr::AdaptiveFrameStatus::Paused);
+    ASSERT_TRUE(paused.finalized.has_value());
+    EXPECT_EQ(paused.finalized->duration_100ns, 100'000);
+    EXPECT_EQ(paused.cancelled_captures, 1u);
+    EXPECT_TRUE(pacer.paused());
+}
+
+TEST(AdaptiveFramePacer, ResumeMustUseTheFinalizedPauseBoundary) {
+    auto pacer = make_pacer();
+    ASSERT_TRUE(pacer.observe_capture(1, 0, false).scheduled.has_value());
+    ASSERT_TRUE(pacer.pause(100 * kMs).finalized.has_value());
+
+    EXPECT_EQ(pacer.resume(101 * kMs, 1).status,
+              sr::AdaptiveFrameStatus::InvalidBoundary);
+    EXPECT_TRUE(pacer.paused());
+    const auto resumed = pacer.resume(100 * kMs, 1);
+    ASSERT_TRUE(resumed.scheduled.has_value());
+    EXPECT_EQ(resumed.scheduled->pts_100ns, 100 * kMs);
 }
 
 TEST(AdaptiveFramePacer, PauseTimeDoesNotExtendTheResumedSampleTimeline) {
@@ -234,35 +288,105 @@ TEST(AdaptiveFramePacer, PauseTimeDoesNotExtendTheResumedSampleTimeline) {
     EXPECT_EQ(stopped.finalized->epoch, 2u);
 }
 
-TEST(AdaptiveFramePacer, PauseRequiresDeferredChangeToBeServicedFirst) {
+TEST(AdaptiveFramePacer, PauseCancelsDeferredChangeAtThePauseBoundary) {
     auto pacer = make_pacer(60, 1'000);
     ASSERT_TRUE(pacer.observe_capture(1, 0, false).scheduled.has_value());
     ASSERT_EQ(pacer.observe_capture(2, 100'000, true).status,
               sr::AdaptiveFrameStatus::Deferred);
-    EXPECT_EQ(pacer.pause(200'000).status,
-              sr::AdaptiveFrameStatus::DeferredWorkPending);
-
-    ASSERT_TRUE(pacer.advance(200'000).scheduled.has_value());
     const auto paused = pacer.pause(200'000);
+    EXPECT_EQ(paused.status, sr::AdaptiveFrameStatus::Paused);
     ASSERT_TRUE(paused.finalized.has_value());
-    EXPECT_EQ(paused.finalized->duration_100ns, 33'334);
+    EXPECT_EQ(paused.finalized->duration_100ns, 200'000);
+    EXPECT_EQ(paused.cancelled_captures, 1u);
 }
 
-TEST(AdaptiveFramePacer, StopRequiresPendingEncoderWorkToBeResolved) {
+TEST(AdaptiveFramePacer, StopCancelsPendingCaptureWhenEncoderIsUnavailable) {
     auto pacer = make_pacer(60, 1'000);
     ASSERT_TRUE(pacer.observe_capture(1, 0, false).scheduled.has_value());
     ASSERT_EQ(pacer.observe_capture(2, 100'000, true, false).status,
               sr::AdaptiveFrameStatus::EncoderUnavailable);
-    EXPECT_EQ(pacer.stop(200'000).status,
-              sr::AdaptiveFrameStatus::DeferredWorkPending);
-    EXPECT_FALSE(pacer.stopped());
-
-    const auto admitted = pacer.advance(200'000, true);
-    ASSERT_TRUE(admitted.scheduled.has_value());
-    const auto stopped = pacer.stop(300'000);
+    const auto stopped = pacer.stop(100'000);
+    EXPECT_EQ(stopped.status, sr::AdaptiveFrameStatus::Stopped);
+    EXPECT_EQ(stopped.cancelled_captures, 1u);
+    EXPECT_TRUE(pacer.stopped());
     ASSERT_TRUE(stopped.finalized.has_value());
-    EXPECT_EQ(stopped.finalized->duration_100ns, 133'334);
-    EXPECT_EQ(pacer.advance(400'000).status, sr::AdaptiveFrameStatus::Stopped);
+    EXPECT_EQ(stopped.finalized->duration_100ns, 100'000);
+    EXPECT_EQ(pacer.advance(200'000, true).status, sr::AdaptiveFrameStatus::Stopped);
+}
+
+TEST(AdaptiveFramePacer, StopBeforeNextLegalSampleCancelsInsteadOfExtendingTimeline) {
+    auto pacer = make_pacer(60, 1'000);
+    ASSERT_TRUE(pacer.observe_capture(1, 0, false).scheduled.has_value());
+    ASSERT_EQ(pacer.observe_capture(2, 50'000, true).status,
+              sr::AdaptiveFrameStatus::Deferred);
+
+    const auto stopped = pacer.stop(100'000);
+    ASSERT_TRUE(stopped.finalized.has_value());
+    EXPECT_EQ(stopped.finalized->duration_100ns, 100'000);
+    EXPECT_EQ(stopped.cancelled_captures, 1u);
+    EXPECT_EQ(stopped.status, sr::AdaptiveFrameStatus::Stopped);
+    EXPECT_FALSE(stopped.scheduled.has_value());
+}
+
+TEST(AdaptiveFramePacer, StopBeforeFirstFrameCancelsOpeningAndEndsWithoutVideo) {
+    auto pacer = make_pacer();
+    EXPECT_EQ(pacer.observe_capture(1, 0, false, false).status,
+              sr::AdaptiveFrameStatus::EncoderUnavailable);
+
+    const auto stopped = pacer.stop(100'000);
+    EXPECT_EQ(stopped.status, sr::AdaptiveFrameStatus::Stopped);
+    EXPECT_EQ(stopped.cancelled_captures, 1u);
+    EXPECT_FALSE(stopped.finalized.has_value());
+    EXPECT_FALSE(stopped.scheduled.has_value());
+    EXPECT_TRUE(pacer.stopped());
+}
+
+TEST(AdaptiveFramePacer, StopAtAdmittedSampleBoundaryCancelsZeroDurationSubmission) {
+    auto pacer = make_pacer();
+    ASSERT_TRUE(pacer.observe_capture(1, 0, false).scheduled.has_value());
+
+    const auto stopped = pacer.stop(0);
+    EXPECT_EQ(stopped.status, sr::AdaptiveFrameStatus::Stopped);
+    EXPECT_FALSE(stopped.finalized.has_value());
+    EXPECT_EQ(stopped.cancelled_submissions, 1u);
+    EXPECT_TRUE(pacer.stopped());
+}
+
+TEST(AdaptiveFramePacer, StopAtNewSampleBoundaryCancelsThatZeroDurationSubmission) {
+    auto pacer = make_pacer();
+    ASSERT_TRUE(pacer.observe_capture(1, 0, false).scheduled.has_value());
+    const auto changed = pacer.observe_capture(2, 250 * kMs, true);
+    ASSERT_TRUE(changed.scheduled.has_value());
+    EXPECT_EQ(changed.finalized->duration_100ns, 250 * kMs);
+
+    const auto stopped = pacer.stop(250 * kMs);
+    EXPECT_EQ(stopped.status, sr::AdaptiveFrameStatus::Stopped);
+    EXPECT_FALSE(stopped.finalized.has_value());
+    EXPECT_EQ(stopped.cancelled_submissions, 1u);
+}
+
+TEST(AdaptiveFramePacer, StopWhilePausedUsesThePauseMediaCutoff) {
+    auto pacer = make_pacer();
+    ASSERT_TRUE(pacer.observe_capture(1, 0, false).scheduled.has_value());
+    ASSERT_TRUE(pacer.pause(100 * kMs).finalized.has_value());
+
+    EXPECT_EQ(pacer.stop(101 * kMs).status, sr::AdaptiveFrameStatus::InvalidBoundary);
+    EXPECT_FALSE(pacer.stopped());
+    EXPECT_EQ(pacer.stop(100 * kMs).status, sr::AdaptiveFrameStatus::Stopped);
+}
+
+TEST(AdaptiveFramePacer, UnavailableEncoderHasNoExpiredDeadlineToPoll) {
+    auto pacer = make_pacer(60, 250);
+    ASSERT_TRUE(pacer.observe_capture(1, 0, false).scheduled.has_value());
+    EXPECT_EQ(pacer.next_deadline_pts(false), std::nullopt);
+    EXPECT_EQ(pacer.advance(250 * kMs, false).status,
+              sr::AdaptiveFrameStatus::EncoderUnavailable);
+    EXPECT_EQ(pacer.next_deadline_pts(false), std::nullopt);
+    EXPECT_EQ(pacer.next_deadline_pts(true),
+              std::optional<int64_t>(250 * kMs));
+    const auto recovered = pacer.advance(250 * kMs, true);
+    ASSERT_TRUE(recovered.scheduled.has_value());
+    EXPECT_EQ(recovered.scheduled->kind, sr::AdaptiveFrameKind::StaticHeartbeat);
 }
 
 TEST(AdaptiveFramePacer, LongStaticTimelineEmitsOneSampleAndCountsMissedHeartbeats) {

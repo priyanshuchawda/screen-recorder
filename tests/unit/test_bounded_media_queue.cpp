@@ -142,7 +142,7 @@ TEST(BoundedMediaQueueTest, DrainsAcceptedStreamsInPresentationTimestampOrder) {
 
 TEST(BoundedMediaQueueTest, CannotOrderAgainstVideoThatHasNotBeenSubmittedYet) {
     Queue queue({8, 100, 50'000'000});
-    ASSERT_EQ(queue.try_push(packet(sr::MediaStream::Audio, 1, 10, 0, 100'000)),
+    ASSERT_EQ(queue.try_push(packet(sr::MediaStream::Audio, 1, 10, 100'000, 100'000)),
               sr::MediaQueueResult::Accepted);
 
     // A writer consumer may dequeue this audio while the compressed video
@@ -156,8 +156,7 @@ TEST(BoundedMediaQueueTest, CannotOrderAgainstVideoThatHasNotBeenSubmittedYet) {
     auto late_video = queue.try_pop();
     ASSERT_TRUE(late_video.has_value());
     EXPECT_EQ(late_video->stream, sr::MediaStream::Video);
-    EXPECT_LT(late_video->pts_100ns, already_consumed->pts_100ns +
-                                      already_consumed->duration_100ns);
+    EXPECT_LT(late_video->pts_100ns, already_consumed->pts_100ns);
 }
 
 TEST(BoundedMediaQueueTest, DiscardOnFailureIsExplicitAndWakesWaiter) {

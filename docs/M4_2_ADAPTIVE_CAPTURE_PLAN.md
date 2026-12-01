@@ -60,7 +60,7 @@ Keep the current fixed-FPS mode unchanged and introduce an explicit opt-in polic
 3. **Explicit timing owner:** assign monotonically increasing media PTS and duration to every admitted video sample. A sample's end is bounded by the next visual sample, pause boundary, common stop cutoff, or maximum-refresh deadline. Carry that duration through async encoder metadata and restore it on the matching encoded output if the MFT emits only nominal duration. Reject timestamp regressions and account for every input/output pairing.
 4. **Independent audio clock:** advance audio from the pause-aware session clock and source timestamps, not from video sample count. Keep a bounded reorder window, use bounded silence generation only for defined gaps, and preserve continuous AAC timestamps while video is static.
 5. **Bounded queue/interleave:** preserve writer and encoder memory limits. Interleave audio and sparse video by normalized PTS; do not solve stalls by increasing queue sizes. Record changed samples, heartbeat samples, intentionally coalesced captures, true capture losses, MFT failures, and writer losses separately.
-6. **Lifecycle/fallback:** on pause, close the current video duration at the pause boundary and exclude paused time. On resume, request an immediate sample and keyframe. On stop, apply one shared cutoff and give the last video sample a finite, explicit duration; bound final catch-up and drain. Fall back to the existing fixed-FPS policy if adaptive timing or runtime support fails, without changing the default recording mode.
+6. **Lifecycle/fallback:** select fixed or adaptive policy before recording starts. On pause, close the current video duration at the pause boundary and exclude paused time. On resume, request an immediate sample and keyframe. On stop, apply one shared cutoff and give the last video sample a finite, explicit duration; bound final catch-up and drain. If adaptive timing fails after recording begins, preserve and classify the partial recording; do not switch timing modes inside the same file.
 7. **Keyframes and media semantics:** configure/test IDR cadence against elapsed media time and scene changes. Validate initial keyframe, long static intervals, rapid changes, seeking, and post-resume recovery.
 
 ## Separate VFR verifier and acceptance gates
@@ -122,12 +122,21 @@ textures, encoder samples, clocks, and writer queues.
 The policy preserves the opening image, schedules changes no faster than its
 configured maximum FPS, emits a bounded static heartbeat, coalesces deferred
 changes to the newest capture, and emits at most one sample per call after a
-late wake. It rejects duplicate/regressing source timestamps, reports missed
-refresh intervals, and asks the caller to resolve pending encoder work before
-pause or stop. Callers provide pause-aware media timestamps; resume starts a new
-epoch without adding paused wall time. A capture delivered late can retain its
-monotonic source PTS and be deferred to the next legal output time. This is a
-policy prototype, not a complete live frame/encoder owner.
+late wake. It rejects duplicate/regressing source timestamps and reports missed
+refresh intervals. `pause()` and `stop()` cancel unresolved opening/change
+captures at the supplied boundary and return explicit cancellation counts;
+they never extend the timeline to wait for a legal frame slot. A zero-duration
+active submission at the exact cutoff is separately counted for discard.
+`resume()` requires the exact finalized pause boundary, starts a new lifecycle
+epoch and excludes paused wall time. Source capture identity is distinct from a
+monotonically allocated submission ID, so heartbeat/resume submissions that
+reuse a texture remain independently traceable. Fractional frame periods carry
+their division remainder across admitted intervals. When encoder capacity is
+unavailable, `next_deadline_pts(false)` returns no timer deadline, leaving the
+caller to wait for a capacity event instead of polling an expired deadline.
+A capture delivered late can retain its monotonic source PTS and be deferred to
+the next legal output time. This remains a policy prototype, not a complete
+live frame/encoder owner.
 
 ### Duration ownership decision
 
@@ -151,9 +160,30 @@ raw GPU frame until the next boundary remains a fallback candidate, but its
 texture-lease lifetime and capture-pool pressure also need measurement. M4.2.1
 therefore selects neither strategy for production.
 
+### Short live interleave probe
+
+`tools/experimental/vfr_live_interleave_probe.cpp` is an excluded local target
+for short 2-second tests at 1280x720@60. It uses two synthetic NV12 scenes and
+continuous 10 ms timestamped silent PCM. It compares holding one raw GPU
+surface until a 500 or 1,000 ms boundary against encoding immediately and
+holding the compressed output until that boundary. At the boundary it records
+how many audio samples the actual Sink Writer completed before the first
+video submission, the last audio PTS, sample/surface bytes, encode-to-output
+latency, queue peaks, writer latency, loss and finalization. The test passes
+only if it observes at least two completed audio samples followed by a video
+sample with a strictly earlier PTS. This is a bounded-skew empirical check; it
+does not assume that all cross-stream reversals are invalid or that a pass
+proves behavior for arbitrarily large skew. Run it in an externally timed
+process so a blocked synchronous Sink Writer can be terminated safely.
+
+The probe currently produces synthetic silence rather than loopback audio,
+does not use WGC, and is not a production scheduler or energy benchmark. Its
+hardware results and media verification are recorded below after clean Release
+provenance runs.
+
 ### Local validation
 
-- 22 `AdaptiveFramePacer` deterministic tests pass in Debug. They cover opening
+- 31 `AdaptiveFramePacer` deterministic tests pass in Debug. They cover opening
   frames, static and change cadence, 15/30/60 Hz arrivals, irregular timing,
   coalescing, encoder unavailability, late delivery, pause/resume, stop,
   overflow, and a simulated 24-hour static interval without catch-up bursts.

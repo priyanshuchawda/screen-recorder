@@ -26,7 +26,6 @@ enum class AdaptiveFrameStatus : uint8_t {
     InvalidBoundary,
     InvalidConfiguration,
     EncoderUnavailable,
-    DeferredWorkPending,
     Paused,
     Stopped,
     InvalidState,
@@ -40,7 +39,8 @@ struct AdaptiveFramePacerConfig {
 // One identity and lifecycle record travels with an encoded sample. A missing
 // duration means the live interval is still open; only the scheduler may close it.
 struct AdaptiveVideoSampleTiming {
-    uint64_t frame_id = 0;
+    uint64_t source_capture_id = 0;
+    uint64_t submission_id = 0;
     int64_t source_pts_100ns = 0;
     int64_t pts_100ns = 0;
     std::optional<int64_t> duration_100ns;
@@ -54,11 +54,13 @@ struct AdaptiveFrameUpdate {
     std::optional<AdaptiveVideoSampleTiming> finalized;
     uint64_t coalesced_captures = 0;
     uint64_t missed_refresh_deadlines = 0;
+    uint64_t cancelled_captures = 0;
+    uint64_t cancelled_submissions = 0;
 };
 
 // Pure scheduling policy. It does not own textures, encoder samples, clocks, or
 // writer queues. The caller supplies pause-aware media PTS and retains the
-// texture associated with any deferred frame_id until it is admitted.
+// texture associated with any deferred source_capture_id until it is admitted.
 class AdaptiveFramePacer {
 public:
     static constexpr int64_t kTicksPerSecond = 10'000'000;
@@ -66,7 +68,7 @@ public:
     explicit AdaptiveFramePacer(AdaptiveFramePacerConfig config) : config_(config) {
         valid_ = config_.max_fps > 0 && config_.max_fps <= 1'000 &&
                  config_.max_static_interval_100ns > 0 &&
-                 config_.max_static_interval_100ns >= min_frame_interval_100ns();
+                 config_.max_static_interval_100ns >= minimum_legal_interval_100ns();
     }
 
     bool valid() const noexcept { return valid_; }
@@ -76,13 +78,16 @@ public:
     uint64_t coalesced_capture_count() const noexcept { return coalesced_capture_count_; }
     uint64_t missed_refresh_deadline_count() const noexcept { return missed_refresh_deadline_count_; }
 
-    std::optional<int64_t> next_deadline_pts() const noexcept {
+    std::optional<int64_t> next_deadline_pts(
+        bool encoder_capacity_available = true) const noexcept {
         if (!valid_ || paused_ || stopped_) return std::nullopt;
+        // A full encoder is woken by its capacity event, not an expired timer.
+        if (!encoder_capacity_available) return std::nullopt;
         if (pending_opening_) return pending_opening_->source_pts_100ns;
         if (!active_) return std::nullopt;
         if (pending_change_) {
             int64_t earliest = 0;
-            if (!checked_add(active_->pts_100ns, min_frame_interval_100ns(), earliest)) {
+            if (!checked_add(active_->pts_100ns, next_min_interval_100ns(), earliest)) {
                 return std::nullopt;
             }
             return (std::max)(earliest, pending_change_->source_pts_100ns);
@@ -94,7 +99,7 @@ public:
         return heartbeat;
     }
 
-    AdaptiveFrameUpdate observe_capture(uint64_t frame_id, int64_t source_pts_100ns,
+    AdaptiveFrameUpdate observe_capture(uint64_t source_capture_id, int64_t source_pts_100ns,
                                         bool content_changed,
                                         bool encoder_capacity_available = true) {
         if (!valid_) return {AdaptiveFrameStatus::InvalidConfiguration};
@@ -111,11 +116,11 @@ public:
         }
 
         last_capture_pts_ = source_pts_100ns;
-        latest_frame_id_ = frame_id;
+        latest_capture_id_ = source_capture_id;
         latest_capture_pts_ = source_pts_100ns;
 
         if (!active_ && !pending_opening_) {
-            Candidate opening{frame_id, source_pts_100ns, AdaptiveFrameKind::Opening};
+            Candidate opening{source_capture_id, source_pts_100ns, AdaptiveFrameKind::Opening};
             if (!encoder_capacity_available) {
                 pending_opening_ = opening;
                 return {AdaptiveFrameStatus::EncoderUnavailable};
@@ -125,14 +130,14 @@ public:
 
         if (!content_changed) return {AdaptiveFrameStatus::NoChange};
 
-        Candidate change{frame_id, source_pts_100ns, AdaptiveFrameKind::ContentChange};
+        Candidate change{source_capture_id, source_pts_100ns, AdaptiveFrameKind::ContentChange};
         if (pending_opening_) {
             return defer_change(change);
         }
 
         if (!active_) return {AdaptiveFrameStatus::InvalidState};
         int64_t earliest = 0;
-        if (!checked_add(active_->pts_100ns, min_frame_interval_100ns(), earliest)) {
+        if (!checked_add(active_->pts_100ns, next_min_interval_100ns(), earliest)) {
             return {AdaptiveFrameStatus::InvalidBoundary};
         }
 
@@ -181,7 +186,7 @@ public:
         if (pending_change_) {
             if (!active_) return {AdaptiveFrameStatus::InvalidState};
             int64_t earliest = 0;
-            if (!checked_add(active_->pts_100ns, min_frame_interval_100ns(), earliest)) {
+            if (!checked_add(active_->pts_100ns, next_min_interval_100ns(), earliest)) {
                 return {AdaptiveFrameStatus::InvalidBoundary};
             }
             const int64_t scheduled_pts = (std::max)(earliest, pending_change_->source_pts_100ns);
@@ -199,7 +204,7 @@ public:
         }
         if (now_pts_100ns < deadline) return {AdaptiveFrameStatus::NoDueSample};
 
-        Candidate heartbeat{latest_frame_id_, latest_capture_pts_.value_or(active_->pts_100ns),
+        Candidate heartbeat{latest_capture_id_, latest_capture_pts_.value_or(active_->pts_100ns),
                             AdaptiveFrameKind::StaticHeartbeat};
         return schedule(heartbeat, now_pts_100ns, AdaptiveFrameStatus::Scheduled);
     }
@@ -212,45 +217,42 @@ public:
         if (last_clock_pts_ && cutoff_pts_100ns < *last_clock_pts_) {
             return {AdaptiveFrameStatus::InvalidBoundary};
         }
-        if (pending_opening_ || pending_change_) {
-            return {AdaptiveFrameStatus::DeferredWorkPending};
+        AdaptiveFrameUpdate update{AdaptiveFrameStatus::Paused};
+        if (active_ && cutoff_pts_100ns < active_->pts_100ns) {
+            return {AdaptiveFrameStatus::InvalidBoundary};
         }
+        cancel_pending(update);
         if (active_) {
-            if (cutoff_pts_100ns <= active_->pts_100ns) {
-                return {AdaptiveFrameStatus::InvalidBoundary};
+            if (cutoff_pts_100ns == active_->pts_100ns) {
+                active_.reset();
+                ++update.cancelled_submissions;
+            } else {
+                auto finalized = close_active(cutoff_pts_100ns);
+                if (!finalized) return {AdaptiveFrameStatus::InvalidBoundary};
+                record_finalized(update, *finalized);
             }
-            auto finalized = close_active(cutoff_pts_100ns);
-            if (!finalized) return {AdaptiveFrameStatus::InvalidBoundary};
-            AdaptiveFrameUpdate update{AdaptiveFrameStatus::Paused};
-            record_finalized(update, *finalized);
-            paused_at_pts_ = cutoff_pts_100ns;
-            last_clock_pts_ = cutoff_pts_100ns;
-            paused_ = true;
-            return update;
         }
         paused_at_pts_ = cutoff_pts_100ns;
         last_clock_pts_ = cutoff_pts_100ns;
         paused_ = true;
-        return {AdaptiveFrameStatus::Paused};
+        return update;
     }
 
-    AdaptiveFrameUpdate resume(int64_t media_pts_100ns, uint64_t retained_frame_id) {
+    AdaptiveFrameUpdate resume(int64_t media_pts_100ns, uint64_t retained_capture_id) {
         if (!valid_) return {AdaptiveFrameStatus::InvalidConfiguration};
         if (stopped_) return {AdaptiveFrameStatus::Stopped};
         if (!paused_) return {AdaptiveFrameStatus::InvalidState};
         if (media_pts_100ns < 0) return {AdaptiveFrameStatus::InvalidTimestamp};
-        if (media_pts_100ns < paused_at_pts_.value_or(0) ||
-            (last_capture_pts_ && media_pts_100ns < *last_capture_pts_) ||
-            (last_clock_pts_ && media_pts_100ns < *last_clock_pts_)) {
-            return {AdaptiveFrameStatus::RegressingTimestamp};
+        if (media_pts_100ns != paused_at_pts_.value_or(0)) {
+            return {AdaptiveFrameStatus::InvalidBoundary};
         }
 
         ++epoch_;
         paused_ = false;
         last_capture_pts_ = media_pts_100ns;
         latest_capture_pts_ = media_pts_100ns;
-        latest_frame_id_ = retained_frame_id;
-        Candidate resumed{retained_frame_id, media_pts_100ns, AdaptiveFrameKind::Resume};
+        latest_capture_id_ = retained_capture_id;
+        Candidate resumed{retained_capture_id, media_pts_100ns, AdaptiveFrameKind::Resume};
         return schedule(resumed, media_pts_100ns, AdaptiveFrameStatus::Scheduled);
     }
 
@@ -258,34 +260,36 @@ public:
         if (!valid_) return {AdaptiveFrameStatus::InvalidConfiguration};
         if (stopped_) return {AdaptiveFrameStatus::Stopped};
         if (cutoff_pts_100ns < 0) return {AdaptiveFrameStatus::InvalidTimestamp};
-        if (last_clock_pts_ && cutoff_pts_100ns < *last_clock_pts_) {
+        if (paused_ && cutoff_pts_100ns != paused_at_pts_.value_or(0)) {
             return {AdaptiveFrameStatus::InvalidBoundary};
         }
-        if (pending_opening_ || pending_change_) {
-            return {AdaptiveFrameStatus::DeferredWorkPending};
+        if (!paused_ && last_clock_pts_ && cutoff_pts_100ns < *last_clock_pts_) {
+            return {AdaptiveFrameStatus::InvalidBoundary};
         }
 
         AdaptiveFrameUpdate update{AdaptiveFrameStatus::Stopped};
+        if (active_ && cutoff_pts_100ns < active_->pts_100ns) {
+            return {AdaptiveFrameStatus::InvalidBoundary};
+        }
+        cancel_pending(update);
         if (active_) {
-            if (cutoff_pts_100ns <= active_->pts_100ns) {
-                return {AdaptiveFrameStatus::InvalidBoundary};
-            }
-            auto finalized = close_active(cutoff_pts_100ns);
-            if (!finalized) return {AdaptiveFrameStatus::InvalidBoundary};
-            record_finalized(update, *finalized);
-        }
-        if (paused_) {
-            if (cutoff_pts_100ns < paused_at_pts_.value_or(0)) {
-                return {AdaptiveFrameStatus::InvalidBoundary};
+            if (cutoff_pts_100ns == active_->pts_100ns) {
+                active_.reset();
+                ++update.cancelled_submissions;
+            } else {
+                auto finalized = close_active(cutoff_pts_100ns);
+                if (!finalized) return {AdaptiveFrameStatus::InvalidBoundary};
+                record_finalized(update, *finalized);
             }
         }
+        last_clock_pts_ = cutoff_pts_100ns;
         stopped_ = true;
         return update;
     }
 
 private:
     struct Candidate {
-        uint64_t frame_id = 0;
+        uint64_t source_capture_id = 0;
         int64_t source_pts_100ns = 0;
         AdaptiveFrameKind kind = AdaptiveFrameKind::ContentChange;
     };
@@ -298,8 +302,16 @@ private:
         return true;
     }
 
-    int64_t min_frame_interval_100ns() const noexcept {
-        return config_.max_fps == 0 ? 0 : kTicksPerSecond / config_.max_fps;
+    int64_t minimum_legal_interval_100ns() const noexcept {
+        if (config_.max_fps == 0) return 0;
+        return (kTicksPerSecond + config_.max_fps - 1) / config_.max_fps;
+    }
+
+    int64_t next_min_interval_100ns() const noexcept {
+        if (config_.max_fps == 0) return 0;
+        const uint64_t numerator = static_cast<uint64_t>(kTicksPerSecond) +
+                                   frame_interval_remainder_;
+        return static_cast<int64_t>(numerator / config_.max_fps);
     }
 
     uint64_t count_missed_refreshes(int64_t duration) const noexcept {
@@ -338,7 +350,9 @@ private:
 
     AdaptiveFrameUpdate schedule(const Candidate& candidate, int64_t pts,
                                  AdaptiveFrameStatus status) {
-        if (pts < 0 || (active_ && pts <= active_->pts_100ns)) {
+        if (pts < 0 || next_submission_id_ == 0 ||
+            (active_ && (pts <= active_->pts_100ns ||
+                         pts - active_->pts_100ns < next_min_interval_100ns()))) {
             return {AdaptiveFrameStatus::InvalidBoundary};
         }
         AdaptiveFrameUpdate update{status};
@@ -348,14 +362,31 @@ private:
             record_finalized(update, *finalized);
         }
         AdaptiveVideoSampleTiming timing{};
-        timing.frame_id = candidate.frame_id;
+        timing.source_capture_id = candidate.source_capture_id;
+        timing.submission_id = next_submission_id_++;
         timing.source_pts_100ns = candidate.source_pts_100ns;
         timing.pts_100ns = pts;
         timing.kind = candidate.kind;
         timing.epoch = epoch_;
         active_ = timing;
+        if (update.finalized) {
+            frame_interval_remainder_ = static_cast<uint32_t>(
+                (static_cast<uint64_t>(kTicksPerSecond) + frame_interval_remainder_) %
+                config_.max_fps);
+        }
         update.scheduled = timing;
         return update;
+    }
+
+    void cancel_pending(AdaptiveFrameUpdate& update) noexcept {
+        if (pending_opening_) {
+            pending_opening_.reset();
+            ++update.cancelled_captures;
+        }
+        if (pending_change_) {
+            pending_change_.reset();
+            ++update.cancelled_captures;
+        }
     }
 
     std::optional<AdaptiveVideoSampleTiming> close_active(int64_t cutoff_pts_100ns) {
@@ -377,7 +408,9 @@ private:
     std::optional<int64_t> latest_capture_pts_;
     std::optional<int64_t> last_clock_pts_;
     std::optional<int64_t> paused_at_pts_;
-    uint64_t latest_frame_id_ = 0;
+    uint64_t latest_capture_id_ = 0;
+    uint64_t next_submission_id_ = 1;
+    uint32_t frame_interval_remainder_ = 0;
     std::optional<AdaptiveVideoSampleTiming> active_;
     std::optional<Candidate> pending_opening_;
     std::optional<Candidate> pending_change_;
