@@ -353,6 +353,7 @@ int wmain(int argc, wchar_t** argv) {
     int64_t origin_session_pts = -1;
     std::shared_ptr<SourceFrame> opening_wait_source;
     uint64_t pre_origin_coalesced_captures = 0;
+    uint64_t pause_queued_capture_discards = 0;
     bool pause_triggered = false;
     bool pause_active = false;
     bool stopped_while_paused = false;
@@ -526,6 +527,15 @@ int wmain(int argc, wchar_t** argv) {
             opening_wait_source.reset();
         }
         while (auto frame = frames.try_pop()) {
+            // Capture callbacks stop delivering frames after the pause clock is
+            // frozen, but an item can race into the bounded queue immediately
+            // before that boundary. Do not submit its pre-pause timestamp to a
+            // pacer that is already paused; the first post-resume capture will
+            // represent any content changes that occurred during the pause.
+            if (pause_active) {
+                ++pause_queued_capture_discards;
+                continue;
+            }
             const int64_t source_pts = frame->pts;
             if (origin_session_pts < 0) {
                 origin_session_pts = source_pts;
@@ -590,7 +600,7 @@ int wmain(int argc, wchar_t** argv) {
         sample_surface_pool();
         if (!drain_outputs()) break;
         process_audio_packets();
-        if (origin_session_pts >= 0) {
+        if (origin_session_pts >= 0 && !pause_active) {
             const auto media_now = current_media_clock_pts();
             if (media_now) {
             const int64_t now_pts = *media_now;
@@ -882,6 +892,7 @@ int wmain(int argc, wchar_t** argv) {
                 << ", \"stop_while_paused_requested\": " << (stop_while_paused ? "true" : "false")
                 << ", \"stopped_while_paused\": " << (stopped_while_paused ? "true" : "false")
                 << ", \"pause_triggered\": " << (pause_triggered ? "true" : "false")
+                << ", \"queued_captures_discarded_during_pause\": " << pause_queued_capture_discards
                 << ", \"pause_media_cutoff_pts\": " << pause_media_cutoff
                 << ", \"pause_start_qpc\": " << pause_start_qpc
                 << ", \"pause_end_qpc\": " << pause_end_qpc
@@ -1045,6 +1056,7 @@ int wmain(int argc, wchar_t** argv) {
         << L" surface_pool_min_available=" << min_surface_pool_available
         << L" surface_pool_peak_leased=" << (surface_pool_capacity - min_surface_pool_available)
         << L" cancelled_captures=" << cancelled_capture_count
+        << L" pause_queued_capture_discards=" << pause_queued_capture_discards
         << L" cancelled_capture_ids=" << join_ids(cancelled_capture_ids)
         << L" cancelled_submissions=" << cancelled_submission_count
         << L" cancelled_submission_ids=" << join_ids(cancelled_submission_ids)
