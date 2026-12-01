@@ -168,6 +168,17 @@ target_include_directories(adaptive_live_coordinator_probe PRIVATE ${CMAKE_SOURC
 target_compile_definitions(adaptive_live_coordinator_probe PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
 target_link_libraries(adaptive_live_coordinator_probe PRIVATE screen_recorder_vfr_probe_core)
 
+# Local-only end-to-end M4.2 experiment. This reuses the production WGC,
+# WASAPI, encoder, mixer, and mux components but remains excluded from the
+# desktop application and default build.
+add_executable(adaptive_recording_probe EXCLUDE_FROM_ALL
+    tools/experimental/adaptive_recording_probe.cpp
+)
+add_dependencies(adaptive_recording_probe refresh_build_info benchmark_workload)
+target_include_directories(adaptive_recording_probe PRIVATE ${CMAKE_SOURCE_DIR}/src ${SCREEN_RECORDER_GENERATED_DIR})
+target_compile_definitions(adaptive_recording_probe PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
+target_link_libraries(adaptive_recording_probe PRIVATE screen_recorder_vfr_probe_core psapi)
+
 install(TARGETS ScreenRecorder
     RUNTIME DESTINATION .
 )

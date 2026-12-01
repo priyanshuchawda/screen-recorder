@@ -8,6 +8,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <vector>
 
 #include "sync/adaptive_frame_pacer.h"
 
@@ -31,6 +32,18 @@ enum class AdaptiveSampleCoordinatorStatus : uint8_t {
     RetainedBytesLimit,
 };
 
+struct AdaptiveSampleCancellation {
+    uint64_t submission_id = 0;
+    uint64_t source_capture_id = 0;
+    uint64_t epoch = 0;
+    uint64_t retained_allocation_bytes = 0;
+};
+
+struct AdaptiveSampleCancellationResult {
+    AdaptiveSampleCoordinatorStatus status = AdaptiveSampleCoordinatorStatus::UnknownSubmission;
+    std::optional<AdaptiveSampleCancellation> cancelled;
+};
+
 struct AdaptiveSampleCoordinatorConfig {
     size_t max_pending_samples = 4;
     uint64_t max_retained_bytes = 32 * 1024 * 1024;
@@ -42,7 +55,7 @@ template <typename EncodedPayload>
 struct CoordinatedAdaptiveVideoSample {
     AdaptiveVideoSampleTiming timing{};
     std::shared_ptr<EncodedPayload> payload;
-    uint64_t payload_bytes = 0;
+    uint64_t retained_allocation_bytes = 0;
 };
 
 // Bounded join of scheduler metadata and asynchronous encoder output. A video
@@ -134,9 +147,12 @@ public:
                                                        int64_t duration_100ns,
                                                        int64_t now_100ns) {
         if (!valid_) return AdaptiveSampleCoordinatorStatus::InvalidConfiguration;
-        if (epoch != epoch_) return AdaptiveSampleCoordinatorStatus::StaleEpoch;
         auto it = pending_.find(submission_id);
-        if (it == pending_.end()) return AdaptiveSampleCoordinatorStatus::UnknownSubmission;
+        if (it == pending_.end()) {
+            return epoch != epoch_ ? AdaptiveSampleCoordinatorStatus::StaleEpoch
+                                   : AdaptiveSampleCoordinatorStatus::UnknownSubmission;
+        }
+        if (epoch != it->second.timing.epoch) return AdaptiveSampleCoordinatorStatus::StaleEpoch;
         if (now_100ns < 0) return AdaptiveSampleCoordinatorStatus::InvalidTimestamp;
         if (duration_100ns <= 0 || it->second.timing.duration_100ns.has_value()) {
             return AdaptiveSampleCoordinatorStatus::InvalidDuration;
@@ -159,12 +175,15 @@ public:
                                                    uint64_t epoch,
                                                    int64_t output_pts_100ns,
                                                    std::shared_ptr<EncodedPayload> payload,
-                                                   uint64_t payload_bytes,
+                                                   uint64_t retained_allocation_bytes,
                                                    int64_t now_100ns) {
         if (!valid_) return AdaptiveSampleCoordinatorStatus::InvalidConfiguration;
-        if (epoch != epoch_) return AdaptiveSampleCoordinatorStatus::StaleEpoch;
         auto it = pending_.find(submission_id);
-        if (it == pending_.end()) return AdaptiveSampleCoordinatorStatus::UnknownSubmission;
+        if (it == pending_.end()) {
+            return epoch != epoch_ ? AdaptiveSampleCoordinatorStatus::StaleEpoch
+                                   : AdaptiveSampleCoordinatorStatus::UnknownSubmission;
+        }
+        if (epoch != it->second.timing.epoch) return AdaptiveSampleCoordinatorStatus::StaleEpoch;
         if (now_100ns < 0 || output_pts_100ns < 0) {
             return AdaptiveSampleCoordinatorStatus::InvalidTimestamp;
         }
@@ -172,15 +191,15 @@ public:
         if (output_pts_100ns != it->second.timing.pts_100ns) {
             return AdaptiveSampleCoordinatorStatus::OutputTimestampMismatch;
         }
-        if (!payload || payload_bytes == 0) {
+        if (!payload || retained_allocation_bytes == 0) {
             return AdaptiveSampleCoordinatorStatus::InvalidConfiguration;
         }
-        if (payload_bytes > config_.max_retained_bytes - retained_bytes_) {
+        if (retained_allocation_bytes > config_.max_retained_bytes - retained_bytes_) {
             return AdaptiveSampleCoordinatorStatus::RetainedBytesLimit;
         }
         it->second.payload = std::move(payload);
-        it->second.payload_bytes = payload_bytes;
-        retained_bytes_ += payload_bytes;
+        it->second.retained_allocation_bytes = retained_allocation_bytes;
+        retained_bytes_ += retained_allocation_bytes;
         update_high_watermarks(now_100ns);
         return is_ready(it->second) ? AdaptiveSampleCoordinatorStatus::Ready
                                     : AdaptiveSampleCoordinatorStatus::Accepted;
@@ -199,32 +218,52 @@ public:
         CoordinatedAdaptiveVideoSample<EncodedPayload> result{};
         result.timing = earliest->second.timing;
         result.payload = std::move(earliest->second.payload);
-        result.payload_bytes = earliest->second.payload_bytes;
-        retained_bytes_ -= result.payload_bytes;
+        result.retained_allocation_bytes = earliest->second.retained_allocation_bytes;
+        retained_bytes_ -= result.retained_allocation_bytes;
         pending_.erase(earliest);
         return result;
     }
 
-    AdaptiveSampleCoordinatorStatus cancel_submission(uint64_t submission_id,
-                                                       uint64_t epoch) {
-        if (epoch != epoch_) return AdaptiveSampleCoordinatorStatus::StaleEpoch;
+    AdaptiveSampleCancellationResult cancel_submission(uint64_t submission_id,
+                                                        uint64_t epoch) {
         auto it = pending_.find(submission_id);
-        if (it == pending_.end()) return AdaptiveSampleCoordinatorStatus::UnknownSubmission;
-        retained_bytes_ -= it->second.payload_bytes;
+        if (it == pending_.end()) {
+            const auto status = epoch != epoch_ ? AdaptiveSampleCoordinatorStatus::StaleEpoch
+                                                : AdaptiveSampleCoordinatorStatus::UnknownSubmission;
+            return {status, std::nullopt};
+        }
+        if (epoch != it->second.timing.epoch) {
+            return {AdaptiveSampleCoordinatorStatus::StaleEpoch, std::nullopt};
+        }
+        AdaptiveSampleCancellation cancelled{it->second.timing.submission_id,
+            it->second.timing.source_capture_id, it->second.timing.epoch,
+            it->second.retained_allocation_bytes};
+        retained_bytes_ -= it->second.retained_allocation_bytes;
         pending_.erase(it); // shared_ptr releases encoder output ownership here.
-        return AdaptiveSampleCoordinatorStatus::Cancelled;
+        return {AdaptiveSampleCoordinatorStatus::Cancelled, cancelled};
     }
 
-    // A lifecycle transition explicitly cancels all unresolved work. Callers
-    // must report the returned count as cancellations/failures as appropriate.
-    size_t advance_epoch(uint64_t next_epoch) {
-        if (next_epoch <= epoch_) return 0;
-        const size_t cancelled = pending_.size();
+    // A pause/resume epoch changes the identity used for new submissions, but
+    // already-accepted pre-boundary samples remain valid until they drain.
+    bool advance_epoch(uint64_t next_epoch) {
+        if (next_epoch <= epoch_) return false;
+        epoch_ = next_epoch;
+        return true;
+    }
+
+    // Explicit failure/cancellation path. Every removed submission identity is
+    // returned so the caller can account for the exact unresolved work.
+    std::vector<AdaptiveSampleCancellation> cancel_all() {
+        std::vector<AdaptiveSampleCancellation> cancelled;
+        cancelled.reserve(pending_.size());
+        for (const auto& [id, item] : pending_) {
+            (void)id;
+            cancelled.push_back({item.timing.submission_id,
+                item.timing.source_capture_id, item.timing.epoch,
+                item.retained_allocation_bytes});
+        }
         pending_.clear();
         retained_bytes_ = 0;
-        epoch_ = next_epoch;
-        last_video_pts_.reset();
-        next_video_pts_.reset();
         return cancelled;
     }
 
@@ -234,6 +273,16 @@ public:
         if (!anchor || *anchor > (std::numeric_limits<int64_t>::max)() -
                                      config_.max_audio_lead_100ns) return false;
         return audio_pts_100ns <= *anchor + config_.max_audio_lead_100ns;
+    }
+
+    bool can_admit_audio_interval(int64_t audio_pts_100ns,
+                                  int64_t duration_100ns) const noexcept {
+        if (audio_pts_100ns < 0 || duration_100ns <= 0 ||
+            audio_pts_100ns > (std::numeric_limits<int64_t>::max)() - duration_100ns) {
+            return false;
+        }
+        const auto limit = audio_admission_limit_100ns();
+        return audio_pts_100ns + duration_100ns <= limit;
     }
 
     bool has_expired(int64_t now_100ns) const noexcept {
@@ -257,7 +306,7 @@ private:
         AdaptiveVideoSampleTiming timing{};
         int64_t registered_at_100ns = 0;
         std::shared_ptr<EncodedPayload> payload;
-        uint64_t payload_bytes = 0;
+        uint64_t retained_allocation_bytes = 0;
     };
 
     static bool is_ready(const Pending& item) noexcept {

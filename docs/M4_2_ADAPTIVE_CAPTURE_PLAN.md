@@ -1,6 +1,6 @@
 # M4.2 Adaptive Capture: Feasibility and Design
 
-Status: **M4.2.2 bounded coordinator and short live feasibility complete; production adaptive recording is not implemented.**
+Status: **M4.2.3 audio progression policy and isolated WGC/loopback/Quick Sync probe implemented locally; the hardware trial is deferred. Adaptive recording is not production-integrated.**
 
 The fixed-FPS recording path remains the default and production behavior. The local-only `vfr_feasibility_probe` target is excluded from normal builds and exercises explicit sample timing through the installed Intel Quick Sync encoder and the project's Media Foundation Sink Writer.
 
@@ -119,7 +119,7 @@ and is not a benchmark or production recording path.
 | M4.2.0 source/API audit and Quick Sync/MP4 feasibility | Complete for one local Intel Quick Sync + Sink Writer + FFmpeg configuration, with limitations above |
 | M4.2.1 adaptive scheduler policy | Implemented as an isolated, deterministic policy; not connected to production |
 | M4.2.2 bounded sample coordinator and live timing probe | Implemented and exercised in short synthetic hardware trials; production timing integration not started |
-| M4.2.3 independent audio progression | Not started |
+| M4.2.3 independent audio progression and WGC/loopback experiment | Policy and excluded recording-probe path implemented and built; local Debug/Release suites pass; hardware run pending |
 | M4.2.4 WGC change/dirty-region optimizations | Not started |
 | M4.2.5 lifecycle and fallback correctness | Not started |
 | M4.2.6 player/seek compatibility | Not started |
@@ -341,9 +341,69 @@ The two MP4 files, manifests, console output, FFmpeg decode output, and decoded
 frame signal statistics remain local at
 `C:\Users\Admin\Videos\Recordings\m4.2-live-local-evidence\2026-12-01`;
 none are committed. The local full Debug and Release CTest suites passed
-369/369 each for this source revision. The two excluded experimental probes
+369/369 each for that earlier source revision. The two excluded experimental probes
 also built successfully in Release. Hosted CI/CD was not run; main, the
 installed recorder and its shortcut were not changed.
+
+## M4.2.3 independent audio and WGC probe (local implementation)
+
+`src/audio/adaptive_audio_progression.h` maps the shared pause-aware session
+clock to audio independently of the video heartbeat. It subtracts the existing
+30 ms WASAPI reorder margin and caps the watermark at the coordinator's bounded
+audio-lead horizon. `AudioTimelineMixer::take_until(watermark, admission_limit)`
+checks the full 10 ms PCM block end before consuming source packets or advancing
+the mixer. A short pre-origin audio reserve trims a packet crossing the common
+video origin and rejects excessive startup backlog rather than silently
+discarding an unbounded queue. Deterministic tests cover no-origin behavior,
+independent progression through static video, both bounds, pause/resume, and
+stop cutoffs.
+
+`tools/experimental/adaptive_recording_probe.cpp` is a separate excluded
+executable. It launches the independent full-screen AV-sync workload, starts
+the existing WGC `CaptureEngine` and loopback `AudioEngine`, and feeds captured
+NV12 surfaces through the actual asynchronous Quick Sync `VideoEncoder`,
+`AudioTimelineMixer`, `AdaptiveFramePacer`, `AdaptiveSampleCoordinator`, and
+`MuxWriter`. Each WGC frame is conservatively treated as a content update;
+dirty-region change detection is not used. A 500 ms heartbeat is selected for
+this first trial. The probe carries scheduler submission IDs explicitly through
+the encoder and rejects unknown or timestamp-mismatched outputs. It measures
+the encoder buffer allocation capacity (not just compressed payload length)
+against the retained-memory bound, retains at most the active and deferred
+capture surface, and reports capture/audio drops, silence, sample counts,
+durations, writer queue peaks, and final accounting. The normal desktop app and
+fixed-FPS controller path are not linked to this opt-in probe mode.
+
+Rebuild and run locally from an interactive Windows session:
+
+```powershell
+cmake --build build-m42-vfr --config Release --target adaptive_recording_probe --parallel 1
+$out = Join-Path $env:USERPROFILE 'Videos\Recordings\m4.2-live-local-evidence\adaptive-recording'
+New-Item -ItemType Directory -Force $out | Out-Null
+$mp4 = Join-Path $out 'wgc-loopback-500ms.mp4'
+.\build-m42-vfr\Release\adaptive_recording_probe.exe --output $mp4
+if ($LASTEXITCODE -ne 0) { throw 'Adaptive WGC recording failed' }
+ffmpeg -v error -xerror -i $mp4 -f null NUL
+ffprobe -v error -show_streams -show_packets -select_streams v:0,a:0 -of json $mp4
+```
+
+The probe records for the workload's six-second run, keeps the MP4 and
+workload/diagnostic output local, and requires WGC permission, a loopback
+endpoint, the hardware H.264 MFT, and FFmpeg/FFprobe for independent media
+verification. On 2026-12-01 the machine reported 22% battery, below the
+project's previous 30% testing floor. Therefore no WGC/loopback hardware trial
+was run for this revision. Build and deterministic test success do not establish
+actual audio continuity, heartbeat bounds, retained-surface behavior, or MP4
+correctness for this new path. Run the short probe on AC or when charge is above
+the floor, then independently verify video/audio packet timelines and full
+decode before treating M4.2.3 hardware integration as validated.
+
+Local validation for this implementation: the excluded adaptive recording
+probe built in Debug and Release; full local CTest passed **377/377 in Debug**
+and **377/377 in Release**. The focused adaptive/audio subset passed **53/53**
+in Debug. Compilation emitted the existing MSVC `C4324` padding warnings for
+cache-line-aligned bounded queues; no build errors occurred. These are software
+validation results only; the actual WGC/loopback MP4 and source-timestamp checks
+remain pending.
 
 ## M4.2.0 feasibility validation record (historical)
 

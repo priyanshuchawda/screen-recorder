@@ -155,8 +155,13 @@ TEST(AdaptiveSampleCoordinator, CancelsAndReleasesOwnershipExplicitly) {
     auto payload = std::make_shared<int>(5);
     ASSERT_EQ(coordinator.accept_output(1, 1, 0, payload, 16, 1),
               sr::AdaptiveSampleCoordinatorStatus::Accepted);
-    EXPECT_EQ(coordinator.cancel_submission(1, 1),
-              sr::AdaptiveSampleCoordinatorStatus::Cancelled);
+    const auto cancelled = coordinator.cancel_submission(1, 1);
+    EXPECT_EQ(cancelled.status, sr::AdaptiveSampleCoordinatorStatus::Cancelled);
+    ASSERT_TRUE(cancelled.cancelled.has_value());
+    EXPECT_EQ(cancelled.cancelled->submission_id, 1u);
+    EXPECT_EQ(cancelled.cancelled->source_capture_id, 101u);
+    EXPECT_EQ(cancelled.cancelled->epoch, 1u);
+    EXPECT_EQ(cancelled.cancelled->retained_allocation_bytes, 16u);
     EXPECT_EQ(coordinator.pending_samples(), 0u);
     EXPECT_EQ(coordinator.retained_bytes(), 0u);
     EXPECT_FALSE(coordinator.take_ready().has_value());
@@ -192,19 +197,54 @@ TEST(AdaptiveSampleCoordinator, ReportsUnresolvedAgeWithoutSilentlyDropping) {
     EXPECT_EQ(coordinator.pending_samples(), 1u);
 }
 
-TEST(AdaptiveSampleCoordinator, EpochAdvanceCancelsOldSamplesAndRejectsLateEvents) {
+TEST(AdaptiveSampleCoordinator, EpochAdvanceRetainsValidOutputAndRejectsStaleEvents) {
     auto coordinator = make_coordinator();
     ASSERT_EQ(coordinator.register_submission(timing(1, 1, 0), 0),
               sr::AdaptiveSampleCoordinatorStatus::Accepted);
     ASSERT_EQ(coordinator.accept_output(1, 1, 0, std::make_shared<int>(1), 12, 1),
               sr::AdaptiveSampleCoordinatorStatus::Accepted);
-    EXPECT_EQ(coordinator.advance_epoch(2), 1u);
-    EXPECT_EQ(coordinator.pending_samples(), 0u);
-    EXPECT_EQ(coordinator.retained_bytes(), 0u);
+    EXPECT_TRUE(coordinator.advance_epoch(2));
+    EXPECT_EQ(coordinator.pending_samples(), 1u);
+    EXPECT_EQ(coordinator.retained_bytes(), 12u);
+    // A valid output from the old epoch may arrive after resume and must still
+    // complete its pre-pause sample instead of being discarded as stale.
+    ASSERT_EQ(coordinator.finalize_duration(1, 1, 10, 2),
+              sr::AdaptiveSampleCoordinatorStatus::Ready);
+    ASSERT_TRUE(coordinator.take_ready().has_value());
     EXPECT_EQ(coordinator.finalize_duration(1, 1, 10, 2),
               sr::AdaptiveSampleCoordinatorStatus::StaleEpoch);
-    EXPECT_EQ(coordinator.register_submission(timing(2, 2, 0), 3),
+    EXPECT_EQ(coordinator.register_submission(timing(2, 2, 10), 3),
               sr::AdaptiveSampleCoordinatorStatus::Accepted);
+}
+
+TEST(AdaptiveSampleCoordinator, AudioAdmissionChecksWholeBlockDuration) {
+    auto coordinator = make_coordinator();
+    ASSERT_EQ(coordinator.register_submission(timing(1, 1, 100), 0),
+              sr::AdaptiveSampleCoordinatorStatus::Accepted);
+    EXPECT_TRUE(coordinator.can_admit_audio_interval(140, 10));
+    EXPECT_FALSE(coordinator.can_admit_audio_interval(145, 10));
+    EXPECT_FALSE(coordinator.can_admit_audio_interval(140, 0));
+}
+
+TEST(AdaptiveSampleCoordinator, BulkCancellationReturnsExactIdentities) {
+    auto coordinator = make_coordinator();
+    ASSERT_EQ(coordinator.register_submission(timing(1, 1, 0), 0),
+              sr::AdaptiveSampleCoordinatorStatus::Accepted);
+    ASSERT_EQ(coordinator.finalize_duration(1, 1, 10, 1),
+              sr::AdaptiveSampleCoordinatorStatus::Accepted);
+    ASSERT_EQ(coordinator.register_submission(timing(2, 1, 10), 1),
+              sr::AdaptiveSampleCoordinatorStatus::Accepted);
+    ASSERT_EQ(coordinator.accept_output(2, 1, 10, std::make_shared<int>(2), 7, 2),
+              sr::AdaptiveSampleCoordinatorStatus::Accepted);
+    const auto cancelled = coordinator.cancel_all();
+    ASSERT_EQ(cancelled.size(), 2u);
+    EXPECT_EQ(cancelled[0].submission_id, 1u);
+    EXPECT_EQ(cancelled[0].source_capture_id, 101u);
+    EXPECT_EQ(cancelled[1].submission_id, 2u);
+    EXPECT_EQ(cancelled[1].source_capture_id, 102u);
+    EXPECT_EQ(cancelled[1].retained_allocation_bytes, 7u);
+    EXPECT_EQ(coordinator.pending_samples(), 0u);
+    EXPECT_EQ(coordinator.retained_bytes(), 0u);
 }
 
 TEST(AdaptiveSampleCoordinator, DoesNotReleaseLaterVideoBeforeEarlierVideoIsResolved) {

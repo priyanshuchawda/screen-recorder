@@ -291,6 +291,18 @@ public:
         return block;
     }
 
+    // Adaptive interleave variant: the complete PCM block must fit both the
+    // common-clock watermark and the coordinator's bounded audio admission
+    // horizon before the mixer consumes source packets or advances its clock.
+    std::optional<MixedAudioBlock> take_until(int64_t watermark_pts_100ns,
+                                              int64_t admission_limit_100ns) {
+        if (!timeline_started_ || watermark_pts_100ns < 0 ||
+            admission_limit_100ns < 0) return std::nullopt;
+        const int64_t block_end = next_frame_ + kBlockFrames;
+        if (frames_to_pts(block_end) > admission_limit_100ns) return std::nullopt;
+        return take_until(watermark_pts_100ns);
+    }
+
     AudioMixerStats stats() const {
         AudioMixerStats result = stats_;
         result.microphone_packets = microphone_.packets.size();
@@ -298,6 +310,10 @@ public:
         result.microphone_bytes = microphone_.bytes;
         result.loopback_bytes = loopback_.bytes;
         return result;
+    }
+
+    int64_t next_block_pts_100ns() const {
+        return frames_to_pts(next_frame_);
     }
 
     void reset() {

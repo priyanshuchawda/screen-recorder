@@ -849,6 +849,20 @@ TEST(AudioMixerTimelineTest, RepeatedWatermarkDoesNotAdvanceDuringPause) {
     EXPECT_EQ(resumed->pts, 100'000);
 }
 
+TEST(AudioMixerTimelineTest, AdaptiveAdmissionBoundsWholePcmBlockBeforeConsuming) {
+    sr::AudioTimelineMixer mixer;
+    mixer.begin_timeline();
+
+    EXPECT_FALSE(mixer.take_until(100'000, 99'999).has_value());
+    // A rejected admission did not advance the timeline; once the entire
+    // 10 ms sample fits the cap, exactly that block is emitted.
+    auto admitted = mixer.take_until(100'000, 100'000);
+    ASSERT_TRUE(admitted.has_value());
+    EXPECT_EQ(admitted->pts, 0);
+    EXPECT_EQ(admitted->frames, sr::AudioTimelineMixer::kBlockFrames);
+    EXPECT_FALSE(mixer.take_until(200'000, 199'999).has_value());
+}
+
 TEST(AudioMixerTimelineTest, AddsLeadingAndTrailingSilenceAroundLateSource) {
     sr::AudioTimelineMixer mixer;
     mixer.begin_timeline();

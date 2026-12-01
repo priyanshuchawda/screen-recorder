@@ -92,6 +92,12 @@ public:
                                 int64_t duration_100ns,
                                 ComPtr<IMFSample>& out_sample,
                                 std::shared_ptr<TextureSurfaceLease> surface_lease);
+    // Adaptive experiments carry the coordinator's immutable submission ID
+    // through MFT acceptance and output instead of inferring it from counters.
+    bool encode_frame_adaptive_probe(ID3D11Texture2D* nv12_texture,
+                                     uint64_t submission_id, int64_t pts,
+                                     int64_t duration_hint_100ns,
+                                     std::shared_ptr<TextureSurfaceLease> surface_lease);
     std::wstring active_mft_name_for_probe() const { return active_mft_name_; }
     std::wstring active_mft_clsid_for_probe() const { return active_mft_clsid_; }
 #endif
@@ -180,6 +186,7 @@ private:
         int64_t duration_100ns = 0;
         uint64_t frame_id = 0;
         bool synthetic = false;
+        bool require_output_identity = false;
         bool force_keyframe = false;
         bool was_deferred = false;
         std::chrono::steady_clock::time_point queued_at{};
@@ -198,7 +205,9 @@ private:
     bool encode_frame_impl(ID3D11Texture2D* nv12_texture, int64_t pts,
                            ComPtr<IMFSample>& out_sample,
                            std::shared_ptr<TextureSurfaceLease> surface_lease,
-                           bool synthetic, int64_t duration_100ns);
+                           bool synthetic, int64_t duration_100ns,
+                           uint64_t explicit_frame_id = 0,
+                           bool require_output_identity = false);
     void publish_configuration();
     void notify_pipeline(PipelineWakeSource source);
 
@@ -250,11 +259,14 @@ private:
         int64_t pts = 0;
         int64_t duration_100ns = 0;
         bool synthetic = false;
+        bool require_output_identity = false;
         std::chrono::steady_clock::time_point accepted_at{};
     };
     std::deque<AcceptedFrameMetadata> async_pending_frames_;
     std::atomic<ULONGLONG> last_output_tick_ms_{ 0 };
     std::atomic<uint64_t> next_frame_id_{ 0 };
+    std::atomic<uint64_t> last_explicit_submission_id_{ 0 };
+    std::atomic<bool> explicit_submission_identity_mode_{ false };
     struct SynchronousPendingMetadata {
         uint64_t frame_id = 0;
         int64_t pts = 0;

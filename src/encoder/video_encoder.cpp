@@ -549,17 +549,23 @@ void VideoEncoder::async_worker_loop() {
                         return metadata.pts == output_pts;
                     });
             }
+            const bool required_timestamp_missing =
+                output_time_hr == MF_E_NO_SAMPLE_TIMESTAMP &&
+                !async_pending_frames_.empty() &&
+                async_pending_frames_.front().require_output_identity;
             if ((FAILED(output_time_hr) && output_time_hr != MF_E_NO_SAMPLE_TIMESTAMP) ||
+                required_timestamp_missing ||
                 async_pending_frames_.empty() ||
                 (SUCCEEDED(output_time_hr) && metadata_it == async_pending_frames_.end())) {
                 output_timestamp_errors_.fetch_add(1, std::memory_order_relaxed);
-                SR_LOG_ERROR(L"Async encoder output timestamp did not match an accepted input (hr=0x%08X pts=%lld)",
-                             output_time_hr, output_pts);
+                SR_LOG_ERROR(L"Async encoder output could not be matched to an accepted input (hr=0x%08X pts=%lld explicit_identity_required=%u)",
+                             output_time_hr, output_pts,
+                             required_timestamp_missing ? 1u : 0u);
                 async_scheduler_->fail(E_UNEXPECTED);
             } else {
                 // Match by the transform-preserved PTS when available. This
                 // keeps frame IDs correct even if an MFT reorders output;
-                // FIFO remains the fallback for transforms that omit PTS.
+                // FIFO fallback is restricted to legacy fixed-FPS inputs.
                 const auto metadata = *metadata_it;
                 async_pending_frames_.erase(metadata_it);
                 encoded.frame_id = metadata.frame_id;
@@ -623,6 +629,7 @@ void VideoEncoder::async_worker_loop() {
                     try {
                         async_pending_frames_.push_back({ input.frame_id, input.pts,
                                                           input.duration_100ns, input.synthetic,
+                                                          input.require_output_identity,
                                                           std::chrono::steady_clock::now() });
                     } catch (...) {
                         // ProcessInput accepted the sample. Preserve truthful
@@ -840,6 +847,8 @@ bool VideoEncoder::initialize(const EncoderProfile& profile,
     async_pending_frames_.clear();
     async_worker_wakeups_.store(0, std::memory_order_relaxed);
     next_frame_id_.store(0, std::memory_order_relaxed);
+    last_explicit_submission_id_.store(0, std::memory_order_relaxed);
+    explicit_submission_identity_mode_.store(false, std::memory_order_relaxed);
     async_event_wait_us_.reset();
     async_input_queue_residence_us_.reset();
     async_process_input_us_.reset();
@@ -952,6 +961,7 @@ bool VideoEncoder::encode_frame(ID3D11Texture2D* nv12_texture, int64_t pts,
                                  std::shared_ptr<TextureSurfaceLease> surface_lease,
                                  bool synthetic)
 {
+    if (explicit_submission_identity_mode_.load(std::memory_order_acquire)) return false;
     return encode_frame_impl(nv12_texture, pts, out_sample,
                              std::move(surface_lease), synthetic, 0);
 }
@@ -966,18 +976,51 @@ bool VideoEncoder::encode_frame_vfr_probe(ID3D11Texture2D* nv12_texture, int64_t
     return encode_frame_impl(nv12_texture, pts, out_sample,
                              std::move(surface_lease), false, duration_100ns);
 }
+
+bool VideoEncoder::encode_frame_adaptive_probe(
+    ID3D11Texture2D* nv12_texture, uint64_t submission_id, int64_t pts,
+    int64_t duration_hint_100ns,
+    std::shared_ptr<TextureSurfaceLease> surface_lease) {
+    if (!hw_async_mft_ || submission_id == 0 || duration_hint_100ns <= 0) {
+        return false;
+    }
+    bool identity_mode = explicit_submission_identity_mode_.load(std::memory_order_acquire);
+    if (!identity_mode) {
+        if (input_samples_offered_.load(std::memory_order_acquire) != 0) return false;
+        bool expected = false;
+        explicit_submission_identity_mode_.compare_exchange_strong(
+            expected, true, std::memory_order_acq_rel);
+    }
+    uint64_t previous = last_explicit_submission_id_.load(std::memory_order_relaxed);
+    if (submission_id <= previous ||
+        !last_explicit_submission_id_.compare_exchange_strong(
+            previous, submission_id, std::memory_order_acq_rel)) {
+        return false;
+    }
+    ComPtr<IMFSample> unused_sync_output;
+    return encode_frame_impl(nv12_texture, pts, unused_sync_output,
+        std::move(surface_lease), false, duration_hint_100ns,
+        submission_id, true);
+}
 #endif
 
 bool VideoEncoder::encode_frame_impl(ID3D11Texture2D* nv12_texture, int64_t pts,
                                       ComPtr<IMFSample>& out_sample,
                                       std::shared_ptr<TextureSurfaceLease> surface_lease,
-                                      bool synthetic, int64_t requested_duration_100ns)
+                                      bool synthetic, int64_t requested_duration_100ns,
+                                      uint64_t explicit_frame_id,
+                                      bool require_output_identity)
 {
     if (!initialized_ || !mft_) {
         if (initialized_) input_preparation_errors_.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
-    const uint64_t frame_id = next_frame_id_.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (require_output_identity && (!hw_async_mft_ || explicit_frame_id == 0)) {
+        input_preparation_errors_.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    const uint64_t frame_id = explicit_frame_id != 0 ? explicit_frame_id
+        : next_frame_id_.fetch_add(1, std::memory_order_relaxed) + 1;
     input_samples_offered_.fetch_add(1, std::memory_order_relaxed);
     if (hw_async_mft_ && async_scheduler_->failed()) {
         input_samples_not_accepted_.fetch_add(1, std::memory_order_relaxed);
@@ -1140,6 +1183,7 @@ bool VideoEncoder::encode_frame_impl(ID3D11Texture2D* nv12_texture, int64_t pts,
         queued.duration_100ns = duration;
         queued.frame_id = frame_id;
         queued.synthetic = synthetic;
+        queued.require_output_identity = require_output_identity;
         queued.force_keyframe = force_keyframe;
         queued.queued_at = std::chrono::steady_clock::now();
         if (!async_scheduler_->enqueue_input(std::move(queued))) {
@@ -1175,7 +1219,9 @@ bool VideoEncoder::encode_frame_impl(ID3D11Texture2D* nv12_texture, int64_t pts,
             SR_LOG_ERROR(L"ProcessInput failed: 0x%08X", hr);
             if (recover_stalled_hardware()) {
                 input_samples_retried_.fetch_add(1, std::memory_order_relaxed);
-                return encode_frame_impl(nv12_texture, pts, out_sample, surface_lease, synthetic, requested_duration_100ns);
+                    return encode_frame_impl(nv12_texture, pts, out_sample, surface_lease,
+                        synthetic, requested_duration_100ns, explicit_frame_id,
+                        require_output_identity);
             }
             return false;
         }
@@ -1224,7 +1270,9 @@ bool VideoEncoder::encode_frame_impl(ID3D11Texture2D* nv12_texture, int64_t pts,
             if (out_buf.pEvents) out_buf.pEvents->Release();
             if (recover_stalled_hardware(sample.Get())) {
                 input_samples_retried_.fetch_add(1, std::memory_order_relaxed);
-                return encode_frame_impl(nv12_texture, pts, out_sample, surface_lease, synthetic, requested_duration_100ns);
+                return encode_frame_impl(nv12_texture, pts, out_sample, surface_lease,
+                    synthetic, requested_duration_100ns, explicit_frame_id,
+                    require_output_identity);
             }
             return false; // normal: no encoded sample ready yet
         }
@@ -1244,7 +1292,9 @@ bool VideoEncoder::encode_frame_impl(ID3D11Texture2D* nv12_texture, int64_t pts,
                         if (out_buf.pSample) out_buf.pSample->Release();
                         if (out_buf.pEvents) out_buf.pEvents->Release();
                         input_samples_retried_.fetch_add(1, std::memory_order_relaxed);
-                        return encode_frame_impl(nv12_texture, pts, out_sample, surface_lease, synthetic, requested_duration_100ns);
+                        return encode_frame_impl(nv12_texture, pts, out_sample, surface_lease,
+                            synthetic, requested_duration_100ns, explicit_frame_id,
+                            require_output_identity);
                     }
                 }
             }
@@ -1252,7 +1302,9 @@ bool VideoEncoder::encode_frame_impl(ID3D11Texture2D* nv12_texture, int64_t pts,
             if (out_buf.pEvents) out_buf.pEvents->Release();
             if (recover_stalled_hardware(sample.Get())) {
                 input_samples_retried_.fetch_add(1, std::memory_order_relaxed);
-                return encode_frame_impl(nv12_texture, pts, out_sample, surface_lease, synthetic, requested_duration_100ns);
+                return encode_frame_impl(nv12_texture, pts, out_sample, surface_lease,
+                    synthetic, requested_duration_100ns, explicit_frame_id,
+                    require_output_identity);
             }
             return false;
         }

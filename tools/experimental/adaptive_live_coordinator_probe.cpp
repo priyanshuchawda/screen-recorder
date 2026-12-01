@@ -256,9 +256,14 @@ int wmain(int argc, wchar_t** argv) {
     const auto timeline_start = std::chrono::steady_clock::now();
     auto refresh_audio_gate = [&] {
         const int64_t earliest = coordinator.earliest_unresolved_pts().value_or(-1);
-        earliest_video_pts.store(earliest, std::memory_order_release);
-        audio_admit_through.store(coordinator.audio_admission_limit_100ns(),
-                                  std::memory_order_release);
+        {
+            // The gate predicate is checked while holding this same mutex.
+            // Updating it under the mutex closes the notify-before-wait race.
+            std::lock_guard lock(audio_gate_mutex);
+            earliest_video_pts.store(earliest, std::memory_order_release);
+            audio_admit_through.store(coordinator.audio_admission_limit_100ns(),
+                                      std::memory_order_release);
+        }
         audio_gate_cv.notify_all();
     };
 
