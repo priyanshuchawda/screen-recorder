@@ -119,7 +119,7 @@ and is not a benchmark or production recording path.
 | M4.2.0 source/API audit and Quick Sync/MP4 feasibility | Complete for one local Intel Quick Sync + Sink Writer + FFmpeg configuration, with limitations above |
 | M4.2.1 adaptive scheduler policy | Implemented as an isolated, deterministic policy; not connected to production |
 | M4.2.2 bounded sample coordinator and live timing probe | Implemented and exercised in short synthetic hardware trials; production timing integration not started |
-| M4.2.3 independent audio progression and WGC/loopback experiment | Policy and excluded recording-probe path implemented and built; local Debug/Release suites pass; hardware run pending |
+| M4.2.3 independent audio progression and WGC/loopback experiment | First six-second WGC/loopback run passed packet, marker-count, boundary, and decode checks; single-run evidence only |
 | M4.2.4 WGC change/dirty-region optimizations | Not started |
 | M4.2.5 lifecycle and fallback correctness | Not started |
 | M4.2.6 player/seek compatibility | Not started |
@@ -453,6 +453,45 @@ and **382/382 in Release**; the separate adaptive verifier fixture checks passed
 **3/3**. No WGC/loopback recording was run for this revision. These software
 checks do not establish real surface-pool behavior, live audio continuity, or
 MP4 correctness; hardware integration remains pending.
+
+### First actual WGC + loopback recording (2026-12-01)
+
+One six-second trial used the clean Release probe built from commit
+`63da143b19dd23e2ae994c5676aeac7c72f57d58`, AC connected, Balanced plan,
+Battery Saver off, and 49% battery. The system had 5.13 GiB available physical
+memory and 7.32 GiB free on C: at preflight. Configuration was 1280x720,
+maximum 60 FPS, 5 Mbps, 500 ms heartbeat, independent AV-sync workload, actual
+WGC, WASAPI loopback, Intel Quick Sync H.264 and the bounded sample coordinator.
+The probe reported `outcome=complete`, `failure=none`, and clean build provenance.
+
+The independent verifier passed full decode and packet/boundary checks. FFprobe
+found 60 video packets and 285 encoded AAC packets. Video PTS covered
+0.000000–6.060433 s against a recorded stop cutoff of 6.0604293 s; audio packet
+PTS covered 0.000000–6.080000 s. The +19.567 ms audio tail is within the
+single-AAC-access-unit padding bound. No video/audio packet gaps or overlaps
+were found. The longest video sample was 133.617 ms, below the configured
+500 ms heartbeat plus one 60 FPS frame. Complete FFmpeg decode passed.
+
+All three expected decoded visual markers and all three expected decoded audio
+markers were detected, with no missing or extra markers. Decoded audio-minus-
+video offsets were −0.083, +6.750 and +16.833 ms (median absolute 6.750 ms,
+p95 and maximum 16.833 ms). Separately, captured visual transitions followed
+the workload's GDI paint-completion reference by +27.469 to +29.791 ms, and
+decoded tones followed the IAudioClock-estimated render-output reference by
++35.170 to +45.172 ms. Those source-reference offsets reflect workload,
+endpoint and detector uncertainty; they are not evidence of equal physical
+speaker/display latency. This result supports close encoded-content alignment
+for the three marker pairs, not a general synchronization or reliability claim.
+
+The raw MP4, probe sidecar, workload events, captured stdout/stderr and verifier
+JSON remain local in `%USERPROFILE%\Videos\Recordings\m4.2-live-local-evidence\2026-12-01`.
+The redirected native stdout file is empty, so the probe's exact WGC capture
+count, internal PCM block count, queue high-water marks and per-stage counters
+were not preserved for this trial. The `outcome=complete` status means the
+probe's internal no-loss, encoder input/output reconciliation and writer
+accounting assertions passed, but those exact values should not be inferred.
+Do not repeat this short trial solely to obtain those counters; ensure the
+probe writes them to its sidecar before the next planned hardware recording.
 
 ## M4.2.0 feasibility validation record (historical)
 

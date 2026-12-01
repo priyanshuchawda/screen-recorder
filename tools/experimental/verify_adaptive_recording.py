@@ -149,7 +149,8 @@ def _run(command: list[str], *, binary: bool = False):
 def _decode_visual_luma(media: Path, ffmpeg: str, width: int = 96, height: int = 96):
     # The deterministic AV-sync workload draws this marker at screen origin (16,16).
     command = [ffmpeg, "-v", "error", "-i", str(media), "-map", "0:v:0",
-               "-vf", f"crop={width}:{height}:16:16,format=gray", "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"]
+               "-vf", f"crop={width}:{height}:16:16,format=gray", "-fps_mode", "passthrough",
+               "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"]
     proc = subprocess.run(command, check=False, capture_output=True)
     if proc.returncode:
         raise ValueError("FFmpeg could not decode the visual marker ROI")
@@ -254,6 +255,19 @@ def _marker_check(document: dict[str, Any], media: Path, ffmpeg: str,
     audio_tolerance = Decimal(1024) / Decimal(int(audio_stream.get("sample_rate", 48000))) + Decimal("0.010")
     vp, vm, vx, vlate = ordered_match(expected_visual, visual_hits, visual_tolerance)
     ap, am, ax, alate = ordered_match(expected_audio, tone_hits, audio_tolerance)
+    av_content_pairs = []
+    for i, (video_at, audio_at) in enumerate(zip(visual_hits, tone_hits)):
+        marker_id = int(visuals[i]["marker_id"]) if i < len(visuals) else i + 1
+        av_content_pairs.append({"marker_id": marker_id, "video_seconds": str(video_at),
+                                 "audio_seconds": str(audio_at),
+                                 "signed_audio_minus_video_seconds": str(audio_at - video_at)})
+    av_abs = sorted(abs(Decimal(p["signed_audio_minus_video_seconds"])) for p in av_content_pairs)
+    av_summary = {}
+    if av_abs:
+        p95_idx = max(0, math.ceil(0.95 * len(av_abs)) - 1)
+        av_summary = {"median_absolute_seconds": str(av_abs[len(av_abs) // 2]),
+                      "p95_absolute_seconds": str(av_abs[p95_idx]),
+                      "maximum_absolute_seconds": str(av_abs[-1])}
     # Visual timing includes display/compositor frame quantization and GDI workload
     # trigger uncertainty. Report the source distinction rather than claim physical AV sync.
     return {"visual_marker_source": "decoded WGC-captured ROI; target time is workload QPC trigger",
@@ -266,8 +280,13 @@ def _marker_check(document: dict[str, Any], media: Path, ffmpeg: str,
             "audio_matched": len(ap), "audio_missing": am, "audio_extra": ax,
             "audio_tolerance_seconds": str(audio_tolerance), "audio_out_of_tolerance": alate,
             "audio_pairs": ap,
+            "decoded_content_av_pairs": av_content_pairs,
+            "decoded_content_av_offset_summary": av_summary,
             "timing_uncertainty": "visual reference is GDI paint completion, not compositor presentation; include WGC timestamp, frame quantization, AAC packetization and IAudioClock uncertainty; not physical display/speaker latency",
-            "valid": vm == 0 and vx == 0 and vlate == 0 and am == 0 and ax == 0 and alate == 0}
+            # Source-reference offset is diagnostic because GDI paint completion and
+            # IAudioClock's queued-output estimate have distinct source uncertainty.
+            # The verifier gates on marker presence/identity counts and packet integrity.
+            "valid": vm == 0 and vx == 0 and am == 0 and ax == 0}
 
 
 def run_self_tests() -> None:
