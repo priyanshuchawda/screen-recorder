@@ -110,18 +110,34 @@ HRESULT create_silence_sample(int64_t pts, ComPtr<IMFSample>& sample) {
 }
 
 bool take_output(sr::VideoEncoder& encoder, int64_t pts, uint64_t frame_id,
-                 EncodedSample& output, uint64_t timeout_ms = 5'000) {
+                 EncodedSample& output,
+                 std::vector<sr::VideoEncoder::AsyncEncodedOutput>& unmatched,
+                 uint64_t timeout_ms = 5'000) {
+    auto take_match = [&](auto it) {
+        if (it->frame_id != frame_id) return false;
+        output.sample = std::move(it->sample);
+        output.frame_id = it->frame_id;
+        output.pts = it->pts;
+        unmatched.erase(it);
+        return true;
+    };
+    for (auto it = unmatched.begin(); it != unmatched.end(); ++it) {
+        if (it->pts == pts) return take_match(it);
+    }
     const auto deadline = std::chrono::steady_clock::now() +
                           std::chrono::milliseconds(timeout_ms);
     while (std::chrono::steady_clock::now() < deadline) {
         sr::VideoEncoder::AsyncEncodedOutput candidate;
         while (encoder.try_pop_async_output(candidate)) {
             if (candidate.pts == pts) {
+                if (candidate.frame_id != frame_id) return false;
                 output.sample = std::move(candidate.sample);
-                output.frame_id = candidate.frame_id ? candidate.frame_id : frame_id;
+                output.frame_id = candidate.frame_id;
                 output.pts = candidate.pts;
                 return true;
             }
+            if (unmatched.size() >= 16) return false;
+            unmatched.push_back(std::move(candidate));
         }
         if (encoder.async_worker_failed()) return false;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -131,7 +147,8 @@ bool take_output(sr::VideoEncoder& encoder, int64_t pts, uint64_t frame_id,
 
 bool encode_texture(sr::VideoEncoder& encoder, ID3D11Texture2D* texture,
                     uint64_t frame_id, int64_t pts, int64_t duration,
-                    EncodedSample& output) {
+                    EncodedSample& output,
+                    std::vector<sr::VideoEncoder::AsyncEncodedOutput>& unmatched) {
     auto slot = std::make_shared<sr::TextureSurfaceSlot>();
     auto lease = std::make_shared<sr::TextureSurfaceLease>(slot);
     ComPtr<IMFSample> sync_output;
@@ -145,7 +162,7 @@ bool encode_texture(sr::VideoEncoder& encoder, ID3D11Texture2D* texture,
         output.pts = pts;
         return true;
     }
-    return take_output(encoder, pts, frame_id, output);
+    return take_output(encoder, pts, frame_id, output, unmatched);
 }
 
 bool set_duration(IMFSample* sample, int64_t duration) {
@@ -219,18 +236,15 @@ int wmain(int argc, wchar_t** argv) {
     const uint64_t raw_surface_bytes = static_cast<uint64_t>(kWidth) * kHeight * 3 / 2;
     uint64_t first_encode_us = 0;
     uint64_t second_encode_us = 0;
+    std::vector<sr::VideoEncoder::AsyncEncodedOutput> unmatched_outputs;
+    ComPtr<ID3D11Texture2D> compressed_first_texture;
     bool ok = true;
     if (strategy == L"raw") {
         ok = SUCCEEDED(create_nv12_texture(hardware.d3d_device.Get(),
             hardware.d3d_context.Get(), 64, raw_first));
     } else {
-        ComPtr<ID3D11Texture2D> texture;
         ok = SUCCEEDED(create_nv12_texture(hardware.d3d_device.Get(),
-            hardware.d3d_context.Get(), 64, texture));
-        const auto started = std::chrono::steady_clock::now();
-        if (ok) ok = encode_texture(encoder, texture.Get(), 1, 0, 1, first);
-        first_encode_us = static_cast<uint64_t>(std::chrono::duration_cast<
-            std::chrono::microseconds>(std::chrono::steady_clock::now() - started).count());
+            hardware.d3d_context.Get(), 64, compressed_first_texture));
     }
     if (!ok) {
         encoder.shutdown();
@@ -256,7 +270,7 @@ int wmain(int argc, wchar_t** argv) {
     }
 
     const auto timeline_start = std::chrono::steady_clock::now();
-    std::atomic<uint64_t> audio_enqueued{0};
+    std::atomic<uint64_t> pcm_submitted{0};
     std::atomic<bool> audio_failed{false};
     std::thread audio_producer([&] {
         const HRESULT co_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -275,10 +289,20 @@ int wmain(int argc, wchar_t** argv) {
                 CoUninitialize();
                 return;
             }
-            audio_enqueued.fetch_add(1, std::memory_order_relaxed);
+            pcm_submitted.fetch_add(1, std::memory_order_relaxed);
         }
         CoUninitialize();
     });
+
+    // Start the media clock and audio producer before encoding the compressed
+    // opening sample; encoding latency is part of the live interval.
+    if (strategy == L"compressed") {
+        const auto started = std::chrono::steady_clock::now();
+        ok = encode_texture(encoder, compressed_first_texture.Get(), 1, 0, 1,
+                            first, unmatched_outputs);
+        first_encode_us = static_cast<uint64_t>(std::chrono::duration_cast<
+            std::chrono::microseconds>(std::chrono::steady_clock::now() - started).count());
+    }
 
     // Hold whichever representation the selected strategy retains while
     // continuous timestamped PCM progresses through the independent writer.
@@ -287,7 +311,8 @@ int wmain(int argc, wchar_t** argv) {
     uint64_t first_video_write_elapsed_ms = 0;
 
     if (strategy == L"raw") {
-        ok = encode_texture(encoder, raw_first.Get(), 1, 0, boundary, first);
+        ok = encode_texture(encoder, raw_first.Get(), 1, 0, boundary, first,
+                            unmatched_outputs);
         first_encode_us = static_cast<uint64_t>(std::chrono::duration_cast<
             std::chrono::microseconds>(std::chrono::steady_clock::now() - release_boundary_started).count());
         if (ok) ok = SUCCEEDED(create_nv12_texture(hardware.d3d_device.Get(),
@@ -299,7 +324,8 @@ int wmain(int argc, wchar_t** argv) {
         if (ok) ok = SUCCEEDED(create_nv12_texture(hardware.d3d_device.Get(),
             hardware.d3d_context.Get(), 192, texture));
         const auto started = std::chrono::steady_clock::now();
-        if (ok) ok = encode_texture(encoder, texture.Get(), 2, boundary, 1, second);
+        if (ok) ok = encode_texture(encoder, texture.Get(), 2, boundary, 1, second,
+                                    unmatched_outputs);
         second_encode_us = static_cast<uint64_t>(std::chrono::duration_cast<
             std::chrono::microseconds>(std::chrono::steady_clock::now() - started).count());
     }
@@ -309,7 +335,10 @@ int wmain(int argc, wchar_t** argv) {
     const int64_t last_audio_pts_before_video = before_first_video.last_audio_pts;
     const bool strict_reversal_observed = audio_written_before_video >= 2 &&
                                           last_audio_pts_before_video > 0;
+    DWORD first_compressed_bytes = 0;
+    if (first.sample) first.sample->GetTotalLength(&first_compressed_bytes);
     if (ok) ok = muxer.write_video(first.sample.Get());
+    if (ok) first.sample.Reset();
     first_video_write_elapsed_ms = static_cast<uint64_t>(std::chrono::duration_cast<
         std::chrono::milliseconds>(std::chrono::steady_clock::now() - release_boundary_started).count());
 
@@ -317,7 +346,7 @@ int wmain(int argc, wchar_t** argv) {
     if (strategy == L"raw") {
         const auto started = std::chrono::steady_clock::now();
         if (ok) ok = encode_texture(encoder, raw_second.Get(), 2, boundary,
-                                    kTotalTicks - boundary, second);
+                                    kTotalTicks - boundary, second, unmatched_outputs);
         second_encode_us = static_cast<uint64_t>(std::chrono::duration_cast<
             std::chrono::microseconds>(std::chrono::steady_clock::now() - started).count());
         raw_second.Reset();
@@ -326,18 +355,17 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (ok) ok = set_duration(second.sample.Get(), kTotalTicks - boundary) &&
                  muxer.write_video(second.sample.Get());
+    if (ok) second.sample.Reset();
     audio_producer.join();
 
     const std::wstring mft_name = encoder.active_mft_name_for_probe();
     const std::wstring mft_clsid = encoder.active_mft_clsid_for_probe();
     const std::wstring adapter_name = hardware.adapter_name;
     const bool hardware_mode = encoder.mode() == sr::EncoderMode::HardwareMFT;
-    DWORD first_compressed_bytes = 0;
-    if (first.sample) first.sample->GetTotalLength(&first_compressed_bytes);
     std::vector<sr::VideoEncoder::AsyncEncodedOutput> drained;
     const bool encoder_drained = encoder.flush(drained);
     encoder.shutdown();
-    if (!drained.empty()) {
+    if (!drained.empty() || !unmatched_outputs.empty()) {
         // This experiment expects exactly two no-reorder inputs and collects
         // each output by PTS before submitting video to the writer.
         ok = false;
@@ -364,8 +392,8 @@ int wmain(int argc, wchar_t** argv) {
            << "  \"second_encode_us\": " << second_encode_us << ",\n"
            << "  \"first_compressed_sample_bytes\": "
            << first_compressed_bytes << ",\n"
-           << "  \"audio_samples_enqueued\": " << audio_enqueued.load() << ",\n"
-           << "  \"audio_samples_written_before_first_video\": "
+           << "  \"pcm_samples_submitted_to_sink_writer\": " << pcm_submitted.load() << ",\n"
+           << "  \"pcm_samples_written_before_first_video\": "
            << audio_written_before_video << ",\n"
            << "  \"last_audio_pts_before_first_video_100ns\": "
            << last_audio_pts_before_video << ",\n"
@@ -373,7 +401,9 @@ int wmain(int argc, wchar_t** argv) {
            << (strict_reversal_observed ? "true" : "false") << ",\n"
            << "  \"first_video_write_elapsed_ms_after_boundary\": "
            << first_video_write_elapsed_ms << ",\n"
-           << "  \"writer_audio_written\": " << stats.audio_samples_written << ",\n"
+           << "  \"pcm_samples_written_by_sink_writer\": " << stats.audio_samples_written << ",\n"
+           << "  \"encoded_aac_packet_count\": null,\n"
+           << "  \"unmatched_encoder_output_count\": " << unmatched_outputs.size() << ",\n"
            << "  \"writer_video_written\": " << stats.video_samples_written << ",\n"
            << "  \"writer_queue_peak_packets\": " << stats.queue.packet_high_watermark << ",\n"
            << "  \"writer_queue_peak_bytes\": " << stats.queue.queued_bytes_high_watermark << ",\n"
@@ -389,7 +419,8 @@ int wmain(int argc, wchar_t** argv) {
         !encoder_drained || !finalized || stats.failed ||
         !strict_reversal_observed ||
         stats.video_samples_written != 2 ||
-        stats.audio_samples_written != static_cast<uint64_t>(kTotalMs / 10)) {
+        stats.audio_samples_written != static_cast<uint64_t>(kTotalMs / 10) ||
+        !unmatched_outputs.empty()) {
         std::wcerr << L"Live interleave probe failed. See local .live.json report.\n";
         return 8;
     }

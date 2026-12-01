@@ -201,7 +201,7 @@ below.
   shortcut was changed. The live feasibility probe is not an energy
   measurement.
 
-### M4.2.2 live interleave results — 2026-12-01
+### M4.2.2 bounded interleave feasibility baseline — 2026-12-01
 
 Four short Release runs used the clean binary built from commit
 `1edb2add40c07806509a36ca62711962a39f71a7` (SHA-256
@@ -210,7 +210,7 @@ worktree was clean. Windows reported AC connected, 37% battery, and the
 Balanced power plan. Each run used the Intel Quick Sync H.264 Encoder MFT
 (`{4BE8D3C0-0515-4A37-AD55-E4BAE19AF471}`) associated with Intel Iris Xe.
 
-| Retention strategy | Heartbeat | Audio packets before first video | Last prior audio PTS | Peak writer queue | Max WriteSample | Writer losses | MP4 decode |
+| Retention strategy | Heartbeat | PCM samples written before first video | Last prior PCM PTS | Peak writer queue | Max WriteSample | Writer losses | MP4 decode |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | Raw NV12 surface | 500 ms | 56 | 550 ms | 3 packets / 5,760 B | 3.611 ms | 0 | Pass |
 | Compressed output | 500 ms | 52 | 510 ms | 3 packets / 5,760 B | 0.680 ms | 0 | Pass |
@@ -219,8 +219,9 @@ Balanced power plan. Each run used the Intel Quick Sync H.264 Encoder MFT
 
 All four runs observed strict cross-stream PTS reversal: audio samples with
 PTS later than the first video sample at PTS 0 were successfully written
-before that video sample. Each run wrote 200 AAC samples and 2 H.264 samples,
-drained the encoder, finalized the writer, and decoded without FFmpeg errors.
+before that video sample. Each run submitted 200 PCM samples to the Sink
+Writer and wrote 2 H.264 samples; the probe did not count encoded AAC packets.
+The encoder drained, the writer finalized, and each file decoded without FFmpeg errors.
 FFprobe reported 2.000 seconds of video and 2.005313 seconds of audio/container
 duration. The first compressed sample was 290 bytes; the single retained raw
 NV12 surface was 1,382,400 bytes. The output MP4s were approximately 51 KB.
@@ -235,12 +236,12 @@ synthetic silent PCM. It does not model real WGC texture leases, actual loopback
 audio, adverse writer throttling, long-running memory bounds, or encoder output
 reordering.
 
-The probe results alone do not select compressed retention for production.
-They show smaller retained sample bytes in this synthetic case, but do not
-provide a matched memory/energy comparison or production ownership proof. Keep
-both strategies experimental pending a bounded live coordinator design and
-tests for delayed/reordered encoder outputs, long duration, pressure,
-pause/resume, stop/drain, and larger audio/video skew.
+The user has selected compressed-output retention as the provisional
+architecture. The baseline probe supports feasibility and smaller retained
+sample bytes in this synthetic case, but does not provide a matched
+memory/energy comparison or production ownership proof. A bounded coordinator
+and deterministic ownership tests are now implemented; the integrated live
+probe results and remaining gaps are recorded below.
 
 The four MP4s, `.live.json` manifests, stdout/stderr, and hashes are stored
 outside the repository at
@@ -249,9 +250,9 @@ raw evidence is not committed.
 
 - `ffmpeg -v error -i <file> -f null NUL` returned exit code 0 for all four
   files. FFprobe confirmed H.264/AAC streams and the durations above.
-- No application source changed after commit `1edb2ad`; this update records
-  feasibility results only. No hosted CI/CD, installed-app modification, or
-  shortcut modification was performed.
+- No application source changed after commit `1edb2ad` for these four baseline
+  runs. No hosted CI/CD, installed-app modification, or shortcut modification
+  was performed.
 
 ## M4.2.0 feasibility validation record (historical)
 

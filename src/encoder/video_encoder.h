@@ -255,8 +255,13 @@ private:
     std::deque<AcceptedFrameMetadata> async_pending_frames_;
     std::atomic<ULONGLONG> last_output_tick_ms_{ 0 };
     std::atomic<uint64_t> next_frame_id_{ 0 };
-    std::deque<int64_t> pending_video_pts_;
-    std::deque<int64_t> pending_video_durations_;
+    struct SynchronousPendingMetadata {
+        uint64_t frame_id = 0;
+        int64_t pts = 0;
+        int64_t duration_100ns = 0;
+        bool synthetic = false;
+    };
+    std::deque<SynchronousPendingMetadata> synchronous_pending_metadata_;
 #ifdef SR_LOCAL_VFR_PROBE
     std::wstring active_mft_name_;
     std::wstring active_mft_clsid_;

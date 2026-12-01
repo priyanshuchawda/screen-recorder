@@ -832,8 +832,7 @@ bool VideoEncoder::initialize(const EncoderProfile& profile,
     output_errors_.store(0, std::memory_order_relaxed);
     scheduler_errors_.store(0, std::memory_order_relaxed);
     input_accounting_errors_.store(0, std::memory_order_relaxed);
-    pending_video_pts_.clear();
-    pending_video_durations_.clear();
+    synchronous_pending_metadata_.clear();
 #ifdef SR_LOCAL_VFR_PROBE
     active_mft_name_.clear();
     active_mft_clsid_.clear();
@@ -1183,13 +1182,8 @@ bool VideoEncoder::encode_frame_impl(ID3D11Texture2D* nv12_texture, int64_t pts,
         if (SUCCEEDED(hr)) {
             input_samples_accepted_.fetch_add(1, std::memory_order_relaxed);
             try {
-                pending_video_pts_.push_back(pts);
-                try {
-                    pending_video_durations_.push_back(duration);
-                } catch (...) {
-                    pending_video_pts_.pop_back();
-                    throw;
-                }
+                synchronous_pending_metadata_.push_back(
+                    {frame_id, pts, duration, synthetic});
             } catch (...) {
                 input_accounting_errors_.fetch_add(1, std::memory_order_relaxed);
                 pending_inputs_abandoned_.fetch_add(1, std::memory_order_relaxed);
@@ -1290,7 +1284,7 @@ bool VideoEncoder::switch_to_software_fallback() {
     const uint32_t fps = out_fps_;
 
     const uint64_t abandoned = abandon_pending_encoder_inputs(
-        pending_video_pts_, pending_input_count_, pending_inputs_abandoned_);
+        synchronous_pending_metadata_, pending_input_count_, pending_inputs_abandoned_);
     if (abandoned != 0) {
         SR_LOG_ERROR(L"Encoder fallback abandoned %llu accepted input frame(s)",
                      static_cast<unsigned long long>(abandoned));
@@ -1333,15 +1327,11 @@ bool VideoEncoder::stamp_output_sample(IMFSample* sample, int64_t fallback_pts) 
     int64_t output_pts = fallback_pts;
     int64_t output_duration = 10'000'000LL /
         static_cast<int64_t>((std::max)(1u, out_fps_));
-    if (!pending_video_pts_.empty()) {
-        output_pts = pending_video_pts_.front();
-        pending_video_pts_.pop_front();
-        if (pending_video_durations_.empty()) {
-            output_timestamp_errors_.fetch_add(1, std::memory_order_relaxed);
-            return false;
-        }
-        output_duration = pending_video_durations_.front();
-        pending_video_durations_.pop_front();
+    if (!synchronous_pending_metadata_.empty()) {
+        const SynchronousPendingMetadata metadata = synchronous_pending_metadata_.front();
+        synchronous_pending_metadata_.pop_front();
+        output_pts = metadata.pts;
+        output_duration = metadata.duration_100ns;
         pending_input_count_.fetch_sub(1, std::memory_order_relaxed);
     } else {
         LONGLONG mft_pts = 0;
@@ -1421,14 +1411,9 @@ bool VideoEncoder::flush(std::vector<AsyncEncodedOutput>& out_samples) {
             return false;
         }
     }
-    if (!pending_video_pts_.empty()) {
+    if (!synchronous_pending_metadata_.empty()) {
         SR_LOG_ERROR(L"Synchronous MFT drain left %llu pending input timestamp(s)",
-                     static_cast<unsigned long long>(pending_input_count_.load(std::memory_order_relaxed)));
-        drain_ok = false;
-    }
-    if (!pending_video_durations_.empty()) {
-        SR_LOG_ERROR(L"Synchronous MFT drain left %llu pending duration(s)",
-                     static_cast<unsigned long long>(pending_video_durations_.size()));
+                     static_cast<unsigned long long>(synchronous_pending_metadata_.size()));
         drain_ok = false;
     }
     return encoder_drain_succeeded(true, false, drain_ok,
@@ -1579,10 +1564,9 @@ void VideoEncoder::shutdown() {
     if (hw_async_mft_) {
         const uint64_t pending_inputs = pending_input_count_.exchange(0, std::memory_order_relaxed);
         if (pending_inputs != 0) pending_inputs_abandoned_.fetch_add(pending_inputs, std::memory_order_relaxed);
-    } else if (!pending_video_pts_.empty()) {
-        abandon_pending_encoder_inputs(pending_video_pts_, pending_input_count_, pending_inputs_abandoned_);
+    } else if (!synchronous_pending_metadata_.empty()) {
+        abandon_pending_encoder_inputs(synchronous_pending_metadata_, pending_input_count_, pending_inputs_abandoned_);
     }
-    pending_video_durations_.clear();
     async_pending_frames_.clear();
     const std::size_t discarded_outputs = async_scheduler_->discard_outputs();
     if (discarded_outputs != 0) {

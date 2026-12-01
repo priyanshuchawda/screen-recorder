@@ -160,6 +160,14 @@ target_include_directories(vfr_live_interleave_probe PRIVATE ${CMAKE_SOURCE_DIR}
 target_compile_definitions(vfr_live_interleave_probe PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
 target_link_libraries(vfr_live_interleave_probe PRIVATE screen_recorder_vfr_probe_core)
 
+add_executable(adaptive_live_coordinator_probe EXCLUDE_FROM_ALL
+    tools/experimental/adaptive_live_coordinator_probe.cpp
+)
+add_dependencies(adaptive_live_coordinator_probe refresh_build_info)
+target_include_directories(adaptive_live_coordinator_probe PRIVATE ${CMAKE_SOURCE_DIR}/src ${SCREEN_RECORDER_GENERATED_DIR})
+target_compile_definitions(adaptive_live_coordinator_probe PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
+target_link_libraries(adaptive_live_coordinator_probe PRIVATE screen_recorder_vfr_probe_core)
+
 install(TARGETS ScreenRecorder
     RUNTIME DESTINATION .
 )
