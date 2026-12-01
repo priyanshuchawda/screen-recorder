@@ -549,6 +549,41 @@ accounting assertions passed, but those exact values should not be inferred.
 Do not repeat this short trial solely to obtain those counters; ensure the
 probe writes them to its sidecar before the next planned hardware recording.
 
+### M4.2.4 short dirty-region hardware probes (2026-12-01)
+
+Two six-second exploratory trials used the Release probe from clean commit
+`5063b8e4b1294c11cba108d8409fd3fc626ed74b` (SHA-256
+`821CA00C1EF8770F9F422391981E68BF56E4311CE6CC3FF138057BB4866B63DF`). Both
+used 1280x720/60 FPS, 5 Mbps, a 500 ms heartbeat, the independent AV-sync
+workload, WASAPI loopback and Intel Quick Sync. The active plan was Balanced,
+but AC was disconnected: the first trial started/ended at 44%, and the second
+at 42%. These are exploratory battery results, not an official power-matched
+comparison. Raw MP4s and structured sidecars remain local in
+`m4.2-live-local-evidence/2026-12-01/`.
+
+| Trial | Probe result | WGC callbacks / converted | Dirty metadata | Empty / nonempty | Skipped conversions | Written video/audio | Independent verification |
+| --- | --- | ---: | --- | ---: | ---: | ---: | --- |
+| ReportOnly, no skip | Failed final drain: `unresolved_coordinator_samples_after_drain` | 62 / 62 | Supported and applied; all 62 available | 0 / 62; reported area coverage 100% | 0 | 61 / 608 | Full decode and strict packet/boundary/content checks passed; all 3 marker IDs matched; max decoded AV offset 23.383 ms |
+| ReportOnly + skip empty | Probe complete | 60 / 60 | Supported and applied; all 60 available | 0 / 60; reported area coverage 100% | 0 | 60 / 609 | Full decode passed; strict verifier failed at 80.067 ms maximum decoded AV offset (40 ms threshold); FFmpeg logged two non-monotonic DTS warnings |
+
+Neither trial exercised the empty-region skip branch: this changing marker
+workload produced nonempty, full-frame dirty metadata on every acquired frame.
+The trial pair therefore demonstrates no reduction in conversion work and
+cannot establish a GPU or energy benefit. The first MP4's video ended at
+6.082983 s against a recorded cutoff of 6.0803803 s; submission 62 was
+cancelled during failed final drain. Its final sidecar reports zero pending
+coordinator entries after that cancellation. The second MP4 ended at its
+6.0902283 s cutoff with no cancellation. Both had zero capture drops and writer
+losses, and a peak of two leased NV12 surfaces. Preserve both results and
+investigate the stop/drain classification and the second trial's marker/DTS
+failure before another comparison. Do not widen verifier thresholds.
+
+Runtime checks confirmed the WGC dirty-region properties were available and
+`ReportOnly` was applied on this Windows build. The implementation continues
+to convert complete frames for nonempty, invalid, unavailable or ambiguous
+metadata; partial rendering remains unimplemented. Keep filtering opt-in and
+the production CFR path unchanged.
+
 ## M4.2.0 feasibility validation record (historical)
 
 - Windows x64, Visual Studio 18 2026, Windows SDK 10.0.26100.0.
