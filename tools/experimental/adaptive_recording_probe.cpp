@@ -27,6 +27,7 @@
 #include "encoder/encoder_probe.h"
 #include "encoder/video_encoder.h"
 #include "storage/mux_writer.h"
+#include "sync/adaptive_probe_outcome.h"
 #include "sync/adaptive_frame_pacer.h"
 #include "sync/adaptive_source_retention.h"
 #include "sync/adaptive_sample_coordinator.h"
@@ -715,9 +716,7 @@ int wmain(int argc, wchar_t** argv) {
 
     const bool workload_completed = WaitForSingleObject(process.hProcess, 0) == WAIT_OBJECT_0;
     if (stop_session_cutoff < 0) stop_session_cutoff = clock.now_pts();
-    if (!workload_completed && !failed) {
-        fail(stopped_while_paused ? L"intentional_stop_while_paused" : L"workload_timeout");
-    }
+    if (!workload_completed && !failed && !stopped_while_paused) fail(L"workload_timeout");
     if (origin_session_pts < 0 && !failed) fail(L"no_opening_video_frame");
     int64_t media_cutoff = 0;
     if (origin_session_pts >= 0) {
@@ -836,8 +835,9 @@ int wmain(int argc, wchar_t** argv) {
     {
         std::ofstream diagnostic_file(diagnostics_tmp, std::ios::binary | std::ios::trunc);
         if (diagnostic_file) {
+            const auto current_outcome = sr::classify_adaptive_probe_outcome(failed, stopped_while_paused);
             diagnostic_file << "{\n  \"schema_version\": 2,\n  \"event\": \"adaptive_recording_probe_result\",\n  \"outcome\": ";
-            json_string(diagnostic_file, failed ? L"failed" : L"complete");
+            json_string(diagnostic_file, sr::adaptive_probe_outcome_name(current_outcome));
             diagnostic_file << ",\n  \"failure\": "; json_string(diagnostic_file, failure_text);
             diagnostic_file << ",\n  \"build_commit\": "; json_string(diagnostic_file, SR_BUILD_COMMIT);
             diagnostic_file << ",\n  \"tree_state\": "; json_string(diagnostic_file, SR_BUILD_TREE_STATE);
@@ -1002,7 +1002,9 @@ int wmain(int argc, wchar_t** argv) {
                 << ", \"finalize_ms\": " << writer_stats.sink_finalize_ms
                 << ", \"finalized\": " << (writer_finalized ? "true" : "false")
                 << ", \"final_file_bytes\": " << writer_stats.final_file_bytes << "},\n";
-            diagnostic_file << "  \"verification\": {\"probe_internal_outcome_complete\": " << (!failed ? "true" : "false")
+            diagnostic_file << "  \"verification\": {\"probe_internal_outcome_complete\": "
+                << (current_outcome == sr::AdaptiveProbeOutcome::Complete ? "true" : "false")
+                << ", \"pipeline_finalized_without_error\": " << (!failed ? "true" : "false")
                 << ", \"workload_exit_code\": " << workload_exit << "}\n}\n";
             diagnostic_file.flush();
             diagnostics_ok = static_cast<bool>(diagnostic_file);
@@ -1013,7 +1015,9 @@ int wmain(int argc, wchar_t** argv) {
         diagnostics_ok = !ec;
     }
     if (!diagnostics_ok) fail(L"diagnostics_write");
-    std::wcout << L"event=adaptive_recording_probe_result outcome=" << (failed ? L"failed" : L"complete")
+    const auto probe_outcome = sr::classify_adaptive_probe_outcome(failed, stopped_while_paused);
+    std::wcout << L"event=adaptive_recording_probe_result outcome="
+        << sr::adaptive_probe_outcome_name(probe_outcome)
         << L" failure=" << failure_text << L" build_commit=" << SR_BUILD_COMMIT
         << L" tree_state=" << SR_BUILD_TREE_STATE << L" power="
         << (power.ACLineStatus == 1 ? L"AC" : L"battery_or_unknown")
