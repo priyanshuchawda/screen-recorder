@@ -1,6 +1,6 @@
 # M4.2 Adaptive Capture: Feasibility and Design
 
-Status: **M4.2.5 lifecycle corrections and an opt-in experimental pause/resume path are implemented locally. Hardware confirmation remains pending AC. Adaptive recording is not production-integrated.**
+Status: **M4.2.5 lifecycle corrections and an opt-in experimental pause/resume path are implemented locally. The post-fix early-pause hardware check remains pending AC. M4.2.6 saved-file compatibility checks are complete for the tested short files; a marker-bearing post-resume hardware check and long-static keyframe spacing remain open. M4.2.7 resource benchmarking is planned, not run. Adaptive recording is not production-integrated.**
 
 The fixed-FPS recording path remains the default and production behavior. The local-only `vfr_feasibility_probe` target is excluded from normal builds and exercises explicit sample timing through the installed Intel Quick Sync encoder and the project's Media Foundation Sink Writer.
 
@@ -122,9 +122,92 @@ and is not a benchmark or production recording path.
 | M4.2.3 independent audio progression and WGC/loopback experiment | First six-second WGC/loopback run passed packet, marker-count, boundary, and decode checks; single-run evidence only |
 | M4.2.4 WGC change/dirty-region research | Runtime capability confirmed; no conversion savings demonstrated; optimization deferred to M5 |
 | M4.2.5 lifecycle and fallback correctness | Pause/resume and paused-stop feasibility recorded; early-pause queued-frame race corrected; clean post-fix hardware confirmation pending AC |
-| M4.2.6 player/seek compatibility | FFmpeg/FFprobe and VLC smoke checks pass on saved short files; browser/WMP coverage and long-static seek behavior remain unverified |
-| M4.2.7 matched resource/energy comparison | Not started |
+| M4.2.6 player/seek compatibility | FFmpeg/FFprobe and VLC smoke checks pass on saved short files; browser/WMP coverage, long-static keyframe spacing, and clean post-fix marker-bearing pause/resume hardware confirmation remain open |
+| M4.2.7 matched resource/energy comparison | Benchmark matrix and measurement rules documented below; hardware campaign not started |
 | M4.2.8 production integration | Not started |
+
+## M4.2.6 keyframe policy audit and M4.2.7 benchmark preparation (2026-12-01)
+
+### Keyframe policy audit
+
+`src/encoder/video_encoder.cpp` configures `CODECAPI_AVEncMPVGOPSize` to the
+nominal `fps` value (`fps` is 60 in the adaptive probe); the nearby comment
+describes this as about one second at the nominal frame rate. This property is
+a maximum distance measured in pictures, not elapsed media time. Therefore,
+sparse adaptive submissions can make a frame-count GOP span longer in media
+time: with one submitted sample every 500 ms, 60 pictures could span about 30
+seconds; with one every 1 second, about 60 seconds. These are conditional
+calculations, not observed Quick Sync GOP intervals. The MFT may insert earlier
+keyframes (for example, on scene changes), and its actual response to the
+configured maximum must be measured from encoded output.
+
+The encoder also exposes `VideoEncoder::request_keyframe()`. In the asynchronous
+worker it applies `CODECAPI_AVEncVideoForceKeyFrame` before `ProcessInput` for
+the next accepted input; the synchronous path has the corresponding request.
+The saved short pause/resume file contains a keyframe at 5.1507 s, consistent
+with a keyframe at the resume boundary. That is evidence for the tested resume
+request, not proof that the MFT always honors requests or that periodic
+keyframes remain bounded during long static intervals. The API is a next-input
+request and resets after that input. Microsoft describes `AVEncMPVGOPSize` as
+the maximum number of pictures between GOP headers and `AVEncVideoForceKeyFrame`
+as applying to the next MFT input frame. See [AVEncMPVGOPSize](https://learn.microsoft.com/windows/win32/codecapi/avencmpvgopsize-property), [AVEncVideoForceKeyFrame](https://learn.microsoft.com/en-us/windows/win32/medfound/codecapi-avencvideoforcekeyframe), and the [H.264 Video Encoder properties](https://learn.microsoft.com/en-us/windows/win32/medfound/h-264-video-encoder).
+
+No encoder policy was changed: the present evidence does not establish a
+compatibility or seek failure, and the existing media consists only of short
+clips. Before production integration, measure actual encoded keyframe PTS over
+a long static interval at the selected adaptive heartbeat, after a scene
+change, and after resume. If long gaps are confirmed, evaluate a media-time
+keyframe request policy using elapsed media time, and verify the requested
+frame's encoded clean-point/keyframe status. Keep the existing frame-count GOP
+setting as a maximum/fallback; do not infer effective cadence from configuration
+alone.
+
+### M4.2.7 matched resource benchmark plan
+
+No new benchmark was run in this preparation pass. The existing fixed/adaptive
+results are not a matched resource comparison and do not establish CPU, GPU, or
+energy savings. The next campaign should use clean Release binaries built from
+the same committed source and workload executable, verified by SHA-256 and
+embedded provenance. Keep adaptive mode in the experimental probe.
+
+Use a common 1280x720, 60 FPS maximum, 5 Mbps H.264 profile, the same audio
+configuration and the same deterministic workload timing for each fixed/adaptive
+pair. Use the current 500 ms adaptive heartbeat as the initial declared
+configuration; do not tune it during the comparison. Run three categories:
+
+| Category | Workload definition | Content verification |
+| --- | --- | --- |
+| Static | Unchanging synthetic desktop after opening frame | Opening image, heartbeat cadence, and no unexpected visual changes |
+| Intermittent | Deterministic document/code scrolling with recorded update schedule | Each scheduled change appears within the declared capture/encode latency bound |
+| Continuous motion | Deterministic independent motion workload with fixed update cadence | Decoded motion markers and expected source-update coverage |
+
+For each category, collect three paired fixed/adaptive repetitions under one
+power state and power plan, alternating pair order to reduce order bias. Before
+and after each run record AC/battery state, charge, plan, display refresh rate,
+thermal state if available, executable hashes, workload hash/configuration,
+and actual negotiated encoder profile. Use identical durations and audio
+stimulus per pair. Include idle and workload-only controls for each workload;
+keep their activity intervals synchronized to the recording interval. Preserve
+every failed run and classify provenance or harness failures separately from
+recording failures.
+
+Report per-run and aggregate CPU time and normalized process CPU, private bytes
+and working-set peaks/time series, WGC callbacks, GPU conversions, encoder
+submissions, intentional adaptive coalescing, capture losses, queue high-water
+marks, controller wake counts, output size, startup/shutdown time, and full media
+verification. Keep instrumented diagnostic runs separate from uninstrumented
+resource runs. Verify audio continuity and the same visual-change acceptance
+criteria for both modes; compare quality and resource results separately.
+
+Only report GPU activity or energy/power when the local sensor/tool has been
+checked for availability, units, sampling cadence, and repeatability. A missing
+or unreliable counter is marked unavailable; battery-percentage change, fewer
+encoded frames, and process CPU alone are not energy measurements. Do not
+change system power settings automatically. No hardware campaign is authorized
+by this plan while AC is offline; the current preflight observed AC offline,
+67% charge, Balanced plan, and approximately 4.7 GB free on C:. The short clean
+Release pause/resume check, including the queued-WGC pause-race correction, also
+remains pending until AC is actually online.
 
 ## M4.2.1 policy implementation and live-ordering constraint
 
