@@ -38,6 +38,16 @@ struct AdaptiveFramePacerConfig {
     int64_t max_static_interval_100ns = 0;
 };
 
+// An origin may be established by a compositor timestamp slightly ahead of
+// the current controller clock. Preserve that condition explicitly instead
+// of rebasing a negative clock value to zero.
+inline std::optional<int64_t> try_media_pts_since_origin(
+    int64_t session_pts_100ns, int64_t origin_session_pts_100ns) noexcept {
+    if (session_pts_100ns < 0 || origin_session_pts_100ns < 0 ||
+        session_pts_100ns < origin_session_pts_100ns) return std::nullopt;
+    return session_pts_100ns - origin_session_pts_100ns;
+}
+
 // One identity and lifecycle record travels with an encoded sample. A missing
 // duration means the live interval is still open; only the scheduler may close it.
 struct AdaptiveVideoSampleTiming {
@@ -94,7 +104,12 @@ public:
             if (!checked_add(active_->pts_100ns, next_min_interval_100ns(), earliest)) {
                 return std::nullopt;
             }
-            return (std::max)(earliest, pending_change_->source_pts_100ns);
+            const int64_t change_deadline = (std::max)(earliest, pending_change_->source_pts_100ns);
+            int64_t heartbeat = 0;
+            if (checked_add(active_->pts_100ns, config_.max_static_interval_100ns, heartbeat)) {
+                return (std::min)(change_deadline, heartbeat);
+            }
+            return change_deadline;
         }
         int64_t heartbeat = 0;
         if (!checked_add(active_->pts_100ns, config_.max_static_interval_100ns, heartbeat)) {
@@ -211,6 +226,18 @@ public:
                 return {AdaptiveFrameStatus::InvalidBoundary};
             }
             const int64_t scheduled_pts = (std::max)(earliest, pending_change_->source_pts_100ns);
+            int64_t heartbeat = 0;
+            if (!checked_add(active_->pts_100ns, config_.max_static_interval_100ns, heartbeat)) {
+                return {AdaptiveFrameStatus::InvalidBoundary};
+            }
+            // Do not let a compositor timestamp from the future suppress a
+            // heartbeat of the last admitted image. Keep the deferred change
+            // and its texture lease until it becomes legally schedulable.
+            if (heartbeat < scheduled_pts && now_pts_100ns >= heartbeat) {
+                const Candidate last_valid{active_->source_capture_id,
+                    active_->source_pts_100ns, AdaptiveFrameKind::StaticHeartbeat};
+                return schedule(last_valid, heartbeat, AdaptiveFrameStatus::Scheduled);
+            }
             if (now_pts_100ns < scheduled_pts) return {AdaptiveFrameStatus::NoDueSample};
 
             const Candidate change = *pending_change_;
@@ -225,7 +252,7 @@ public:
         }
         if (now_pts_100ns < deadline) return {AdaptiveFrameStatus::NoDueSample};
 
-        Candidate heartbeat{latest_capture_id_, latest_capture_pts_.value_or(active_->pts_100ns),
+        Candidate heartbeat{active_->source_capture_id, active_->source_pts_100ns,
                             AdaptiveFrameKind::StaticHeartbeat};
         return schedule(heartbeat, now_pts_100ns, AdaptiveFrameStatus::Scheduled);
     }

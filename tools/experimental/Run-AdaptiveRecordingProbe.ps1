@@ -2,11 +2,20 @@ param(
     [Parameter(Mandatory = $true)][string]$ProbePath,
     [Parameter(Mandatory = $true)][string]$OutputPath,
     [int]$TimeoutSeconds = 60,
+    [int]$PauseAfterMs = 0,
+    [int]$PauseDurationMs = 0,
+    [switch]$StopWhilePaused,
     [switch]$ReportDirtyRegions,
     [switch]$SkipEmptyDirtyRegions
 )
 
 $ErrorActionPreference = 'Stop'
+if (($PauseAfterMs -eq 0) -ne ($PauseDurationMs -eq 0)) {
+    throw 'PauseAfterMs and PauseDurationMs must be supplied together.'
+}
+if ($StopWhilePaused -and $PauseAfterMs -eq 0) {
+    throw 'StopWhilePaused requires PauseAfterMs and PauseDurationMs.'
+}
 $probe = (Resolve-Path -LiteralPath $ProbePath).Path
 $outputDirectory = Split-Path -Parent $OutputPath
 if (-not (Test-Path -LiteralPath $outputDirectory)) {
@@ -25,6 +34,10 @@ foreach ($existing in @($OutputPath, $stdoutPath, $stderrPath, $workloadPath, $d
 $arguments = '--output "{0}"' -f $OutputPath.Replace('"', '\"')
 if ($ReportDirtyRegions -or $SkipEmptyDirtyRegions) { $arguments += ' --report-dirty-regions' }
 if ($SkipEmptyDirtyRegions) { $arguments += ' --skip-empty-dirty-regions' }
+if ($PauseAfterMs -gt 0) {
+    $arguments += " --pause-after-ms=$PauseAfterMs --pause-duration-ms=$PauseDurationMs"
+}
+if ($StopWhilePaused) { $arguments += ' --stop-while-paused' }
 $process = Start-Process -FilePath $probe -ArgumentList $arguments -PassThru -WindowStyle Hidden `
     -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath
 

@@ -1,6 +1,6 @@
 # M4.2 Adaptive Capture: Feasibility and Design
 
-Status: **M4.2.3 audio progression policy and isolated WGC/loopback/Quick Sync probe implemented locally; the hardware trial is deferred. Adaptive recording is not production-integrated.**
+Status: **M4.2.5 lifecycle corrections and an opt-in experimental pause/resume path are implemented locally. Hardware confirmation remains pending AC. Adaptive recording is not production-integrated.**
 
 The fixed-FPS recording path remains the default and production behavior. The local-only `vfr_feasibility_probe` target is excluded from normal builds and exercises explicit sample timing through the installed Intel Quick Sync encoder and the project's Media Foundation Sink Writer.
 
@@ -120,8 +120,8 @@ and is not a benchmark or production recording path.
 | M4.2.1 adaptive scheduler policy | Implemented as an isolated, deterministic policy; not connected to production |
 | M4.2.2 bounded sample coordinator and live timing probe | Implemented and exercised in short synthetic hardware trials; production timing integration not started |
 | M4.2.3 independent audio progression and WGC/loopback experiment | First six-second WGC/loopback run passed packet, marker-count, boundary, and decode checks; single-run evidence only |
-| M4.2.4 WGC change/dirty-region optimizations | Not started |
-| M4.2.5 lifecycle and fallback correctness | Not started |
+| M4.2.4 WGC change/dirty-region research | Runtime capability confirmed; no conversion savings demonstrated; optimization deferred to M5 |
+| M4.2.5 lifecycle and fallback correctness | Scheduler corrections and opt-in probe pause/resume path implemented; local tests pass, hardware confirmation pending AC |
 | M4.2.6 player/seek compatibility | Not started |
 | M4.2.7 matched resource/energy comparison | Not started |
 | M4.2.8 production integration | Not started |
@@ -628,6 +628,48 @@ with dirty-region filtering disabled; do not repeat the dirty-region A/B yet.
 The final preflight found AC disconnected at 28% battery on Balanced, so no
 additional recording was run; hardware validation of the lifecycle correction
 remains pending an AC session.
+
+### M4.2.5 future-capture heartbeat and experimental pause/resume path
+
+The pacer now considers the earlier of a pending content-change deadline and
+the active image's heartbeat deadline. If a deferred compositor capture is
+timestamped in the future, a due heartbeat uses the last admitted capture and
+leaves the future change and its retained texture eligible for later admission.
+The probe's opening-origin handling now represents a session clock that is
+still before the WGC-derived origin as unavailable; it retains the opening
+surface and waits until the shared clock reaches the origin rather than
+clamping a negative relative time to zero. Deterministic tests cover the future
+heartbeat, later content change, future opening, and ahead-of-origin clock.
+
+The experimental probe accepts `--pause-after-ms=<media-ms>` and
+`--pause-duration-ms=<wall-ms>` to exercise its existing pause-aware shared
+clock. At pause, it closes the current video sample and audio watermark at one
+media cutoff, drains available pre-pause encoder outputs, and rejects capture
+and audio packets timestamped during the pause through the existing
+`SyncManager` mapping. On resume it advances the coordinator epoch while
+preserving old pending outputs, starts the next video sample at the same media
+boundary using the retained active image, requests a keyframe, and resumes
+audio at that boundary. Resume waits on the encoder capacity notification
+before admitting its keyframe; a zero-duration submission cancelled exactly
+at pause is reported as a failure. `--stop-while-paused` exercises the paused stop path;
+this intentionally produces a cancelled/incomplete probe outcome, not a
+successful full recording. Pause parameters are constrained to the six-second
+workload window. The sidecar records requested and observed QPC pause timing,
+media cutoff, and whether the shared clock remained paused at exit.
+
+This implements a software exercise path only. No pause/resume adaptive MP4
+has yet been recorded with WGC, WASAPI, Quick Sync, and the writer together.
+The clean Release hardware confirmation and stop-while-paused media check stay
+pending until AC is available; dirty-region filtering must remain disabled for
+that first confirmation.
+
+Local validation for this revision: Debug and Release `unit_tests` and
+`adaptive_recording_probe` targets built successfully; full CTest passed
+**396/396 in Debug** and **396/396 in Release**. MSVC emitted the existing
+C4324 alignment-padding warnings in `bounded_queue.h`. The local probe runner
+now exposes opt-in pause/resume and stop-while-paused controls while retaining
+its external timeout and evidence-preservation behavior. No hardware recording
+or hosted CI was run for this software validation.
 
 ## M4.2.0 feasibility validation record (historical)
 

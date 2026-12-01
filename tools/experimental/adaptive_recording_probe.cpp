@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cwchar>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -207,19 +208,36 @@ bool write_ready(Coordinator& coordinator, sr::MuxWriter& writer, uint64_t& writ
 int wmain(int argc, wchar_t** argv) {
     bool report_dirty_regions = false;
     bool skip_empty_dirty_regions = false;
+    int64_t pause_after_ms = 0;
+    int64_t pause_duration_ms = 0;
+    bool stop_while_paused = false;
     if (argc < 3 || wcscmp(argv[1], L"--output") != 0) {
-        std::wcerr << L"Usage: adaptive_recording_probe.exe --output <local.mp4> [--report-dirty-regions] [--skip-empty-dirty-regions]\n";
+        std::wcerr << L"Usage: adaptive_recording_probe.exe --output <local.mp4> [--report-dirty-regions] [--skip-empty-dirty-regions] [--pause-after-ms=N --pause-duration-ms=N [--stop-while-paused]]\n";
         return 2;
     }
     for (int index = 3; index < argc; ++index) {
         if (wcscmp(argv[index], L"--report-dirty-regions") == 0) report_dirty_regions = true;
         else if (wcscmp(argv[index], L"--skip-empty-dirty-regions") == 0) {
             report_dirty_regions = true; skip_empty_dirty_regions = true;
+        } else if (wcsncmp(argv[index], L"--pause-after-ms=", 17) == 0) {
+            wchar_t* end = nullptr;
+            pause_after_ms = std::wcstoll(argv[index] + 17, &end, 10);
+            if (!end || *end != L'\0' || pause_after_ms <= 0 || pause_after_ms > 5'000) return 2;
+        } else if (wcsncmp(argv[index], L"--pause-duration-ms=", 20) == 0) {
+            wchar_t* end = nullptr;
+            pause_duration_ms = std::wcstoll(argv[index] + 20, &end, 10);
+            if (!end || *end != L'\0' || pause_duration_ms <= 0 || pause_duration_ms > 60'000) return 2;
+        } else if (wcscmp(argv[index], L"--stop-while-paused") == 0) {
+            stop_while_paused = true;
         } else {
             std::wcerr << L"Unknown option: " << argv[index] << L"\n";
             return 2;
         }
     }
+    if ((pause_after_ms == 0) != (pause_duration_ms == 0) ||
+        (stop_while_paused && pause_after_ms == 0) ||
+        (pause_after_ms > 0 && pause_after_ms + pause_duration_ms >=
+            static_cast<int64_t>(kDurationSeconds) * 1'000)) return 2;
     const fs::path output(argv[2]);
     const fs::path directory = output.parent_path().empty() ? fs::current_path() : output.parent_path();
     std::error_code ec; fs::create_directories(directory, ec);
@@ -331,6 +349,18 @@ int wmain(int argc, wchar_t** argv) {
     std::map<uint64_t, sr::AdaptiveVideoSampleTiming> timing_by_id;
     std::deque<sr::AudioPacket> audio_preroll;
     int64_t origin_session_pts = -1;
+    std::shared_ptr<SourceFrame> opening_wait_source;
+    uint64_t pre_origin_coalesced_captures = 0;
+    bool pause_triggered = false;
+    bool pause_active = false;
+    int64_t pause_media_cutoff = -1;
+    int64_t pause_start_qpc = -1;
+    int64_t pause_end_qpc = -1;
+    int64_t pause_resume_duration_qpc = 0;
+    auto current_media_clock_pts = [&]() -> std::optional<int64_t> {
+        if (origin_session_pts < 0) return std::nullopt;
+        return sr::try_media_pts_since_origin(clock.now_pts(), origin_session_pts);
+    };
     bool failed = false;
     std::wstring failure_reason;
 
@@ -479,6 +509,19 @@ int wmain(int argc, wchar_t** argv) {
         sample_surface_pool();
         const auto wake_snapshot = wake->probe_snapshot();
         process_audio_packets();
+        if (opening_wait_source && clock.now_pts() >= origin_session_pts) {
+            const auto opening = pacer.observe_capture(opening_wait_source->id, 0, false,
+                encoder.input_capacity_available(), 0);
+            if (opening.status == sr::AdaptiveFrameStatus::Scheduled) {
+                handle_update(opening, opening_wait_source);
+            } else if (opening.status == sr::AdaptiveFrameStatus::EncoderUnavailable) {
+                if (!retained_sources.retain_opening(opening_wait_source)) fail(L"opening_source_retention");
+                update_surface_hold_peak();
+            } else {
+                fail(L"opening_origin_admission");
+            }
+            opening_wait_source.reset();
+        }
         while (auto frame = frames.try_pop()) {
             const int64_t source_pts = frame->pts;
             if (origin_session_pts < 0) {
@@ -494,13 +537,28 @@ int wmain(int argc, wchar_t** argv) {
                 if (failed) break;
             }
             if (source_pts < origin_session_pts) continue;
-            const int64_t now_media_pts = (std::max)(int64_t{0},
-                clock.now_pts() - origin_session_pts);
+            const int64_t session_now_pts = clock.now_pts();
             auto source = std::make_shared<SourceFrame>();
             source->id = ++capture_id;
             source->texture = std::move(frame->texture);
             source->lease = std::move(frame->surface_lease);
             const int64_t media_pts = source_pts - origin_session_pts;
+            if (session_now_pts < origin_session_pts) {
+                if (!opening_wait_source) {
+                    opening_wait_source = source;
+                    if (!retained_sources.retain_opening(source)) {
+                        fail(L"opening_source_retention"); break;
+                    }
+                } else {
+                    // The earliest image remains the immutable opening frame.
+                    // Captures arriving before its shared-clock origin is ready
+                    // are superseded by the next post-origin WGC frame.
+                    ++pre_origin_coalesced_captures;
+                }
+                update_surface_hold_peak();
+                continue;
+            }
+            const int64_t now_media_pts = session_now_pts - origin_session_pts;
             last_capture_source_pts = source_pts;
             last_capture_media_pts = media_pts;
             last_capture_clock_media_pts = now_media_pts;
@@ -530,12 +588,78 @@ int wmain(int argc, wchar_t** argv) {
         if (!drain_outputs()) break;
         process_audio_packets();
         if (origin_session_pts >= 0) {
-            const int64_t now_pts = (std::max)(int64_t{0}, clock.now_pts() - origin_session_pts);
+            const auto media_now = current_media_clock_pts();
+            if (media_now) {
+            const int64_t now_pts = *media_now;
             const auto update = pacer.advance(now_pts, encoder.input_capacity_available());
             if (update.status == sr::AdaptiveFrameStatus::Scheduled) handle_update(update);
             else if (update.status == sr::AdaptiveFrameStatus::InvalidState ||
                      update.status == sr::AdaptiveFrameStatus::InvalidBoundary) fail(L"pacer_advance");
             advance_audio();
+
+            if (!pause_triggered && pause_after_ms > 0 &&
+                now_pts >= pause_after_ms * 10'000) {
+                LARGE_INTEGER pause_qpc{}; QueryPerformanceCounter(&pause_qpc);
+                clock.pause_at_qpc(pause_qpc.QuadPart);
+                pause_start_qpc = pause_qpc.QuadPart;
+                pause_media_cutoff = clock.now_pts() - origin_session_pts;
+                const auto paused = pacer.pause(pause_media_cutoff);
+                if (paused.status != sr::AdaptiveFrameStatus::Paused) {
+                    fail(L"pacer_pause");
+                    clock.resume_at_qpc(pause_qpc.QuadPart);
+                }
+                else {
+                    cancelled_capture_count += paused.cancelled_captures;
+                    cancelled_capture_ids.insert(cancelled_capture_ids.end(),
+                        paused.cancelled_capture_ids.begin(), paused.cancelled_capture_ids.end());
+                    cancelled_submission_count += paused.cancelled_submissions;
+                    cancelled_submission_ids.insert(cancelled_submission_ids.end(),
+                        paused.cancelled_submission_ids.begin(), paused.cancelled_submission_ids.end());
+                    for (const auto id : paused.cancelled_capture_ids) retained_sources.cancel_capture(id);
+                    if (!paused.cancelled_submission_ids.empty())
+                        fail(L"zero_duration_pause_submission_cancelled");
+                    handle_update(paused);
+                    if (audio_clock.pause(pause_media_cutoff) != sr::AdaptiveAudioTimelineStatus::Ok)
+                        fail(L"audio_pause_boundary");
+                    advance_audio(true, pause_media_cutoff);
+                    if (!drain_outputs() || !write_ready(coordinator, writer, video_written, timing_by_id))
+                        fail(L"pause_encoder_drain");
+                    pause_active = true;
+                    pause_triggered = true;
+                }
+                if (stop_while_paused && pause_active) {
+                    stop_session_cutoff = clock.now_pts();
+                    break;
+                }
+            }
+            }
+        }
+        if (pause_active && !stop_while_paused) {
+            LARGE_INTEGER now_qpc{}; QueryPerformanceCounter(&now_qpc);
+            const int64_t duration_ticks = static_cast<int64_t>(
+                static_cast<long double>(pause_duration_ms) * qpc_freq.QuadPart / 1'000.0L);
+            if (now_qpc.QuadPart - pause_start_qpc >= duration_ticks) {
+                if (!encoder.register_input_capacity_waiter()) {
+                    (void)wake->wait_for_change(wake_snapshot.generation, std::chrono::milliseconds(1'000));
+                    continue;
+                }
+                const auto active_source = retained_sources.active();
+                if (!active_source) { fail(L"resume_source_missing"); break; }
+                clock.resume_at_qpc(now_qpc.QuadPart);
+                pause_end_qpc = now_qpc.QuadPart;
+                pause_resume_duration_qpc = pause_end_qpc - pause_start_qpc;
+                if (audio_clock.resume(pause_media_cutoff) != sr::AdaptiveAudioTimelineStatus::Ok) {
+                    fail(L"audio_resume_boundary"); break;
+                }
+                const auto resumed = pacer.resume(pause_media_cutoff, active_source->id);
+                if (resumed.status != sr::AdaptiveFrameStatus::Scheduled || !resumed.scheduled ||
+                    !coordinator.advance_epoch(pacer.epoch())) {
+                    fail(L"pacer_resume"); break;
+                }
+                encoder.request_keyframe();
+                handle_update(resumed, active_source);
+                pause_active = false;
+            }
         }
         if (coordinator.has_expired(clock.now_pts())) fail(L"unresolved_video_expired");
         if (failed) break;
@@ -543,16 +667,21 @@ int wmain(int argc, wchar_t** argv) {
         // Atomically observe capacity or register for its next transition before
         // choosing either a video or independent audio wait.
         const bool capacity_ready = encoder.register_input_capacity_waiter();
-        int64_t deadline_pts = origin_session_pts >= 0 ? pacer.next_deadline_pts(
+        int64_t deadline_pts = (!pause_active && current_media_clock_pts()) ? pacer.next_deadline_pts(
             capacity_ready).value_or(-1) : -1;
-        if (origin_session_pts >= 0) {
+        if (!pause_active && current_media_clock_pts()) {
             const auto audio_due = audio_clock.next_block_wakeup_pts(
                 mixer.next_block_pts_100ns(), kAudioBlockTicks,
                 coordinator.audio_admission_limit_100ns());
             if (audio_due && (deadline_pts < 0 || *audio_due < deadline_pts)) deadline_pts = *audio_due;
         }
         if (deadline_pts >= 0 && qpc_freq.QuadPart > 0) {
-            const int64_t now_media = (std::max)(int64_t{0}, clock.now_pts() - origin_session_pts);
+            const auto now_media_value = current_media_clock_pts();
+            if (!now_media_value) {
+                (void)wake->wait_for_change(wake_snapshot.generation, std::chrono::milliseconds(1));
+                continue;
+            }
+            const int64_t now_media = *now_media_value;
             const int64_t rem = deadline_pts - now_media;
             if (rem <= 0) continue;
             LARGE_INTEGER now_qpc{}; QueryPerformanceCounter(&now_qpc);
@@ -561,8 +690,22 @@ int wmain(int argc, wchar_t** argv) {
             (void)wake->wait_for_change_high_resolution_probe(wake_snapshot, qpc_deadline);
         } else {
             const ULONGLONG now_ms = GetTickCount64();
-            const auto until_watchdog = std::chrono::milliseconds(
-                now_ms < run_deadline ? run_deadline - now_ms : 1);
+            ULONGLONG wait_ms = now_ms < run_deadline ? run_deadline - now_ms : 1;
+            if (opening_wait_source && clock.now_pts() < origin_session_pts) {
+                const int64_t remaining_100ns = origin_session_pts - clock.now_pts();
+                const ULONGLONG until_origin_ms = static_cast<ULONGLONG>(
+                    (remaining_100ns + 9'999) / 10'000);
+                wait_ms = (std::min)(wait_ms, (std::max)(ULONGLONG{1}, until_origin_ms));
+            }
+            if (pause_active && !stop_while_paused) {
+                LARGE_INTEGER now_qpc{}; QueryPerformanceCounter(&now_qpc);
+                const int64_t duration_ticks = static_cast<int64_t>(
+                    static_cast<long double>(pause_duration_ms) * qpc_freq.QuadPart / 1'000.0L);
+                const int64_t remaining_ticks = duration_ticks - (now_qpc.QuadPart - pause_start_qpc);
+                wait_ms = remaining_ticks > 0 ? static_cast<ULONGLONG>(
+                    (static_cast<long double>(remaining_ticks) * 1'000.0L / qpc_freq.QuadPart)) : 1;
+            }
+            const auto until_watchdog = std::chrono::milliseconds((std::max)(ULONGLONG{1}, wait_ms));
             (void)wake->wait_for_change(wake_snapshot.generation, until_watchdog);
         }
     }
@@ -571,8 +714,11 @@ int wmain(int argc, wchar_t** argv) {
     if (stop_session_cutoff < 0) stop_session_cutoff = clock.now_pts();
     if (!workload_completed && !failed) fail(L"workload_timeout");
     if (origin_session_pts < 0 && !failed) fail(L"no_opening_video_frame");
-    const int64_t media_cutoff = origin_session_pts >= 0
-        ? (std::max)(int64_t{0}, stop_session_cutoff - origin_session_pts) : 0;
+    int64_t media_cutoff = 0;
+    if (origin_session_pts >= 0) {
+        if (stop_session_cutoff < origin_session_pts) fail(L"stop_before_shared_origin");
+        else media_cutoff = stop_session_cutoff - origin_session_pts;
+    }
     if (!touch(stop)) fail(L"workload_stop_signal");
     sample_surface_pool();
     capture.stop(); audio.stop();
@@ -721,6 +867,16 @@ int wmain(int argc, wchar_t** argv) {
                 << ", \"pacer_stop_status\": "; json_string(diagnostic_file, stop_status_name);
             diagnostic_file << ", \"coordinator_pending_before_cancel\": "
                 << coordinator_pending_before_cancel << "},\n";
+            diagnostic_file << "  \"lifecycle\": {\"pause_after_ms_requested\": " << pause_after_ms
+                << ", \"pause_duration_ms_requested\": " << pause_duration_ms
+                << ", \"stop_while_paused_requested\": " << (stop_while_paused ? "true" : "false")
+                << ", \"pause_triggered\": " << (pause_triggered ? "true" : "false")
+                << ", \"pause_media_cutoff_pts\": " << pause_media_cutoff
+                << ", \"pause_start_qpc\": " << pause_start_qpc
+                << ", \"pause_end_qpc\": " << pause_end_qpc
+                << ", \"pause_elapsed_qpc_ticks\": " << pause_resume_duration_qpc
+                << ", \"shared_clock_paused_at_exit\": " << (clock.is_paused() ? "true" : "false")
+                << "},\n";
             diagnostic_file << "  \"capture\": {\"wgc_frame_arrived_callbacks\": " << capture.wgc_frame_arrived_callbacks()
                 << ", \"wgc_frames_acquired\": " << capture.wgc_frames_acquired()
                 << ", \"converted_frames\": " << capture.frames_captured()
@@ -730,6 +886,7 @@ int wmain(int argc, wchar_t** argv) {
                 << ", \"texture_acquisition_failures\": " << capture.texture_acquisition_failures()
                 << ", \"resize_failures\": " << capture.resize_failures()
                 << ", \"frame_queue_peak\": " << frames.high_watermark()
+                << ", \"pre_origin_coalesced_captures\": " << pre_origin_coalesced_captures
                 << ", \"surface_pool_capacity\": " << surface_pool_capacity
                 << ", \"surface_pool_min_available\": " << min_surface_pool_available
                 << ", \"surface_pool_peak_leased\": " << (surface_pool_capacity - min_surface_pool_available)

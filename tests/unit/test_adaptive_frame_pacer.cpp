@@ -43,6 +43,49 @@ TEST(AdaptiveFramePacer, FutureCaptureWaitsUntilItsTimestampBeforeScheduling) {
     EXPECT_EQ(due.finalized->duration_100ns, 250 * kMs);
 }
 
+TEST(AdaptiveFramePacer, EarlierHeartbeatUsesLastAdmittedImageBeforeFutureChange) {
+    auto pacer = make_pacer(60, 500);
+    ASSERT_TRUE(pacer.observe_capture(10, 0, false, true, 0).scheduled.has_value());
+
+    const auto future = pacer.observe_capture(11, 700 * kMs, true, true, 600 * kMs);
+    EXPECT_EQ(future.status, sr::AdaptiveFrameStatus::FutureCapture);
+    EXPECT_EQ(pacer.next_deadline_pts(), std::optional<int64_t>(500 * kMs));
+
+    const auto heartbeat = pacer.advance(500 * kMs);
+    ASSERT_TRUE(heartbeat.finalized.has_value());
+    ASSERT_TRUE(heartbeat.scheduled.has_value());
+    EXPECT_EQ(heartbeat.scheduled->kind, sr::AdaptiveFrameKind::StaticHeartbeat);
+    EXPECT_EQ(heartbeat.scheduled->source_capture_id, 10u);
+    EXPECT_EQ(heartbeat.scheduled->source_pts_100ns, 0);
+    EXPECT_EQ(heartbeat.scheduled->pts_100ns, 500 * kMs);
+    EXPECT_EQ(pacer.next_deadline_pts(), std::optional<int64_t>(700 * kMs));
+
+    const auto changed = pacer.advance(700 * kMs);
+    ASSERT_TRUE(changed.finalized.has_value());
+    ASSERT_TRUE(changed.scheduled.has_value());
+    EXPECT_EQ(changed.scheduled->kind, sr::AdaptiveFrameKind::ContentChange);
+    EXPECT_EQ(changed.scheduled->source_capture_id, 11u);
+    EXPECT_EQ(changed.scheduled->pts_100ns, 700 * kMs);
+}
+
+TEST(AdaptiveFramePacer, FutureOpeningRemainsPendingUntilSharedClockReachesOrigin) {
+    auto pacer = make_pacer();
+    EXPECT_EQ(pacer.observe_capture(77, 50 * kMs, false, true, 49 * kMs).status,
+              sr::AdaptiveFrameStatus::FutureCapture);
+    EXPECT_EQ(pacer.next_deadline_pts(), std::optional<int64_t>(50 * kMs));
+    EXPECT_EQ(pacer.advance(49 * kMs).status, sr::AdaptiveFrameStatus::NoDueSample);
+    const auto opened = pacer.advance(50 * kMs);
+    ASSERT_TRUE(opened.scheduled.has_value());
+    EXPECT_EQ(opened.scheduled->source_capture_id, 77u);
+    EXPECT_EQ(opened.scheduled->kind, sr::AdaptiveFrameKind::Opening);
+}
+
+TEST(AdaptiveFramePacer, SharedClockAheadOfOpeningOriginIsUnavailableNotClamped) {
+    EXPECT_EQ(sr::try_media_pts_since_origin(999, 1'000), std::nullopt);
+    EXPECT_EQ(sr::try_media_pts_since_origin(1'000, 1'000), std::optional<int64_t>(0));
+    EXPECT_EQ(sr::try_media_pts_since_origin(1'250, 1'000), std::optional<int64_t>(250));
+}
+
 TEST(AdaptiveFramePacer, StopBeforeFutureCaptureCancelsItAndClosesAtCutoff) {
     auto pacer = make_pacer(60, 1'000);
     ASSERT_TRUE(pacer.observe_capture(1, 0, false, true, 0).scheduled.has_value());
