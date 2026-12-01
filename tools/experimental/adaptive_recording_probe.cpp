@@ -222,7 +222,8 @@ int wmain(int argc, wchar_t** argv) {
         } else if (wcsncmp(argv[index], L"--pause-after-ms=", 17) == 0) {
             wchar_t* end = nullptr;
             pause_after_ms = std::wcstoll(argv[index] + 17, &end, 10);
-            if (!end || *end != L'\0' || pause_after_ms <= 0 || pause_after_ms > 5'000) return 2;
+            if (!end || *end != L'\0' || pause_after_ms <= 0 || pause_after_ms >=
+                static_cast<int64_t>(kDurationSeconds) * 1'000) return 2;
         } else if (wcsncmp(argv[index], L"--pause-duration-ms=", 20) == 0) {
             wchar_t* end = nullptr;
             pause_duration_ms = std::wcstoll(argv[index] + 20, &end, 10);
