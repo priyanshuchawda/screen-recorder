@@ -1,6 +1,6 @@
 # M4.2 Adaptive Capture: Feasibility and Design
 
-Status: **M4.2.0 feasibility complete; production adaptive recording is not implemented.**
+Status: **M4.2.2 bounded coordinator and short live feasibility complete; production adaptive recording is not implemented.**
 
 The fixed-FPS recording path remains the default and production behavior. The local-only `vfr_feasibility_probe` target is excluded from normal builds and exercises explicit sample timing through the installed Intel Quick Sync encoder and the project's Media Foundation Sink Writer.
 
@@ -97,13 +97,28 @@ foreach ($ms in 250, 500, 1000, 2000) {
 
 The probe writes a per-sample CSV and a JSON summary beside each MP4. Keep these artifacts outside the repository; the JSON includes local media paths. The probe target is excluded from default builds and is not installed with `ScreenRecorder`.
 
+The M4.2.2 coordinator probe is also an excluded local target:
+
+```powershell
+cmake --build build-m42-vfr --config Release --target adaptive_live_coordinator_probe --parallel 1
+$mp4 = Join-Path $out 'adaptive-live-500ms.mp4'
+.\build-m42-vfr\Release\adaptive_live_coordinator_probe.exe --heartbeat-ms 500 $mp4
+if ($LASTEXITCODE -ne 0) { throw 'Adaptive coordinator probe failed' }
+ffmpeg -v error -i $mp4 -f null NUL
+ffprobe -v error -count_packets -show_entries stream=codec_name,codec_type,nb_read_packets -of json $mp4
+```
+
+Repeat with `--heartbeat-ms 1000` and a different output filename. This probe
+uses synthetic textures and silent PCM, requires a working hardware H.264 MFT,
+and is not a benchmark or production recording path.
+
 ## M4.2 phase status
 
 | Phase | Status |
 | --- | --- |
 | M4.2.0 source/API audit and Quick Sync/MP4 feasibility | Complete for one local Intel Quick Sync + Sink Writer + FFmpeg configuration, with limitations above |
 | M4.2.1 adaptive scheduler policy | Implemented as an isolated, deterministic policy; not connected to production |
-| M4.2.2 explicit durations in production pipeline | Not started |
+| M4.2.2 bounded sample coordinator and live timing probe | Implemented and exercised in short synthetic hardware trials; production timing integration not started |
 | M4.2.3 independent audio progression | Not started |
 | M4.2.4 WGC change/dirty-region optimizations | Not started |
 | M4.2.5 lifecycle and fallback correctness | Not started |
@@ -155,9 +170,11 @@ PTS ordering is therefore not required for this configuration. A production
 design still needs explicit limits for audio lead, retained samples and sample
 ownership, plus encoder-output identity handling. The short experiment does
 not establish how the writer behaves under larger skew or sustained pressure.
-Holding one raw GPU frame remains a candidate, but its texture-lease lifetime
-and capture-pool pressure also need measurement. Neither strategy is selected
-for production yet.
+Compressed-output retention is the provisional M4.2 strategy selected for
+further integration, not a production decision. Holding one raw GPU frame
+remains a fallback candidate if integration exposes a compressed-output
+ownership or timing limitation; its texture-lease lifetime and capture-pool
+pressure still need measurement.
 
 ### Short live interleave probe
 
@@ -253,6 +270,80 @@ raw evidence is not committed.
 - No application source changed after commit `1edb2ad` for these four baseline
   runs. No hosted CI/CD, installed-app modification, or shortcut modification
   was performed.
+
+### M4.2.2 bounded coordinator and integrated live probe — 2026-12-01
+
+Commit `20667e6143ce002c68bece2fbff3d11738d68034` adds
+`AdaptiveSampleCoordinator`, consolidates synchronous encoder PTS/duration
+metadata into one record, and adds an excluded local hardware probe. Production
+adaptive recording remains disabled and fixed-FPS behavior is unchanged.
+
+The coordinator joins each unique submission ID and lifecycle epoch with its
+source capture ID, PTS, optional finalized duration, encoded sample owner and
+payload-byte accounting. It accepts either output-before-duration or
+duration-before-output, but releases only the earliest video sample once both
+events are present. Unknown, duplicate, stale-epoch and PTS-mismatched output
+are explicit errors. Pending sample count, retained payload bytes, unresolved
+age and audio lead are bounded; a timeout is reported without silently
+discarding the pending sample. Audio progression remains independent of the
+video cadence, with pre-opening audio bounded from common media PTS zero.
+Ownership transfers when a ready sample is handed to the writer, and the
+coordinator's retained-byte count is released at that transfer. These are
+component-level bounds; they are not a measurement of all allocations held
+internally by the MFT, D3D driver or Sink Writer.
+
+The integrated probe uses one clean Release executable from the commit above,
+the Intel Quick Sync H.264 Encoder MFT on the Intel Iris Xe adapter, 1280x720
+NV12 input at a requested 60 FPS / 5 Mbps, dynamic synthetic luma changes at
+about 1.2 and 2.6 seconds, and a continuous four-second, timestamped silent
+PCM stream submitted in 10 ms blocks. The machine was on the Balanced plan at
+48% battery and discharging immediately before the trials; a later status
+check showed 44%. These are short exploratory battery trials, not AC reference
+or energy measurements, and the percentage change is not an energy estimate.
+
+| Configured heartbeat | Video samples | Change samples | Heartbeats | Max observed video duration | PCM submitted/written | AAC packets in MP4 | Peak retained compressed payload | Max writer call | Losses | Decode |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 500 ms | 9 | 2 | 6 | 516 ms | 400 / 400 | 188 | 1,122 B | 2.254 ms | 0 | Pass |
+| 1,000 ms | 6 | 2 | 3 | 1,010 ms | 400 / 400 | 188 | 1,122 B | 0.387 ms | 0 | Pass |
+
+Both trials reported the clean commit and Release configuration in their local
+manifests. All 15 encoded video outputs arrived before their duration was
+finalized in this event sequence; the reverse ordering is covered by the
+deterministic coordinator tests, not by these two hardware trials. No output
+identity errors occurred. The coordinator pending high-water mark was one,
+retained compressed payload high-water was 1,122 bytes, unresolved age peaked
+at 516 / 1,010 ms, audio lead peaked at 514 / 1,008 ms, and Sink Writer queue
+high-water was three packets. Encoder drain, writer finalization, contiguous
+video timing and all 400 PCM sample submissions passed in both trials.
+
+The realized heartbeat/sample intervals slightly exceeded the configured
+periods by up to 16 ms and 10 ms respectively. These values are observed
+scheduling behavior, not a hard maximum-latency guarantee. The probe reports a
+nominal 60 FPS encoder profile while the MP4 correctly contains sparse
+timestamps: FFprobe counted 9 H.264 packets over 4.000 seconds at 500 ms and 6
+over 4.000 seconds at 1,000 ms. FFmpeg decoded both complete files with exit
+code 0. FFmpeg `signalstats` showed the intended decoded luma transitions
+(YAVG 64 to 192 and back to 64) at the two dynamic changes. FFprobe counted
+188 AAC packets in each resulting MP4. This AAC packet count comes from
+parsing the encoded file; it is separate from the 400 PCM sample calls
+submitted to and written by the Sink Writer. The probe manifest intentionally
+leaves its AAC packet field null because the application does not observe
+encoded AAC packets directly.
+
+These results demonstrate short live compressed-output retention and bounded
+audio/video interleaving for this synthetic workload and encoder/writer setup.
+They do not establish real WGC surface-pool release, real loopback audio,
+repeated-run reliability, long-duration behavior, seeking/playback compatibility
+across players, resource savings or energy savings. Single trials per interval
+are insufficient to compare writer latency. Keep adaptive mode experimental.
+
+The two MP4 files, manifests, console output, FFmpeg decode output, and decoded
+frame signal statistics remain local at
+`C:\Users\Admin\Videos\Recordings\m4.2-live-local-evidence\2026-12-01`;
+none are committed. The local full Debug and Release CTest suites passed
+369/369 each for this source revision. The two excluded experimental probes
+also built successfully in Release. Hosted CI/CD was not run; main, the
+installed recorder and its shortcut were not changed.
 
 ## M4.2.0 feasibility validation record (historical)
 
