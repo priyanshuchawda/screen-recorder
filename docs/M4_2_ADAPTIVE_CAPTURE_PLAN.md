@@ -140,25 +140,24 @@ live frame/encoder owner.
 
 ### Duration ownership decision
 
-The preferred experiment—encode each visual change promptly, retain its
-compressed output until the next visual boundary, then set its final duration—
-is **not yet demonstrated safe with the current live writer**. The bounded
-writer orders samples by PTS among packets currently queued, but it has no
-watermark for video that has been encoded and is still pending duration
-finalization. Its consumer can therefore dequeue later-PTS audio before an
-earlier-PTS compressed video sample is submitted. A deterministic queue test
-reproduces that arrival ordering. The batch feasibility probe cannot expose
-this because it prebuilds and globally sorts the complete audio/video event
-list before enqueueing it.
+Before the live probe below, the preferred experiment—encode each visual
+change promptly, retain its compressed output until the next visual boundary,
+then set its final duration—had not been demonstrated safe with the live
+writer. The bounded writer orders samples by PTS among packets currently
+queued, but has no watermark for video whose duration is unresolved. A
+deterministic queue test reproduces the resulting arrival ordering. The batch
+feasibility probe could not expose this because it prebuilt and globally
+sorted the complete audio/video event list before enqueueing it.
 
-Before using compressed-output retention, a live design must add a bounded
-cross-stream admission watermark (or equivalent reorder stage) so the writer
-cannot pass an unresolved video PTS. It must also retain bounded output sample
-ownership and handle encoder output reordering by frame identity. No live
-hardware interleaving test has yet established those properties. Holding one
-raw GPU frame until the next boundary remains a fallback candidate, but its
-texture-lease lifetime and capture-pool pressure also need measurement. M4.2.1
-therefore selects neither strategy for production.
+The live test below shows the writer can pass audio whose PTS is later than an
+unresolved first video PTS in the tested bounded interval; global cross-stream
+PTS ordering is therefore not required for this configuration. A production
+design still needs explicit limits for audio lead, retained samples and sample
+ownership, plus encoder-output identity handling. The short experiment does
+not establish how the writer behaves under larger skew or sustained pressure.
+Holding one raw GPU frame remains a candidate, but its texture-lease lifetime
+and capture-pool pressure also need measurement. Neither strategy is selected
+for production yet.
 
 ### Short live interleave probe
 
@@ -176,10 +175,10 @@ does not assume that all cross-stream reversals are invalid or that a pass
 proves behavior for arbitrarily large skew. Run it in an externally timed
 process so a blocked synchronous Sink Writer can be terminated safely.
 
-The probe currently produces synthetic silence rather than loopback audio,
-does not use WGC, and is not a production scheduler or energy benchmark. Its
-hardware results and media verification are recorded below after clean Release
-provenance runs.
+The probe produces synthetic silence rather than loopback audio, does not use
+WGC, and is not a production scheduler or energy benchmark. The current clean
+Release hardware results and independent media verification are recorded
+below.
 
 ### Local validation
 
@@ -194,15 +193,67 @@ provenance runs.
   first expanded build caught them. The final focused Debug scheduler suite
   passed.
 - On 2026-12-01, the complete Visual Studio Debug and Release builds succeeded,
-  including `ScreenRecorder.exe`, and CTest passed **346/346 in Debug** and
-  **346/346 in Release**. The 23 added tests are included in those totals.
+  including `ScreenRecorder.exe`, and CTest passed **355/355 in Debug** and
+  **355/355 in Release**. These include the 31 adaptive policy tests.
 - Release build emitted existing MSVC C4324 padding warnings in
   `src/utils/bounded_queue.h`; no build errors occurred.
 - No M4.2 production code, fixed-FPS behavior, installed application, or
-  shortcut was changed. No live hardware recording or energy measurement was
-  performed in this phase.
+  shortcut was changed. The live feasibility probe is not an energy
+  measurement.
 
-## Local validation record
+### M4.2.2 live interleave results — 2026-12-01
+
+Four short Release runs used the clean binary built from commit
+`1edb2add40c07806509a36ca62711962a39f71a7` (SHA-256
+`F3165D7FDE5DB76B174446942288A55B7D5D925A2E7D53F8ED93277BA059B3BE`). The
+worktree was clean. Windows reported AC connected, 37% battery, and the
+Balanced power plan. Each run used the Intel Quick Sync H.264 Encoder MFT
+(`{4BE8D3C0-0515-4A37-AD55-E4BAE19AF471}`) associated with Intel Iris Xe.
+
+| Retention strategy | Heartbeat | Audio packets before first video | Last prior audio PTS | Peak writer queue | Max WriteSample | Writer losses | MP4 decode |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Raw NV12 surface | 500 ms | 56 | 550 ms | 3 packets / 5,760 B | 3.611 ms | 0 | Pass |
+| Compressed output | 500 ms | 52 | 510 ms | 3 packets / 5,760 B | 0.680 ms | 0 | Pass |
+| Raw NV12 surface | 1,000 ms | 103 | 1,020 ms | 3 packets / 5,760 B | 1.392 ms | 0 | Pass |
+| Compressed output | 1,000 ms | 101 | 1,000 ms | 2 packets / 3,840 B | 0.720 ms | 0 | Pass |
+
+All four runs observed strict cross-stream PTS reversal: audio samples with
+PTS later than the first video sample at PTS 0 were successfully written
+before that video sample. Each run wrote 200 AAC samples and 2 H.264 samples,
+drained the encoder, finalized the writer, and decoded without FFmpeg errors.
+FFprobe reported 2.000 seconds of video and 2.005313 seconds of audio/container
+duration. The first compressed sample was 290 bytes; the single retained raw
+NV12 surface was 1,382,400 bytes. The output MP4s were approximately 51 KB.
+
+This is direct evidence that this Sink Writer configuration accepts the
+observed bounded cross-stream PTS reversal and continuous audio while video
+duration is unresolved. It rejects the earlier assumption that the writer
+must be globally PTS-ordered. It does **not** prove arbitrary skew is safe or
+remove the need for a bounded policy: the probe covers two video samples, up
+to roughly one second of audio lead, one encoder/MFT/MP4 configuration, and
+synthetic silent PCM. It does not model real WGC texture leases, actual loopback
+audio, adverse writer throttling, long-running memory bounds, or encoder output
+reordering.
+
+The probe results alone do not select compressed retention for production.
+They show smaller retained sample bytes in this synthetic case, but do not
+provide a matched memory/energy comparison or production ownership proof. Keep
+both strategies experimental pending a bounded live coordinator design and
+tests for delayed/reordered encoder outputs, long duration, pressure,
+pause/resume, stop/drain, and larger audio/video skew.
+
+The four MP4s, `.live.json` manifests, stdout/stderr, and hashes are stored
+outside the repository at
+`C:\Users\Admin\Videos\Recordings\m4.2-live-local-evidence\2026-12-01`;
+raw evidence is not committed.
+
+- `ffmpeg -v error -i <file> -f null NUL` returned exit code 0 for all four
+  files. FFprobe confirmed H.264/AAC streams and the durations above.
+- No application source changed after commit `1edb2ad`; this update records
+  feasibility results only. No hosted CI/CD, installed-app modification, or
+  shortcut modification was performed.
+
+## M4.2.0 feasibility validation record (historical)
 
 - Windows x64, Visual Studio 18 2026, Windows SDK 10.0.26100.0.
 - Experimental probe target compiled in Debug and Release; normal `ScreenRecorder` app and all local test targets compiled in Debug and Release.
