@@ -657,19 +657,57 @@ successful full recording. Pause parameters are constrained to the six-second
 workload window. The sidecar records requested and observed QPC pause timing,
 media cutoff, and whether the shared clock remained paused at exit.
 
-This implements a software exercise path only. No pause/resume adaptive MP4
-has yet been recorded with WGC, WASAPI, Quick Sync, and the writer together.
-The clean Release hardware confirmation and stop-while-paused media check stay
-pending until AC is available; dirty-region filtering must remain disabled for
-that first confirmation.
+This path has now been exercised with actual WGC, WASAPI loopback, Quick Sync,
+and the MP4 writer on AC/Balanced, with dirty-region filtering disabled. The
+six-second normal adaptive recording from the prior clean build passed the
+independent verifier. The first pause/resume attempt was rejected by the probe
+argument parser because it capped pause start at 5 seconds even though the
+documented workload window allowed later values. Its preserved empty stdout/
+stderr and flag artifacts remain in the local evidence folder. The parser now
+allows any positive pause start before the six-second workload boundary, while
+still requiring pause start plus duration to fit in that window.
 
-Local validation for this revision: Debug and Release `unit_tests` and
-`adaptive_recording_probe` targets built successfully; full CTest passed
-**396/396 in Debug** and **396/396 in Release**. MSVC emitted the existing
-C4324 alignment-padding warnings in `bounded_queue.h`. The local probe runner
-now exposes opt-in pause/resume and stop-while-paused controls while retaining
-its external timeout and evidence-preservation behavior. No hardware recording
-or hosted CI was run for this software validation.
+A six-second pause/resume hardware trial requested pause at 5,150 ms for 400
+ms. The pause was observed for 401.4848 ms; the common media cutoff excluded
+the paused wall time. It wrote and accounted for 64/64 encoder outputs and
+video samples plus 565 audio samples, with no capture drops, missed refresh
+deadlines, writer losses, pending coordinator entries, or timestamp gaps and
+overlaps. The pool peaked at 2 of 18 leased surfaces and retained allocation
+peak was 1,250,000 bytes. The independent verifier passed full decode, strict
+per-stream PTS/DTS ordering, stop-boundary checks, no FFmpeg timestamp warnings,
+and all three marker matches. Decoded-content A/V error had 3.4 ms median and
+6.75 ms maximum (40 ms threshold). One of three audio markers fell outside the
+separate IAudioClock source-reference tolerance; the decoded content pair
+remained within acceptance. This run used the parser correction before its
+commit, so its sidecar records a dirty tree and is exploratory rather than
+clean-provenance evidence.
+
+The first stop-while-paused hardware attempt finalized a partial file but was
+misclassified as `workload_timeout`; diagnostics showed the workload process
+still active when its exit code was sampled, before the later shutdown wait.
+That artifact is preserved. The probe now records
+`intentional_stop_while_paused`, signals the workload stop file, waits for the
+workload process to exit before sampling its code, and records the paused-exit
+state. A repeat on AC/Balanced produced an intentionally incomplete outcome
+with `pause_triggered=true`, `stopped_while_paused=true`, and the shared media
+clock paused at exit. It wrote/drained 88/88 encoder outputs and video samples,
+515 audio samples, with zero writer losses or unresolved coordinator entries;
+the writer finalized and the workload exited with code 0. The separate VFR
+verifier passed full decode, per-stream PTS/DTS order, cutoff checks, no gaps or
+overlaps, no FFmpeg timestamp warnings, and 3 marker pairs with 17.067 ms
+maximum decoded-content A/V offset. The overall probe outcome remains failed
+by design because this is a deliberately stopped partial recording. Its sidecar
+was captured while the stop-classification fix was uncommitted and marks the
+tree dirty; the raw result is useful exploratory lifecycle evidence.
+
+Local validation after the probe corrections: the Release and Debug
+`adaptive_recording_probe` targets built, and full CTest passed **396/396 in
+Debug** and **396/396 in Release**. MSVC emitted the existing C4324
+alignment-padding warnings in `bounded_queue.h`. The stop-while-paused
+classification and process-exit handling were also exercised by the hardware
+probe; the main desktop adaptive path remains disabled. No hosted CI,
+deployment, installed-app change, or shortcut change was performed. MP4,
+sidecar, and workload evidence remain in the local external evidence folder.
 
 ## M4.2.0 feasibility validation record (historical)
 

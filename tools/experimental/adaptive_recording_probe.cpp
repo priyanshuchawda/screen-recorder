@@ -354,6 +354,7 @@ int wmain(int argc, wchar_t** argv) {
     uint64_t pre_origin_coalesced_captures = 0;
     bool pause_triggered = false;
     bool pause_active = false;
+    bool stopped_while_paused = false;
     int64_t pause_media_cutoff = -1;
     int64_t pause_start_qpc = -1;
     int64_t pause_end_qpc = -1;
@@ -630,6 +631,7 @@ int wmain(int argc, wchar_t** argv) {
                 }
                 if (stop_while_paused && pause_active) {
                     stop_session_cutoff = clock.now_pts();
+                    stopped_while_paused = true;
                     break;
                 }
             }
@@ -713,7 +715,9 @@ int wmain(int argc, wchar_t** argv) {
 
     const bool workload_completed = WaitForSingleObject(process.hProcess, 0) == WAIT_OBJECT_0;
     if (stop_session_cutoff < 0) stop_session_cutoff = clock.now_pts();
-    if (!workload_completed && !failed) fail(L"workload_timeout");
+    if (!workload_completed && !failed) {
+        fail(stopped_while_paused ? L"intentional_stop_while_paused" : L"workload_timeout");
+    }
     if (origin_session_pts < 0 && !failed) fail(L"no_opening_video_frame");
     int64_t media_cutoff = 0;
     if (origin_session_pts >= 0) {
@@ -805,8 +809,13 @@ int wmain(int argc, wchar_t** argv) {
         writer_stats.samples_written != video_written + audio_written) {
         fail(L"writer_accounting_mismatch");
     }
+    if (WaitForSingleObject(process.hProcess, 2'000) == WAIT_TIMEOUT) {
+        fail(L"workload_stop_timeout");
+        TerminateProcess(process.hProcess, ERROR_TIMEOUT);
+        WaitForSingleObject(process.hProcess, 2'000);
+    }
     DWORD workload_exit = 0; GetExitCodeProcess(process.hProcess, &workload_exit);
-    if (workload_exit != 0) fail(L"workload_failed");
+    if (workload_exit != 0 && workload_exit != STILL_ACTIVE) fail(L"workload_failed");
     close_workload();
     const fs::path workload_log = output.parent_path() /
         (output.filename().wstring() + L".workload.log");
@@ -871,6 +880,7 @@ int wmain(int argc, wchar_t** argv) {
             diagnostic_file << "  \"lifecycle\": {\"pause_after_ms_requested\": " << pause_after_ms
                 << ", \"pause_duration_ms_requested\": " << pause_duration_ms
                 << ", \"stop_while_paused_requested\": " << (stop_while_paused ? "true" : "false")
+                << ", \"stopped_while_paused\": " << (stopped_while_paused ? "true" : "false")
                 << ", \"pause_triggered\": " << (pause_triggered ? "true" : "false")
                 << ", \"pause_media_cutoff_pts\": " << pause_media_cutoff
                 << ", \"pause_start_qpc\": " << pause_start_qpc
