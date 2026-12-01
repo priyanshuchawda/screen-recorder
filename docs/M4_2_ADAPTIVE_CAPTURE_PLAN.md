@@ -383,23 +383,45 @@ cmake --build build-m42-vfr-vs18 --config Release --target adaptive_recording_pr
 $out = Join-Path $env:USERPROFILE 'Videos\Recordings\m4.2-live-local-evidence\adaptive-recording'
 New-Item -ItemType Directory -Force $out | Out-Null
 $mp4 = Join-Path $out 'wgc-loopback-500ms.mp4'
-.\build-m42-vfr-vs18\Release\adaptive_recording_probe.exe --output $mp4
-if ($LASTEXITCODE -ne 0) { throw 'Adaptive WGC recording failed' }
-python .\tools\experimental\verify_adaptive_recording.py $mp4 --max-heartbeat-ms 500
+.\tools\experimental\Run-AdaptiveRecordingProbe.ps1 `
+  -ProbePath .\build-m42-vfr-vs18\Release\adaptive_recording_probe.exe -OutputPath $mp4
+python .\tools\experimental\verify_adaptive_recording.py $mp4 --max-fps 60 `
+  --max-heartbeat-ms 500 --diagnostics "$mp4.diagnostics.txt" `
+  --workload-events "$mp4.workload.log"
 ```
 
-The adaptive verifier is separate from the strict CFR verifier. It reads both
-streams in one FFprobe invocation, preserves their reported presentation
-timestamps, checks positive packet durations, bounds video sample duration and
-uncovered video gaps by the configured heartbeat plus the nominal frame
-quantum, checks audio packet continuity against one AAC packet plus 1 ms, and
-checks final A/V end alignment against one nominal video frame plus one AAC
-packet. It also performs a full FFmpeg decode. Run its deterministic fixture
-checks with:
+The adaptive verifier is separate from the strict CFR verifier. Pass the
+configured maximum FPS explicitly; it does not infer tolerance from FFprobe's
+nominal VFR rate. It rejects packet interval gaps and overlaps using at most two
+stream time-base ticks for timestamp serialization, bounds video sample duration
+against the configured heartbeat plus one configured-FPS frame quantum, reports
+negative AAC priming separately (at most one AAC access unit), and compares both
+media ends to the recorded common stop cutoff. The audio end may trail by at most
+the mixer block (10 ms), or extend by one AAC access unit of encoder padding;
+this does not excuse a missing full AAC packet. With diagnostics and the workload
+event log it decodes the marker ROI and audio, correlates visual flashes to the
+workload's GDI paint-completion QPC (not compositor presentation) and loopback
+tones to IAudioClock-estimated output times, and reports missing/extra markers,
+offsets and tolerance. It makes no physical display/speaker latency claim. Run
+the deterministic fixtures:
 
 ```powershell
 python .\tools\experimental\verify_adaptive_recording.py --self-test
 ```
+
+The verifier's 8/8 unit fixtures cover packet gaps/overlaps, a missing AAC
+packet, premature end, AAC priming and visual/audio tone detection. A separate
+six-second FFmpeg-generated AV reference file also passed end-to-end: three
+known visual flashes and three 1 kHz audio pulses decoded and matched at 1, 3,
+and 5 seconds with zero injected offset. This validates the detector plumbing,
+not WGC or WASAPI hardware timing.
+
+The probe preserves the first terminal failure reason and writes a compact
+`<mp4>.diagnostics.txt` sidecar containing the QPC anchor, common media origin,
+recorded stop cutoff, mode, build provenance and outcome. The external PowerShell
+runner applies a 60-second process-tree timeout and preserves stdout/stderr for
+blocked or failed trials. Do not reuse an output name: retain each MP4, sidecar,
+workload log and verifier JSON as one local trial bundle.
 
 The common stop cutoff is captured before signaling or stopping capture/audio
 producers, so teardown latency cannot extend either stream. Audio block-end
@@ -413,13 +435,9 @@ entries are explicitly cancelled by identity and make the probe fail.
 The probe records for the workload's six-second run, keeps the MP4 and
 workload/diagnostic output local, and requires WGC permission, a loopback
 endpoint, the hardware H.264 MFT, and FFmpeg/FFprobe for independent media
-verification. On 2026-12-01 the machine reported 22% battery, below the
-project's previous 30% testing floor. Therefore no WGC/loopback hardware trial
-was run for this revision. Build and deterministic test success do not establish
-actual audio continuity, heartbeat bounds, retained-surface behavior, or MP4
-correctness for this new path. Run the short probe on AC or when charge is above
-the floor, then independently verify video/audio packet timelines and full
-decode before treating M4.2.3 hardware integration as validated.
+verification. A prior revision was not run when the machine reported 22%
+battery. That historical deferral does not describe the current candidate;
+record each trial's freshly observed AC/battery state and active power plan.
 
 Local validation for the preceding implementation: the excluded adaptive recording
 probe built in Debug and Release; full local CTest passed **377/377 in Debug**

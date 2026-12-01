@@ -252,7 +252,10 @@ int wmain(int argc, wchar_t** argv) {
     bool failed = false;
     std::wstring failure_reason;
 
-    auto fail = [&](const wchar_t* reason) { failed = true; failure_reason = reason; };
+    auto fail = [&](const wchar_t* reason) {
+        if (!failed) failure_reason = reason;
+        failed = true;
+    };
     auto sample_surface_pool = [&] {
         min_surface_pool_available = (std::min)(min_surface_pool_available,
             capture.nv12_surface_pool_available());
@@ -382,6 +385,7 @@ int wmain(int argc, wchar_t** argv) {
     };
 
     LARGE_INTEGER qpc_freq{}; QueryPerformanceFrequency(&qpc_freq);
+    const int64_t clock_anchor_qpc = clock.anchor_qpc();
     const ULONGLONG run_deadline = GetTickCount64() + (kDurationSeconds + 8) * 1000;
     int64_t stop_session_cutoff = -1;
     while (!failed && GetTickCount64() < run_deadline) {
@@ -559,9 +563,32 @@ int wmain(int argc, wchar_t** argv) {
     DWORD workload_exit = 0; GetExitCodeProcess(process.hProcess, &workload_exit);
     if (workload_exit != 0) fail(L"workload_failed");
     close_workload();
+    const fs::path workload_log = output.parent_path() /
+        (output.filename().wstring() + L".workload.log");
+    fs::rename(events, workload_log, ec);
+    if (ec) fail(L"workload_log_preservation");
 
+    const fs::path diagnostics = output.parent_path() /
+        (output.filename().wstring() + L".diagnostics.txt");
+    std::wofstream diagnostic_file(diagnostics, std::ios::trunc);
+    const wchar_t* failure_text = failure_reason.empty() ? L"none" : failure_reason.c_str();
+    if (diagnostic_file) {
+        diagnostic_file << L"event=adaptive_recording_probe_result outcome=" << (failed ? L"failed" : L"complete")
+            << L" failure=" << failure_text << L" build_commit=" << SR_BUILD_COMMIT
+            << L" tree_state=" << SR_BUILD_TREE_STATE
+            << L" clock_anchor_qpc=" << clock_anchor_qpc
+            << L" clock_qpc_frequency=" << qpc_freq.QuadPart
+            << L" media_origin_session_pts=" << origin_session_pts
+            << L" media_stop_cutoff_pts=" << media_cutoff
+            << L" duration_seconds=" << kDurationSeconds << L" fps=" << kFps
+            << L" heartbeat_ms=500 workload_events_file=" << workload_log.filename().wstring() << L"\n";
+        diagnostic_file.flush();
+        if (!diagnostic_file) fail(L"diagnostics_write");
+    } else {
+        fail(L"diagnostics_open");
+    }
     std::wcout << L"event=adaptive_recording_probe_result outcome=" << (failed ? L"failed" : L"complete")
-        << L" failure=" << failure_reason << L" build_commit=" << SR_BUILD_COMMIT
+        << L" failure=" << failure_text << L" build_commit=" << SR_BUILD_COMMIT
         << L" tree_state=" << SR_BUILD_TREE_STATE << L" power="
         << (power.ACLineStatus == 1 ? L"AC" : L"battery_or_unknown")
         << L" battery_percent=" << static_cast<unsigned>(power.BatteryLifePercent)
@@ -609,6 +636,11 @@ int wmain(int argc, wchar_t** argv) {
         << L" writer_queue_peak_bytes=" << writer_stats.queue.queued_bytes_high_watermark
         << L" writer_max_call_us=" << writer_stats.write_max_us
         << L" writer_finalized=" << (writer_finalized ? 1 : 0)
+        << L" clock_anchor_qpc=" << clock_anchor_qpc
+        << L" clock_qpc_frequency=" << qpc_freq.QuadPart
+        << L" media_origin_session_pts=" << origin_session_pts
+        << L" media_stop_cutoff_pts=" << media_cutoff
+        << L" workload_events_file=" << workload_log.filename().wstring()
         << L" workload_exit=" << workload_exit
         << L" output=" << output.wstring() << L"\n";
     return failed ? 15 : 0;
