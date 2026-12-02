@@ -307,9 +307,11 @@ bool validate_workload_events(const fs::path& path, std::string& reason) {
     return true;
 }
 
-bool validate_adaptive_trace_artifacts(const fs::path& root, bool& adaptive_mode,
-                                      bool& trace_complete, std::string& reason) {
-    adaptive_mode = false;
+bool validate_recording_artifacts(const fs::path& root, bool expect_adaptive,
+                                  bool& recording_mode_verified, bool& trace_required,
+                                  bool& trace_complete, std::string& reason) {
+    recording_mode_verified = false;
+    trace_required = expect_adaptive;
     trace_complete = false;
     std::error_code ec;
     for (fs::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
@@ -319,8 +321,11 @@ bool validate_adaptive_trace_artifacts(const fs::path& root, bool& adaptive_mode
             std::ifstream input(path, std::ios::binary);
             std::string line;
             while (std::getline(input, line)) {
-                if (line.find("event=recording_mode cadence=adaptive_experimental") != std::string::npos) {
-                    adaptive_mode = true;
+                const auto expected_mode = expect_adaptive
+                    ? "event=recording_mode cadence=adaptive_experimental"
+                    : "event=recording_mode cadence=fixed_fps";
+                if (line.find(expected_mode) != std::string::npos) {
+                    recording_mode_verified = true;
                     break;
                 }
             }
@@ -339,14 +344,21 @@ bool validate_adaptive_trace_artifacts(const fs::path& root, bool& adaptive_mode
         }
     }
     if (ec) { reason = "artifact_scan_failed"; return false; }
-    if (!adaptive_mode) { reason = "adaptive_mode_not_verified"; return false; }
+    if (!recording_mode_verified) {
+        reason = expect_adaptive ? "adaptive_mode_not_verified" : "fixed_fps_mode_not_verified";
+        return false;
+    }
+    if (!expect_adaptive) {
+        reason = "audio_trace_not_required_for_fixed_fps";
+        return true;
+    }
     if (!trace_complete) { reason = "audio_trace_incomplete_or_missing"; return false; }
     reason = "complete";
     return true;
 }
 int wmain(int argc, wchar_t** argv) {
-    if (argc < 5 || argc > 7) {
-        std::wcerr << L"usage: runner.exe <ScreenRecorder.exe> <benchmark_workload.exe> <empty-output-dir> <loopback|both|both-muted> [pause] [--force-cover-zorder-race]\n";
+    if (argc < 5 || argc > 8) {
+        std::wcerr << L"usage: runner.exe <ScreenRecorder.exe> <benchmark_workload.exe> <empty-output-dir> <loopback|both|both-muted> [pause] [--expect-fixed-fps] [--force-cover-zorder-race]\n";
         return 2;
     }
     const bool loopback_only = _wcsicmp(argv[4], L"loopback") == 0;
@@ -355,10 +367,13 @@ int wmain(int argc, wchar_t** argv) {
     const bool mute_microphone = _wcsicmp(argv[4], L"both-muted") == 0;
     bool exercise_pause = false;
     bool force_cover_zorder_race = false;
+    bool expect_adaptive = true;
     for (int i = 5; i < argc; ++i) {
         if (_wcsicmp(argv[i], L"pause") == 0) exercise_pause = true;
         else if (_wcsicmp(argv[i], L"--force-cover-zorder-race") == 0)
             force_cover_zorder_race = true;
+        else if (_wcsicmp(argv[i], L"--expect-fixed-fps") == 0)
+            expect_adaptive = false;
         else return 2;
     }
     if (!loopback_only && !both_sources) return 2;
@@ -416,7 +431,7 @@ int wmain(int argc, wchar_t** argv) {
         CloseHandle(wp.hThread); CloseHandle(wp.hProcess); DestroyWindow(cover); return 7;
     }
 
-    SetEnvironmentVariableW(L"SR_AUDIO_PATH_TRACE", L"1");
+    SetEnvironmentVariableW(L"SR_AUDIO_PATH_TRACE", expect_adaptive ? L"1" : L"0");
     SetEnvironmentVariableW(L"SR_AUDIO_PATH_TRACE_LOOPBACK_ONLY", loopback_only ? L"1" : L"0");
     PROCESS_INFORMATION ap{};
     if (!launch(app.wstring(), L"", ap)) {
@@ -537,18 +552,21 @@ int wmain(int argc, wchar_t** argv) {
     size_t mp4_count = 0;
     for (const auto& e : fs::directory_iterator(out, ec))
         if (e.is_regular_file() && e.path().extension() == L".mp4") ++mp4_count;
-    bool adaptive_mode_verified = false, audio_trace_complete = false;
-    std::string adaptive_trace_result;
-    const bool adaptive_trace_valid = validate_adaptive_trace_artifacts(
-        out, adaptive_mode_verified, audio_trace_complete, adaptive_trace_result);
+    bool recording_mode_verified = false, audio_trace_required = false, audio_trace_complete = false;
+    std::string recording_artifact_result;
+    const bool recording_artifacts_valid = validate_recording_artifacts(
+        out, expect_adaptive, recording_mode_verified, audio_trace_required,
+        audio_trace_complete, recording_artifact_result);
     std::wofstream report(out / L"runner-report.txt", std::ios::trunc);
     report << L"workload_exit=" << workload_exit << L"\n"
            << L"workload_process_exited=" << (workload_wait == WAIT_OBJECT_0) << L"\n"
            << L"workload_event_log_valid=" << event_log_valid << L"\n"
            << L"workload_event_log_result=" << event_log_result.c_str() << L"\n"
-           << L"adaptive_mode_verified=" << adaptive_mode_verified << L"\n"
+           << L"expected_recording_mode=" << (expect_adaptive ? L"adaptive_experimental" : L"fixed_fps") << L"\n"
+           << L"recording_mode_verified=" << recording_mode_verified << L"\n"
+           << L"audio_trace_required=" << audio_trace_required << L"\n"
            << L"audio_trace_complete=" << audio_trace_complete << L"\n"
-           << L"adaptive_trace_result=" << adaptive_trace_result.c_str() << L"\n"
+           << L"recording_artifact_result=" << recording_artifact_result.c_str() << L"\n"
            << L"pause_resume_requested=" << exercise_pause << L"\n"
            << L"pause_resume_passed=" << pause_passed << L"\n"
            << L"audio_mode=" << (loopback_only ? L"loopback_only" :
@@ -575,7 +593,7 @@ int wmain(int argc, wchar_t** argv) {
     CloseHandle(ap.hThread); CloseHandle(ap.hProcess); CloseHandle(wp.hThread); CloseHandle(wp.hProcess);
     DestroyWindow(cover); UnregisterClassW(kCoverClass, wc.hInstance);
     return workload_exit == 0 && workload_wait == WAIT_OBJECT_0 && event_log_valid &&
-        adaptive_trace_valid && coverage_during && !coverage_failure && covered_after && pause_passed && stopped &&
+        recording_artifacts_valid && coverage_during && !coverage_failure && covered_after && pause_passed && stopped &&
         app_wait == WAIT_OBJECT_0 && mp4_count == 1 ? 0 : 10;
 }
 

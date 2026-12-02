@@ -1411,3 +1411,24 @@ Independent adaptive verification passed: 429 video packets and 678 AAC packets,
 
 The earlier rejected AC recording is preserved beside the corrected run. This is one short functional confirmation under the user-selected Power Saver setting while charging; it is not a power or energy comparison and does not establish repeated reliability. Raw MP4s, sidecars, traces, verifier output, and runner reports remain local under the dated M4.2.9 evidence folder.
 The ordinary retest did not naturally trigger the intermittent z-order race, so the runner gained a local-only `--force-cover-zorder-race` option to test the recovery deterministically before recording begins. The first forced exercise showed that promoting the workload with `HWND_TOPMOST` alone did not repair this shared topmost ordering; that rejected trial is preserved. Recovery now inserts the privacy cover behind the synthetic workload while leaving it in the topmost band, flushes composition, and reruns all strict samples. The next forced run confirmed `cover_zorder_race_injected=1`, recovery attempted and succeeded, zero coverage mismatches, all 25 samples passed, and runner exit code 0. Independent verification also passed: 433 video packets, 679 AAC packets, full decode, no gaps/overlaps, 7/7 visual and audio markers, maximum decoded A/V offset **19.383 ms**, and 4,256/4,256 trace rows exported with zero drops. The Power Saver-on/AC functional smoke and the deterministic harness regression both pass; this remains a single short hardware session, not a power-efficiency comparison.
+### 2026-12-02 Normal (fixed-FPS) charging comparison
+
+At the user's direction, a short Normal-mode desktop run was completed on AC without changing Windows power settings or the power plan. The runner temporarily selected the app's fixed-FPS mode at 720p60 with loopback audio, no camera overlay, and the same 14-second synthetic marker workload used by the app's opt-in Power Saver/adaptive run. The settings INI was restored byte-for-byte (SHA-256 before/after: `947F490641110541693E1D56E6F7E218F98195C2C6745B0B5F22D658CC0D8E1F`). AC was online at 80% battery; 9.25 GB was free before the run. No `powercfg` command or Windows power-setting change was made.
+
+The desktop runner confirmed `cadence=fixed_fps`, full synthetic screen coverage before/during/after recording, all 420 workload updates, seven visual and seven audio source marker events, successful Stop, clean app exit, and exactly one MP4. The Release app diagnostic identifies source commit `83503c56e884e2062322694cfb75b6fbc841219b` and a clean application build tree.
+
+| Fixed-FPS media check | Result |
+| --- | --- |
+| Independent packet verifier | Pass (`--max-fps 60`) |
+| Video / AAC packets | 868 / 678 |
+| Video / audio end | 14.466667 s / 14.464000 s (audio ends 2.667 ms earlier) |
+| Maximum video sample | 16.667 ms |
+| Stream gaps, overlaps, PTS/DTS errors | None |
+| FFmpeg full decode / timestamp warnings | Pass / none |
+| Session accounting | 868/868 encoder inputs accepted and outputs produced; zero capture, encoder, audio, writer or drain errors |
+
+The comparable app Power Saver/adaptive AC run (`../power-saver-charging/run03-fixed`) had 429 video packets over 14.467866 s, versus 868 fixed-FPS packets over 14.466667 s: about 50.6% fewer video submissions in that adaptive trial. This is a sample-count comparison, not a CPU, energy, quality or repeatability claim. Adaptive output size was 6.50 MB and fixed-FPS output size was 13.81 MB for these two files; the single pair is exploratory.
+
+The fixed-FPS sidecar verifier passed packet integrity and decoding. The desktop CFR diagnostic does not currently export the common QPC origin and stop-cutoff fields required for the decoded marker-ID A/V scorer, so this run establishes source marker/workload execution and continuous packet timelines, but **does not establish decoded-content A/V marker alignment**. The earlier adaptive run's 7/7 decoded marker matching (maximum 33.350 ms) remains the available content-synchronization result for app Power Saver mode. This format-specific diagnostics gap is recorded for follow-up rather than filled with inferred timestamps.
+
+Local runner target builds passed in Debug and Release. The Normal-mode recording and verifier JSON remain local at `../m429-final-confirmation-20261202/normal-mode-charging/run01`; no recording or settings were added to Git.
