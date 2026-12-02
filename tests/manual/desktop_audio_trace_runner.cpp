@@ -470,6 +470,12 @@ int wmain(int argc, wchar_t** argv) {
         else return 2;
     }
     if (performance_mode && (exercise_pause || force_cover_zorder_race)) return 2;
+    if (!SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) &&
+        GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext()) !=
+            DPI_AWARENESS_PER_MONITOR_AWARE) {
+        std::wcerr << L"runner_preflight_rejected=dpi_awareness_unavailable\n";
+        return 12;
+    }
     const PowerSnapshot performance_power_start = power_snapshot();
     if (performance_mode &&
         fs::path(argv[1]).filename().wstring().find(L"ScreenRecorderPerfTest") == std::wstring::npos)
