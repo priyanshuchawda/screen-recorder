@@ -1432,3 +1432,23 @@ The comparable app Power Saver/adaptive AC run (`../power-saver-charging/run03-f
 The fixed-FPS sidecar verifier passed packet integrity and decoding. The desktop CFR diagnostic does not currently export the common QPC origin and stop-cutoff fields required for the decoded marker-ID A/V scorer, so this run establishes source marker/workload execution and continuous packet timelines, but **does not establish decoded-content A/V marker alignment**. The earlier adaptive run's 7/7 decoded marker matching (maximum 33.350 ms) remains the available content-synchronization result for app Power Saver mode. This format-specific diagnostics gap is recorded for follow-up rather than filled with inferred timestamps.
 
 Local runner target builds passed in Debug and Release. The Normal-mode recording and verifier JSON remain local at `../m429-final-confirmation-20261202/normal-mode-charging/run01`; no recording or settings were added to Git.
+
+### 2026-12-02 Normal (fixed-FPS) battery comparison
+
+After the user disconnected AC, the same short Normal-mode desktop test ran on battery. The runner's read-only preflight confirmed AC disconnected and battery above the 30% test floor. Recorder diagnostics independently reported `Battery power; requested HQ profile preserved`, 720p60, 8 Mbps, Intel Quick Sync hardware encoding, and `cadence=fixed_fps`. The temporary app settings were restored byte-for-byte to the same baseline SHA-256. No Windows power plan or Energy Saver setting was changed.
+
+The full-screen synthetic coverage and 420/420 workload accounting passed; the runner exited successfully and produced one MP4. Independent verification passed full decode and strict per-stream timing checks.
+
+| Normal fixed-FPS result | AC run | Battery run |
+| --- | ---: | ---: |
+| Video / AAC packets | 868 / 678 | 870 / 680 |
+| Video / audio end | 14.466667 / 14.464000 s | 14.500000 / 14.506666 s |
+| Absolute stream-end difference | 2.667 ms | 6.666 ms |
+| Maximum video sample | 16.667 ms | 16.667 ms |
+| Gaps, overlaps, PTS/DTS errors | None | None |
+| Full decode / FFmpeg timestamp warnings | Pass / none | Pass / none |
+| Encoder inputs accepted / outputs | 868 / 868 | 870 / 870 |
+| Capture, encoder, audio, writer, drain errors | 0 | 0 |
+| MP4 size | 13.815 MB | 13.849 MB |
+
+These are two short functional runs, not a controlled performance or energy benchmark. Similar frame counts and successful integrity checks show that this Normal profile completed on both AC and battery in these trials; they do not close the previously tracked battery-dependent 720p60 motion reliability issue or establish sustained battery performance. The fixed-FPS diagnostics still lack common QPC origin/stop fields for decoded marker-ID A/V scoring, so marker alignment remains unverified for both Normal runs. Evidence remains local under `../m429-final-confirmation-20261202/normal-mode-{charging,battery}/run01`.
