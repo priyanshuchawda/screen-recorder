@@ -1079,6 +1079,23 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow)
             }
         }
     );
+#if !defined(SR_LOCAL_DESKTOP_UI_SMOKE)
+    wchar_t audio_trace_mode[8]{};
+    wchar_t audio_trace_loopback_only[8]{};
+    const DWORD audio_trace_mode_length = GetEnvironmentVariableW(
+        L"SR_AUDIO_PATH_TRACE", audio_trace_mode, _countof(audio_trace_mode));
+    const DWORD audio_trace_loopback_length = GetEnvironmentVariableW(
+        L"SR_AUDIO_PATH_TRACE_LOOPBACK_ONLY", audio_trace_loopback_only,
+        _countof(audio_trace_loopback_only));
+    if (audio_trace_mode_length == 1 && audio_trace_mode[0] == L'1' &&
+        audio_trace_loopback_length == 1 && audio_trace_loopback_only[0] == L'1') {
+        if (!g_controller.set_audio_sources_enabled(false, true)) {
+            SR_LOG_ERROR(L"Audio-path diagnostic could not select loopback-only capture.");
+            return 5;
+        }
+        SR_LOG_INFO(L"Audio-path diagnostic selected loopback-only capture for this process.");
+    }
+#endif
 #if defined(SR_LOCAL_DESKTOP_UI_SMOKE)
     if (!g_controller.set_audio_sources_enabled(false, false)) {
         SR_LOG_ERROR(L"Desktop UI smoke could not disable audio sources before recording.");
