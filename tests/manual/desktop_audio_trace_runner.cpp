@@ -161,6 +161,8 @@ struct CoverageResult {
     int mismatch_y = 0;
     COLORREF expected = 0;
     COLORREF actual = 0;
+    DWORD mismatch_window_pid = 0;
+    std::wstring mismatch_window_class;
     bool z_order_recovery_attempted = false;
     bool z_order_recovery_succeeded = false;
 };
@@ -180,6 +182,15 @@ bool check_pixel_color(HDC dc, int x, int y, COLORREF expected, CoverageResult& 
             result.mismatch_y = y;
             result.expected = expected;
             result.actual = actual;
+            HWND hit = WindowFromPoint(POINT{x, y});
+            if (hit) {
+                HWND root = GetAncestor(hit, GA_ROOT);
+                if (root) hit = root;
+                GetWindowThreadProcessId(hit, &result.mismatch_window_pid);
+                wchar_t class_name[128]{};
+                const int class_length = GetClassNameW(hit, class_name, static_cast<int>(std::size(class_name)));
+                if (class_length > 0) result.mismatch_window_class.assign(class_name, class_length);
+            }
         }
     }
     return actual != CLR_INVALID && actual == expected;
@@ -189,7 +200,8 @@ void report_coverage(const wchar_t* stage, const CoverageResult& result) {
         std::wcerr << stage << L" coverage mismatch at (" << result.mismatch_x << L"," <<
             result.mismatch_y << L"): expected #" << std::hex << result.expected <<
             L" got #" << result.actual << std::dec << L"; checked=" << result.checked <<
-            L" cursor_samples_skipped=" << result.skipped_cursor;
+            L" cursor_samples_skipped=" << result.skipped_cursor << L" hit_pid=" << result.mismatch_window_pid
+            << L" hit_class=" << result.mismatch_window_class;
     }
     if (!result.ok) std::wcerr << stage << L" coverage_failure_code=" << result.failure_code;
     if (result.z_order_recovery_attempted)
@@ -224,13 +236,14 @@ bool verify_workload_and_cover(HWND workload, HWND cover, CoverageResult& result
         result.ok = false; result.failure_code = 2;
         return false;
     }
-    if (!(GetWindowLongPtrW(workload, GWL_EXSTYLE) & WS_EX_TOPMOST)) {
-        const UINT flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
-        if (!SetWindowPos(workload, HWND_TOPMOST, 0, 0, 0, 0, flags) || FAILED(DwmFlush()) ||
-            !(GetWindowLongPtrW(workload, GWL_EXSTYLE) & WS_EX_TOPMOST)) {
-            result.ok = false; result.failure_code = 3;
-            return false;
-        }
+    // Reassert topmost z-order every time the live coverage guard runs. Other
+    // topmost windows (including the recorder UI) can be created after the
+    // workload and otherwise cover pixels without changing WS_EX_TOPMOST.
+    const UINT flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
+    if (!SetWindowPos(workload, HWND_TOPMOST, 0, 0, 0, 0, flags) || FAILED(DwmFlush()) ||
+        !(GetWindowLongPtrW(workload, GWL_EXSTYLE) & WS_EX_TOPMOST)) {
+        result.ok = false; result.failure_code = 3;
+        return false;
     }
     std::vector<Monitor> monitors; EnumDisplayMonitors(nullptr, nullptr, monitor_enum,
         reinterpret_cast<LPARAM>(&monitors));
