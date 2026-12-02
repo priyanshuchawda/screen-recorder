@@ -155,6 +155,65 @@ TEST(SessionDiagnosticsTest, WritesStructuredAdaptiveTimingSidecarWithPauseInter
     std::filesystem::remove_all(root, ec);
 }
 
+TEST(SessionDiagnosticsTest, WritesBoundedAudioPathTraceDirectlyWithCompleteCounts) {
+    const auto root = std::filesystem::temp_directory_path() / L"screen_recorder_audio_trace_test";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::create_directories(root, ec);
+    ASSERT_FALSE(ec);
+
+    sr::SessionDiagnostics diagnostics;
+    ASSERT_TRUE(diagnostics.open_for_output((root / L"sample.mp4").wstring()));
+    const std::vector<std::string> rows{
+        R"({"type":"loopback_packet","index":0,"pts_100ns":1234})",
+        R"({"type":"mixer_block","index":0,"pts_100ns":1234})"};
+    const std::vector<sr::SessionDiagnostics::TraceCategoryCount> counts{
+        {"loopback_packets", 1, 1, 0},
+        {"mixer_blocks", 1, 1, 0}};
+    uint32_t error = 0;
+    ASSERT_TRUE(diagnostics.write_audio_path_trace_artifact(rows, counts, &error));
+    EXPECT_EQ(error, 0);
+
+    std::filesystem::path artifact(diagnostics.path());
+    artifact.replace_extension(L".audio-path-trace.jsonl");
+    std::ifstream input(artifact, std::ios::binary);
+    ASSERT_TRUE(input.good());
+    const std::string jsonl((std::istreambuf_iterator<char>(input)), {});
+    EXPECT_NE(jsonl.find(R"("expected_records":2)"), std::string::npos);
+    EXPECT_NE(jsonl.find(R"("exported_records":2)"), std::string::npos);
+    EXPECT_NE(jsonl.find(R"("complete":true)"), std::string::npos);
+    EXPECT_NE(jsonl.find(R"("type":"loopback_packet","index":0,"pts_100ns":1234})"),
+              std::string::npos);
+    std::filesystem::remove_all(root, ec);
+}
+
+TEST(SessionDiagnosticsTest, AudioPathTraceArtifactReportsSourceBufferDrops) {
+    const auto root = std::filesystem::temp_directory_path() / L"screen_recorder_audio_trace_drop_test";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::create_directories(root, ec);
+    ASSERT_FALSE(ec);
+
+    sr::SessionDiagnostics diagnostics;
+    ASSERT_TRUE(diagnostics.open_for_output((root / L"sample.mp4").wstring()));
+    const std::vector<std::string> rows{R"({"type":"loopback_packet","index":0})"};
+    const std::vector<sr::SessionDiagnostics::TraceCategoryCount> counts{
+        {"loopback_packets", 2, 1, 1}};
+    uint32_t error = 0;
+    ASSERT_TRUE(diagnostics.write_audio_path_trace_artifact(rows, counts, &error));
+
+    std::filesystem::path artifact(diagnostics.path());
+    artifact.replace_extension(L".audio-path-trace.jsonl");
+    std::ifstream input(artifact, std::ios::binary);
+    ASSERT_TRUE(input.good());
+    const std::string jsonl((std::istreambuf_iterator<char>(input)), {});
+    EXPECT_NE(jsonl.find(R"("expected_records":2)"), std::string::npos);
+    EXPECT_NE(jsonl.find(R"("exported_records":1)"), std::string::npos);
+    EXPECT_NE(jsonl.find(R"("dropped_records":1)"), std::string::npos);
+    EXPECT_NE(jsonl.find(R"("complete":false)"), std::string::npos);
+    std::filesystem::remove_all(root, ec);
+}
+
 TEST(SessionDiagnosticsTest, StopSummaryIncludesCaptureSetupFailures) {
     sr::SessionDiagnostics::StopInfo info;
     info.status = L"incomplete";

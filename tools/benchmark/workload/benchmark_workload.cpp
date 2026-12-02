@@ -347,7 +347,7 @@ private:
         result_.store(hr);
         if (client && client_started) client->Stop();
         wchar_t end_event[192]{};
-        swprintf_s(end_event, L"event=avsync_audio_renderer_end status=%ls hresult=%u mode=%ls tones_queued=%llu rendered_frames=%llu",
+        swprintf_s(end_event, L"event=avsync_audio_renderer_end status=%ls hresult=%u mode=%ls tones_queued=%llu continuous_pcm_frames=%llu",
             SUCCEEDED(hr) ? L"stopped" : L"failed", static_cast<uint32_t>(hr),
             continuous_pcm_ ? L"continuous_low_level_pcm" : L"scheduled_markers",
             static_cast<unsigned long long>(rendered_markers_.load()),

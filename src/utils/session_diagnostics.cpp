@@ -3,6 +3,7 @@
 
 #include <cstdio>
 #include <filesystem>
+#include <limits>
 #include <sstream>
 #include <system_error>
 
@@ -40,6 +41,30 @@ std::string json_string(const std::wstring& value) {
                     result += hex[ch >> 4];
                     result += hex[ch & 0x0f];
                 } else result += static_cast<char>(ch);
+        }
+    }
+    result += '"';
+    return result;
+}
+
+std::string json_string_ascii(const std::string& value) {
+    std::string result = "\"";
+    for (const unsigned char ch : value) {
+        switch (ch) {
+            case '"': result += "\\\""; break;
+            case '\\': result += "\\\\"; break;
+            case '\n': result += "\\n"; break;
+            case '\r': result += "\\r"; break;
+            case '\t': result += "\\t"; break;
+            default:
+                if (ch < 0x20) {
+                    constexpr char hex[] = "0123456789abcdef";
+                    result += "\\u00";
+                    result += hex[ch >> 4];
+                    result += hex[ch & 0x0f];
+                } else {
+                    result += static_cast<char>(ch);
+                }
         }
     }
     result += '"';
@@ -252,6 +277,107 @@ bool SessionDiagnostics::write_adaptive_timing_sidecar(const AdaptiveTimingInfo&
     CloseHandle(file);
     if (ok) append_line(L"event=adaptive_timing_sidecar_written path=" + sidecar.wstring());
     return ok;
+}
+
+bool SessionDiagnostics::write_audio_path_trace_artifact(
+    const std::vector<std::string>& records,
+    const std::vector<TraceCategoryCount>& category_counts,
+    uint32_t* error_code) const {
+    if (error_code) *error_code = ERROR_SUCCESS;
+    if (path_.empty()) {
+        if (error_code) *error_code = ERROR_INVALID_NAME;
+        return false;
+    }
+
+    uint64_t expected_records = 0;
+    uint64_t recorded_records = 0;
+    uint64_t dropped_records = 0;
+    bool categories_complete = true;
+    for (const auto& category : category_counts) {
+        if (category.name.empty() ||
+            expected_records > (std::numeric_limits<uint64_t>::max)() - category.expected ||
+            recorded_records > (std::numeric_limits<uint64_t>::max)() - category.recorded ||
+            dropped_records > (std::numeric_limits<uint64_t>::max)() - category.dropped ||
+            category.recorded > (std::numeric_limits<uint64_t>::max)() - category.dropped) {
+            if (error_code) *error_code = ERROR_ARITHMETIC_OVERFLOW;
+            return false;
+        }
+        expected_records += category.expected;
+        recorded_records += category.recorded;
+        dropped_records += category.dropped;
+        categories_complete = categories_complete &&
+            category.expected == category.recorded + category.dropped;
+    }
+
+    std::ostringstream jsonl;
+    jsonl << "{\"type\":\"summary\",\"schema_version\":1,\"session_id\":"
+          << json_string(session_id_)
+          << ",\"expected_records\":" << expected_records
+          << ",\"recorded_records\":" << recorded_records
+          << ",\"exported_records\":" << records.size()
+          << ",\"dropped_records\":" << dropped_records
+          << ",\"complete\":"
+          << ((categories_complete && recorded_records == records.size() &&
+               dropped_records == 0) ? "true" : "false")
+          << ",\"categories\":[";
+    for (size_t i = 0; i < category_counts.size(); ++i) {
+        if (i) jsonl << ',';
+        const auto& category = category_counts[i];
+        jsonl << "{\"name\":" << json_string_ascii(category.name)
+              << ",\"expected\":" << category.expected
+              << ",\"recorded\":" << category.recorded
+              << ",\"dropped\":" << category.dropped << '}';
+    }
+    jsonl << "]}\n";
+    for (const auto& record : records) {
+        if (record.empty() || record.front() != '{' || record.back() != '}' ||
+            record.find_first_of("\r\n") != std::string::npos) {
+            if (error_code) *error_code = ERROR_INVALID_DATA;
+            return false;
+        }
+        jsonl << record << '\n';
+    }
+
+    std::filesystem::path artifact(path_);
+    artifact.replace_extension(L".audio-path-trace.jsonl");
+    std::filesystem::path temporary = artifact;
+    temporary += L".tmp";
+    const std::string bytes = jsonl.str();
+    HANDLE file = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr,
+                              CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        if (error_code) *error_code = GetLastError();
+        return false;
+    }
+
+    size_t offset = 0;
+    bool ok = true;
+    while (offset < bytes.size()) {
+        const DWORD request = static_cast<DWORD>((std::min)(
+            bytes.size() - offset, static_cast<size_t>((std::numeric_limits<DWORD>::max)())));
+        DWORD written = 0;
+        if (!WriteFile(file, bytes.data() + offset, request, &written, nullptr) || written != request) {
+            ok = false;
+            break;
+        }
+        offset += written;
+    }
+    if (ok && !FlushFileBuffers(file)) ok = false;
+    const DWORD write_error = ok ? ERROR_SUCCESS : GetLastError();
+    CloseHandle(file);
+    if (!ok) {
+        DeleteFileW(temporary.c_str());
+        if (error_code) *error_code = write_error;
+        return false;
+    }
+    if (!MoveFileExW(temporary.c_str(), artifact.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        const DWORD move_error = GetLastError();
+        DeleteFileW(temporary.c_str());
+        if (error_code) *error_code = move_error;
+        return false;
+    }
+    return true;
 }
 
 void SessionDiagnostics::append_line(const std::wstring& line) const {

@@ -107,6 +107,13 @@ public:
         bool loopback_enabled = false;
     };
 
+    struct TraceCategoryCount {
+        std::string name;
+        uint64_t expected = 0;
+        uint64_t recorded = 0;
+        uint64_t dropped = 0;
+    };
+
     static std::wstring path_for_output(const std::wstring& output_path);
     static std::wstring format_start_summary(const StartInfo& info);
     static std::wstring format_stop_summary(const StopInfo& info);
@@ -117,6 +124,10 @@ public:
     void write_failure(const std::wstring& reason);
     void write_event(const std::wstring& event);
     bool write_adaptive_timing_sidecar(const AdaptiveTimingInfo& info);
+    bool write_audio_path_trace_artifact(
+        const std::vector<std::string>& records,
+        const std::vector<TraceCategoryCount>& category_counts,
+        uint32_t* error_code = nullptr) const;
 
     const std::wstring& path() const { return path_; }
 
