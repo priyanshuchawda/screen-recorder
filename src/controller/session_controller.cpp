@@ -1570,6 +1570,7 @@ void SessionController::encode_loop() {
     bool        have_last_frame  = false;
     int64_t     last_paced_pts   = 0;
     std::optional<RenderFrame> pending_video_frame;
+    uint64_t stop_boundary_video_discards = 0;
     uint64_t coalesced_capture_frames = 0;
     uint64_t controller_wakeups = 0;
     uint64_t controller_video_deadline_wakeups = 0;
@@ -2063,7 +2064,23 @@ void SessionController::encode_loop() {
                 (std::max)(int64_t{0}, now_pts - pacer_.next_deadline()) / 10));
         }
 #endif
-        const bool final_pending_frame = !encode_active &&
+        const bool stopping_for_cfr = machine_.is_stopping();
+        const int64_t stop_session_pts = stopping_for_cfr
+            ? stop_cutoff_session_pts_.load(std::memory_order_acquire) : -1;
+        const int64_t stop_media_pts = stopping_for_cfr && media_origin_session_pts >= 0 &&
+                    stop_session_pts >= media_origin_session_pts
+                ? stop_session_pts - media_origin_session_pts : -1;
+        if (stopping_for_cfr && pending_video_frame.has_value()) {
+            const int64_t pending_slot_pts = pacer_.next_deadline();
+            if (!cfr_slot_within_stop_cutoff(pending_slot_pts, stop_media_pts)) {
+                diagnostics_.write_event(L"event=cfr_pending_capture_discarded reason=after_stop_cutoff slot_pts=" +
+                    std::to_wstring(pending_slot_pts) + L" stop_cutoff_pts=" +
+                    std::to_wstring(stop_media_pts));
+                ++stop_boundary_video_discards;
+                pending_video_frame.reset();
+            }
+        }
+        const bool final_pending_frame = stopping_for_cfr && !encode_active &&
                                          pending_video_frame.has_value();
         const bool video_due = session_accepts_video &&
                                (scheduled_deadline_candidate_due || final_pending_frame);
@@ -2096,7 +2113,9 @@ void SessionController::encode_loop() {
         // pre-stop PTS and may finish without holding lifecycle locks.
         const bool deadline_due = scheduled_deadline_candidate_due && encoder_has_capacity &&
                                   machine_.try_begin_regular_video_submission();
-        const bool final_frame_can_submit = final_pending_frame && encoder_has_capacity;
+        const bool final_frame_can_submit = final_pending_frame &&
+            cfr_final_pending_can_submit(stopping_for_cfr, encoder_has_capacity,
+                                         pacer_.next_deadline(), stop_media_pts);
         if (session_accepts_video && (deadline_due || final_frame_can_submit)) {
             const bool has_new_frame = pending_video_frame.has_value();
             const bool startup_bootstrap_was_active = pacer_.startup_bootstrap_active();
@@ -2546,7 +2565,8 @@ void SessionController::encode_loop() {
         std::to_wstring(pacer_.skipped_slots()) + L" coalesced_captures=" +
         std::to_wstring(coalesced_capture_frames) + L" scheduled_frames=" +
         std::to_wstring(scheduled_output_frames) + L" scheduled_output_fps_milli=" +
-        std::to_wstring(output_fps_milli) + L" controller_wakeups=" +
+        std::to_wstring(output_fps_milli) + L" stop_boundary_video_discards=" +
+        std::to_wstring(stop_boundary_video_discards) + L" controller_wakeups=" +
         std::to_wstring(controller_wakeups) + L" controller_video_deadline_wakeups=" +
         std::to_wstring(controller_video_deadline_wakeups) + L" controller_power_check_wakeups=" +
         std::to_wstring(controller_power_check_wakeups) + L" high_resolution_timer_available_at_start=" +
@@ -2638,8 +2658,12 @@ void SessionController::encode_loop() {
     // with bounded silence rather than ending at the last WASAPI packet.
     if (!output_failure_reported_.load(std::memory_order_acquire)) {
         if (first_scheduled_pts >= 0) {
-            const int64_t final_audio_watermark = last_paced_pts +
-                10'000'000LL / static_cast<int64_t>(pacer_.fps());
+            const int64_t stop_session_pts = stop_cutoff_session_pts_.load(std::memory_order_acquire);
+            const int64_t stop_media_pts = media_origin_session_pts >= 0 &&
+                    stop_session_pts >= media_origin_session_pts
+                ? stop_session_pts - media_origin_session_pts : -1;
+            const int64_t final_audio_watermark = cfr_final_audio_watermark(
+                last_paced_pts, pacer_.fps(), stop_media_pts);
             while (auto mixed = audio_mixer.take_until(final_audio_watermark)) {
                 if (!write_mixed_audio(*mixed)) break;
             }

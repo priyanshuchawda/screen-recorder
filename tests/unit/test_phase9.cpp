@@ -190,6 +190,36 @@ TEST(M4FixedFramePacer, StopsRegularCfrDeadlinesAtStopRequestButAllowsDrain) {
     EXPECT_EQ(pacer.emit_next(true), 166'666);
 }
 
+TEST(M4FixedFramePacer, FinalPendingSlotMustNotStartAfterStopCutoff) {
+    sr::FixedFramePacer pacer(60);
+    pacer.begin(0);
+    ASSERT_EQ(pacer.emit_due(0, true), 0);
+    const int64_t pending_slot = pacer.next_deadline();
+    EXPECT_FALSE(sr::cfr_slot_within_stop_cutoff(pending_slot, pending_slot - 1));
+    EXPECT_TRUE(sr::cfr_slot_within_stop_cutoff(pending_slot, pending_slot));
+    EXPECT_TRUE(sr::cfr_slot_within_stop_cutoff(pending_slot, pending_slot + 1));
+    EXPECT_FALSE(sr::cfr_slot_within_stop_cutoff(pending_slot, -1));
+    EXPECT_FALSE(sr::cfr_slot_within_stop_cutoff(-1, pending_slot));
+}
+
+TEST(M4FixedFramePacer, FinalPendingAdmissionRequiresStopAndAvailableCapacity) {
+    constexpr int64_t slot = 166'666;
+    EXPECT_FALSE(sr::cfr_final_pending_can_submit(false, true, slot, slot));
+    EXPECT_FALSE(sr::cfr_final_pending_can_submit(true, false, slot, slot));
+    EXPECT_TRUE(sr::cfr_final_pending_can_submit(true, true, slot, slot));
+    // If the frozen Stop cutoff excludes the slot, later capacity recovery
+    // still cannot admit it. The same rule applies when Stop occurs paused.
+    EXPECT_FALSE(sr::cfr_final_pending_can_submit(true, true, slot, slot - 1));
+}
+
+TEST(M4FixedFramePacer, FinalAudioWatermarkIsBoundedByStopCutoff) {
+    constexpr int64_t last_video_pts = 144'666'660;
+    constexpr int64_t stop_cutoff = 144'817'826;
+    EXPECT_EQ(sr::cfr_final_audio_watermark(last_video_pts, 60, stop_cutoff), stop_cutoff);
+    EXPECT_EQ(sr::cfr_final_audio_watermark(last_video_pts, 60, -1), 144'833'326);
+    EXPECT_EQ(sr::cfr_final_audio_watermark(-1, 60, stop_cutoff), -1);
+}
+
 TEST(M4FixedFramePacer, StartupVideoTimeoutRequiresMissingOriginAndElapsedLimit) {
     EXPECT_FALSE(sr::startup_video_timeout_elapsed(false, 19'999, 20'000));
     EXPECT_TRUE(sr::startup_video_timeout_elapsed(false, 20'000, 20'000));

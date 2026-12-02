@@ -1468,12 +1468,50 @@ The mode-neutral timing sidecar was validated in actual desktop sessions from cl
 | CFR battery finding | Measured result |
 | --- | ---: |
 | Video / AAC packets | 870 / 680 |
-| Decoded-content A/V marker pairs | 7/7 matched; maximum offset 70.000 ms (marker 3) |
+| Original decoded-content marker result | 7/7 matched; 70.000 ms maximum under the original detector (marker 3) |
 | Video / audio end | 14.500000 s / 14.506666 s |
 | Recorded common stop cutoff | 14.4817826 s |
 | Video / audio end beyond cutoff | 18.2174 ms / 24.8834 ms |
 | Packet gaps, overlaps, PTS/DTS errors, decode warnings | None |
 
-This CFR run does not pass the established 40 ms decoded A/V criterion or strict stop-cutoff check. Preserve it as a failure; do not widen thresholds or infer a synchronization correction. The source has a final-pending-frame path that can submit outside the ordinary regular-frame admission gate, but the saved evidence does not yet prove that this path caused the final timestamp overrun. The exact source of marker 3's 70 ms offset is also unknown. The earlier intermittent approximately 320 ms audio displacement and the separate sustained 720p60 battery-motion reliability issue remain open and distinct.
+Under the original detector, this CFR run did not pass the 40 ms A/V criterion or strict stop-cutoff check. The later offline detector review below revises the marker-3 onset; the recording still fails its stop boundary. Preserve the original report and do not widen thresholds. The source has a final-pending-frame path that can submit outside the ordinary regular-frame admission gate, but the saved evidence does not prove that path caused the final timestamp overrun. The earlier intermittent approximately 320 ms audio displacement and separate sustained 720p60 battery-motion reliability issue remain open and distinct.
 
 The adaptive battery confirmation passes, but M4.2.9 is **not closed** because the new formal Normal-mode battery verification found these failures. Next work should analyze the preserved CFR sidecar, packet timestamps, stop-transition diagnostics and marker 3 references, then make only evidence-supported corrections. No further hardware repetition is needed before that offline analysis.
+
+### 2026-12-02 offline CFR boundary and marker-3 review
+
+Offline review used the preserved `normal-mode-battery/run03-forced-cover-recovery` MP4, timing sidecar, workload events and controller diagnostic log. The original `media-verification.json` is unchanged. A second result, `media-verification-detector-review.json`, was written beside that evidence after a focused verifier correction.
+
+**CFR stop boundary:** the sidecar records a 14.4817826 s media cutoff. The last five decoded video intervals start at 14.416667, 14.433333, 14.450000, 14.466667 and 14.483333 s, with nominal 16.667 ms durations. Thus the final packet starts 1.5504 ms after the cutoff and the video ends 18.2174 ms after it. Stop admission was logged at QPC 386723823446; mapping the final packet time through the recorded anchor and origin places its PTS about 0.915 ms after that logged Stop event. The cutoff precedes the Stop log by about 0.636 ms, as expected because the cutoff is captured inside the state-transition action before the later diagnostic event. The recording has 870 scheduled/accepted/output/written frames and no encoder, writer or drain losses.
+
+The source has two plausible contributing paths: a pending CFR frame can be emitted through `final_frame_can_submit` while Stopping, outside `try_begin_regular_video_submission()`, and final audio is drained to `last_paced_pts + one_frame_interval`, not the recorded stop cutoff. The packet timeline proves a post-cutoff final sample, but the available aggregate diagnostics do not identify whether this exact sample was admitted by the final-pending path or had already passed admission before Stop. The log reports zero generated silence, so the AAC tail is not explained by silence padding. The audio mixer is flushed to the video watermark (14.500000 s); AAC packets are 21.333 ms, and the MP4 audio end at 14.506666 s includes packetization beyond that PCM watermark. This separates the demonstrated media overrun from ordinary AAC packet duration; it does not prove how many PCM samples were submitted after the authoritative cutoff. Do not treat AAC packetization as justification for video past the stop boundary.
+
+The CFR contract is now explicit in the controller: a pending shutdown frame can only be assigned a CFR slot on or before the exact stop cutoff; an allowed final frame may finish its nominal interval, so video end may straddle the cutoff by at most one frame. Already admitted inputs still drain. Final PCM generation is capped at the exact stop cutoff; AAC may add at most one access-unit of encoded tail. No rounding of the cutoff later is allowed. Deterministic policy tests cover before/at/after a slot, capacity recovery with an unchanged cutoff, paused Stop using the frozen cutoff, and final audio watermark capping. The preserved run violates the policy because its final packet starts after the cutoff.
+
+The last five packet intervals from the preserved recording are:
+
+| Video PTS–end (s) | AAC PTS–end (s) |
+| --- | --- |
+| 14.416667–14.433334 | 14.400000–14.421333 |
+| 14.433333–14.450000 | 14.421333–14.442666 |
+| 14.450000–14.466667 | 14.442667–14.464000 |
+| 14.466667–14.483334 | 14.464000–14.485333 |
+| 14.483333–14.500000 | 14.485333–14.506666 |
+
+The Stop cutoff is 14.4817826 s. The diagnostic `audio_packets=1450` corresponds to 1,450 mixed 10 ms PCM blocks (14.5 s total), so the submitted audio timeline also exceeded cutoff by 18.2174 ms; this is not solely AAC padding. The final AAC access unit extends the container tail to 14.506666 s, with one sample marked as discard padding. The saved aggregate log does not expose per-source PCM sample counts at Stop, so it cannot establish how much of that final PCM interval contained microphone versus loopback content.
+
+**Marker 3:** all visual detections occur 43.291–44.293 ms after their GDI paint-completion references; this common offset is consistent across markers and GDI paint completion is not compositor presentation. The original tone detector reported marker 3 at 4.980 s because it accepted one qualifying 10 ms 1 kHz window, then joined it to a later pair across a 30 ms gap. Decoded PCM inspection confirms qualifying windows at 4.98 and 5.01–5.02 s; the latter pair is near the expected IAudioClock reference at 5.0043902 s. The detector now anchors onset at that pair, yielding 5.010 s, a +5.610 ms audio-to-source residual, and a −40.000 ms decoded audio-minus-video offset. This is the unchanged acceptance limit exactly, not margin below it. The synthetic transient regression reproduces the detector's early-onset bias; the real file does not prove whether its isolated window is AAC pre-echo or unrelated narrowband sound. No stage-resolved WASAPI/resampler trace exists for this fixed-FPS run, so rendering, capture and mixer causes cannot be apportioned.
+
+| Marker | Visual reference (s) | Video decoded (s) | Video residual (ms) | Audio reference (s) | Audio decoded (s) | Audio residual (ms) | Audio − video (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1.0065302 | 1.050 | +43.470 | 1.0043932 | 1.060 | +55.607 | +10 |
+| 2 | 3.0057073 | 3.050 | +44.293 | 3.0043920 | 3.040 | +35.608 | −10 |
+| 3 | 5.0058916 | 5.050 | +44.108 | 5.0043902 | 5.010 | +5.610 | −40 |
+| 4 | 7.0066907 | 7.050 | +43.309 | 7.0044017 | 7.040 | +35.598 | −10 |
+| 5 | 9.0067091 | 9.050 | +43.291 | 9.0043997 | 9.040 | +35.600 | −10 |
+| 6 | 11.0062261 | 11.050 | +43.774 | 11.0043972 | 11.050 | +45.603 | 0 |
+| 7 | 13.0060244 | 13.050 | +43.976 | 13.0043940 | 13.040 | +35.606 | −10 |
+
+Re-run of the independent verifier after detector correction reports all 7 marker pairs and a maximum decoded-content offset of 40.000 ms, within the unchanged limit. Overall verification still fails because video and audio exceed the authoritative stop cutoff by 18.2174 ms and 24.8834 ms respectively. The preserved run therefore remains a failed recording. The earlier approximately 320 ms displacement is a separate unresolved observation; this offline review does not connect it to marker 3 or to the CFR stop defect.
+
+Focused offline validation: `python tools/experimental/verify_adaptive_recording.py --self-test` passes 28/28. The preserved MP4 was fully decoded again with no FFmpeg warnings; packet timing and original evidence remain unchanged. Overall verification still fails the stop cutoff, as expected. Local Debug and Release C++ suites pass 432/432 after the CFR gate and audio-watermark correction. One targeted Normal-mode confirmation remains necessary before M4.2.9 closure.

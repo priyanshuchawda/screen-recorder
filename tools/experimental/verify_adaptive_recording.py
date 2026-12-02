@@ -43,8 +43,28 @@ def _quantum(stream: dict[str, Any]) -> Decimal:
     return n / d if n and d else Decimal("0.000001")
 
 
+def _video_stop_boundary_error(last_video_pts: Decimal, video_end: Decimal,
+                              stop_cutoff: Decimal, frame: Decimal,
+                              rounding: Decimal, fixed_fps: bool) -> tuple[str, str] | None:
+    if not fixed_fps:
+        if abs(video_end - stop_cutoff) > rounding:
+            return "video_end_vs_stop_cutoff", str(video_end - stop_cutoff)
+        return None
+    # CFR may finish on its frame grid up to one frame before/after the wall
+    # cutoff. The last frame may straddle the cutoff, but no frame may start
+    # after Stop; this makes the frame-grid allowance explicit and bounded.
+    if last_video_pts > stop_cutoff + rounding:
+        return "cfr_sample_starts_after_stop_cutoff", str(last_video_pts - stop_cutoff)
+    if video_end > stop_cutoff + frame + rounding:
+        return "cfr_video_end_exceeds_stop_window", str(video_end - stop_cutoff)
+    if video_end < stop_cutoff - frame - rounding:
+        return "cfr_video_end_precedes_stop_window", str(video_end - stop_cutoff)
+    return None
+
+
 def analyze(document: dict[str, Any], max_heartbeat_ms: int, max_fps: int,
-            stop_cutoff: Decimal | None = None) -> dict[str, Any]:
+            stop_cutoff: Decimal | None = None,
+            fixed_fps: bool = False) -> dict[str, Any]:
     streams = document.get("streams", [])
     packets = document.get("packets", [])
     video_streams = [s for s in streams if s.get("codec_type") == "video"]
@@ -142,11 +162,10 @@ def analyze(document: dict[str, Any], max_heartbeat_ms: int, max_fps: int,
     if audio_start > around or audio_priming > aac_packet + around:
         boundary_errors["audio_start_vs_common_origin_or_aac_priming"] = str(audio_start)
     if stop_cutoff is not None:
-        # The live scheduler owns final sample duration. Allow only MP4 timebase
-        # serialization ticks here; one video frame of overrun can hide a real
-        # stop-boundary violation.
-        if abs(video_end - stop_cutoff) > vround:
-            boundary_errors["video_end_vs_stop_cutoff"] = str(video_end - stop_cutoff)
+        video_boundary_error = _video_stop_boundary_error(
+            video[-1][0], video_end, stop_cutoff, frame, vround, fixed_fps)
+        if video_boundary_error:
+            boundary_errors[video_boundary_error[0]] = video_boundary_error[1]
         # The mixer submits complete 10 ms PCM blocks. AAC may add one encoded
         # access unit of trailing padding, but a complete missing AAC packet must
         # not be hidden by that allowance.
@@ -165,6 +184,7 @@ def analyze(document: dict[str, Any], max_heartbeat_ms: int, max_fps: int,
         "signed_av_end_delta_seconds": str(audio_end - video_end),
         "absolute_av_end_delta_seconds": str(abs(audio_end - video_end)),
         "stop_cutoff_seconds": str(stop_cutoff) if stop_cutoff is not None else None,
+        "video_stop_policy": "fixed_fps_frame_grid_no_post_cutoff_starts" if fixed_fps else "exact_sample_end",
         "max_video_sample_seconds": str(max_video_duration),
         "video_gaps_or_heartbeat_violations": video_gaps, "video_overlaps": video_overlaps,
         "audio_gaps": ag, "audio_overlaps": ao, "boundary_errors": boundary_errors,
@@ -311,16 +331,23 @@ def _detect_tones_in_mono(mono: list[float], sample_rate: int, start: Decimal):
             active_windows.append(offset // win)
 
     # Group short capture/codec fragments separated by no more than 50 ms.
-    # At least two 10 ms windows must carry the marker-like spectrum, so a
-    # single transient cannot pass by crossing the amplitude floor once.
+    # Anchor onset at the first pair of active windows no more than 20 ms
+    # apart, rather than the first isolated active window in the group. AAC
+    # pre-echo or unrelated narrowband transients can otherwise pull a real
+    # tone's reported onset earlier when the later tone is grouped with them.
     groups: list[list[int]] = []
     for index in active_windows:
         if not groups or index - groups[-1][-1] > 5:
             groups.append([index])
         else:
             groups[-1].append(index)
-    return [start + Decimal(group[0] * win) / Decimal(sample_rate)
-            for group in groups if len(group) >= 2]
+    hits = []
+    for group in groups:
+        onset = next((group[i] for i in range(len(group) - 1)
+                      if group[i + 1] - group[i] <= 2), None)
+        if onset is not None:
+            hits.append(start + Decimal(onset * win) / Decimal(sample_rate))
+    return hits
 
 
 def _detect_audio_tones(media: Path, ffmpeg: str, sample_rate: int, channels: int, start: Decimal):
@@ -604,6 +631,16 @@ def run_self_tests() -> None:
     over_cutoff = json.loads(json.dumps(boundary))
     over_cutoff["packets"][1]["duration_time"] = "0.5026"
     assert not analyze(over_cutoff, 500, 60, Decimal("1"))["valid"]
+    # Fixed-FPS may finish a straddling final frame within one frame of Stop,
+    # but must reject a newly started sample after the stop cutoff.
+    assert _video_stop_boundary_error(Decimal("0.983333"), Decimal("1"),
+        Decimal("0.99"), Decimal(1) / 60, Decimal("0.000034"), True) is None
+    assert _video_stop_boundary_error(Decimal("1.01"), Decimal("1.026667"),
+        Decimal("1"), Decimal(1) / 60, Decimal("0.000034"), True)[0] == \
+        "cfr_sample_starts_after_stop_cutoff"
+    assert _video_stop_boundary_error(Decimal("0.90"), Decimal("0.916667"),
+        Decimal("1"), Decimal(1) / 60, Decimal("0.000034"), True)[0] == \
+        "cfr_video_end_precedes_stop_window"
     assert _resolve_stop_cutoff(None, Decimal("1.25")) == Decimal("1.25")
     assert _resolve_stop_cutoff(Decimal("1.25"), Decimal("1.25")) == Decimal("1.25")
     try:
@@ -632,6 +669,15 @@ def run_self_tests() -> None:
     short_fragment = [0.04 * math.sin(2 * math.pi * 1000 * i / rate)
                       if i < rate // 100 else 0.0 for i in range(rate // 10)]
     assert not _detect_tones_in_mono(short_fragment, rate, Decimal(0))
+    # An isolated 10 ms 1 kHz transient within the grouping window must not
+    # pull the reported onset earlier than the following sustained marker.
+    leading_transient = [0.04 * math.sin(2 * math.pi * 1000 * i / rate)
+                         for i in range(rate // 100)]
+    leading_transient.extend([0.0] * (2 * rate // 100))
+    leading_transient.extend(0.04 * math.sin(2 * math.pi * 1000 * i / rate)
+                             for i in range(rate // 10))
+    leading_hits = _detect_tones_in_mono(leading_transient, rate, Decimal(0))
+    assert len(leading_hits) == 1 and abs(leading_hits[0] - Decimal("0.03")) <= Decimal("0.01")
     fragmented = []
     for _ in range(3):
         fragmented.extend(0.04 * math.sin(2 * math.pi * 1000 * i / rate)
@@ -693,7 +739,7 @@ def run_self_tests() -> None:
         sidecar = _parse_diagnostics(diagnostics_file)
         assert sidecar["clock_anchor_qpc"] == 1000 and sidecar["media_stop_cutoff_pts"] == 60_000_000
         assert len(sidecar["lifecycle"]["pause_intervals_qpc"]) == 2
-    print("adaptive verifier self-tests: 26/26 passed (packet integrity, strict per-stream PTS/DTS order, stop cutoff, marker IDs, paint parsing, multiple/open-pause QPC, sidecar/QPC units, missing/ambiguous markers, AV threshold, tone frequency discrimination and duration)")
+    print("adaptive verifier self-tests: 28/28 passed (packet integrity, strict per-stream PTS/DTS order, CFR/VFR stop boundaries, marker IDs, paint parsing, multiple/open-pause QPC, sidecar/QPC units, missing/ambiguous markers, AV threshold, tone frequency discrimination, duration and transient-resistant onset)")
 
 
 def main() -> int:
@@ -735,7 +781,9 @@ def main() -> int:
         diagnostic_cutoff = (Decimal(diag["media_stop_cutoff_pts"]) / Decimal(10_000_000)
                              if diag else None)
         cutoff = _resolve_stop_cutoff(diagnostic_cutoff, args.stop_cutoff_seconds)
-        result = analyze(document, args.max_heartbeat_ms, args.max_fps, cutoff)
+        mode = diag.get("recording", {}).get("mode", "") if diag else ""
+        result = analyze(document, args.max_heartbeat_ms, args.max_fps, cutoff,
+                         fixed_fps=(mode == "fixed_fps"))
         if args.diagnostics:
             marker_result = _marker_check(document, args.media, args.ffmpeg, diag, args.workload_events,
                                           args.max_fps, args.max_av_offset_ms, args.marker_match_window_ms)
