@@ -1457,3 +1457,23 @@ These are two short functional runs, not a controlled performance or energy benc
 The recording timing sidecar is now mode-neutral. Adaptive and fixed-FPS sessions both export the QPC anchor/frequency, first usable video media origin, exact stop-admission cutoff relative to that origin, pause intervals, profile, power state and build provenance to the same `.timing.json` schema. Fixed-FPS Stop captures its cutoff at the same state/admission transition used by adaptive mode; the CFR encode loop writes the sidecar after producer shutdown and its final audio boundary are known. This enables the existing independent marker verifier to score Normal-mode decoded content without inferring QPC values. The timing-sidecar unit test asserts the fixed-FPS mode, origin, cutoff and pause fields.
 
 Validation after this change: complete local Debug and Release builds succeeded; all 429 CTest tests passed in each configuration, and the adaptive verifier self-tests passed 26/26. After adding explicit fixed-FPS mode/cutoff assertions, the focused sidecar test passed in both Debug and Release. A new hardware confirmation is still required to verify that the desktop CFR session emits a valid sidecar and that marker scoring succeeds.
+### 2026-12-02 common timing sidecar and battery confirmation update
+
+The mode-neutral timing sidecar was validated in actual desktop sessions from clean Release commit `d335aaa`. The temporary settings file was restored byte-for-byte after each run; no Windows power setting or power plan was changed. Battery preflights were above the 30% floor.
+
+**App Power Saver (adaptive), battery:** the corrected privacy-cover runner passed full-screen coverage and all 420 workload updates; the mode and complete structured trace were verified. Encoder accounting was 425 accepted inputs / 425 outputs, with zero capture, encoder, audio, writer or drain losses. The independent VFR verifier passed full decoding, per-stream PTS/DTS order, no gaps/overlaps, 425 video / 678 AAC packets, and the common stop cutoff. All 7 visual and 7 audio markers matched; maximum decoded-content A/V offset was **29.833 ms**, within the unchanged 40 ms threshold. Maximum video sample duration was 83.317 ms. The trace exported 4,258/4,258 records with zero drops. This is one short functional battery confirmation, not sustained reliability or an energy benchmark.
+
+**App Normal (fixed-FPS), battery:** the first updated-build attempt was rejected after an intermittent privacy-cover z-order mismatch. The runner stopped the recording immediately and preserved the artifact. A second attempt with the deterministic cover-race injection passed runner coverage and recovery. The new CFR timing sidecar was present and the verifier matched all 7 audio and visual markers, but strict media verification **failed**:
+
+| CFR battery finding | Measured result |
+| --- | ---: |
+| Video / AAC packets | 870 / 680 |
+| Decoded-content A/V marker pairs | 7/7 matched; maximum offset 70.000 ms (marker 3) |
+| Video / audio end | 14.500000 s / 14.506666 s |
+| Recorded common stop cutoff | 14.4817826 s |
+| Video / audio end beyond cutoff | 18.2174 ms / 24.8834 ms |
+| Packet gaps, overlaps, PTS/DTS errors, decode warnings | None |
+
+This CFR run does not pass the established 40 ms decoded A/V criterion or strict stop-cutoff check. Preserve it as a failure; do not widen thresholds or infer a synchronization correction. The source has a final-pending-frame path that can submit outside the ordinary regular-frame admission gate, but the saved evidence does not yet prove that this path caused the final timestamp overrun. The exact source of marker 3's 70 ms offset is also unknown. The earlier intermittent approximately 320 ms audio displacement and the separate sustained 720p60 battery-motion reliability issue remain open and distinct.
+
+The adaptive battery confirmation passes, but M4.2.9 is **not closed** because the new formal Normal-mode battery verification found these failures. Next work should analyze the preserved CFR sidecar, packet timestamps, stop-transition diagnostics and marker 3 references, then make only evidence-supported corrections. No further hardware repetition is needed before that offline analysis.
