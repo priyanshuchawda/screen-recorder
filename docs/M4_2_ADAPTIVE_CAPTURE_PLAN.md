@@ -1,6 +1,6 @@
 # M4.2 Adaptive Capture: Feasibility and Design
 
-Status: **M4.2.5 lifecycle corrections and the opt-in experimental pause/resume path are implemented locally. One clean Release AC pause/resume recording passed strict media verification; the queued-capture race itself was not observed in that run. M4.2.6 short-file compatibility and marker-bearing pause/resume checks pass for the tested files. Long-static adaptive keyframe spacing remains unverified. M4.2.7 measurement corrections are implemented locally; matched hardware pilot is pending AC preflight. Adaptive recording is not production-integrated.**
+Status: **M4.2.5 lifecycle corrections and the opt-in experimental pause/resume path are implemented locally. One clean Release AC pause/resume recording passed strict media verification; the queued-capture race itself was not observed in that run. M4.2.6 short-file compatibility and marker-bearing pause/resume checks pass for the tested files. Long-static adaptive keyframe spacing remains unverified. M4.2.7 static, scrolling, and continuous-motion single-pair pilots are complete on clean Release commit `f29c16f`; results are exploratory. Static showed lower CPU and file size, scrolling showed fewer samples and a smaller file but nearly flat CPU, and continuous motion showed little sample/file reduction with higher CPU in one valid pair. No energy benefit is established. Adaptive recording is not production-integrated.**
 
 The fixed-FPS recording path remains the default and production behavior. The local-only `vfr_feasibility_probe` target is excluded from normal builds and exercises explicit sample timing through the installed Intel Quick Sync encoder and the project's Media Foundation Sink Writer.
 
@@ -123,7 +123,7 @@ and is not a benchmark or production recording path.
 | M4.2.4 WGC change/dirty-region research | Runtime capability confirmed; no conversion savings demonstrated; optimization deferred to M5 |
 | M4.2.5 lifecycle and fallback correctness | Clean Release AC pause/resume passed strict cutoff and accounting; queued-capture discard counter was zero, so the specific race was not forced; same-controller desktop lifecycle remains separate |
 | M4.2.6 player/seek compatibility | FFmpeg/FFprobe and VLC checks pass on saved short files; marker-bearing pause/resume passes; browser/WMP coverage and long-static adaptive keyframe spacing remain unverified |
-| M4.2.7 matched resource/energy comparison | Benchmark matrix documented below; a long battery CFR recording was audited as a profile-specific baseline, but matched CFR/adaptive hardware campaigns have not started |
+| M4.2.7 matched resource/energy comparison | Static, scrolling, and continuous-motion single-pair pilots completed on AC/Balanced; exploratory and harness-limited; no energy measurement |
 | M4.2.8 production integration | Not started |
 
 ## M4.2.5/6 validation, keyframe audit, and M4.2.7 benchmark preparation (2026-12-02)
@@ -965,7 +965,7 @@ outputs are required to live outside the Git worktree.
 The harnesses are experimental; configuration parsing or plan-only output is
 not a performance result.
 
-The first pilot is prepared as three single-run paired cases, all 1280x720,
+The pilot plan used three single-run paired cases, all 1280x720,
 maximum 60 FPS, 5 Mbps H.264 Quick Sync, 60 seconds, 500 ms adaptive heartbeat,
 loopback-only capture, controlled continuous PCM, AC/Balanced, and dirty-region
 filtering off:
@@ -994,9 +994,9 @@ CPU alongside recorder CPU; the separate workload-only control supplies the
 no-recorder workload baseline.
 
 At initial harness preparation the machine was on battery (71% indicated), so
-no pilot or control recording was started at that time. The pilot remains one
-paired repetition per scenario; expand only a workload whose media passes and
-whose resource result warrants confirmation. Compare CPU seconds, normalized
+no pilot or control recording was started at that time. The plan called for
+one paired repetition per scenario; execution results and the preserved
+motion workload-miss attempt are documented below. Compare CPU seconds, normalized
 CPU, private memory, working set, capture/conversion and encoder counts,
 repeated-frame counters where available, queues, wakeups, output bytes, decoded
 scene changes, audio continuity, keyframe intervals, and strict media
@@ -1117,8 +1117,94 @@ the configured verifier allows one nominal 60 FPS frame beyond the heartbeat,
 so the file passed, but exact 500 ms heartbeat punctuality is not established.
 The clip had a 14.590 s maximum keyframe interval and an 8.775 s final unkeyed
 tail; FFmpeg seeks at 10, 30 and 55 seconds each decoded a frame. This does not
-establish long-recording keyframe behavior. No scrolling or motion pilot was
-started; review this static result before expanding the campaign.
+establish long-recording keyframe behavior. The scrolling and motion pilots are
+now recorded below.
+
+### Scrolling and continuous-motion pilots (2026-12-02)
+
+The remaining M4.2.7 pilot workloads were run with the same clean Release
+build at commit `f29c16f58ac809498e112c38af09ac61eb05a54a`: 1280x720, maximum
+60 FPS, 5 Mbps Quick Sync H.264, loopback-only audio with continuous low-level
+PCM, 60-second workload, and 500 ms adaptive heartbeat. AC remained connected,
+Balanced stayed active, and Battery Saver was off at each recording's start and
+end. Dirty-region filtering remained disabled. The runs are single-pair
+exploratory evidence; CFR and adaptive use separate harness paths, so small
+differences should not be treated as causal or repeatable estimates.
+
+| Workload / mode | Workload updates | Recorder CPU | Normalized CPU | Video submissions | File size | Peak private / working set | Outcome |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Scrolling CFR | 1,800/1,800 | 7.234 s | 0.972% | 3,601 | 38.48 MB | 183.5 / 178.6 MiB | Pass |
+| Scrolling adaptive | 1,800/1,800 | 7.297 s | 0.997% | 2,388 | 25.70 MB | 181.9 / 177.9 MiB | Pass |
+| Motion CFR | 3,600/3,600 | 9.156 s | 1.250% | 3,600 | 38.37 MB | 182.2 / 177.9 MiB | Pass |
+| Motion adaptive, first attempt | 3,598/3,600; 2 missed | 10.422 s | 1.423% | 3,394 | 36.17 MB | 181.8 / 177.9 MiB | Invalid comparison; media itself decoded and passed VFR checks |
+| Motion adaptive, repeat | 3,600/3,600 | 12.234 s | 1.671% | 3,506 | 37.34 MB | 184.0 / 177.4 MiB | Pass |
+
+For scrolling, adaptive used 33.7% fewer video samples and produced a 33.2%
+smaller file. Recorder CPU was nearly unchanged: +0.063 CPU seconds (+0.9%)
+and +0.025 percentage points normalized CPU. Peak private memory and working
+set were within 1% of CFR. WGC arrivals/conversions differed (2,092 CFR
+captures versus 2,435 adaptive captures), so conversion counts are not a
+matched measure of a conversion optimization. The workload control generated
+and painted all 1,800 requested updates with no misses. A decoded-image audit
+using phase correlation on every fourth video sample found the expected upward
+scroll displacement: the 594 high-confidence pairs sampled four video frames
+apart were dominated by 4, 6, and 8 pixel shifts, consistent with roughly 2 pixels per
+30 Hz update at the 1280x720 output scale. This confirms visible scrolling in
+the decoded sequence, but the workload log has aggregate rather than per-update
+paint timestamps, so individual source updates cannot be matched one by one.
+The adaptive file had no VFR gap/overlap or writer loss, and its maximum
+keyframe interval was 1.93 s with a 1.56 s final unkeyed tail.
+
+For continuous motion, the first adaptive attempt's media passed decode and
+packet verification, but the probe correctly rejected the run because the
+in-process workload missed two of 3,600 updates. That evidence remains
+preserved and is excluded from the performance comparison. The repeat generated
+and painted all 3,600 updates. A pixel-level audit of the decoded moving blue
+marker matched the workload's deterministic trajectory with a median position
+error of 0.8 pixels across 553 in-bounds sampled frames (every fifth decoded
+frame; a constant -5-update phase alignment was fitted). This verifies the
+motion pattern was represented in the tested adaptive stream, but is not a
+frame-by-frame source paint audit.
+
+In the valid motion pair, adaptive encoded 3,506 samples versus 3,600 CFR
+(2.6% fewer) and produced a 2.7% smaller file. Its measured process CPU was
+12.234 s versus 9.156 s (+33.6%); normalized CPU was 1.671% versus 1.250%.
+The first, invalid adaptive attempt also used more recorder CPU (10.422 s),
+but had two workload misses. These runs suggest little encoding reduction and
+possible extra adaptive-path overhead under continuous motion; one valid pair
+is not enough to establish a repeatable regression. Adaptive submitted only
+content-change samples in both motion attempts; the 500 ms heartbeat did not
+reduce frame cadence for this continuously changing scene. No capture drops,
+encoder backpressure, writer loss, timestamp warnings, or VFR gaps/overlaps
+were reported in the valid adaptive run.
+
+The motion workload-only control painted all 3,600 updates; its process used
+1.953 CPU seconds over 61.023 seconds (0.267% normalized). A fresh motion idle
+control collected 59 resource samples over 60.078 seconds on the same clean
+build and AC/Balanced conditions. These controls are context, not a substitute
+for paired recorder CPU sampling or system energy measurements. Battery charge
+rose while AC was connected and is not an energy metric. GPU engine utilization,
+thermal attribution, DWM/driver CPU, and actual energy were not measured.
+
+Raw runs remain local under `C:\Users\Admin\Videos\Recordings\m4.2-pilot`:
+
+- Scrolling workload-only: `control-workload-only-scrolling-c2de69dae54e477590f7c6ae5c67b4a6`.
+- Scrolling CFR campaign: `campaign-scrolling-92935679a5be4045b484ee5859e64acb`.
+- Scrolling adaptive: `scrolling-adaptive-b3d7abe791a4469bb4d0d440f7b2af0c`.
+- Motion idle: `control-idle-motion-2053975ee7264fbcb2262a5eec875e50`.
+- Motion workload-only: `control-workload-only-motion-d3faaa38df984f84a8b8b8c9e6f83181`.
+- Motion CFR campaign: `campaign-motion-35954b7094104e27b059248812ee9bad`.
+- Motion adaptive failed attempt: `motion-adaptive-40438beba4204bfd8480d34caccffcdc`.
+- Motion adaptive valid repeat: `motion-adaptive-fc3c734f350146aa938afcd0da50ef68`.
+
+Static, scrolling, and motion findings remain exploratory pending repeated
+matched pairs. Static showed a large reduction in recorder CPU and output size;
+scrolling reduced samples and file size while CPU stayed flat; continuous
+motion showed little sample reduction and a possible CPU cost. Keep adaptive
+recording experimental, do not claim battery or energy savings, and prioritize
+the scrolling and motion repeat only if production integration decisions
+require stronger confidence. The separate battery-dependent 720p60 motion
+reliability issue remains open.
 
 ## M4.2.0 feasibility validation record (historical)
 
