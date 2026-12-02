@@ -207,6 +207,35 @@ def _absolute_qpc_100ns_to_media_seconds(timestamp_100ns: Decimal, anchor_qpc: i
     return (timestamp_100ns - anchor_100ns - origin_session_pts_100ns) / Decimal(10_000_000)
 
 
+def _pause_aware_qpc_100ns_to_media_seconds(
+        timestamp_100ns: Decimal, anchor_qpc: int, frequency: int,
+        origin_session_pts_100ns: Decimal, pause_start_qpc: int | None = None,
+        pause_end_qpc: int | None = None) -> Decimal | None:
+    """Map a source QPC timestamp onto media time, excluding paused wall time.
+
+    Events generated while paused are intentionally absent from the media
+    timeline and return None. Events after resume subtract the exact observed
+    pause interval, not the requested pause duration.
+    """
+    if frequency <= 0:
+        raise ValueError("QPC frequency must be positive")
+    if pause_start_qpc is None and pause_end_qpc is not None:
+        raise ValueError("pause QPC end cannot be supplied without a start")
+    if pause_start_qpc is not None:
+        if pause_end_qpc is not None and pause_end_qpc <= pause_start_qpc:
+            raise ValueError("pause QPC end must follow pause start")
+        pause_start_100ns = Decimal(pause_start_qpc) * Decimal(10_000_000) / Decimal(frequency)
+        pause_end_100ns = (Decimal(pause_end_qpc) * Decimal(10_000_000) / Decimal(frequency)
+                           if pause_end_qpc is not None else None)
+        if timestamp_100ns >= pause_start_100ns and (
+                pause_end_100ns is None or timestamp_100ns < pause_end_100ns):
+            return None
+        if pause_end_100ns is not None and timestamp_100ns >= pause_end_100ns:
+            timestamp_100ns -= pause_end_100ns - pause_start_100ns
+    anchor_100ns = Decimal(anchor_qpc) * Decimal(10_000_000) / Decimal(frequency)
+    return (timestamp_100ns - anchor_100ns - origin_session_pts_100ns) / Decimal(10_000_000)
+
+
 def _run(command: list[str], *, binary: bool = False):
     return subprocess.run(command, check=False, capture_output=True,
                           text=not binary, stdout=subprocess.PIPE if binary else None)
@@ -317,9 +346,31 @@ def _marker_check(document: dict[str, Any], media: Path, ffmpeg: str,
     # Probe timestamps are 100 ns values; convert once to media seconds here.
     origin_100ns = Decimal(diagnostics["media_origin_session_pts"])
     cutoff = Decimal(diagnostics["media_stop_cutoff_pts"]) / Decimal(10_000_000)
+    pause_start_qpc = pause_end_qpc = None
+    pause_elapsed_seconds = Decimal(0)
+    pause_open_at_stop = False
+    pause_excluded_visual_ids: list[int] = []
+    pause_excluded_audio_ids: list[int] = []
+    lifecycle = diagnostics.get("lifecycle", {})
+    if lifecycle.get("pause_triggered"):
+        try:
+            pause_start_qpc = int(lifecycle["pause_start_qpc"])
+            raw_pause_end = int(lifecycle.get("pause_end_qpc", -1))
+            pause_end_qpc = raw_pause_end if raw_pause_end >= 0 else None
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError("pause-triggered diagnostics lack a valid pause QPC start") from exc
+        if pause_start_qpc < 0:
+            raise ValueError("pause-triggered diagnostics have an invalid QPC start")
+        if pause_end_qpc is not None and pause_end_qpc <= pause_start_qpc:
+            raise ValueError("pause-triggered diagnostics have invalid QPC boundaries")
+        pause_open_at_stop = pause_end_qpc is None
+        if pause_end_qpc is not None:
+            pause_elapsed_seconds = Decimal(pause_end_qpc - pause_start_qpc) / Decimal(freq)
 
     def qpc_to_pts(qpc: int) -> Decimal:
-        return _qpc_ticks_to_media_seconds(qpc, anchor_qpc, freq, origin_100ns)
+        return _pause_aware_qpc_100ns_to_media_seconds(
+            Decimal(qpc) * Decimal(10_000_000) / Decimal(freq), anchor_qpc, freq,
+            origin_100ns, pause_start_qpc, pause_end_qpc)
 
     ev = _events(events_path)
     visuals = [e for e in ev if e["event"] == "avsync_visual_marker"]
@@ -351,13 +402,25 @@ def _marker_check(document: dict[str, Any], media: Path, ffmpeg: str,
             missing_visual_reference.append(marker_id)
             continue
         reference_qpc = paint_events[0]["paint_completion_qpc"]
-        expected_visual.append((marker_id, qpc_to_pts(int(reference_qpc))))
+        reference_pts = qpc_to_pts(int(reference_qpc))
+        if reference_pts is None:
+            pause_excluded_visual_ids.append(marker_id)
+            continue
+        expected_visual.append((marker_id, reference_pts))
     missing_audio_reference = [int(e["marker_id"]) for e in audios
                                if "estimated_output_qpc_100ns" not in e]
-    expected_audio = [(int(e["marker_id"]),
-                       _absolute_qpc_100ns_to_media_seconds(
-                           Decimal(e["estimated_output_qpc_100ns"]), anchor_qpc, freq, origin_100ns))
-                      for e in audios if "estimated_output_qpc_100ns" in e]
+    expected_audio = []
+    for event in audios:
+        if "estimated_output_qpc_100ns" not in event:
+            continue
+        marker_id = int(event["marker_id"])
+        reference_pts = _pause_aware_qpc_100ns_to_media_seconds(
+            Decimal(event["estimated_output_qpc_100ns"]), anchor_qpc, freq,
+            origin_100ns, pause_start_qpc, pause_end_qpc)
+        if reference_pts is None:
+            pause_excluded_audio_ids.append(marker_id)
+            continue
+        expected_audio.append((marker_id, reference_pts))
     expected_visual = [(i, pts) for i, pts in expected_visual if 0 <= pts <= cutoff]
     expected_audio = [(i, pts) for i, pts in expected_audio if 0 <= pts <= cutoff]
     visual_event_ids = [int(event["marker_id"]) for event in visuals]
@@ -441,6 +504,13 @@ def _marker_check(document: dict[str, Any], media: Path, ffmpeg: str,
             "decoded_content_av_pairs": av_content_pairs,
             "decoded_content_av_offset_summary": av_summary,
             "decoded_content_av_acceptance": av_alignment,
+            "pause_aware_reference_mapping": {
+                "applied": pause_start_qpc is not None,
+                "excluded_pause_seconds": (str(pause_elapsed_seconds)
+                                            if not pause_open_at_stop else None),
+                "pause_open_at_stop": pause_open_at_stop,
+                "visual_marker_ids_during_pause_excluded": pause_excluded_visual_ids,
+                "audio_marker_ids_during_pause_excluded": pause_excluded_audio_ids},
             "timing_uncertainty": "visual reference is GDI paint completion, not compositor presentation; include WGC timestamp, frame quantization, AAC packetization and IAudioClock uncertainty; not physical display/speaker latency",
             "valid": not identity_failures and not missed_events and av_alignment["within_threshold"]}
 
@@ -502,6 +572,14 @@ def run_self_tests() -> None:
     normalized_audio = _absolute_qpc_100ns_to_media_seconds(
         Decimal(250_000_000), 1000, 1000, Decimal(30_000_000))
     assert normalized_visual == normalized_audio == Decimal("21")
+    assert _pause_aware_qpc_100ns_to_media_seconds(
+        Decimal(19_000_000), 1000, 1000, Decimal(0), 2000, 2400) == Decimal("0.9")
+    assert _pause_aware_qpc_100ns_to_media_seconds(
+        Decimal(22_000_000), 1000, 1000, Decimal(0), 2000, 2400) is None
+    assert _pause_aware_qpc_100ns_to_media_seconds(
+        Decimal(25_000_000), 1000, 1000, Decimal(0), 2000, 2400) == Decimal("1.1")
+    assert _pause_aware_qpc_100ns_to_media_seconds(
+        Decimal(25_000_000), 1000, 1000, Decimal(0), 2000, None) is None
     with tempfile.TemporaryDirectory() as tmp:
         events_file = Path(tmp) / "markers.log"
         events_file.write_text(
@@ -517,7 +595,7 @@ def run_self_tests() -> None:
             encoding="utf-8")
         sidecar = _parse_diagnostics(diagnostics_file)
         assert sidecar["clock_anchor_qpc"] == 1000 and sidecar["media_stop_cutoff_pts"] == 60_000_000
-    print("adaptive verifier self-tests: 17/17 passed (packet integrity, strict per-stream PTS/DTS order, stop cutoff, marker IDs, paint parsing, sidecar/QPC units, missing/ambiguous markers, AV threshold)")
+    print("adaptive verifier self-tests: 18/18 passed (packet integrity, strict per-stream PTS/DTS order, stop cutoff, marker IDs, paint parsing, pause-aware/open-pause QPC, sidecar/QPC units, missing/ambiguous markers, AV threshold)")
 
 
 def main() -> int:

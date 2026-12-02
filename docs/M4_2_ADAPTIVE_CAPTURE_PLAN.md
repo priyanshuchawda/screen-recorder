@@ -1,6 +1,6 @@
 # M4.2 Adaptive Capture: Feasibility and Design
 
-Status: **M4.2.5 lifecycle corrections and an opt-in experimental pause/resume path are implemented locally. The post-fix early-pause hardware check remains pending AC. M4.2.6 saved-file compatibility checks are complete for the tested short files; a marker-bearing post-resume hardware check and long-static keyframe spacing remain open. M4.2.7 resource benchmarking is planned, not run. Adaptive recording is not production-integrated.**
+Status: **M4.2.5 lifecycle corrections and the opt-in experimental pause/resume path are implemented locally. One clean Release AC pause/resume recording passed strict media verification; the queued-capture race itself was not observed in that run. M4.2.6 short-file compatibility and marker-bearing pause/resume checks pass for the tested files. Long-static adaptive keyframe spacing remains unverified. M4.2.7 resource benchmarking is planned, not run. Adaptive recording is not production-integrated.**
 
 The fixed-FPS recording path remains the default and production behavior. The local-only `vfr_feasibility_probe` target is excluded from normal builds and exercises explicit sample timing through the installed Intel Quick Sync encoder and the project's Media Foundation Sink Writer.
 
@@ -121,12 +121,12 @@ and is not a benchmark or production recording path.
 | M4.2.2 bounded sample coordinator and live timing probe | Implemented and exercised in short synthetic hardware trials; production timing integration not started |
 | M4.2.3 independent audio progression and WGC/loopback experiment | First six-second WGC/loopback run passed packet, marker-count, boundary, and decode checks; single-run evidence only |
 | M4.2.4 WGC change/dirty-region research | Runtime capability confirmed; no conversion savings demonstrated; optimization deferred to M5 |
-| M4.2.5 lifecycle and fallback correctness | Pause/resume and paused-stop feasibility recorded; early-pause queued-frame race corrected; clean post-fix hardware confirmation pending AC |
-| M4.2.6 player/seek compatibility | FFmpeg/FFprobe and VLC smoke checks pass on saved short files; browser/WMP coverage, long-static keyframe spacing, and clean post-fix marker-bearing pause/resume hardware confirmation remain open |
-| M4.2.7 matched resource/energy comparison | Benchmark matrix and measurement rules documented below; hardware campaign not started |
+| M4.2.5 lifecycle and fallback correctness | Clean Release AC pause/resume passed strict cutoff and accounting; queued-capture discard counter was zero, so the specific race was not forced; same-controller desktop lifecycle remains separate |
+| M4.2.6 player/seek compatibility | FFmpeg/FFprobe and VLC checks pass on saved short files; marker-bearing pause/resume passes; browser/WMP coverage and long-static adaptive keyframe spacing remain unverified |
+| M4.2.7 matched resource/energy comparison | Benchmark matrix documented below; a long battery CFR recording was audited as a profile-specific baseline, but matched CFR/adaptive hardware campaigns have not started |
 | M4.2.8 production integration | Not started |
 
-## M4.2.6 keyframe policy audit and M4.2.7 benchmark preparation (2026-12-01)
+## M4.2.5/6 validation, keyframe audit, and M4.2.7 benchmark preparation (2026-12-02)
 
 ### Keyframe policy audit
 
@@ -162,13 +162,102 @@ frame's encoded clean-point/keyframe status. Keep the existing frame-count GOP
 setting as a maximum/fallback; do not infer effective cadence from configuration
 alone.
 
+### Clean Release pause/resume recording on AC
+
+The post-fix Release probe from clean commit `ccc124480326eb78e642ad73b82a1624ffdc84ce`
+ran at 1280x720, 60 FPS maximum, 5 Mbps, and a 500 ms heartbeat with dirty-region
+filtering disabled. Windows reported AC online at start and end; Balanced was
+active at preflight. The probe completed normally and requires the hardware MFT
+path.
+
+| Check | Result |
+| --- | ---: |
+| Requested pause / pause wall duration | 2,500 ms / 400 ms |
+| Observed pause duration excluded from media | 401.162 ms |
+| Video / AAC packets | 58 / 270 |
+| Encoder accepted inputs / outputs | 58 / 58 |
+| Writer samples enqueued / written | 634 / 634 |
+| Capture drops / writer losses / unresolved coordinator samples | 0 / 0 / 0 |
+| WGC surfaces leased at peak | 2 of 18 |
+| Video end / common stop cutoff | 5.766284 s / 5.7662808 s |
+| FFmpeg full decode and timestamp warnings | Passed / none |
+
+The first verifier pass marked the recording invalid because it compared
+post-resume source QPC references against media time without removing the
+observed paused interval. The verifier now maps source events through the
+pause-aware media clock: it subtracts the exact observed 401.162 ms for events
+after resume and excludes events generated during a pause. This is a
+verification correction; recorder timestamps and media were not changed. The
+verifier self-test passes 18/18, and all four previously saved adaptive MP4s
+plus this new file pass its strict checks.
+
+All three expected visual/audio marker IDs were decoded before and after
+resume. Absolute audio-minus-video offsets were 6.067, 7.350, and 7.517 ms
+(median 7.350 ms, p95 7.517 ms, maximum 7.517 ms), within the existing 40 ms
+content-alignment threshold. Decoded loopback tones were about 37.9–39.0 ms
+later than IAudioClock estimated-render references; this source-reference
+offset is reported separately from decoded A/V alignment and does not establish
+physical speaker/display latency. The visual reference remains GDI paint
+completion, not compositor presentation. The
+`queued_captures_discarded_during_pause` counter was zero, so this run validates
+ordinary early pause/resume but did not recreate the exact queued-WGC-frame
+race. The deterministic regression remains direct evidence for that
+interleaving.
+
+### Existing long battery CFR recording audit
+
+The local `ScreenRec_2026-12-01_22-16-18.mp4` and its diagnostic log were
+analyzed without modifying or copying the recording into Git. This was a
+production CFR recording, not an adaptive run or matched benchmark. It used
+clean Release commit `ccc124480326eb78e642ad73b82a1624ffdc84ce`, Intel Iris Xe /
+Quick Sync H.264, high-quality 1280x720 at 30 FPS and 5 Mbps, capturing a
+1920x1080 source with microphone and loopback audio enabled. The log records
+battery power with Battery Saver off (47% at start, 25% at the last resource
+sample); it does not establish the power plan during that run.
+
+| Measurement | Observed result |
+| --- | ---: |
+| Wall/session duration | About 1,996 s (33 min 16 s) |
+| MP4 duration / size / average bitrate | 1,995.968 s / 1,294,752,243 bytes / 5.189 Mbps |
+| H.264 video / AAC audio packets | 59,879 / 93,561 |
+| Captured frames / encoded outputs | 39,040 / 59,879 |
+| Capture cadence near end | About 19.6 FPS |
+| Scheduled frame drops / capture drops / writer losses | 0 / 0 / 0 |
+| Encoder offered / accepted / output | 59,879 / 59,879 / 59,879 |
+| Encoder backpressure attempts | 0 |
+| Normalized recorder CPU, 398 samples | Mean 3.144%; p50 3.125%; p95 3.646%; max 4.245% |
+| Private memory | Mean 190.1 MiB; p95 196 MiB; max 198 MiB |
+| Working set | Mean 198.5 MiB; p95 203 MiB; max 206 MiB |
+| System memory load / minimum available memory | Max 74%; 4,135 MiB |
+| GPU conversion submission latency | Mean about 0.774 ms; sampled p95 upper bucket 2.048 ms; max 17.417 ms |
+| Writer queue high-water mark | 4 packets; about 1.26 MB allocated |
+| Full FFmpeg decode | Passed; no warnings |
+
+FFprobe found 1,996 keyframes from 0 through 1,995 seconds, with median, p95,
+and maximum spacing of one second. This confirms the observed CFR keyframe
+cadence for this profile. It does not answer how the same frame-count GOP
+setting behaves with sparse adaptive submissions. The roughly 21,000 repeated
+CFR slots are consistent with 30 FPS output exceeding the measured WGC capture
+cadence; they are not frame losses. Battery percentage change is not an energy
+measurement. This single battery 30 FPS recording does not resolve the separate
+60 FPS battery-motion failures, and it is not directly comparable with earlier
+controlled workloads.
+
 ### M4.2.7 matched resource benchmark plan
 
-No new benchmark was run in this preparation pass. The existing fixed/adaptive
-results are not a matched resource comparison and do not establish CPU, GPU, or
-energy savings. The next campaign should use clean Release binaries built from
-the same committed source and workload executable, verified by SHA-256 and
-embedded provenance. Keep adaptive mode in the experimental probe.
+No matched resource benchmark was run in this preparation pass. The existing
+fixed/adaptive results are not a matched resource comparison and do not establish
+CPU, GPU, or energy savings. The next campaign should use clean Release binaries
+built from the same committed source and workload executable, verified by
+SHA-256 and embedded provenance. Keep adaptive mode in the experimental probe.
+
+The CFR benchmark runner supports static, scrolling, coding, motion, and A/V-sync
+scenarios. The adaptive WGC probe still launches its own six-second A/V-sync
+workload with a fixed 60 FPS maximum. Before the resource campaign, add only the
+probe parameters needed to select the same frozen scenario, update cadence,
+duration, and audio stimulus as its CFR pair; hash the workload executable and
+scenario configuration. Do not compare the 30 FPS production battery file above
+with a differently configured adaptive run.
 
 Use a common 1280x720, 60 FPS maximum, 5 Mbps H.264 profile, the same audio
 configuration and the same deterministic workload timing for each fixed/adaptive
@@ -203,11 +292,10 @@ Only report GPU activity or energy/power when the local sensor/tool has been
 checked for availability, units, sampling cadence, and repeatability. A missing
 or unreliable counter is marked unavailable; battery-percentage change, fewer
 encoded frames, and process CPU alone are not energy measurements. Do not
-change system power settings automatically. No hardware campaign is authorized
-by this plan while AC is offline; the current preflight observed AC offline,
-67% charge, Balanced plan, and approximately 4.7 GB free on C:. The short clean
-Release pause/resume check, including the queued-WGC pause-race correction, also
-remains pending until AC is actually online.
+change system power settings automatically. The 2026-12-02 pause/resume run was
+performed with AC online and Balanced active. The matched resource campaign
+remains pending; it should start only after the scenario-matched harness path
+and telemetry availability are checked.
 
 ## M4.2.1 policy implementation and live-ordering constraint
 
