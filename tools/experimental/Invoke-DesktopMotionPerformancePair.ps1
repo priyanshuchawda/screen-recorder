@@ -155,8 +155,14 @@ foreach ($run in $runs) {
     } else {
         $python = (Get-Command python.exe -ErrorAction Stop).Source
         $verification = Join-Path $runDir 'media-verification.json'
+        # This motion pilot has no AV marker reference events. Pass the
+        # independently recorded common cutoff directly so the strict packet
+        # and boundary verifier runs without enabling marker association.
+        $stopCutoffSeconds = ([decimal]$timing.timing.media_stop_cutoff_pts /
+            [decimal]10000000).ToString([Globalization.CultureInfo]::InvariantCulture)
         $verificationOutput = & $python (Join-Path $repo 'tools\experimental\verify_adaptive_recording.py') `
-            $media[0].FullName --max-fps 60 --max-heartbeat-ms 500 --diagnostics $timingFiles[0].FullName
+            $media[0].FullName --max-fps 60 --max-heartbeat-ms 500 `
+            --stop-cutoff-seconds $stopCutoffSeconds
         $verificationExit = $LASTEXITCODE
         $verificationOutput | Set-Content -LiteralPath $verification -Encoding utf8
         if ($verificationExit -ne 0) { throw "Adaptive VFR verifier failed; evidence preserved at $runDir" }

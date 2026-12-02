@@ -1,9 +1,8 @@
 # M5 Integrated Continuous-Motion Profile
 
-Status: local profiling harness prepared; no matched desktop recording has
-been run. The current power preflight is on battery, so the requested
-AC/Balanced comparison is deferred. No production optimization or power
-configuration change was made.
+Status: one clean matched desktop continuous-motion pair completed as
+exploratory evidence. No production optimization or power configuration
+change was made.
 
 ## Matched desktop setup
 
@@ -34,6 +33,11 @@ clean, records executable hashes and the source commit, checks Balanced/AC/
 Energy Saver state and disk space, and validates each output using the strict
 CFR or VFR verifier. All raw output must remain outside the repository.
 
+The performance workload now signals completion while its final synthetic
+frame remains visible. The runner stops the recording at that boundary and
+then releases the workload window; this avoids mistaking the privacy cover
+appearing after workload teardown for an in-recording coverage failure.
+
 ## Collected evidence
 
 Each run writes a runner report, the workload event log, cumulative process
@@ -49,7 +53,47 @@ reconciliation. This baseline deliberately does not enable detailed audio
 tracing or heap tracing. GPU-engine energy attribution is not provided by this
 harness and must not be inferred from conversion or submission counts.
 
-## Run after AC is connected
+## Matched pilot result — 2026-12-03
+
+Clean Release build at commit `75c271e`, AC/Balanced, Windows Energy Saver
+off, loopback-only audio, 1280x720, 60 FPS maximum, 5 Mbps H.264 Quick Sync,
+60-second full-screen motion at 60 updates/s. Battery moved from 53% to 55%
+while charging. Both workload logs report 3,600/3,600 updates, zero missed
+updates, and valid full-screen coverage. Both recordings decoded completely
+and reported zero capture, encoder, writer, or audio losses.
+
+| Measure | Normal / CFR | App Power Saver / adaptive | Difference |
+| --- | ---: | ---: | ---: |
+| Recorder CPU time | 9.594 s | 11.141 s | +1.547 s (+16.1%) |
+| Process measurement wall interval | 60.594 s | 60.625 s | +0.031 s |
+| Normalized recorder CPU | 1.319% | 1.531% | +0.212 percentage points |
+| WGC capture/conversion submissions | 3,354 | 3,376 | +22 |
+| Video encoder inputs and outputs | 3,610 | 3,376 | 234 fewer (6.48%) |
+| Output file size | 38,418,911 B | 35,985,559 B | −6.33% |
+| Peak private bytes | 191,881,216 B | 191,545,344 B | −0.18% |
+| Peak working set | 192,655,360 B | 192,258,048 B | −0.21% |
+| Writer accepted / written | 9,625 / 9,625 | 9,383 / 9,383 | No losses |
+
+The adaptive file passed strict VFR packet, per-stream PTS/DTS, heartbeat,
+stop-cutoff, gap/overlap, and full-decode checks. The CFR file passed the
+strict CFR verifier. The media durations were 60.166650 s (CFR) and 60.072300
+s (adaptive); the runner process intervals were closely matched, but the
+different video sample counts and end durations remain a comparison caveat.
+
+This single pair shows a possible continuous-motion CPU regression: adaptive
+used 16.1% more process CPU while submitting 6.48% fewer encoded video samples.
+It does not establish repeatability or identify the cause. Capture and
+conversion counts were nearly equal, so this pair provides no evidence of
+capture-conversion savings. Memory was effectively unchanged. GPU-engine
+activity, system energy, and thermal behavior were not measured.
+
+Raw reports, MP4s, timing sidecars, workload events, and process samples are
+preserved locally under `%LOCALAPPDATA%\Temp\ScreenRecorder-M5-20261203-003520`.
+The adaptive VFR verification command uses the sidecar's `media_stop_cutoff_pts`
+converted from 100-ns units to seconds; this motion workload has no AV marker
+events, so the independent marker matcher is not enabled.
+
+## Repeating a matched pair
 
 From PowerShell, choose a new output directory outside this repository and run:
 
@@ -66,9 +110,8 @@ evidence is retained for diagnosis.
 
 ## Interpretation limits
 
-This is a single paired pilot. It can identify whether the integrated
-continuous-motion overhead is present and where the diagnostics point, but it
-cannot establish repeatability, energy savings, battery behavior, or thermal
-sustainability. Repeat only if the pair is valid and the observed result merits
-confirmation. Do not select an optimization until the integrated measurement
-identifies a material cost.
+This is a single paired pilot. It cannot establish repeatability, energy
+savings, battery behavior, or thermal sustainability. The possible adaptive
+CPU overhead merits one bounded CPU/allocation attribution pass before any
+optimization is selected. Do not infer energy savings from CPU usage, file
+size, or frame-count changes.
