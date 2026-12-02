@@ -133,7 +133,7 @@ add_executable(desktop_audio_trace_runner EXCLUDE_FROM_ALL
     tests/manual/desktop_audio_trace_runner.cpp
 )
 target_compile_definitions(desktop_audio_trace_runner PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
-target_link_libraries(desktop_audio_trace_runner PRIVATE user32 gdi32)
+target_link_libraries(desktop_audio_trace_runner PRIVATE user32 gdi32 dwmapi)
 
 # Read-only M0 inventory probe. This queries the same preferred D3D11 adapter
 # and hardware encoder enumeration as the recorder without starting capture or

@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <dwmapi.h>
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
@@ -123,6 +124,8 @@ struct CoverageResult {
     int mismatch_y = 0;
     COLORREF expected = 0;
     COLORREF actual = 0;
+    bool z_order_recovery_attempted = false;
+    bool z_order_recovery_succeeded = false;
 };
 
 bool check_pixel_color(HDC dc, int x, int y, COLORREF expected, CoverageResult& result) {
@@ -149,8 +152,12 @@ void report_coverage(const wchar_t* stage, const CoverageResult& result) {
         std::wcerr << stage << L" coverage mismatch at (" << result.mismatch_x << L"," <<
             result.mismatch_y << L"): expected #" << std::hex << result.expected <<
             L" got #" << result.actual << std::dec << L"; checked=" << result.checked <<
-            L" cursor_samples_skipped=" << result.skipped_cursor << L"\n";
+            L" cursor_samples_skipped=" << result.skipped_cursor;
     }
+    if (result.z_order_recovery_attempted)
+        std::wcerr << stage << L" workload_z_order_recovery="
+            << (result.z_order_recovery_succeeded ? L"succeeded" : L"failed");
+    if (result.has_mismatch || result.z_order_recovery_attempted) std::wcerr << L"\n";
 }
 bool verify_cover(CoverageResult& result) {
     const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN), vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -165,7 +172,12 @@ bool verify_cover(CoverageResult& result) {
     if (result.checked < 16) result.ok = false;
     return result.ok;
 }
-bool verify_workload_and_cover(HWND workload, CoverageResult& result) {
+bool cover_window_is_at_point(HWND cover, int x, int y) {
+    const HWND hit = WindowFromPoint(POINT{x, y});
+    return hit == cover || (hit && GetAncestor(hit, GA_ROOT) == cover);
+}
+
+bool verify_workload_and_cover(HWND workload, HWND cover, CoverageResult& result) {
     RECT wr{}; if (!GetWindowRect(workload, &wr)) return false;
     const int pw = GetSystemMetrics(SM_CXSCREEN), ph = GetSystemMetrics(SM_CYSCREEN);
     if (wr.left != 0 || wr.top != 0 || wr.right != pw || wr.bottom != ph ||
@@ -175,26 +187,60 @@ bool verify_workload_and_cover(HWND workload, CoverageResult& result) {
     }
     std::vector<Monitor> monitors; EnumDisplayMonitors(nullptr, nullptr, monitor_enum,
         reinterpret_cast<LPARAM>(&monitors));
-    HDC dc = GetDC(nullptr); if (!dc) { result.ok = false; return false; }
-    if (monitors.empty()) result.ok = false;
-    for (const auto& monitor : monitors) {
-        const bool primary = monitor.rc.left == 0 && monitor.rc.top == 0 &&
-            monitor.rc.right == pw && monitor.rc.bottom == ph;
-        for (int r = 0; r < 5; ++r) for (int c = 0; c < 5; ++c) {
-            const int x = monitor.rc.left + (c == 0 ? 2 : c == 4 ? (monitor.rc.right-monitor.rc.left-3)
-                : c * (monitor.rc.right-monitor.rc.left) / 4);
-            const int y = monitor.rc.top + (r == 0 ? 2 : r == 4 ? (monitor.rc.bottom-monitor.rc.top-3)
-                : r * (monitor.rc.bottom-monitor.rc.top) / 4);
-            // The AV workload flashes only in this rectangle; all other primary
-            // samples must show its synthetic dark background. Other monitors
-            // must remain the verified opaque cover color.
-            if (primary && x >= 16 && x < 112 && y >= 16 && y < 112) continue;
-            check_pixel_color(dc, x, y, primary ? kWorkloadColor : kCoverColor, result);
+    const auto sample = [&](CoverageResult& sampled) {
+        HDC dc = GetDC(nullptr); if (!dc) { sampled.ok = false; return false; }
+        if (monitors.empty()) sampled.ok = false;
+        for (const auto& monitor : monitors) {
+            const bool primary = monitor.rc.left == 0 && monitor.rc.top == 0 &&
+                monitor.rc.right == pw && monitor.rc.bottom == ph;
+            for (int r = 0; r < 5; ++r) for (int c = 0; c < 5; ++c) {
+                const int x = monitor.rc.left + (c == 0 ? 2 : c == 4 ? (monitor.rc.right-monitor.rc.left-3)
+                    : c * (monitor.rc.right-monitor.rc.left) / 4);
+                const int y = monitor.rc.top + (r == 0 ? 2 : r == 4 ? (monitor.rc.bottom-monitor.rc.top-3)
+                    : r * (monitor.rc.bottom-monitor.rc.top) / 4);
+                // The AV workload flashes only in this rectangle. All other
+                // primary samples must show its synthetic background, while
+                // secondary monitors remain behind the opaque privacy cover.
+                if (primary && x >= 16 && x < 112 && y >= 16 && y < 112) continue;
+                check_pixel_color(dc, x, y, primary ? kWorkloadColor : kCoverColor, sampled);
+            }
+        }
+        ReleaseDC(nullptr, dc);
+        if (sampled.checked < monitors.size() * 16) sampled.ok = false;
+        return sampled.ok;
+    };
+    sample(result);
+    // The recorder window is created while both the synthetic workload and
+    // privacy cover are topmost. Windows can temporarily put the cover above
+    // the workload in that shared z-order band. Recover only when the first
+    // mismatch is exactly our own cover color and hit-testing confirms that
+    // the cover owns that pixel. Place the cover behind the workload in the
+    // topmost band so it still protects secondary displays; all other
+    // mismatches remain strict failures.
+    if (!result.ok && result.has_mismatch && result.expected == kWorkloadColor &&
+        result.actual == kCoverColor && cover_window_is_at_point(cover, result.mismatch_x, result.mismatch_y)) {
+        result.z_order_recovery_attempted = true;
+        if (SetWindowPos(cover, workload, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW) && SUCCEEDED(DwmFlush())) {
+            CoverageResult retried;
+            retried.z_order_recovery_attempted = true;
+            sample(retried);
+            retried.z_order_recovery_succeeded = retried.ok;
+            result = retried;
         }
     }
-    ReleaseDC(nullptr, dc);
-    if (result.checked < monitors.size() * 16) result.ok = false;
     return result.ok;
+}
+
+bool verify_workload_and_cover_tracked(HWND workload, HWND cover, CoverageResult& result,
+                                      bool& recovery_attempted, bool& recovery_succeeded) {
+    const bool verified = verify_workload_and_cover(workload, cover, result);
+    if (result.z_order_recovery_attempted) {
+        if (!recovery_attempted) recovery_succeeded = result.z_order_recovery_succeeded;
+        else recovery_succeeded = recovery_succeeded && result.z_order_recovery_succeeded;
+        recovery_attempted = true;
+    }
+    return verified;
 }
 void touch(const fs::path& p) { std::ofstream f(p, std::ios::binary | std::ios::trunc); f << "go"; }
 void best_effort_stop(HWND app) {
@@ -299,16 +345,23 @@ bool validate_adaptive_trace_artifacts(const fs::path& root, bool& adaptive_mode
     return true;
 }
 int wmain(int argc, wchar_t** argv) {
-    if (argc != 5 && argc != 6) {
-        std::wcerr << L"usage: runner.exe <ScreenRecorder.exe> <benchmark_workload.exe> <empty-output-dir> <loopback|both|both-muted> [pause]\n";
+    if (argc < 5 || argc > 7) {
+        std::wcerr << L"usage: runner.exe <ScreenRecorder.exe> <benchmark_workload.exe> <empty-output-dir> <loopback|both|both-muted> [pause] [--force-cover-zorder-race]\n";
         return 2;
     }
     const bool loopback_only = _wcsicmp(argv[4], L"loopback") == 0;
     const bool both_sources = _wcsicmp(argv[4], L"both") == 0 ||
         _wcsicmp(argv[4], L"both-muted") == 0;
     const bool mute_microphone = _wcsicmp(argv[4], L"both-muted") == 0;
-    const bool exercise_pause = argc == 6 && _wcsicmp(argv[5], L"pause") == 0;
-    if ((!loopback_only && !both_sources) || (argc == 6 && !exercise_pause)) return 2;
+    bool exercise_pause = false;
+    bool force_cover_zorder_race = false;
+    for (int i = 5; i < argc; ++i) {
+        if (_wcsicmp(argv[i], L"pause") == 0) exercise_pause = true;
+        else if (_wcsicmp(argv[i], L"--force-cover-zorder-race") == 0)
+            force_cover_zorder_race = true;
+        else return 2;
+    }
+    if (!loopback_only && !both_sources) return 2;
     const fs::path app = fs::absolute(argv[1]), workload_exe = fs::absolute(argv[2]);
     const fs::path out = fs::absolute(argv[3]);
     std::error_code ec;
@@ -334,6 +387,8 @@ int wmain(int argc, wchar_t** argv) {
 
     const fs::path ready = out / L"workload.ready", start = out / L"workload.start";
     const fs::path stop = out / L"workload.stop", events = out / L"workload-events.jsonl";
+    bool coverage_z_order_recovery_attempted = false;
+    bool coverage_z_order_recovery_succeeded = false;
     const std::wstring workload_args = L"--scenario av-sync --fps 30 --duration 14 --ready-file " +
         quote(ready.wstring()) + L" --start-file " + quote(start.wstring()) +
         L" --stop-file " + quote(stop.wstring()) + L" --events-file " + quote(events.wstring());
@@ -342,8 +397,20 @@ int wmain(int argc, wchar_t** argv) {
     HWND workload = wait_window(wp.dwProcessId, kWorkloadClass, 15000);
     const ULONGLONG ready_deadline = GetTickCount64() + 20000;
     while (!fs::exists(ready) && GetTickCount64() < ready_deadline) Sleep(25);
+    bool cover_zorder_race_injected = false;
+    if (force_cover_zorder_race) {
+        cover_zorder_race_injected = SetWindowPos(cover, HWND_TOPMOST, vx, vy, vw, vh,
+            SWP_SHOWWINDOW | SWP_NOACTIVATE) != FALSE && SUCCEEDED(DwmFlush());
+        if (!cover_zorder_race_injected) {
+            touch(stop); WaitForSingleObject(wp.hProcess, 5000);
+            CloseHandle(wp.hThread); CloseHandle(wp.hProcess); DestroyWindow(cover);
+            return 7;
+        }
+    }
     CoverageResult initial_workload_cover;
-    if (!workload || !fs::exists(ready) || !verify_workload_and_cover(workload, initial_workload_cover)) {
+    if (!workload || !fs::exists(ready) || !verify_workload_and_cover_tracked(
+            workload, cover, initial_workload_cover, coverage_z_order_recovery_attempted,
+            coverage_z_order_recovery_succeeded)) {
         report_coverage(L"workload preflight", initial_workload_cover);
         touch(stop); WaitForSingleObject(wp.hProcess, 5000);
         CloseHandle(wp.hThread); CloseHandle(wp.hProcess); DestroyWindow(cover); return 7;
@@ -358,7 +425,8 @@ int wmain(int argc, wchar_t** argv) {
     }
     HWND recorder = wait_window(ap.dwProcessId, kRecorderClass, 20000);
     CoverageResult before_start_cover;
-    if (!recorder || !verify_workload_and_cover(workload, before_start_cover) ||
+    if (!recorder || !verify_workload_and_cover_tracked(workload, cover, before_start_cover,
+            coverage_z_order_recovery_attempted, coverage_z_order_recovery_succeeded) ||
         !wait_enabled(recorder, kStartId, true, 10000) || !click(recorder, kStartId) ||
         !wait_enabled(recorder, kStopId, true, 30000)) {
         report_coverage(L"before recording start", before_start_cover);
@@ -404,7 +472,8 @@ int wmain(int argc, wchar_t** argv) {
             touch(stop); break;
         }
         CoverageResult live_cover;
-        if (!verify_workload_and_cover(workload, live_cover)) {
+        if (!verify_workload_and_cover_tracked(workload, cover, live_cover,
+                coverage_z_order_recovery_attempted, coverage_z_order_recovery_succeeded)) {
             report_coverage(L"during recording", live_cover);
             coverage_during = false; coverage_failure = true;
             coverage_failure_samples = live_cover;
@@ -425,7 +494,9 @@ int wmain(int argc, wchar_t** argv) {
                 workload_wait = WaitForSingleObject(wp.hProcess, 150);
                 if (workload_wait == WAIT_OBJECT_0) break;
                 CoverageResult paused_cover;
-                if (workload_wait != WAIT_TIMEOUT || !verify_workload_and_cover(workload, paused_cover)) {
+                if (workload_wait != WAIT_TIMEOUT || !verify_workload_and_cover_tracked(
+                        workload, cover, paused_cover, coverage_z_order_recovery_attempted,
+                        coverage_z_order_recovery_succeeded)) {
                     report_coverage(L"during pause", paused_cover);
                     coverage_during = false; coverage_failure = true;
                     coverage_failure_samples = paused_cover;
@@ -452,8 +523,10 @@ int wmain(int argc, wchar_t** argv) {
     CoverageResult final_cover;
     const bool covered_after = workload_wait == WAIT_OBJECT_0 && verify_cover(final_cover);
     if (!covered_after && workload_wait == WAIT_OBJECT_0) report_coverage(L"after workload", final_cover);
-    const CoverageResult& coverage_report = coverage_failure_samples.has_mismatch || coverage_failure_samples.checked
+    CoverageResult coverage_report = coverage_failure_samples.has_mismatch || coverage_failure_samples.checked
         ? coverage_failure_samples : final_cover;
+    coverage_report.z_order_recovery_attempted = coverage_z_order_recovery_attempted;
+    coverage_report.z_order_recovery_succeeded = coverage_z_order_recovery_succeeded;
     std::string event_log_result;
     const bool event_log_valid = workload_wait == WAIT_OBJECT_0 && workload_exit == 0 &&
         validate_workload_events(events, event_log_result);
@@ -480,6 +553,7 @@ int wmain(int argc, wchar_t** argv) {
            << L"pause_resume_passed=" << pause_passed << L"\n"
            << L"audio_mode=" << (loopback_only ? L"loopback_only" :
                 (mute_microphone ? L"microphone_and_loopback_microphone_muted" : L"microphone_and_loopback")) << L"\n"
+           << L"cover_zorder_race_injected=" << cover_zorder_race_injected << L"\n"
            << L"synthetic_workload_coverage_verified=" << covered_after << L"\n"
            << L"coverage_during_recording=" << coverage_during << L"\n"
            << L"coverage_failure=" << coverage_failure << L"\n"
@@ -492,6 +566,8 @@ int wmain(int argc, wchar_t** argv) {
            << L"coverage_mismatch_y=" << coverage_report.mismatch_y << L"\n"
            << L"coverage_mismatch_expected=" << coverage_report.expected << L"\n"
            << L"coverage_mismatch_actual=" << coverage_report.actual << L"\n"
+           << L"coverage_z_order_recovery_attempted=" << coverage_report.z_order_recovery_attempted << L"\n"
+           << L"coverage_z_order_recovery_succeeded=" << coverage_report.z_order_recovery_succeeded << L"\n"
            << L"stop_returned_idle=" << stopped << L"\n"
            << L"app_exited=" << (app_wait == WAIT_OBJECT_0) << L"\n"
            << L"mp4_count=" << mp4_count << L"\n";
