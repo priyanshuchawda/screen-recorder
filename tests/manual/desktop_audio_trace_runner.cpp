@@ -208,7 +208,16 @@ std::string field_value(const std::string& line, const char* key) {
     const size_t start = line.find(prefix);
     if (start == std::string::npos) return {};
     const size_t value_start = start + prefix.size();
-    const size_t end = line.find(' ', value_start);
+    size_t end = line.find_first_of(" ,}", value_start);
+    return line.substr(value_start, end == std::string::npos ? end : end - value_start);
+}
+
+std::string json_number_value(const std::string& line, const char* key) {
+    const std::string token = std::string("\"") + key + "\":";
+    const size_t start = line.find(token);
+    if (start == std::string::npos) return {};
+    const size_t value_start = start + token.size();
+    const size_t end = line.find_first_not_of("0123456789", value_start);
     return line.substr(value_start, end == std::string::npos ? end : end - value_start);
 }
 
@@ -248,6 +257,44 @@ bool validate_workload_events(const fs::path& path, std::string& reason) {
         visual_marker_ids != expected_ids || audio_marker_ids != expected_ids) {
         reason = "avsync_event_accounting_failed"; return false;
     }
+    reason = "complete";
+    return true;
+}
+
+bool validate_adaptive_trace_artifacts(const fs::path& root, bool& adaptive_mode,
+                                      bool& trace_complete, std::string& reason) {
+    adaptive_mode = false;
+    trace_complete = false;
+    std::error_code ec;
+    for (fs::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+        if (!it->is_regular_file(ec) || ec) continue;
+        const auto path = it->path();
+        if (path.extension() == L".txt" && path.filename().wstring().find(L".diagnostics") != std::wstring::npos) {
+            std::ifstream input(path, std::ios::binary);
+            std::string line;
+            while (std::getline(input, line)) {
+                if (line.find("event=recording_mode cadence=adaptive_experimental") != std::string::npos) {
+                    adaptive_mode = true;
+                    break;
+                }
+            }
+        } else if (path.extension() == L".jsonl" &&
+                   path.filename().wstring().find(L".audio-path-trace") != std::wstring::npos) {
+            std::ifstream input(path, std::ios::binary);
+            std::string summary;
+            if (std::getline(input, summary) &&
+                summary.find("\"type\":\"summary\"") != std::string::npos &&
+                summary.find("\"complete\":true") != std::string::npos &&
+                summary.find("\"dropped_records\":0") != std::string::npos) {
+                const auto expected = json_number_value(summary, "expected_records");
+                const auto exported = json_number_value(summary, "exported_records");
+                trace_complete = !expected.empty() && expected == exported;
+            }
+        }
+    }
+    if (ec) { reason = "artifact_scan_failed"; return false; }
+    if (!adaptive_mode) { reason = "adaptive_mode_not_verified"; return false; }
+    if (!trace_complete) { reason = "audio_trace_incomplete_or_missing"; return false; }
     reason = "complete";
     return true;
 }
@@ -403,11 +450,18 @@ int wmain(int argc, wchar_t** argv) {
     size_t mp4_count = 0;
     for (const auto& e : fs::directory_iterator(out, ec))
         if (e.is_regular_file() && e.path().extension() == L".mp4") ++mp4_count;
+    bool adaptive_mode_verified = false, audio_trace_complete = false;
+    std::string adaptive_trace_result;
+    const bool adaptive_trace_valid = validate_adaptive_trace_artifacts(
+        out, adaptive_mode_verified, audio_trace_complete, adaptive_trace_result);
     std::wofstream report(out / L"runner-report.txt", std::ios::trunc);
     report << L"workload_exit=" << workload_exit << L"\n"
            << L"workload_process_exited=" << (workload_wait == WAIT_OBJECT_0) << L"\n"
            << L"workload_event_log_valid=" << event_log_valid << L"\n"
            << L"workload_event_log_result=" << event_log_result.c_str() << L"\n"
+           << L"adaptive_mode_verified=" << adaptive_mode_verified << L"\n"
+           << L"audio_trace_complete=" << audio_trace_complete << L"\n"
+           << L"adaptive_trace_result=" << adaptive_trace_result.c_str() << L"\n"
            << L"pause_resume_requested=" << exercise_pause << L"\n"
            << L"pause_resume_passed=" << pause_passed << L"\n"
            << L"audio_mode=" << (loopback_only ? L"loopback_only" :
@@ -430,7 +484,7 @@ int wmain(int argc, wchar_t** argv) {
     CloseHandle(ap.hThread); CloseHandle(ap.hProcess); CloseHandle(wp.hThread); CloseHandle(wp.hProcess);
     DestroyWindow(cover); UnregisterClassW(kCoverClass, wc.hInstance);
     return workload_exit == 0 && workload_wait == WAIT_OBJECT_0 && event_log_valid &&
-        coverage_during && !coverage_failure && covered_after && pause_passed && stopped &&
+        adaptive_trace_valid && coverage_during && !coverage_failure && covered_after && pause_passed && stopped &&
         app_wait == WAIT_OBJECT_0 && mp4_count == 1 ? 0 : 10;
 }
 
