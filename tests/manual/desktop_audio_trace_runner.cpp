@@ -1,6 +1,8 @@
 #include <windows.h>
 #include <dwmapi.h>
+#include <psapi.h>
 #include <algorithm>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <set>
@@ -8,6 +10,7 @@
 #include <vector>
 #include <cwchar>
 #include <iostream>
+#include <iomanip>
 
 namespace fs = std::filesystem;
 constexpr wchar_t kCoverClass[] = L"ScreenRecorderAudioTraceCover";
@@ -54,6 +57,38 @@ bool launch(const std::wstring& exe, const std::wstring& args, PROCESS_INFORMATI
     std::vector<wchar_t> mutable_cmd(cmd.begin(), cmd.end()); mutable_cmd.push_back(0);
     return CreateProcessW(exe.c_str(), mutable_cmd.data(), nullptr, nullptr, FALSE,
         CREATE_UNICODE_ENVIRONMENT, nullptr, fs::path(exe).parent_path().c_str(), &si, &p) != FALSE;
+}
+uint64_t filetime_value(const FILETIME& value) {
+    ULARGE_INTEGER result{};
+    result.LowPart = value.dwLowDateTime;
+    result.HighPart = value.dwHighDateTime;
+    return result.QuadPart;
+}
+bool process_cpu_100ns(HANDLE process, uint64_t& total) {
+    FILETIME created{}, exited{}, kernel{}, user{};
+    if (!GetProcessTimes(process, &created, &exited, &kernel, &user)) return false;
+    total = filetime_value(kernel) + filetime_value(user);
+    return true;
+}
+bool process_memory(HANDLE process, SIZE_T& private_bytes, SIZE_T& working_set) {
+    PROCESS_MEMORY_COUNTERS_EX counters{};
+    counters.cb = sizeof(counters);
+    if (!GetProcessMemoryInfo(process,
+            reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters), sizeof(counters))) return false;
+    private_bytes = counters.PrivateUsage;
+    working_set = counters.WorkingSetSize;
+    return true;
+}
+struct PowerSnapshot { BYTE ac = 255; BYTE saver = 255; BYTE battery = 255; };
+PowerSnapshot power_snapshot() {
+    SYSTEM_POWER_STATUS status{};
+    PowerSnapshot result{};
+    if (GetSystemPowerStatus(&status)) {
+        result.ac = status.ACLineStatus;
+        result.saver = status.SystemStatusFlag;
+        result.battery = status.BatteryLifePercent;
+    }
+    return result;
 }
 bool click(HWND parent, int id) {
     HWND b = GetDlgItem(parent, id);
@@ -307,11 +342,46 @@ bool validate_workload_events(const fs::path& path, std::string& reason) {
     return true;
 }
 
+bool validate_performance_workload(const fs::path& path, unsigned duration_seconds,
+                                   std::string& reason) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) { reason = "event_log_unreadable"; return false; }
+    std::string line, summary, audio_summary;
+    while (std::getline(input, line)) {
+        if (line.find("event=workload_summary ") != std::string::npos) summary = line;
+        if (line.find("event=benchmark_audio_summary ") != std::string::npos) audio_summary = line;
+    }
+    if (summary.empty()) { reason = "workload_summary_missing"; return false; }
+    if (audio_summary.empty()) { reason = "continuous_pcm_accounting_failed"; return false; }
+    try {
+        const auto requested = std::stoull(field_value(summary, "requested_updates"));
+        const auto generated = std::stoull(field_value(summary, "generated_updates"));
+        const auto missed = std::stoull(field_value(summary, "missed_updates"));
+        const auto fps = std::stoul(field_value(summary, "workload_fps"));
+        const auto elapsed = std::stod(field_value(summary, "elapsed_seconds"));
+        if (field_value(summary, "scenario") != "motion" || fps != 60 ||
+            field_value(summary, "continuous_pcm") != "1" || missed != 0 ||
+            requested != generated + missed || requested != duration_seconds * 60ULL ||
+            generated != requested ||
+            elapsed < static_cast<double>(duration_seconds) - 2.0 ||
+            elapsed > static_cast<double>(duration_seconds) + 2.0) {
+            reason = "motion_workload_accounting_failed"; return false;
+        }
+        const auto rendered = std::stoull(field_value(audio_summary, "rendered_frames"));
+        if (field_value(audio_summary, "mode") != "continuous_low_level_pcm" || rendered == 0) {
+            reason = "continuous_pcm_accounting_failed"; return false;
+        }
+    } catch (...) { reason = "workload_summary_invalid"; return false; }
+    reason = "complete";
+    return true;
+}
+
 bool validate_recording_artifacts(const fs::path& root, bool expect_adaptive,
+                                  bool require_audio_trace,
                                   bool& recording_mode_verified, bool& trace_required,
                                   bool& trace_complete, std::string& reason) {
     recording_mode_verified = false;
-    trace_required = expect_adaptive;
+    trace_required = require_audio_trace;
     trace_complete = false;
     std::error_code ec;
     for (fs::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
@@ -348,8 +418,8 @@ bool validate_recording_artifacts(const fs::path& root, bool expect_adaptive,
         reason = expect_adaptive ? "adaptive_mode_not_verified" : "fixed_fps_mode_not_verified";
         return false;
     }
-    if (!expect_adaptive) {
-        reason = "audio_trace_not_required_for_fixed_fps";
+    if (!require_audio_trace) {
+        reason = "audio_trace_not_required_for_performance_run";
         return true;
     }
     if (!trace_complete) { reason = "audio_trace_incomplete_or_missing"; return false; }
@@ -357,8 +427,8 @@ bool validate_recording_artifacts(const fs::path& root, bool expect_adaptive,
     return true;
 }
 int wmain(int argc, wchar_t** argv) {
-    if (argc < 5 || argc > 8) {
-        std::wcerr << L"usage: runner.exe <ScreenRecorder.exe> <benchmark_workload.exe> <empty-output-dir> <loopback|both|both-muted> [pause] [--expect-fixed-fps] [--force-cover-zorder-race]\n";
+    if (argc < 5 || argc > 10) {
+        std::wcerr << L"usage: runner.exe <ScreenRecorder.exe|ScreenRecorderPerfTest.exe> <benchmark_workload.exe> <empty-output-dir> <loopback|both|both-muted> [pause] [--expect-fixed-fps] [--force-cover-zorder-race] [--performance-cfr|--performance-adaptive --duration-seconds N]\n";
         return 2;
     }
     const bool loopback_only = _wcsicmp(argv[4], L"loopback") == 0;
@@ -368,13 +438,36 @@ int wmain(int argc, wchar_t** argv) {
     bool exercise_pause = false;
     bool force_cover_zorder_race = false;
     bool expect_adaptive = true;
+    bool performance_mode = false;
+    bool performance_mode_selected = false;
+    unsigned performance_duration_seconds = 60;
     for (int i = 5; i < argc; ++i) {
         if (_wcsicmp(argv[i], L"pause") == 0) exercise_pause = true;
         else if (_wcsicmp(argv[i], L"--force-cover-zorder-race") == 0)
             force_cover_zorder_race = true;
         else if (_wcsicmp(argv[i], L"--expect-fixed-fps") == 0)
             expect_adaptive = false;
+        else if (_wcsicmp(argv[i], L"--performance-cfr") == 0) {
+            if (performance_mode_selected) return 2;
+            performance_mode = true; performance_mode_selected = true; expect_adaptive = false;
+        } else if (_wcsicmp(argv[i], L"--performance-adaptive") == 0) {
+            if (performance_mode_selected) return 2;
+            performance_mode = true; performance_mode_selected = true; expect_adaptive = true;
+        } else if (_wcsicmp(argv[i], L"--duration-seconds") == 0 && i + 1 < argc) {
+            const long parsed = std::wcstol(argv[++i], nullptr, 10);
+            if (parsed < 30 || parsed > 600) return 2;
+            performance_duration_seconds = static_cast<unsigned>(parsed);
+        }
         else return 2;
+    }
+    if (performance_mode && (exercise_pause || force_cover_zorder_race)) return 2;
+    const PowerSnapshot performance_power_start = power_snapshot();
+    if (performance_mode &&
+        fs::path(argv[1]).filename().wstring().find(L"ScreenRecorderPerfTest") == std::wstring::npos)
+        return 2;
+    if (performance_mode && (performance_power_start.ac != 1 || performance_power_start.saver != 0)) {
+        std::wcerr << L"performance_preflight_rejected=requires_ac_and_windows_energy_saver_off\n";
+        return 11;
     }
     if (!loopback_only && !both_sources) return 2;
     const fs::path app = fs::absolute(argv[1]), workload_exe = fs::absolute(argv[2]);
@@ -383,6 +476,22 @@ int wmain(int argc, wchar_t** argv) {
     if (!fs::exists(app) || !fs::exists(workload_exe)) return 2;
     fs::create_directories(out, ec);
     if (ec || !fs::is_empty(out, ec) || ec) return 2;
+    fs::path media_out = out;
+    fs::path perf_settings;
+    if (performance_mode) {
+        media_out = out / L"media";
+        perf_settings = out / L"performance-settings.ini";
+        fs::create_directories(media_out, ec);
+        if (ec || !WritePrivateProfileStringW(L"Video", L"fps", L"60", perf_settings.c_str()) ||
+            !WritePrivateProfileStringW(L"Video", L"resolution_height", L"720", perf_settings.c_str()) ||
+            !WritePrivateProfileStringW(L"Video", L"bitrate_bps", L"5000000", perf_settings.c_str()) ||
+            !WritePrivateProfileStringW(L"Video", L"adaptive_recording",
+                expect_adaptive ? L"1" : L"0", perf_settings.c_str()) ||
+            !WritePrivateProfileStringW(L"Storage", L"output_dir", media_out.c_str(), perf_settings.c_str()) ||
+            !WritePrivateProfileStringW(L"Camera", L"overlay_enabled", L"0", perf_settings.c_str())) {
+            return 2;
+        }
+    }
     const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN), vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
     const int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN), vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
     WNDCLASSW wc{}; wc.lpfnWndProc = cover_proc; wc.hInstance = GetModuleHandleW(nullptr);
@@ -404,9 +513,13 @@ int wmain(int argc, wchar_t** argv) {
     const fs::path stop = out / L"workload.stop", events = out / L"workload-events.jsonl";
     bool coverage_z_order_recovery_attempted = false;
     bool coverage_z_order_recovery_succeeded = false;
-    const std::wstring workload_args = L"--scenario av-sync --fps 30 --duration 14 --ready-file " +
-        quote(ready.wstring()) + L" --start-file " + quote(start.wstring()) +
+    std::wstring workload_args = performance_mode
+        ? L"--scenario motion --fps 60 --duration " + std::to_wstring(performance_duration_seconds)
+        : L"--scenario av-sync --fps 30 --duration 14";
+    workload_args += L" --ready-file " + quote(ready.wstring()) +
+        L" --start-file " + quote(start.wstring()) +
         L" --stop-file " + quote(stop.wstring()) + L" --events-file " + quote(events.wstring());
+    if (performance_mode) workload_args += L" --continuous-pcm";
     PROCESS_INFORMATION wp{};
     if (!launch(workload_exe.wstring(), workload_args, wp)) { DestroyWindow(cover); return 6; }
     HWND workload = wait_window(wp.dwProcessId, kWorkloadClass, 15000);
@@ -431,24 +544,66 @@ int wmain(int argc, wchar_t** argv) {
         CloseHandle(wp.hThread); CloseHandle(wp.hProcess); DestroyWindow(cover); return 7;
     }
 
-    SetEnvironmentVariableW(L"SR_AUDIO_PATH_TRACE", expect_adaptive ? L"1" : L"0");
+    if (performance_mode) {
+        SetEnvironmentVariableW(L"SR_LOCAL_SETTINGS_FILE", perf_settings.c_str());
+        SetEnvironmentVariableW(L"SR_LOCAL_PERF_LOOPBACK_ONLY", L"1");
+    }
+    const bool enable_audio_trace = expect_adaptive && !performance_mode;
+    SetEnvironmentVariableW(L"SR_AUDIO_PATH_TRACE", enable_audio_trace ? L"1" : L"0");
     SetEnvironmentVariableW(L"SR_AUDIO_PATH_TRACE_LOOPBACK_ONLY", loopback_only ? L"1" : L"0");
     PROCESS_INFORMATION ap{};
     if (!launch(app.wstring(), L"", ap)) {
+        if (performance_mode) {
+            SetEnvironmentVariableW(L"SR_LOCAL_SETTINGS_FILE", nullptr);
+            SetEnvironmentVariableW(L"SR_LOCAL_PERF_LOOPBACK_ONLY", nullptr);
+        }
         touch(stop); WaitForSingleObject(wp.hProcess, 5000);
         CloseHandle(wp.hThread); CloseHandle(wp.hProcess); DestroyWindow(cover); return 8;
     }
+    if (performance_mode) {
+        SetEnvironmentVariableW(L"SR_LOCAL_SETTINGS_FILE", nullptr);
+        SetEnvironmentVariableW(L"SR_LOCAL_PERF_LOOPBACK_ONLY", nullptr);
+    }
     HWND recorder = wait_window(ap.dwProcessId, kRecorderClass, 20000);
     CoverageResult before_start_cover;
-    if (!recorder || !verify_workload_and_cover_tracked(workload, cover, before_start_cover,
-            coverage_z_order_recovery_attempted, coverage_z_order_recovery_succeeded) ||
-        !wait_enabled(recorder, kStartId, true, 10000) || !click(recorder, kStartId) ||
-        !wait_enabled(recorder, kStopId, true, 30000)) {
+    const bool controls_ready = recorder &&
+        verify_workload_and_cover_tracked(workload, cover, before_start_cover,
+            coverage_z_order_recovery_attempted, coverage_z_order_recovery_succeeded) &&
+        wait_enabled(recorder, kStartId, true, 10000);
+    if (!controls_ready) {
         report_coverage(L"before recording start", before_start_cover);
         best_effort_stop(recorder); touch(stop); WaitForSingleObject(wp.hProcess, 5000);
         if (recorder) PostMessageW(recorder, WM_CLOSE, 0, 0);
         WaitForSingleObject(ap.hProcess, 10000); CloseHandle(ap.hThread); CloseHandle(ap.hProcess);
         CloseHandle(wp.hThread); CloseHandle(wp.hProcess); DestroyWindow(cover); return 9;
+    }
+
+    uint64_t perf_cpu_start_100ns = 0, perf_cpu_end_100ns = 0;
+    ULONGLONG perf_start_tick = 0, perf_end_tick = 0;
+    SIZE_T perf_private_peak = 0, perf_working_set_peak = 0;
+    bool perf_cpu_valid = false, perf_samples_valid = true;
+    bool perf_power_consistent = true;
+    ULONGLONG next_perf_sample_tick = 0;
+    std::ofstream perf_samples;
+    if (performance_mode) {
+        perf_samples.open(out / L"resource-samples.csv", std::ios::trunc);
+        if (!perf_samples) {
+            PostMessageW(recorder, WM_CLOSE, 0, 0);
+            WaitForSingleObject(ap.hProcess, 15000);
+            touch(stop); WaitForSingleObject(wp.hProcess, 5000);
+            CloseHandle(ap.hThread); CloseHandle(ap.hProcess);
+            CloseHandle(wp.hThread); CloseHandle(wp.hProcess); DestroyWindow(cover);
+            return 9;
+        }
+        perf_samples << "qpc_ticks,elapsed_seconds,cpu_seconds,private_bytes,working_set_bytes\n";
+    }
+    if (!click(recorder, kStartId) || !wait_enabled(recorder, kStopId, true, 30000)) {
+        best_effort_stop(recorder); touch(stop); WaitForSingleObject(wp.hProcess, 5000);
+        PostMessageW(recorder, WM_CLOSE, 0, 0); WaitForSingleObject(ap.hProcess, 15000);
+        if (perf_samples.is_open()) perf_samples.close();
+        CloseHandle(ap.hThread); CloseHandle(ap.hProcess);
+        CloseHandle(wp.hThread); CloseHandle(wp.hProcess); DestroyWindow(cover);
+        return 9;
     }
     // The workload is still waiting for its start token. Mute through the real
     // recorder control before marker audio begins; the microphone capture path
@@ -463,21 +618,59 @@ int wmain(int argc, wchar_t** argv) {
         CloseHandle(wp.hThread); CloseHandle(wp.hProcess); DestroyWindow(cover);
         return 9;
     }
+    const auto collect_performance_sample = [&]() {
+        if (!performance_mode) return;
+        LARGE_INTEGER qpc{};
+        SIZE_T private_bytes = 0, working_set = 0;
+        uint64_t cpu_now_100ns = 0;
+        QueryPerformanceCounter(&qpc);
+        if (!process_memory(ap.hProcess, private_bytes, working_set) ||
+            !process_cpu_100ns(ap.hProcess, cpu_now_100ns)) {
+            perf_samples_valid = false;
+            return;
+        }
+        perf_private_peak = (std::max)(perf_private_peak, private_bytes);
+        perf_working_set_peak = (std::max)(perf_working_set_peak, working_set);
+        const double elapsed = static_cast<double>(GetTickCount64() - perf_start_tick) / 1000.0;
+        const double cpu_seconds = static_cast<double>(cpu_now_100ns - perf_cpu_start_100ns) / 10'000'000.0;
+        perf_samples << qpc.QuadPart << ',' << std::fixed << std::setprecision(6)
+            << elapsed << ',' << cpu_seconds << ',' << private_bytes << ',' << working_set << '\n';
+        if (!perf_samples) perf_samples_valid = false;
+    };
+    if (performance_mode) {
+        perf_cpu_valid = process_cpu_100ns(ap.hProcess, perf_cpu_start_100ns);
+        if (!perf_cpu_valid) perf_samples_valid = false;
+        perf_start_tick = GetTickCount64();
+        next_perf_sample_tick = perf_start_tick + 1000;
+        collect_performance_sample();
+    }
+    const auto check_performance_power = [&]() {
+        if (!performance_mode) return;
+        const PowerSnapshot current = power_snapshot();
+        if (current.ac != performance_power_start.ac || current.saver != performance_power_start.saver)
+            perf_power_consistent = false;
+    };
     touch(start);
     DWORD workload_wait = WAIT_TIMEOUT; bool coverage_during = true;
     bool pause_passed = !exercise_pause;
     bool coverage_failure = false;
     std::string coverage_failure_detail = "none";
     CoverageResult coverage_failure_samples;
-    const ULONGLONG workload_deadline = GetTickCount64() + 25000;
+    const ULONGLONG workload_deadline = GetTickCount64() +
+        (performance_mode ? static_cast<ULONGLONG>(performance_duration_seconds) * 1000 + 15000 : 25000);
     const ULONGLONG pause_deadline = GetTickCount64() + 5000;
     bool pause_attempted = false;
     bool stopped = false;
     bool stopped_immediately_on_coverage_failure = false;
     const auto stop_recording = [&]() {
         if (!stopped) stopped = click(recorder, kStopId) && wait_enabled(recorder, kStartId, true, 90000);
+        if (performance_mode && stopped && perf_end_tick == 0) {
+            perf_end_tick = GetTickCount64();
+            perf_cpu_valid = process_cpu_100ns(ap.hProcess, perf_cpu_end_100ns) && perf_cpu_valid;
+        }
     };
     while (GetTickCount64() < workload_deadline) {
+        check_performance_power();
         workload_wait = WaitForSingleObject(wp.hProcess, 250);
         if (workload_wait == WAIT_OBJECT_0) break;
         if (workload_wait != WAIT_TIMEOUT) {
@@ -485,6 +678,10 @@ int wmain(int argc, wchar_t** argv) {
             coverage_failure_detail = "workload_wait_failed";
             stop_recording();
             touch(stop); break;
+        }
+        if (performance_mode && GetTickCount64() >= next_perf_sample_tick) {
+            collect_performance_sample();
+            next_perf_sample_tick = GetTickCount64() + 1000;
         }
         CoverageResult live_cover;
         if (!verify_workload_and_cover_tracked(workload, cover, live_cover,
@@ -544,18 +741,33 @@ int wmain(int argc, wchar_t** argv) {
     coverage_report.z_order_recovery_succeeded = coverage_z_order_recovery_succeeded;
     std::string event_log_result;
     const bool event_log_valid = workload_wait == WAIT_OBJECT_0 && workload_exit == 0 &&
-        validate_workload_events(events, event_log_result);
+        (performance_mode
+            ? validate_performance_workload(events, performance_duration_seconds, event_log_result)
+            : validate_workload_events(events, event_log_result));
+    if (performance_mode) collect_performance_sample();
     if (!stopped) stop_recording();
+    check_performance_power();
     if (IsWindow(recorder)) PostMessageW(recorder, WM_CLOSE, 0, 0);
     const DWORD app_wait = WaitForSingleObject(ap.hProcess, 15000);
     if (app_wait == WAIT_TIMEOUT) { best_effort_stop(recorder); TerminateProcess(ap.hProcess, 99); WaitForSingleObject(ap.hProcess, 5000); }
+    if (perf_samples.is_open()) perf_samples.close();
+    const PowerSnapshot performance_power_end = power_snapshot();
+    SYSTEM_INFO system_info{};
+    GetSystemInfo(&system_info);
+    const double performance_wall_seconds = perf_end_tick > perf_start_tick
+        ? static_cast<double>(perf_end_tick - perf_start_tick) / 1000.0 : 0.0;
+    const double performance_cpu_seconds = perf_cpu_valid && perf_cpu_end_100ns >= perf_cpu_start_100ns
+        ? static_cast<double>(perf_cpu_end_100ns - perf_cpu_start_100ns) / 10'000'000.0 : 0.0;
+    const double normalized_cpu_percent = performance_wall_seconds > 0.0 && system_info.dwNumberOfProcessors > 0
+        ? 100.0 * performance_cpu_seconds /
+            (performance_wall_seconds * static_cast<double>(system_info.dwNumberOfProcessors)) : 0.0;
     size_t mp4_count = 0;
-    for (const auto& e : fs::directory_iterator(out, ec))
+    for (const auto& e : fs::directory_iterator(media_out, ec))
         if (e.is_regular_file() && e.path().extension() == L".mp4") ++mp4_count;
     bool recording_mode_verified = false, audio_trace_required = false, audio_trace_complete = false;
     std::string recording_artifact_result;
     const bool recording_artifacts_valid = validate_recording_artifacts(
-        out, expect_adaptive, recording_mode_verified, audio_trace_required,
+        out, expect_adaptive, expect_adaptive && !performance_mode, recording_mode_verified, audio_trace_required,
         audio_trace_complete, recording_artifact_result);
     std::wofstream report(out / L"runner-report.txt", std::ios::trunc);
     report << L"workload_exit=" << workload_exit << L"\n"
@@ -589,12 +801,41 @@ int wmain(int argc, wchar_t** argv) {
            << L"coverage_z_order_recovery_succeeded=" << coverage_report.z_order_recovery_succeeded << L"\n"
            << L"stop_returned_idle=" << stopped << L"\n"
            << L"app_exited=" << (app_wait == WAIT_OBJECT_0) << L"\n"
-           << L"mp4_count=" << mp4_count << L"\n";
+           << L"mp4_count=" << mp4_count << L"\n"
+           << L"performance_mode=" << performance_mode << L"\n"
+           << L"performance_duration_seconds=" << (performance_mode ? performance_duration_seconds : 0) << L"\n"
+           << L"performance_resolution=" << (performance_mode ? L"1280x720" : L"not_applicable") << L"\n"
+           << L"performance_nominal_fps=" << (performance_mode ? 60 : 0) << L"\n"
+           << L"performance_bitrate_bps=" << (performance_mode ? 5000000 : 0) << L"\n"
+           << L"performance_audio=" << (performance_mode ? L"loopback_only_continuous_pcm" : L"not_applicable") << L"\n"
+           << L"performance_camera_overlay=0\n"
+           << L"performance_dirty_region_filtering=disabled_by_default_capture_path\n"
+           << L"performance_ac_status_start=" << static_cast<unsigned>(performance_power_start.ac) << L"\n"
+           << L"performance_energy_saver_start=" << static_cast<unsigned>(performance_power_start.saver) << L"\n"
+           << L"performance_battery_percent_start=" << static_cast<unsigned>(performance_power_start.battery) << L"\n"
+           << L"performance_ac_status_end=" << static_cast<unsigned>(performance_power_end.ac) << L"\n"
+           << L"performance_energy_saver_end=" << static_cast<unsigned>(performance_power_end.saver) << L"\n"
+           << L"performance_power_state_consistent=" << (!performance_mode || perf_power_consistent) << L"\n"
+           << L"performance_battery_percent_end=" << static_cast<unsigned>(performance_power_end.battery) << L"\n"
+           << L"performance_cpu_measurement_valid=" << (performance_mode && perf_cpu_valid) << L"\n"
+           << L"performance_resource_samples_valid=" << (performance_mode && perf_samples_valid) << L"\n"
+           << L"performance_cpu_seconds=" << std::fixed << std::setprecision(6) << performance_cpu_seconds << L"\n"
+           << L"performance_wall_seconds=" << performance_wall_seconds << L"\n"
+           << L"performance_logical_processors=" << system_info.dwNumberOfProcessors << L"\n"
+           << L"performance_normalized_cpu_percent=" << normalized_cpu_percent << L"\n"
+           << L"performance_peak_private_bytes=" << perf_private_peak << L"\n"
+           << L"performance_peak_working_set_bytes=" << perf_working_set_peak << L"\n"
+           << L"performance_resource_samples_file=" << (performance_mode ? L"resource-samples.csv" : L"none") << L"\n"
+           << L"performance_media_directory=" << (performance_mode ? L"media" : L".") << L"\n";
     report.close();
     CloseHandle(ap.hThread); CloseHandle(ap.hProcess); CloseHandle(wp.hThread); CloseHandle(wp.hProcess);
     DestroyWindow(cover); UnregisterClassW(kCoverClass, wc.hInstance);
     return workload_exit == 0 && workload_wait == WAIT_OBJECT_0 && event_log_valid &&
         recording_artifacts_valid && coverage_during && !coverage_failure && covered_after && pause_passed && stopped &&
-        app_wait == WAIT_OBJECT_0 && mp4_count == 1 ? 0 : 10;
+        app_wait == WAIT_OBJECT_0 && mp4_count == 1 &&
+        (!performance_mode || (performance_power_end.ac == 1 && performance_power_end.saver == 0 &&
+            perf_power_consistent && perf_cpu_valid && perf_samples_valid &&
+            performance_wall_seconds >= performance_duration_seconds))
+        ? 0 : 10;
 }
 

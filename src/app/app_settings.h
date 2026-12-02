@@ -48,6 +48,13 @@ struct AppSettings {
                 L"Video", L"high_quality", 0, ini.c_str()) != 0 ? 1080u : 480u;
         }
         bitrate_bps = compute_bitrate(fps, resolution_height);
+#if defined(SR_LOCAL_DESKTOP_PERF_TEST)
+        const uint32_t local_test_bitrate = static_cast<uint32_t>(
+            GetPrivateProfileIntW(L"Video", L"bitrate_bps", 0, ini.c_str()));
+        if (local_test_bitrate >= 100'000 && local_test_bitrate <= 50'000'000) {
+            bitrate_bps = local_test_bitrate;
+        }
+#endif
 
         wchar_t buf[MAX_PATH]{};
         GetPrivateProfileStringW(L"Storage", L"output_dir", L"", buf, MAX_PATH, ini.c_str());
@@ -94,6 +101,16 @@ struct AppSettings {
     }
 
     static std::wstring ini_path() {
+#if defined(SR_LOCAL_DESKTOP_PERF_TEST)
+        // Local performance runs use an isolated settings file so Normal and
+        // adaptive profiles never modify the user's persistent configuration.
+        wchar_t test_settings[MAX_PATH]{};
+        const DWORD test_settings_length = GetEnvironmentVariableW(
+            L"SR_LOCAL_SETTINGS_FILE", test_settings, _countof(test_settings));
+        if (test_settings_length > 0 && test_settings_length < _countof(test_settings)) {
+            return test_settings;
+        }
+#endif
         wchar_t appdata[MAX_PATH]{};
         if (!SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, appdata))) {
             GetEnvironmentVariableW(L"APPDATA", appdata, MAX_PATH);

@@ -1096,6 +1096,20 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow)
         SR_LOG_INFO(L"Audio-path diagnostic selected loopback-only capture for this process.");
     }
 #endif
+#if defined(SR_LOCAL_DESKTOP_PERF_TEST)
+    // The matched desktop performance runner uses controlled loopback audio
+    // without initializing the microphone capture device. This is compiled
+    // only into the local profiling executable, never the production app.
+    wchar_t local_perf_loopback_only[8]{};
+    const DWORD local_perf_loopback_length = GetEnvironmentVariableW(
+        L"SR_LOCAL_PERF_LOOPBACK_ONLY", local_perf_loopback_only,
+        _countof(local_perf_loopback_only));
+    if (local_perf_loopback_length == 1 && local_perf_loopback_only[0] == L'1' &&
+        !g_controller.set_audio_sources_enabled(false, true)) {
+        SR_LOG_ERROR(L"Local performance runner could not select loopback-only capture.");
+        return 5;
+    }
+#endif
 #if defined(SR_LOCAL_DESKTOP_UI_SMOKE)
     if (!g_controller.set_audio_sources_enabled(false, false)) {
         SR_LOG_ERROR(L"Desktop UI smoke could not disable audio sources before recording.");

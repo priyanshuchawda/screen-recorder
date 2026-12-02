@@ -118,6 +118,15 @@ target_include_directories(ScreenRecorderUiSmoke PRIVATE ${CMAKE_SOURCE_DIR}/src
 target_compile_definitions(ScreenRecorderUiSmoke PRIVATE SR_LOCAL_DESKTOP_UI_SMOKE)
 target_link_libraries(ScreenRecorderUiSmoke PRIVATE screen_recorder_core)
 
+# Local-only performance runner build. It is the full desktop app and core,
+# with a test-only settings-file override so matched runs never edit user INI.
+add_executable(ScreenRecorderPerfTest WIN32 EXCLUDE_FROM_ALL
+    ${APP_SRC}
+)
+target_include_directories(ScreenRecorderPerfTest PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_definitions(ScreenRecorderPerfTest PRIVATE SR_LOCAL_DESKTOP_PERF_TEST)
+target_link_libraries(ScreenRecorderPerfTest PRIVATE screen_recorder_core)
+
 # Native Win32 driver for the isolated desktop UI smoke. It covers every
 # display with a synthetic topmost surface before launching the smoke target.
 add_executable(desktop_ui_smoke EXCLUDE_FROM_ALL
@@ -126,14 +135,14 @@ add_executable(desktop_ui_smoke EXCLUDE_FROM_ALL
 target_compile_definitions(desktop_ui_smoke PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
 target_link_libraries(desktop_ui_smoke PRIVATE user32 gdi32 dwmapi)
 
-# Local-only desktop runner for bounded adaptive A/V diagnostics. It preserves
-# the opaque synthetic cover, validates workload events, and can exercise one
-# pause/resume transition; it is never part of normal builds or CI.
+# Local-only desktop runner for bounded adaptive A/V diagnostics and matched
+# motion profiling. It preserves the synthetic privacy cover and is excluded
+# from normal builds and hosted CI.
 add_executable(desktop_audio_trace_runner EXCLUDE_FROM_ALL
     tests/manual/desktop_audio_trace_runner.cpp
 )
 target_compile_definitions(desktop_audio_trace_runner PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
-target_link_libraries(desktop_audio_trace_runner PRIVATE user32 gdi32 dwmapi)
+target_link_libraries(desktop_audio_trace_runner PRIVATE user32 gdi32 dwmapi psapi)
 
 # Read-only M0 inventory probe. This queries the same preferred D3D11 adapter
 # and hardware encoder enumeration as the recorder without starting capture or
