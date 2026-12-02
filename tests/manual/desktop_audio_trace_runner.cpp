@@ -262,8 +262,10 @@ bool verify_workload_and_cover(HWND workload, HWND cover, CoverageResult& result
     if (!result.ok && result.has_mismatch && result.expected == primary_color &&
         result.actual == kCoverColor && cover_window_is_at_point(cover, result.mismatch_x, result.mismatch_y)) {
         result.z_order_recovery_attempted = true;
-        if (SetWindowPos(workload, HWND_TOPMOST, 0, 0, 0, 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW) && SUCCEEDED(DwmFlush())) {
+        const UINT zorder_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
+        const bool cover_lowered = SetWindowPos(cover, workload, 0, 0, 0, 0, zorder_flags) != FALSE;
+        const bool workload_raised = SetWindowPos(workload, HWND_TOPMOST, 0, 0, 0, 0, zorder_flags) != FALSE;
+        if (cover_lowered && workload_raised && SUCCEEDED(DwmFlush())) {
             CoverageResult retried;
             retried.z_order_recovery_attempted = true;
             sample(retried);
