@@ -204,6 +204,7 @@ private:
     bool            microphone_capture_enabled_ = true;
     bool            loopback_capture_enabled_ = true;
     bool            adaptive_recording_enabled_ = false;
+    std::atomic<bool> adaptive_resume_requested_{ false };
     std::atomic<bool> adaptive_encoder_flushed_{ false };
     std::atomic<int64_t> stop_cutoff_session_pts_{ -1 };
 

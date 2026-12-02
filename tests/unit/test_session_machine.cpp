@@ -34,6 +34,50 @@ TEST_F(SessionMachineTest, RecordingToPaused) {
     EXPECT_EQ(machine.state(), SessionState::Paused);
 }
 
+TEST_F(SessionMachineTest, ClockBoundaryActionRunsBeforeStateIsPublished) {
+    ASSERT_TRUE(machine.transition(SessionEvent::Start));
+    bool clock_is_paused = false;
+    bool callback_saw_consistent_boundary = false;
+    machine.set_callback([&](SessionState, SessionState new_state) {
+        if (new_state == SessionState::Paused)
+            callback_saw_consistent_boundary = clock_is_paused;
+    });
+
+    EXPECT_TRUE(machine.transition_with_action(SessionEvent::Pause, [&] {
+        clock_is_paused = true;
+        return true;
+    }));
+    EXPECT_TRUE(callback_saw_consistent_boundary);
+    EXPECT_EQ(machine.state(), SessionState::Paused);
+}
+
+TEST_F(SessionMachineTest, FailedClockBoundaryActionRollsBackStateTransition) {
+    ASSERT_TRUE(machine.transition(SessionEvent::Start));
+    unsigned callbacks = 0;
+    machine.set_callback([&](SessionState, SessionState) { ++callbacks; });
+
+    EXPECT_FALSE(machine.transition_with_action(SessionEvent::Pause, [] { return false; }));
+    EXPECT_EQ(machine.state(), SessionState::Recording);
+    EXPECT_EQ(callbacks, 0u);
+}
+
+TEST_F(SessionMachineTest, StateActionRunsOnlyForExpectedState) {
+    bool called = false;
+    EXPECT_FALSE(machine.with_state_action(sr::SessionState::Paused, [&] {
+        called = true;
+        return true;
+    }));
+    EXPECT_FALSE(called);
+
+    ASSERT_TRUE(machine.transition(sr::SessionEvent::Start));
+    ASSERT_TRUE(machine.transition(sr::SessionEvent::Pause));
+    EXPECT_TRUE(machine.with_state_action(sr::SessionState::Paused, [&] {
+        called = true;
+        return true;
+    }));
+    EXPECT_TRUE(called);
+}
+
 TEST_F(SessionMachineTest, PausedToRecording) {
     machine.transition(SessionEvent::Start);
     machine.transition(SessionEvent::Pause);
@@ -77,6 +121,41 @@ TEST_F(SessionMachineTest, StopBetweenRegularFrameAdmissionAndSubmissionIsLinear
     EXPECT_TRUE(slot_admitted.load(std::memory_order_acquire));
     EXPECT_EQ(submitted_slots.load(std::memory_order_relaxed), 1u);
     EXPECT_FALSE(machine.try_begin_regular_video_submission());
+}
+
+TEST_F(SessionMachineTest, StopCannotPassAdaptiveSchedulingAdmissionInProgress) {
+    ASSERT_TRUE(machine.transition(SessionEvent::Start));
+
+    std::latch schedule_entered(1);
+    std::latch allow_schedule_to_finish(1);
+    std::latch stop_attempting(1);
+    std::atomic<unsigned> order{ 0 };
+    bool admitted = false;
+    bool stopped = false;
+
+    std::thread adaptive_controller([&] {
+        admitted = machine.with_regular_video_admission([&] {
+            schedule_entered.count_down();
+            allow_schedule_to_finish.wait();
+            order.store(1, std::memory_order_release);
+        });
+    });
+    schedule_entered.wait();
+
+    std::thread stopper([&] {
+        stop_attempting.count_down();
+        stopped = machine.transition(SessionEvent::Stop);
+        order.store(2, std::memory_order_release);
+    });
+    stop_attempting.wait();
+    allow_schedule_to_finish.count_down();
+    adaptive_controller.join();
+    stopper.join();
+
+    EXPECT_TRUE(admitted);
+    EXPECT_TRUE(stopped);
+    EXPECT_EQ(order.load(std::memory_order_acquire), 2u);
+    EXPECT_FALSE(machine.with_regular_video_admission([] {}));
 }
 
 TEST_F(SessionMachineTest, PausedToStopping) {

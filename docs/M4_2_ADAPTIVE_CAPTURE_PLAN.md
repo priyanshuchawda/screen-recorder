@@ -1,6 +1,6 @@
 # M4.2 Adaptive Capture: Feasibility and Design
 
-Status: **M4.2.5 lifecycle corrections and the opt-in experimental pause/resume path are implemented locally. One clean Release AC pause/resume recording passed strict media verification; the queued-capture race itself was not observed in that run. M4.2.6 short-file compatibility and marker-bearing pause/resume checks pass for the tested files. Long-static adaptive keyframe spacing remains unverified. M4.2.7 static, scrolling, and continuous-motion single-pair pilots are complete on clean Release commit `f29c16f`; results are exploratory. Static showed lower CPU and file size, scrolling showed fewer samples and a smaller file but nearly flat CPU, and continuous motion showed little sample/file reduction with higher CPU in one valid pair. No energy benefit is established. M4.2.8 is now integrated locally into the desktop SessionController behind a persisted opt-in setting; CFR remains the default. Desktop adaptive hardware behavior has not yet been validated.**
+Status: **M4.2.5 lifecycle corrections and the opt-in experimental pause/resume path are implemented locally. One clean Release AC pause/resume recording passed strict media verification; the queued-capture race itself was not observed in that run. M4.2.6 short-file compatibility and marker-bearing pause/resume checks pass for the tested files. Long-static adaptive keyframe spacing remains unverified. M4.2.7 static, scrolling, and continuous-motion single-pair pilots are complete on clean Release commit `f29c16f`; results are exploratory. Static showed lower CPU and file size, scrolling showed fewer samples and a smaller file but nearly flat CPU, and continuous motion showed little sample/file reduction with higher CPU in one valid pair. No energy benefit is established. M4.2.8 is integrated locally into the desktop SessionController behind a persisted opt-in setting; CFR remains the default. This revision tightens controller pause/stop boundaries, adaptive submission admission, resume-capacity waiting, and combined audio preroll bounds. Local Debug/Release validation is pending; desktop adaptive hardware behavior remains unvalidated.**
 
 The fixed-FPS recording path remains the default and production behavior. The local-only `vfr_feasibility_probe` target is excluded from normal builds and exercises explicit sample timing through the installed Intel Quick Sync encoder and the project's Media Foundation Sink Writer.
 
@@ -118,13 +118,13 @@ and is not a benchmark or production recording path.
 | --- | --- |
 | M4.2.0 source/API audit and Quick Sync/MP4 feasibility | Complete for one local Intel Quick Sync + Sink Writer + FFmpeg configuration, with limitations above |
 | M4.2.1 adaptive scheduler policy | Implemented as an isolated, deterministic policy; not connected to production |
-| M4.2.2 bounded sample coordinator and live timing probe | Implemented and exercised in short synthetic hardware trials; production timing integration not started |
+| M4.2.2 bounded sample coordinator and live timing probe | Implemented and exercised in short synthetic hardware trials; now used by the desktop's opt-in experimental adaptive path |
 | M4.2.3 independent audio progression and WGC/loopback experiment | First six-second WGC/loopback run passed packet, marker-count, boundary, and decode checks; single-run evidence only |
 | M4.2.4 WGC change/dirty-region research | Runtime capability confirmed; no conversion savings demonstrated; optimization deferred to M5 |
 | M4.2.5 lifecycle and fallback correctness | Clean Release AC pause/resume passed strict cutoff and accounting; queued-capture discard counter was zero, so the specific race was not forced; same-controller desktop lifecycle remains separate |
 | M4.2.6 player/seek compatibility | FFmpeg/FFprobe and VLC checks pass on saved short files; marker-bearing pause/resume passes; browser/WMP coverage and long-static adaptive keyframe spacing remain unverified |
 | M4.2.7 matched resource/energy comparison | Static, scrolling, and continuous-motion single-pair pilots completed on AC/Balanced; exploratory and harness-limited; no energy measurement |
-| M4.2.8 production integration | Not started |
+| M4.2.8 production integration | Integrated behind opt-in; controller lifecycle corrections in progress; desktop hardware validation pending |
 
 ## M4.2.5/6 validation, keyframe audit, and M4.2.7 benchmark preparation (2026-12-02)
 
@@ -1243,3 +1243,15 @@ continues to be the default. AC is reconciled on the existing ten-second
 interval before adaptive waits; this changes capture cadence only and does not
 implement Battery Saver/Energy Saver handling. The 500 ms heartbeat is an
 initial fixed policy, not the future automatic AC/battery/Energy Saver policy.
+
+### M4.2.8 controller lifecycle review corrections (2026-12-02)
+
+The desktop source review identified races not covered by isolated pacer and coordinator tests. This revision makes Pause's shared-clock freeze part of the state-machine transition action, so readers cannot observe `Paused` before the clock boundary is published. Stop similarly captures the adaptive common cutoff at the state transition/admission linearization point, before producer teardown. These callback actions are short and do not perform encoder, GPU, or writer work.
+
+Adaptive capture scheduling decisions now pass through the same short recording-state admission gate used to linearize ordinary CFR submissions. Work admitted before Stop may finish after Stop begins; work that has not passed the gate is not scheduled. Final asynchronous encoder output remains owned by the adaptive coordinator and cannot fall through the CFR flush/mux path. If adaptive drain was not completed through that coordinator, finalization records a failure rather than silently claiming success.
+
+Adaptive Resume is queued: the shared clock and scheduler resume only after encoder capacity is available. The request is serialized against Pause and Stop under the state-machine lock. Combined microphone/loopback audio preroll is bounded to 64 packets, 1 MiB of owned vector capacity, and 500 ms of aggregate media. Coordinator maximum audio lead is 1.5 seconds, matching the live probe configuration rather than the earlier 15-second allowance. Opening-frame retention remains ahead of newer deferred captures, so a future retained opening image cannot be replaced by a later callback.
+
+Added deterministic state-machine tests cover boundary action publication, rollback, Stop versus adaptive admission, and state-checked lifecycle actions. New preroll tests cover combined-source duration and allocation limits, malformed packets, packet-count bounds, and accounting after pop. The first Debug compile exposed an incorrect fixture member name in a new test; that test-only compile error was corrected. Focused Debug tests then passed 28/28.
+
+Local Debug and Release builds and full CTest validation passed **411/411 in each configuration** after these corrections. Existing MSVC C4324 bounded-queue alignment-padding warnings remain. No adaptive desktop hardware recording has been run; the feature remains opt-in and CFR remains the default. Controller integration, pause/resume synchronization, stop boundary, encoder drain, live audio, and VFR output remain hardware acceptance gates.

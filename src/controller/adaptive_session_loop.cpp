@@ -4,7 +4,6 @@
 #include <wrl/client.h>
 
 #include <algorithm>
-#include <deque>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -12,6 +11,7 @@
 #include <utility>
 
 #include "audio/audio_sample_factory.h"
+#include "audio/adaptive_audio_preroll.h"
 #include "capture/capture_engine.h"
 #include "encoder/video_encoder.h"
 #include "storage/mux_writer.h"
@@ -22,6 +22,7 @@ namespace {
 
 struct AdaptiveControllerSource {
     uint64_t id = 0;
+    int64_t media_pts_100ns = 0;
     ComPtr<ID3D11Texture2D> texture;
     std::shared_ptr<TextureSurfaceLease> lease;
 };
@@ -68,13 +69,13 @@ void SessionController::encode_adaptive_loop() {
         .max_pending_samples = 8,
         .max_retained_bytes = 32 * 1024 * 1024,
         .max_unresolved_age_100ns = 20 * kTicksPerSecond,
-        .max_audio_lead_100ns = 15 * kTicksPerSecond});
+        .max_audio_lead_100ns = 15'000'000}); // 1.5 s, matching the live feasibility probe.
     AdaptiveAudioProgression audio_clock(kAudioReorder100ns);
     AudioTimelineMixer mixer;
     mixer.begin_timeline(0);
     AdaptiveSourceRetention<AdaptiveControllerSource> retained_sources;
     std::map<uint64_t, AdaptiveVideoSampleTiming> timing_by_id;
-    std::deque<std::pair<AudioPacket, bool>> audio_preroll;
+    AdaptiveAudioPreroll audio_preroll;
 
     int64_t origin_session_pts = -1;
     uint64_t capture_id = 0;
@@ -82,6 +83,8 @@ void SessionController::encode_adaptive_loop() {
     uint64_t encoded_outputs = 0;
     uint64_t video_written = 0;
     uint64_t audio_written = 0;
+    int64_t last_video_end_pts_100ns = -1;
+    int64_t last_audio_end_pts_100ns = -1;
     uint64_t cancelled_captures = 0;
     uint64_t coalesced_captures = 0;
     uint64_t discarded_during_pause = 0;
@@ -92,8 +95,20 @@ void SessionController::encode_adaptive_loop() {
         failure = true;
         report_recording_loss(stage);
     };
+    const auto check_encoder_capacity = [this] {
+        const bool available = encoder_->register_input_capacity_waiter();
+        const auto now = EncoderBackpressureMetrics::Clock::now();
+        if (!available) {
+            (void)encoder_backpressure_metrics_.begin_wait(now);
+        } else if (encoder_backpressure_metrics_.waiting()) {
+            encoder_backpressure_metrics_.resolve(
+                EncoderBackpressureMetrics::Resolution::Recovered, now);
+        }
+        return available;
+    };
 
     const auto write_ready = [this, &coordinator, &timing_by_id, &video_written,
+                              &last_video_end_pts_100ns,
                               &fail]() -> bool {
         while (auto ready = coordinator.take_ready()) {
             if (!ready->payload || !ready->payload->sample ||
@@ -114,6 +129,8 @@ void SessionController::encode_adaptive_loop() {
                 return false;
             }
             ++video_written;
+            last_video_end_pts_100ns = ready->timing.pts_100ns +
+                *ready->timing.duration_100ns;
             frames_encoded_.fetch_add(1, std::memory_order_relaxed);
             telemetry_.on_frame_encoded();
             timing_by_id.erase(ready->timing.submission_id);
@@ -155,11 +172,12 @@ void SessionController::encode_adaptive_loop() {
     };
 
     std::function<void(const AdaptiveFrameUpdate&,
-                       const std::shared_ptr<AdaptiveControllerSource>&)> handle_update;
+                       const std::shared_ptr<AdaptiveControllerSource>&, bool)> handle_update;
     handle_update = [this, &coordinator, &retained_sources, &timing_by_id,
                      &write_ready, &submit, &cancelled_captures, &fail](
                                      const AdaptiveFrameUpdate& update,
-                                     const std::shared_ptr<AdaptiveControllerSource>& current) {
+                                     const std::shared_ptr<AdaptiveControllerSource>& current,
+                                     bool video_admitted) {
         cancelled_captures += update.cancelled_captures;
         for (const uint64_t id : update.cancelled_capture_ids) retained_sources.cancel_capture(id);
         for (const uint64_t id : update.cancelled_submission_ids) {
@@ -180,6 +198,10 @@ void SessionController::encode_adaptive_loop() {
             if (!write_ready()) return;
         }
         if (!update.scheduled) return;
+        if (!video_admitted) {
+            fail(L"adaptive_schedule_without_admission");
+            return;
+        }
         auto source = current && current->id == update.scheduled->source_capture_id
             ? current : retained_sources.find(update.scheduled->source_capture_id);
         if (!source) {
@@ -188,6 +210,34 @@ void SessionController::encode_adaptive_loop() {
         }
         retained_sources.activate(source);
         submit(*update.scheduled, source);
+    };
+
+    const auto schedule_retained_change = [this, &pacer, &retained_sources,
+        &check_encoder_capacity,
+        &handle_update, &coalesced_captures, &fail](int64_t now_media) {
+        auto change = retained_sources.change();
+        if (!change || !machine_.is_recording()) return;
+        const bool capacity_ready = check_encoder_capacity();
+        AdaptiveFrameUpdate update{AdaptiveFrameStatus::NoChange};
+        const bool admitted = machine_.with_regular_video_admission([&] {
+            update = pacer.observe_capture(change->id, change->media_pts_100ns, true,
+                capacity_ready, now_media);
+        });
+        if (!admitted) return;
+        if (update.status == AdaptiveFrameStatus::Scheduled) {
+            handle_update(update, change, true);
+        } else if (update.status == AdaptiveFrameStatus::Deferred ||
+                   update.status == AdaptiveFrameStatus::Coalesced ||
+                   update.status == AdaptiveFrameStatus::FutureCapture ||
+                   update.status == AdaptiveFrameStatus::EncoderUnavailable) {
+            coalesced_captures += update.coalesced_captures;
+            handle_update(update, change, false);
+        } else if (update.status == AdaptiveFrameStatus::NoChange) {
+            retained_sources.cancel_capture(change->id);
+            handle_update(update, change, false);
+        } else {
+            fail(L"adaptive_deferred_change_admission");
+        }
     };
 
     const auto drain_outputs = [this, &coordinator, &timing_by_id, &encoded_outputs,
@@ -227,7 +277,8 @@ void SessionController::encode_adaptive_loop() {
         return true;
     };
 
-    const auto write_audio = [this, &audio_written, &fail](const MixedAudioBlock& block) {
+    const auto write_audio = [this, &audio_written, &last_audio_end_pts_100ns,
+                              &fail](const MixedAudioBlock& block) {
         if (block.stereo.size() > MAXDWORD / sizeof(float)) {
             fail(L"adaptive_audio_block_size");
             return false;
@@ -255,6 +306,9 @@ void SessionController::encode_adaptive_loop() {
             return false;
         }
         ++audio_written;
+        last_audio_end_pts_100ns = block.pts +
+            static_cast<int64_t>(block.frames) * kTicksPerSecond /
+            AudioTimelineMixer::kOutputRate;
         audio_written_.fetch_add(1, std::memory_order_relaxed);
         telemetry_.on_audio_written();
         return true;
@@ -277,8 +331,10 @@ void SessionController::encode_adaptive_loop() {
         auto collect = [&](std::unique_ptr<AudioQueue>& queue, bool microphone) {
             while (auto packet = queue->try_pop()) {
                 if (origin_session_pts < 0) {
-                    if (audio_preroll.size() >= 32) { fail(L"adaptive_audio_preroll_limit"); return; }
-                    audio_preroll.emplace_back(std::move(*packet), microphone);
+                    if (audio_preroll.push(std::move(*packet), microphone) !=
+                        AdaptiveAudioPrerollStatus::Accepted) {
+                        fail(L"adaptive_audio_preroll_limit"); return;
+                    }
                 } else {
                     (void)admit_audio(std::move(*packet), microphone);
                 }
@@ -307,6 +363,17 @@ void SessionController::encode_adaptive_loop() {
     int64_t opening_wait_session_pts = -1;
     uint64_t opening_wait_capture_id = 0;
     uint64_t controller_wakeups = 0;
+    uint64_t heartbeat_submissions = 0;
+    uint64_t heartbeat_late_count = 0;
+    uint64_t heartbeat_max_lateness_100ns = 0;
+    uint64_t missed_refresh_deadlines = 0;
+    size_t surface_pool_capacity = capture_->nv12_surface_pool_capacity();
+    size_t minimum_surface_pool_available = surface_pool_capacity;
+    const auto sample_surface_pool = [this, surface_pool_capacity,
+                                      &minimum_surface_pool_available] {
+        minimum_surface_pool_available = (std::min)(minimum_surface_pool_available,
+            capture_->nv12_surface_pool_available());
+    };
     const ULONGLONG power_check_interval_ms = 10'000;
     ULONGLONG last_power_check_ms = GetTickCount64();
     diagnostics_.write_event(L"event=adaptive_controller_started max_fps=" +
@@ -318,40 +385,107 @@ void SessionController::encode_adaptive_loop() {
         // adaptive state transitions are handled from SessionMachine below.
         (void)pacer_reset_requested_.exchange(false, std::memory_order_acq_rel);
         const uint64_t observed_generation = pipeline_wake_->generation();
+        sample_surface_pool();
         if (!drain_outputs()) break;
         drain_audio_packets();
         if (failure) break;
 
         const bool now_paused = machine_.is_paused();
-        if (now_paused && !paused && origin_session_pts >= 0) {
-            const int64_t cutoff = (std::max)(int64_t{0},
-                sync_.now_pts() - origin_session_pts);
-            const auto update = pacer.pause(cutoff);
-            if (update.status != AdaptiveFrameStatus::Paused ||
-                audio_clock.pause(cutoff) != AdaptiveAudioTimelineStatus::Ok) {
-                fail(L"adaptive_pause_boundary"); break;
+        if (now_paused && !paused) {
+            const int64_t cutoff = origin_session_pts >= 0
+                ? (std::max)(int64_t{0}, sync_.now_pts() - origin_session_pts) : -1;
+            AdaptiveFrameUpdate pause_update{AdaptiveFrameStatus::Paused};
+            if (origin_session_pts >= 0) {
+                if (encoded_inputs != 0) {
+                    pause_update = pacer.pause(cutoff);
+                    if (pause_update.status != AdaptiveFrameStatus::Paused) {
+                        fail(L"adaptive_pause_boundary"); break;
+                    }
+                }
+                if (audio_clock.pause(cutoff) != AdaptiveAudioTimelineStatus::Ok) {
+                    fail(L"adaptive_audio_pause_boundary"); break;
+                }
             }
             pause_media_cutoff = cutoff;
             paused = true;
-            handle_update(update, {});
-            advance_audio(true, cutoff);
-            if (!drain_outputs()) break;
+            handle_update(pause_update, {}, false);
+            if (origin_session_pts >= 0) {
+                advance_audio(true, cutoff);
+                if (!drain_outputs()) break;
+            }
             diagnostics_.write_event(L"event=adaptive_pause cutoff_pts=" + std::to_wstring(cutoff));
-        } else if (!now_paused && paused && machine_.is_recording()) {
-            const auto active = retained_sources.active();
-            if (!active || audio_clock.resume(pause_media_cutoff) != AdaptiveAudioTimelineStatus::Ok) {
-                fail(L"adaptive_resume_source_or_clock"); break;
+        }
+
+        if (machine_.is_paused() && paused &&
+            adaptive_resume_requested_.load(std::memory_order_acquire)) {
+            const bool capacity_ready = origin_session_pts < 0 || check_encoder_capacity();
+            if (capacity_ready) {
+                bool action_entered = false;
+                bool action_valid = true;
+                AdaptiveFrameUpdate resume_update{AdaptiveFrameStatus::NoChange};
+                std::shared_ptr<AdaptiveControllerSource> resume_source;
+                const bool resumed = machine_.transition_with_action(
+                    SessionEvent::Resume, [&] {
+                        action_entered = true;
+                        if (origin_session_pts >= 0) {
+                            if (audio_clock.resume(pause_media_cutoff) !=
+                                AdaptiveAudioTimelineStatus::Ok) {
+                                action_valid = false;
+                                return false;
+                            }
+                            if (encoded_inputs != 0) {
+                                resume_source = retained_sources.active();
+                                if (!resume_source) {
+                                    action_valid = false;
+                                    return false;
+                                }
+                                resume_update = pacer.resume(
+                                    pause_media_cutoff, resume_source->id);
+                                if (resume_update.status != AdaptiveFrameStatus::Scheduled ||
+                                    !coordinator.advance_epoch(pacer.epoch())) {
+                                    action_valid = false;
+                                    return false;
+                                }
+                            } else {
+                                resume_source = retained_sources.opening();
+                                if (!resume_source) {
+                                    action_valid = false;
+                                    return false;
+                                }
+                                resume_update = pacer.observe_capture(
+                                    resume_source->id, 0, false, true, 0);
+                                if (resume_update.status != AdaptiveFrameStatus::Scheduled) {
+                                    action_valid = false;
+                                    return false;
+                                }
+                            }
+                        }
+                        sync_.resume();
+                        return true;
+                    });
+                adaptive_resume_requested_.store(false, std::memory_order_release);
+                if (!resumed) {
+                    if (action_entered && !action_valid)
+                        fail(L"adaptive_resume_boundary");
+                } else {
+                    paused = false;
+                    encoder_->request_keyframe();
+                    handle_update(resume_update, resume_source,
+                                  resume_update.scheduled.has_value());
+                    if (origin_session_pts >= 0 && resume_update.scheduled) {
+                        if (resume_update.scheduled->kind == AdaptiveFrameKind::Opening) {
+                            opening_wait_session_pts = -1;
+                            opening_wait_capture_id = 0;
+                        }
+                        schedule_retained_change((std::max)(int64_t{0},
+                            sync_.now_pts() - origin_session_pts));
+                    }
+                    diagnostics_.write_event(L"event=adaptive_resume cutoff_pts=" +
+                                             std::to_wstring(pause_media_cutoff));
+                    notify_status(origin_session_pts >= 0
+                        ? L"Recording..." : L"Starting video...");
+                }
             }
-            const auto update = pacer.resume(pause_media_cutoff, active->id);
-            if (update.status != AdaptiveFrameStatus::Scheduled ||
-                !coordinator.advance_epoch(pacer.epoch())) {
-                fail(L"adaptive_resume_boundary"); break;
-            }
-            encoder_->request_keyframe();
-            paused = false;
-            handle_update(update, active);
-            diagnostics_.write_event(L"event=adaptive_resume cutoff_pts=" +
-                                     std::to_wstring(pause_media_cutoff));
         }
 
         while (auto frame = frame_queue_->try_pop()) {
@@ -373,14 +507,20 @@ void SessionController::encode_adaptive_loop() {
                 }
                 mixer.begin_timeline(0);
                 media_timeline_started_.store(true, std::memory_order_release);
-                while (!audio_preroll.empty()) {
-                    auto item = std::move(audio_preroll.front()); audio_preroll.pop_front();
-                    if (!admit_audio(std::move(item.first), item.second)) break;
+                while (auto item = audio_preroll.pop_front()) {
+                    if (!admit_audio(std::move(item->packet), item->microphone)) break;
                 }
                 notify_status(L"Recording...");
             }
             if (session_pts < origin_session_pts) continue;
             const int64_t media_pts = session_pts - origin_session_pts;
+            source->media_pts_100ns = media_pts;
+            if (opening_wait_session_pts >= 0 &&
+                source->id != opening_wait_capture_id) {
+                retained_sources.retain_change(source);
+                ++coalesced_captures;
+                continue;
+            }
             const int64_t session_now = sync_.now_pts();
             if (session_now < origin_session_pts) {
                 if (!retained_sources.opening()) {
@@ -395,31 +535,58 @@ void SessionController::encode_adaptive_loop() {
                 continue;
             }
             const int64_t now_media = session_now - origin_session_pts;
-            const auto update = pacer.observe_capture(source->id, media_pts, true,
-                encoder_->input_capacity_available(), now_media);
+            const bool capacity_ready = check_encoder_capacity();
+            AdaptiveFrameUpdate update{AdaptiveFrameStatus::NoChange};
+            const bool admitted = machine_.with_regular_video_admission([&] {
+                update = pacer.observe_capture(source->id, media_pts, true,
+                    capacity_ready, now_media);
+            });
+            if (!admitted) {
+                if (!retained_sources.active() && !retained_sources.opening()) {
+                    opening_wait_session_pts = session_pts;
+                    opening_wait_capture_id = source->id;
+                    if (!retained_sources.retain_opening(source)) {
+                        fail(L"adaptive_opening_retention"); break;
+                    }
+                } else {
+                    retained_sources.retain_change(source);
+                }
+                ++discarded_during_pause;
+                continue;
+            }
             if (update.status == AdaptiveFrameStatus::Scheduled) {
-                handle_update(update, source);
+                handle_update(update, source, true);
             } else if (update.status == AdaptiveFrameStatus::Deferred ||
                        update.status == AdaptiveFrameStatus::Coalesced ||
                        update.status == AdaptiveFrameStatus::FutureCapture ||
                        update.status == AdaptiveFrameStatus::EncoderUnavailable) {
                 if (!retained_sources.active() && !retained_sources.opening() &&
-                    update.status == AdaptiveFrameStatus::EncoderUnavailable) {
+                    (update.status == AdaptiveFrameStatus::EncoderUnavailable ||
+                     update.status == AdaptiveFrameStatus::FutureCapture ||
+                     update.status == AdaptiveFrameStatus::Deferred ||
+                     update.status == AdaptiveFrameStatus::Coalesced)) {
+                    opening_wait_session_pts = session_pts;
+                    opening_wait_capture_id = source->id;
                     if (!retained_sources.retain_opening(source)) fail(L"adaptive_opening_retention");
                 } else {
                     retained_sources.retain_change(source);
                 }
+                handle_update(update, source, false);
                 coalesced_captures += update.coalesced_captures;
-            } else if (update.status != AdaptiveFrameStatus::NoChange) {
+            } else if (update.status == AdaptiveFrameStatus::NoChange) {
+                handle_update(update, source, false);
+            } else {
                 fail(L"adaptive_capture_schedule"); break;
             }
         }
         if (failure) break;
+        sample_surface_pool();
 
         // The first WGC timestamp can be slightly ahead of the shared session
         // clock. Do not advance the media timeline or fall back to a long
         // notification wait until that origin becomes current.
         if (opening_wait_session_pts >= 0 && origin_session_pts >= 0 &&
+            !paused && machine_.is_recording() &&
             sync_.now_pts() < origin_session_pts) {
             const int64_t remaining = origin_session_pts - sync_.now_pts();
             LARGE_INTEGER now_qpc{};
@@ -439,32 +606,64 @@ void SessionController::encode_adaptive_loop() {
             continue;
         }
 
-        if (opening_wait_session_pts >= 0 && sync_.now_pts() >= origin_session_pts) {
+        if (opening_wait_session_pts >= 0 && origin_session_pts >= 0 && !paused &&
+            machine_.is_recording() && sync_.now_pts() >= origin_session_pts &&
+            check_encoder_capacity()) {
             auto opening = retained_sources.opening();
             if (!opening || opening->id != opening_wait_capture_id) {
                 fail(L"adaptive_opening_source_lost"); break;
             }
-            const auto update = pacer.observe_capture(opening->id, 0, false,
-                encoder_->input_capacity_available(), 0);
-            if (update.status != AdaptiveFrameStatus::Scheduled) {
-                fail(L"adaptive_opening_admission"); break;
-            }
-            opening_wait_session_pts = -1;
-            opening_wait_capture_id = 0;
-            handle_update(update, opening);
-        }
-
-        if (origin_session_pts >= 0 && !paused && machine_.is_recording()) {
             const int64_t now_media = (std::max)(int64_t{0},
                 sync_.now_pts() - origin_session_pts);
-            const auto update = pacer.advance(now_media,
-                                               encoder_->input_capacity_available());
-            if (update.status == AdaptiveFrameStatus::Scheduled) handle_update(update, {});
-            else if (update.status == AdaptiveFrameStatus::InvalidBoundary ||
-                     update.status == AdaptiveFrameStatus::InvalidState) {
-                fail(L"adaptive_pacer_advance"); break;
+            AdaptiveFrameUpdate update{AdaptiveFrameStatus::NoChange};
+            const bool admitted = machine_.with_regular_video_admission([&] {
+                update = pacer.observe_capture(opening->id, 0, false, true, now_media);
+            });
+            if (!admitted) continue;
+            if (update.status == AdaptiveFrameStatus::Scheduled) {
+                opening_wait_session_pts = -1;
+                opening_wait_capture_id = 0;
+                handle_update(update, opening, true);
+                schedule_retained_change(now_media);
+            } else if (update.status == AdaptiveFrameStatus::EncoderUnavailable ||
+                       update.status == AdaptiveFrameStatus::FutureCapture ||
+                       update.status == AdaptiveFrameStatus::Deferred) {
+                handle_update(update, opening, false);
+            } else {
+                fail(L"adaptive_opening_admission"); break;
             }
-            advance_audio();
+        }
+
+        if (origin_session_pts >= 0 && opening_wait_session_pts < 0 &&
+            !paused && machine_.is_recording()) {
+            const int64_t now_media = (std::max)(int64_t{0},
+                sync_.now_pts() - origin_session_pts);
+            const bool capacity_ready = check_encoder_capacity();
+            const auto next_deadline = pacer.next_deadline_pts(capacity_ready);
+            AdaptiveFrameUpdate update{AdaptiveFrameStatus::NoChange};
+            const bool admitted = machine_.with_regular_video_admission([&] {
+                update = pacer.advance(now_media, capacity_ready);
+            });
+            if (admitted) {
+                missed_refresh_deadlines += update.missed_refresh_deadlines;
+                if (update.status == AdaptiveFrameStatus::Scheduled) {
+                    if (update.scheduled->kind == AdaptiveFrameKind::StaticHeartbeat) {
+                        ++heartbeat_submissions;
+                        const uint64_t lateness = next_deadline && now_media > *next_deadline
+                            ? static_cast<uint64_t>(now_media - *next_deadline) : 0;
+                        if (lateness > 0) ++heartbeat_late_count;
+                        heartbeat_max_lateness_100ns =
+                            (std::max)(heartbeat_max_lateness_100ns, lateness);
+                    }
+                    handle_update(update, {}, true);
+                } else if (update.status == AdaptiveFrameStatus::InvalidBoundary ||
+                         update.status == AdaptiveFrameStatus::InvalidState) {
+                    fail(L"adaptive_pacer_advance"); break;
+                } else {
+                    handle_update(update, {}, false);
+                }
+                advance_audio();
+            }
         }
 
         if (coordinator.has_expired(sync_.now_pts())) {
@@ -495,7 +694,7 @@ void SessionController::encode_adaptive_loop() {
             last_power_check_ms = now_ms;
         }
 
-        const bool capacity_ready = encoder_->register_input_capacity_waiter();
+        const bool capacity_ready = check_encoder_capacity();
         int64_t deadline_pts = -1;
         if (!paused && origin_session_pts >= 0 && machine_.is_recording()) {
             deadline_pts = pacer.next_deadline_pts(capacity_ready).value_or(-1);
@@ -538,7 +737,7 @@ void SessionController::encode_adaptive_loop() {
         if (stopped.status != AdaptiveFrameStatus::Stopped) {
             fail(L"adaptive_stop_boundary");
         } else {
-            handle_update(stopped, {});
+            handle_update(stopped, {}, false);
         }
         if (audio_clock.stop(cutoff) != AdaptiveAudioTimelineStatus::Ok)
             fail(L"adaptive_audio_stop_boundary");
@@ -586,9 +785,49 @@ void SessionController::encode_adaptive_loop() {
             std::to_wstring(coalesced_captures) + L" paused_capture_discards=" +
             std::to_wstring(discarded_during_pause) + L" wakeups=" +
             std::to_wstring(controller_wakeups) + L" stop_cutoff_pts=" +
-            std::to_wstring(cutoff));
+            std::to_wstring(cutoff) + L" video_end_pts=" +
+            std::to_wstring(last_video_end_pts_100ns) + L" audio_end_pts=" +
+            std::to_wstring(last_audio_end_pts_100ns) + L" coordinator_pending_peak=" +
+            std::to_wstring(coordinator.pending_high_watermark()) +
+            L" coordinator_retained_bytes=" + std::to_wstring(coordinator.retained_bytes()) +
+            L" coordinator_retained_bytes_peak=" +
+            std::to_wstring(coordinator.retained_bytes_high_watermark()) +
+            L" unresolved_age_peak_100ns=" +
+            std::to_wstring(coordinator.unresolved_age_high_watermark_100ns()) +
+            L" surface_pool_capacity=" + std::to_wstring(surface_pool_capacity) +
+            L" surface_pool_leased_peak=" +
+            std::to_wstring(surface_pool_capacity - minimum_surface_pool_available) +
+            L" retained_capture_count=" +
+            std::to_wstring(retained_sources.held_capture_ids().size()) +
+            L" audio_preroll_peak_packets=" +
+            std::to_wstring(audio_preroll.packets_high_watermark()) +
+            L" audio_preroll_peak_allocated_bytes=" +
+            std::to_wstring(audio_preroll.allocated_bytes_high_watermark()) +
+            L" audio_preroll_peak_duration_100ns=" +
+            std::to_wstring(audio_preroll.duration_high_watermark_100ns()) +
+            L" audio_late_frames=" + std::to_wstring(mixer.stats().late_packet_frames) +
+            L" audio_dropped_packets=" + std::to_wstring(mixer.stats().dropped_packets) +
+            L" audio_rejected_packets=" + std::to_wstring(mixer.stats().rejected_packets) +
+            L" heartbeat_submissions=" + std::to_wstring(heartbeat_submissions) +
+            L" heartbeat_late_count=" + std::to_wstring(heartbeat_late_count) +
+            L" heartbeat_max_lateness_100ns=" +
+            std::to_wstring(heartbeat_max_lateness_100ns) +
+            L" missed_refresh_deadlines=" + std::to_wstring(missed_refresh_deadlines) +
+            L" pacer_missed_refresh_deadlines=" +
+            std::to_wstring(pacer.missed_refresh_deadline_count()));
+        const auto backpressure = encoder_backpressure_metrics_.snapshot();
+        diagnostics_.write_event(L"event=adaptive_encoder_capacity_final attempts=" +
+            std::to_wstring(backpressure.attempts) + L" recoveries=" +
+            std::to_wstring(backpressure.recoveries) + L" cancellations=" +
+            std::to_wstring(backpressure.cancellations) + L" timeouts=" +
+            std::to_wstring(backpressure.timeouts) + L" failures=" +
+            std::to_wstring(backpressure.failures) + L" max_wait_us=" +
+            std::to_wstring(backpressure.max_wait_us) + L" p95_wait_us=" +
+            std::to_wstring(backpressure.wait_us.p95_upper_us));
         if (encoded_inputs != encoded_outputs || encoded_outputs != video_written)
             fail(L"adaptive_video_accounting_mismatch");
+        if (encoded_inputs == 0 || video_written == 0)
+            fail(L"adaptive_no_video_samples");
     } else if (origin_session_pts < 0 && !failure) {
         diagnostics_.write_event(L"event=adaptive_recording_no_video_origin");
         fail(L"adaptive_no_video_origin");

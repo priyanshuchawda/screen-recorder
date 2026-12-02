@@ -233,6 +233,7 @@ bool SessionController::start() {
     last_recording_outcome_.store(RecordingOutcome::NotRun, std::memory_order_release);
     pipeline_stall_events_.store(0, std::memory_order_relaxed);
     media_timeline_started_.store(false, std::memory_order_release);
+    adaptive_resume_requested_.store(false, std::memory_order_release);
     adaptive_encoder_flushed_.store(false, std::memory_order_release);
     stop_cutoff_session_pts_.store(-1, std::memory_order_release);
 
@@ -570,13 +571,17 @@ bool SessionController::stop() {
     if (was_paused) stopping_from_pause_.store(true, std::memory_order_release);
     bool was_recording = machine_.is_recording() || machine_.is_paused();
 
-    if (!machine_.transition(SessionEvent::Stop)) {
+    if (!machine_.transition_with_action(SessionEvent::Stop, [this] {
+            if (adaptive_recording_enabled_) {
+                // The stop cutoff and Stopping state share the admission
+                // linearization point; teardown latency cannot extend media.
+                stop_cutoff_session_pts_.store(sync_.now_pts(), std::memory_order_release);
+                adaptive_resume_requested_.store(false, std::memory_order_release);
+            }
+            return true;
+        })) {
         stopping_from_pause_.store(false, std::memory_order_release);
         return false;
-    }
-    if (adaptive_recording_enabled_) {
-        // Freeze the adaptive media boundary before producer shutdown latency.
-        stop_cutoff_session_pts_.store(sync_.now_pts(), std::memory_order_release);
     }
     if (was_paused) {
         // Keep the session clock frozen while producers stop and queued media
@@ -630,8 +635,16 @@ bool SessionController::stop() {
         diagnostics_.write_event(L"event=stop_stage stage=encoder_flush state=begin");
         std::vector<VideoEncoder::AsyncEncodedOutput> leftover;
         const auto drain_started = std::chrono::steady_clock::now();
-        encoder_drain_ok = adaptive_encoder_flushed_.load(std::memory_order_acquire)
-            ? true : encoder_->flush(leftover);
+        if (adaptive_recording_enabled_) {
+            encoder_drain_ok = adaptive_encoder_flushed_.load(std::memory_order_acquire);
+            if (!encoder_drain_ok) {
+                diagnostics_.write_event(
+                    L"event=adaptive_encoder_drain state=not_routed_through_coordinator");
+                report_recording_loss(L"adaptive_encoder_drain_not_coordinated");
+            }
+        } else {
+            encoder_drain_ok = encoder_->flush(leftover);
+        }
         encoder_drain_ms = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - drain_started).count());
         encoder_final_state = encoder_->diagnostics_snapshot();
@@ -667,6 +680,12 @@ bool SessionController::stop() {
                                  L" elapsed_ms=" + std::to_wstring(encoder_drain_ms));
         SR_LOG_INFO(L"Encoder flush produced %zu samples", leftover.size());
         for (auto& output : leftover) {
+            if (adaptive_recording_enabled_) {
+                // Adaptive output identity and duration must be finalized by
+                // encode_adaptive_loop; the CFR fallback cannot route it safely.
+                report_recording_loss(L"adaptive_output_bypassed_coordinator");
+                continue;
+            }
             if (output_failure_reported_.load(std::memory_order_acquire)) {
                 video_unsubmitted_frames_.fetch_add(1, std::memory_order_relaxed);
                 continue;
@@ -1414,8 +1433,13 @@ void SessionController::diagnostics_monitor_loop() {
 }
 
 bool SessionController::pause() {
-    if (!machine_.transition(SessionEvent::Pause)) return false;
-    sync_.pause();
+    if (!machine_.transition_with_action(SessionEvent::Pause, [this] {
+            // The state is not visible as Paused until the shared clock has
+            // frozen at this operation's QPC boundary.
+            sync_.pause();
+            adaptive_resume_requested_.store(false, std::memory_order_release);
+            return true;
+        })) return false;
     pacer_reset_requested_.store(true, std::memory_order_release);
     pipeline_wake_->notify(PipelineWakeSource::Lifecycle);
     notify_status(L"Paused");
@@ -1423,8 +1447,23 @@ bool SessionController::pause() {
 }
 
 bool SessionController::resume() {
-    if (!machine_.transition(SessionEvent::Resume)) return false;
-    sync_.resume();
+    if (adaptive_recording_enabled_) {
+        const bool queued = machine_.with_state_action(SessionState::Paused, [this] {
+            bool expected = false;
+            return adaptive_resume_requested_.compare_exchange_strong(
+                expected, true, std::memory_order_acq_rel);
+        });
+        if (!queued) return false;
+        // The adaptive encode thread resumes the shared clock and scheduler
+        // together after encoder capacity is available.
+        pipeline_wake_->notify(PipelineWakeSource::Lifecycle);
+        notify_status(L"Resuming...");
+        return true;
+    }
+    if (!machine_.transition_with_action(SessionEvent::Resume, [this] {
+            sync_.resume();
+            return true;
+        })) return false;
     pacer_reset_requested_.store(true, std::memory_order_release);
     pipeline_wake_->notify(PipelineWakeSource::Lifecycle);
     // Force an IDR keyframe on the next encoded frame so the resumed segment
