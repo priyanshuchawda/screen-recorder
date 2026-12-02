@@ -25,6 +25,7 @@ uint64_t g_update_index = 0;
 uint64_t g_paint_count = 0;
 LARGE_INTEGER g_frequency{};
 std::wstring g_event_path;
+std::wstring g_done_path;
 std::mutex g_event_mutex;
 bool g_avsync_flash_active = false;
 uint64_t g_avsync_marker_id = 0;
@@ -463,6 +464,7 @@ int wmain(int argc, wchar_t** argv) {
         !parse_arg(argc, argv, L"--start-file", &start_path) ||
         !parse_arg(argc, argv, L"--stop-file", &stop_path) ||
         !parse_arg(argc, argv, L"--events-file", &g_event_path)) return 2;
+    parse_arg(argc, argv, L"--done-file", &g_done_path);
     const int fps = _wtoi(fps_text.c_str());
     const int duration_seconds = _wtoi(duration_text.c_str());
     if (fps < 0 || fps > 120 || duration_seconds < 2 || duration_seconds > 7200) return 2;
@@ -632,6 +634,28 @@ int wmain(int argc, wchar_t** argv) {
         static_cast<unsigned long long>(missed), elapsed, g_frequency.QuadPart);
     append_event(event);
     if (continuous_pcm) {
+        if (!g_done_path.empty()) {
+            if (!touch(g_done_path)) {
+                append_event(L"event=workload_error stage=completion_handshake");
+                avsync_audio.stop();
+                DestroyWindow(hwnd);
+                UnregisterClassW(cls.lpszClassName, cls.hInstance);
+                return 10;
+            }
+            // Keep the final synthetic image visible while the recorder
+            // closes at the workload boundary. The runner acknowledges by
+            // creating stop_path after its Stop action completes.
+            const ULONGLONG handshake_deadline = GetTickCount64() + 100000;
+            while (!exists(stop_path) && GetTickCount64() < handshake_deadline) {
+                MSG msg{};
+                while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                    if (msg.message == WM_QUIT) break;
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                Sleep(5);
+            }
+        }
         avsync_audio.stop();
         swprintf_s(event, L"event=benchmark_audio_summary mode=continuous_low_level_pcm sample_rate_hz=%u channels=%u format=%ls frequency_hz=440 amplitude=0.005 rendered_frames=%llu",
             avsync_audio.sample_rate(), avsync_audio.channels(), avsync_audio.format_name(),

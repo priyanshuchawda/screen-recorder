@@ -121,6 +121,7 @@ foreach ($run in $runs) {
     $reportText = Get-Content -LiteralPath $runnerReport -Raw
     foreach ($required in @('workload_event_log_valid=1','recording_mode_verified=1',
             'synthetic_workload_coverage_verified=1','coverage_during_recording=1',
+            'workload_completion_signal_seen=1',
             'performance_cpu_measurement_valid=1','performance_resource_samples_valid=1',
             'performance_power_state_consistent=1','mp4_count=1')) {
         if ($reportText -notmatch [regex]::Escape($required)) {

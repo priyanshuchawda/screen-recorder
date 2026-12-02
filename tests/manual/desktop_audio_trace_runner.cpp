@@ -549,7 +549,8 @@ int wmain(int argc, wchar_t** argv) {
     }
 
     const fs::path ready = out / L"workload.ready", start = out / L"workload.start";
-    const fs::path stop = out / L"workload.stop", events = out / L"workload-events.jsonl";
+    const fs::path stop = out / L"workload.stop", done = out / L"workload.done";
+    const fs::path events = out / L"workload-events.jsonl";
     bool coverage_z_order_recovery_attempted = false;
     bool coverage_z_order_recovery_succeeded = false;
     std::wstring workload_args = performance_mode
@@ -558,7 +559,7 @@ int wmain(int argc, wchar_t** argv) {
     workload_args += L" --ready-file " + quote(ready.wstring()) +
         L" --start-file " + quote(start.wstring()) +
         L" --stop-file " + quote(stop.wstring()) + L" --events-file " + quote(events.wstring());
-    if (performance_mode) workload_args += L" --continuous-pcm";
+    if (performance_mode) workload_args += L" --continuous-pcm --done-file " + quote(done.wstring());
     PROCESS_INFORMATION wp{};
     if (!launch(workload_exe.wstring(), workload_args, wp)) { DestroyWindow(cover); return 6; }
     HWND workload = wait_window(wp.dwProcessId, kWorkloadClass, 15000);
@@ -699,6 +700,7 @@ int wmain(int argc, wchar_t** argv) {
         (performance_mode ? static_cast<ULONGLONG>(performance_duration_seconds) * 1000 + 15000 : 25000);
     const ULONGLONG pause_deadline = GetTickCount64() + 5000;
     bool pause_attempted = false;
+    bool workload_completion_signal_seen = false;
     bool stopped = false;
     bool stopped_immediately_on_coverage_failure = false;
     const auto stop_recording = [&]() {
@@ -721,6 +723,13 @@ int wmain(int argc, wchar_t** argv) {
         if (performance_mode && GetTickCount64() >= next_perf_sample_tick) {
             collect_performance_sample();
             next_perf_sample_tick = GetTickCount64() + 1000;
+        }
+        if (performance_mode && fs::exists(done)) {
+            workload_completion_signal_seen = true;
+            stop_recording();
+            touch(stop);
+            workload_wait = WaitForSingleObject(wp.hProcess, 15000);
+            break;
         }
         CoverageResult live_cover;
         if (!verify_workload_and_cover_tracked(workload, cover, live_cover,
@@ -839,6 +848,7 @@ int wmain(int argc, wchar_t** argv) {
            << L"coverage_mismatch_actual=" << coverage_report.actual << L"\n"
            << L"coverage_z_order_recovery_attempted=" << coverage_report.z_order_recovery_attempted << L"\n"
            << L"coverage_z_order_recovery_succeeded=" << coverage_report.z_order_recovery_succeeded << L"\n"
+           << L"workload_completion_signal_seen=" << workload_completion_signal_seen << L"\n"
            << L"stop_returned_idle=" << stopped << L"\n"
            << L"app_exited=" << (app_wait == WAIT_OBJECT_0) << L"\n"
            << L"mp4_count=" << mp4_count << L"\n"
