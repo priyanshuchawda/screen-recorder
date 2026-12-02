@@ -1359,3 +1359,32 @@ The workload reported seven queued tone markers, seven visual markers, and no mi
 Opt-in audio traces now export after producer shutdown to a separate atomic JSONL artifact, outside the normal bounded asynchronous diagnostics queue. Its summary row records expected, recorded, exported, and producer-dropped counts per category plus an overall completeness flag. Export failure is reported separately and does not alter media timing or recording outcome. The next two short AC recordings must still prove runner coverage and event validation, complete trace export, and clean teardown. No synchronization compensation was applied; adaptive remains experimental and CFR remains the default.
 
 The checked-in `desktop_audio_trace_runner` accepts `loopback` or `both-muted`; the latter keeps both WASAPI sources enabled and toggles the recorder's microphone mute control before releasing the workload start gate. App settings for these trials are temporary and must be restored byte-for-byte afterward. The second trial includes one pause/resume interval. Runner reports and the audio trace JSONL are retained beside each local MP4.
+
+### 2026-12-02 targeted loopback confirmation
+
+One clean-configuration Release desktop trial ran on AC/Balanced with Battery Saver off, adaptive 720p60, loopback-only audio, and the 14-second synthetic marker workload. The runner verified the opaque synthetic cover and full-screen workload before and during recording (25 screen samples, no cursor samples skipped), reconciled all 420 requested workload updates and seven marker IDs, and exited successfully. The recording mode was independently confirmed as `adaptive_experimental`.
+
+| Acceptance evidence | Result |
+| --- | --- |
+| Runner / workload / trace export | Pass / pass / complete; 4,250 expected and exported rows, zero drops |
+| Encoder and writer accounting | 427 accepted inputs, 427 outputs, 427 video packets; zero losses or unresolved inputs |
+| Decoded media | 427 video packets, 677 AAC packets; full decode, no FFmpeg or timestamp warnings |
+| Stream timing | No per-stream gaps, overlaps, or PTS/DTS ordering errors |
+| Common stop cutoff | Video ended 22.7 μs before cutoff; audio ended 1.293 ms after cutoff within AAC packetization tolerance |
+| Decoded-content synchronization | 7/7 marker pairs; maximum absolute A/V offset 23.917 ms, below the unchanged 40 ms limit |
+
+The trace contains packet, resampler/rebase, and mixer measurements for every retained record. Per marker, approximate media times in milliseconds were:
+
+| Marker | Renderer output estimate | First tone-bearing WASAPI sample PTS | Packet arrival | Resampler / rebased PTS | Mixer / decoded audio | Decoded video | Audio − video |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 976.504 | 1,007.58 | 1,017.70 | 1,007.58 | 1,010 | 1,016.783 | −6.783 |
+| 2 | 2,976.515 | 3,007.57 | 3,017.68 | 3,007.57 | 3,010 | 3,016.617 | −6.617 |
+| 3 | 4,976.511 | 5,017.37 | 5,028.45 | 5,017.37 | 5,020 | 5,016.450 | +3.550 |
+| 4 | 6,976.521 | 7,027.59 | 7,037.68 | 7,027.59 | 7,030 | 7,016.267 | +13.733 |
+| 5 | 8,976.516 | 9,037.44 | 9,048.56 | 9,037.44 | 9,040 | 9,016.083 | +23.917 |
+| 6 | 10,976.501 | 11,007.57 | 11,017.67 | 11,007.57 | 11,010 | 11,015.900 | −5.900 |
+| 7 | 12,976.521 | 13,007.84 | 13,017.96 | 13,007.84 | 13,030 | 13,015.750 | +14.250 |
+
+The renderer estimate to first tone-bearing loopback sample difference was about 31–61 ms; packet arrival followed its sample-associated timestamp by about 10–11 ms. Resampler and media-origin rebasing preserved the sample timestamp, while mixer and decoded audio remained aligned within the measured content A/V bound. This localizes the observed renderer-reference delta to the renderer/loopback timestamp boundary for this trial; it does not establish physical speaker latency or prove a general root cause. The earlier approximately 320 ms offset did not recur, but remains an intermittent open reliability issue. No compensation was added.
+
+An earlier runner attempt in this session recorded fixed-FPS CFR because the temporary INI edit failed to insert the adaptive setting; it is preserved but excluded from adaptive acceptance. The INI was restored and verified byte-for-byte against its original SHA-256. The remaining requested both-source, microphone-muted pause/resume confirmation was not run because AC became disconnected; do not run it on battery. The loopback trial's sidecar records the source commit and a dirty-tree flag caused by a generated Python bytecode cache; the later cache-ignore change leaves the repository clean but does not retroactively change that provenance flag.
