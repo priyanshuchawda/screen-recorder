@@ -51,7 +51,7 @@
     "workload": {
       "type": "object", "required": ["revision", "scenario", "requested_fps", "executable_sha256", "exit_code", "timed_out", "summary_present", "requested_updates", "generated_updates", "paint_completions", "presentation_evidence", "missed_updates", "elapsed_seconds", "cpu_seconds", "normalized_cpu_percent", "private_bytes_sampled_peak", "working_set_bytes_sampled_peak"],
       "properties": {
-        "revision": { "type": "string", "pattern": "^[a-f0-9]{64}$" }, "scenario": { "type": "string" }, "requested_fps": { "type": "integer", "minimum": 0 },
+        "revision": { "type": "string", "pattern": "^[a-f0-9]{64}$" }, "scenario": { "type": "string" }, "requested_fps": { "type": "integer", "minimum": 0 }, "continuous_pcm": { "type": "boolean" },
         "executable_sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" }, "process_id": { "type": ["integer", "null"] },
         "presentation_evidence": { "enum": ["gdi_paint_completion_only"] },
         "avsync_tones_queued": { "type": ["integer", "null"], "minimum": 0 }, "avsync_markers_expected": { "type": ["integer", "null"], "minimum": 0 },

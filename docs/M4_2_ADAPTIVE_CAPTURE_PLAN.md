@@ -915,6 +915,105 @@ was not changed. Clean post-fix pause/resume with audio/visual markers after
 resume is still pending an AC session; the previous 5.15 s pause trial did not
 place markers after resume.
 
+## M4.2.7 matched resource pilot harness (prepared; hardware runs pending)
+
+The adaptive recording probe now accepts explicit `--scenario`,
+`--duration-seconds`, `--workload-fps`, `--max-fps`, `--bitrate-bps`,
+`--audio-mode`, `--continuous-pcm`, and `--heartbeat-ms` settings. Its initial
+pilot audio mode is deliberately limited to loopback-only; microphone and
+two-source adaptive runs are not claimed to be matched yet. The probe records
+the selected settings in its diagnostic sidecar and starts the existing
+independent benchmark workload with the same scenario, update cadence and
+duration. `--validate-only` parses and prints a run configuration without
+starting capture, audio, encoder or writer components.
+
+`Invoke-Benchmark.ps1` accepts `-ContinuousPcm` for CFR runs. This sends the
+same controlled low-level PCM workload to the independent synthetic workload
+for CFR and adaptive recordings; the same `loopback-only` capture setting is
+used on the recorder. The switch defaults off so existing benchmark behavior
+is unchanged. The CFR manifest records whether controlled PCM was enabled.
+
+`Invoke-AdaptiveRecordingSample.ps1` samples adaptive-probe CPU time, private
+bytes, working set and its child workload process once per second. It writes a
+manifest, CSV, stdout/stderr, keeps the probe's JSON diagnostics and workload
+event log, runs the strict adaptive packet/decode verifier, records decoded
+scene-change count as a diagnostic, and extracts keyframe timestamps and the
+largest elapsed-media-time keyframe gap. It refuses a non-Release executable,
+a dirty source tree, insufficient free space, Battery Saver, a non-Balanced
+plan, or disconnected AC. It never changes Windows power settings.
+
+`Invoke-AdaptiveBenchmarkControl.ps1` supplies equal-duration idle and
+workload-only controls. The latter uses the same frozen workload executable,
+scenario cadence and optional continuous PCM, without starting a recorder.
+It records workload CPU/memory, system CPU and available-memory samples. Both
+recording and control outputs are required to live outside the Git worktree.
+The harnesses are experimental; configuration parsing or plan-only output is
+not a performance result.
+
+The first pilot is prepared as three single-run paired cases, all 1280x720,
+maximum 60 FPS, 5 Mbps H.264 Quick Sync, 60 seconds, 500 ms adaptive heartbeat,
+loopback-only capture, controlled continuous PCM, AC/Balanced, and dirty-region
+filtering off:
+
+| Workload | Scenario cadence | Expected workload class |
+| --- | ---: | --- |
+| Static desktop | 0 periodic updates/s | Unchanged image after opening paint |
+| Document scrolling | 30 updates/s | Intermittent repeated scroll motion |
+| Continuous motion | 60 updates/s | Regular full-motion changes |
+
+For each case, collect an equal-duration idle control, a workload-only control,
+one CFR run via `Invoke-Benchmark.ps1 -SmokeTest -Repetitions 1 -ExpectedCfr`,
+and one adaptive run via `Invoke-AdaptiveRecordingSample.ps1`. Use identical
+scenario JSON revision, update cadence, dimensions, target FPS, bitrate, audio
+capture, continuous PCM, workload binary hash, power plan, and build commit for
+the paired recording runs. The existing CFR runner records workload-process
+CPU alongside recorder CPU; the separate workload-only control supplies the
+no-recorder workload baseline.
+
+The machine was on battery at harness preparation (71% indicated), so no pilot
+or control recording was started. Only parser, build and local test validation
+is allowed until AC is reconnected. The eventual pilot remains one paired
+repetition per scenario; expand only a workload whose media passes and whose
+resource result warrants confirmation. Compare CPU seconds, normalized CPU,
+private memory, working set, capture/conversion and encoder counts, repeated
+frame counters where available, queues, wakeups, output bytes, decoded scene
+changes, audio continuity, keyframe intervals, and strict media verification.
+The control and recording manifests preserve power state and binary hashes.
+Battery percentage is not an energy measurement; energy claims require matched
+reliable telemetry.
+
+Example commands after a clean Release build and clean commit (repeat per row
+above, using the scenario's listed update cadence):
+
+```powershell
+$repo = 'C:\Users\Admin\Videos\Recordings\screen-recorder-m4.2'
+$evidence = 'C:\Users\Admin\Videos\Recordings\m4.2-pilot'
+$probe = Join-Path $repo 'build-m42-vfr-vs18\Release\adaptive_recording_probe.exe'
+$cfrProbe = Join-Path $repo 'build-m42-vfr-vs18\Release\recording_probe.exe'
+$scenario = 'scrolling' # static, scrolling, or motion
+$workloadFps = 30       # 0, 30, or 60 to match the scenario
+
+pwsh -NoProfile -File "$repo\tools\experimental\Invoke-AdaptiveBenchmarkControl.ps1" `
+  -Mode idle -OutputDirectory $evidence -Scenario $scenario `
+  -DurationSeconds 60 -WorkloadFps $workloadFps
+pwsh -NoProfile -File "$repo\tools\experimental\Invoke-AdaptiveBenchmarkControl.ps1" `
+  -Mode workload-only -OutputDirectory $evidence -Scenario $scenario `
+  -DurationSeconds 60 -WorkloadFps $workloadFps -ContinuousPcm
+pwsh -NoProfile -File "$repo\tools\benchmark\Invoke-Benchmark.ps1" `
+  -RecordingProbe $cfrProbe -OutputDirectory $evidence -Scenario $scenario `
+  -Width 1280 -Height 720 -Fps 60 -BitrateBps 5000000 `
+  -WorkloadFps $workloadFps -DurationSeconds 60 -Repetitions 1 `
+  -AudioMode loopback-only -ContinuousPcm -ExpectedCfr -SmokeTest
+pwsh -NoProfile -File "$repo\tools\experimental\Invoke-AdaptiveRecordingSample.ps1" `
+  -ProbePath $probe -OutputDirectory $evidence -Scenario $scenario `
+  -AudioMode loopback-only -DurationSeconds 60 -WorkloadFps $workloadFps `
+  -MaxFps 60 -BitrateBps 5000000 -HeartbeatMs 500 -ContinuousPcm
+```
+
+The scripts refuse dirty sources for measured runs. CFR and adaptive artifacts
+are exploratory single-run evidence, not official multi-repetition benchmarks.
+No command in this plan has been run on battery.
+
 ## M4.2.0 feasibility validation record (historical)
 
 - Windows x64, Visual Studio 18 2026, Windows SDK 10.0.26100.0.

@@ -28,6 +28,7 @@
 #include "encoder/video_encoder.h"
 #include "storage/mux_writer.h"
 #include "sync/adaptive_probe_outcome.h"
+#include "sync/adaptive_probe_config.h"
 #include "sync/adaptive_frame_pacer.h"
 #include "sync/adaptive_source_retention.h"
 #include "sync/adaptive_sample_coordinator.h"
@@ -42,9 +43,6 @@ constexpr int64_t kTicksPerSecond = 10'000'000;
 constexpr int64_t kReorderMargin = 300'000;
 constexpr int64_t kAudioBlockTicks = 100'000;
 constexpr int64_t kAudioLeadTicks = 15'000'000;
-constexpr uint32_t kFps = 60;
-constexpr uint32_t kBitrate = 5'000'000;
-constexpr uint32_t kDurationSeconds = 6;
 
 struct RuntimeGuard {
     bool com = false;
@@ -107,7 +105,8 @@ void json_string(std::ostream& out, std::wstring_view value) {
 
 bool launch_workload(const fs::path& executable, const fs::path& directory,
                      PROCESS_INFORMATION& process, fs::path& ready,
-                     fs::path& start, fs::path& stop, fs::path& events) {
+                     fs::path& start, fs::path& stop, fs::path& events,
+                     const sr::AdaptiveProbeConfig& config) {
     const auto suffix = std::to_wstring(GetCurrentProcessId());
     ready = directory / (L"adaptive-ready-" + suffix + L".flag");
     start = directory / (L"adaptive-start-" + suffix + L".flag");
@@ -115,10 +114,12 @@ bool launch_workload(const fs::path& executable, const fs::path& directory,
     events = directory / (L"adaptive-workload-" + suffix + L".log");
     std::error_code ignored;
     fs::remove(ready, ignored); fs::remove(start, ignored); fs::remove(stop, ignored);
-    std::wstring command = L"\"" + executable.wstring() + L"\" --scenario av-sync --fps 10 --duration " +
-        std::to_wstring(kDurationSeconds) + L" --ready-file \"" + ready.wstring() +
+    std::wstring command = L"\"" + executable.wstring() + L"\" --scenario " + config.scenario +
+        L" --fps " + std::to_wstring(config.workload_fps) + L" --duration " +
+        std::to_wstring(config.duration_seconds) + L" --ready-file \"" + ready.wstring() +
         L"\" --start-file \"" + start.wstring() + L"\" --stop-file \"" + stop.wstring() +
         L"\" --events-file \"" + events.wstring() + L"\"";
+    command += config.continuous_pcm ? L" --continuous-pcm" : L" --no-continuous-pcm";
     std::vector<wchar_t> mutable_command(command.begin(), command.end());
     mutable_command.push_back(L'\0');
     STARTUPINFOW si{}; si.cb = sizeof(si);
@@ -207,16 +208,26 @@ bool write_ready(Coordinator& coordinator, sr::MuxWriter& writer, uint64_t& writ
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
+    sr::AdaptiveProbeConfig config;
     bool report_dirty_regions = false;
     bool skip_empty_dirty_regions = false;
     int64_t pause_after_ms = 0;
     int64_t pause_duration_ms = 0;
     bool stop_while_paused = false;
-    if (argc < 3 || wcscmp(argv[1], L"--output") != 0) {
-        std::wcerr << L"Usage: adaptive_recording_probe.exe --output <local.mp4> [--report-dirty-regions] [--skip-empty-dirty-regions] [--pause-after-ms=N --pause-duration-ms=N [--stop-while-paused]]\n";
+    if (!sr::parse_adaptive_probe_config(argc, argv, &config)) {
+        std::wcerr << L"Usage: adaptive_recording_probe.exe --output <local.mp4> [--scenario static|scrolling|motion|...] [--duration-seconds N] [--workload-fps N] [--max-fps N] [--bitrate-bps N] [--audio-mode loopback-only] [--continuous-pcm] [--heartbeat-ms N] [--report-dirty-regions] [--pause-after-ms=N --pause-duration-ms=N [--stop-while-paused]]\n";
         return 2;
     }
-    for (int index = 3; index < argc; ++index) {
+    if (config.validate_only) {
+        std::wcout << L"adaptive_probe_config_valid scenario=" << config.scenario
+            << L" duration_seconds=" << config.duration_seconds
+            << L" workload_fps=" << config.workload_fps << L" max_fps=" << config.max_fps
+            << L" bitrate_bps=" << config.bitrate_bps << L" heartbeat_ms=" << config.heartbeat_ms
+            << L" audio_mode=" << config.audio_mode << L" continuous_pcm="
+            << (config.continuous_pcm ? 1 : 0) << L"\n";
+        return 0;
+    }
+    for (int index = 1; index < argc; ++index) {
         if (wcscmp(argv[index], L"--report-dirty-regions") == 0) report_dirty_regions = true;
         else if (wcscmp(argv[index], L"--skip-empty-dirty-regions") == 0) {
             report_dirty_regions = true; skip_empty_dirty_regions = true;
@@ -224,13 +235,21 @@ int wmain(int argc, wchar_t** argv) {
             wchar_t* end = nullptr;
             pause_after_ms = std::wcstoll(argv[index] + 17, &end, 10);
             if (!end || *end != L'\0' || pause_after_ms <= 0 || pause_after_ms >=
-                static_cast<int64_t>(kDurationSeconds) * 1'000) return 2;
+                static_cast<int64_t>(config.duration_seconds) * 1'000) return 2;
         } else if (wcsncmp(argv[index], L"--pause-duration-ms=", 20) == 0) {
             wchar_t* end = nullptr;
             pause_duration_ms = std::wcstoll(argv[index] + 20, &end, 10);
             if (!end || *end != L'\0' || pause_duration_ms <= 0 || pause_duration_ms > 60'000) return 2;
         } else if (wcscmp(argv[index], L"--stop-while-paused") == 0) {
             stop_while_paused = true;
+        } else if (wcscmp(argv[index], L"--continuous-pcm") == 0 ||
+                   wcscmp(argv[index], L"--validate-only") == 0) {
+            // Parsed by the shared configuration parser.
+        } else if (wcscmp(argv[index], L"--output") == 0 || wcscmp(argv[index], L"--scenario") == 0 ||
+                   wcscmp(argv[index], L"--duration-seconds") == 0 || wcscmp(argv[index], L"--workload-fps") == 0 ||
+                   wcscmp(argv[index], L"--max-fps") == 0 || wcscmp(argv[index], L"--bitrate-bps") == 0 ||
+                   wcscmp(argv[index], L"--heartbeat-ms") == 0 || wcscmp(argv[index], L"--audio-mode") == 0) {
+            ++index; // Value was validated by the shared parser.
         } else {
             std::wcerr << L"Unknown option: " << argv[index] << L"\n";
             return 2;
@@ -239,8 +258,8 @@ int wmain(int argc, wchar_t** argv) {
     if ((pause_after_ms == 0) != (pause_duration_ms == 0) ||
         (stop_while_paused && pause_after_ms == 0) ||
         (pause_after_ms > 0 && pause_after_ms + pause_duration_ms >=
-            static_cast<int64_t>(kDurationSeconds) * 1'000)) return 2;
-    const fs::path output(argv[2]);
+            static_cast<int64_t>(config.duration_seconds) * 1'000)) return 2;
+    const fs::path output(config.output);
     const fs::path directory = output.parent_path().empty() ? fs::current_path() : output.parent_path();
     std::error_code ec; fs::create_directories(directory, ec);
     if (ec) return 3;
@@ -256,7 +275,7 @@ int wmain(int argc, wchar_t** argv) {
     if (module_length == 0 || module_length >= std::size(module_path)) return 5;
     const fs::path workload = fs::path(module_path).parent_path() / L"benchmark_workload.exe";
     PROCESS_INFORMATION process{}; fs::path ready, start, stop, events;
-    if (!launch_workload(workload, directory, process, ready, start, stop, events)) return 6;
+    if (!launch_workload(workload, directory, process, ready, start, stop, events, config)) return 6;
     bool process_open = true;
     auto close_workload = [&] {
         if (!process_open) return;
@@ -282,7 +301,7 @@ int wmain(int argc, wchar_t** argv) {
     loopback_packets.set_wake_signal(wake, sr::PipelineWakeSource::LoopbackAudio);
     sr::CaptureEngine capture;
     if (!capture.initialize(hardware.d3d_device.Get(), hardware.d3d_context.Get(), &frames,
-            sr::RecordingResolution{1280, 720}, kFps)) { close_workload(); return 9; }
+            sr::RecordingResolution{1280, 720}, config.max_fps)) { close_workload(); return 9; }
     if (report_dirty_regions) {
         // A missing runtime property is preserved as an explicit unsupported
         // result in the sidecar; capture conservatively remains full-frame.
@@ -300,7 +319,7 @@ int wmain(int argc, wchar_t** argv) {
 
     sr::EncoderProfile profile{};
     profile.width = capture.width(); profile.height = capture.height();
-    profile.fps = kFps; profile.bitrate_bps = kBitrate; profile.gop_seconds = 1;
+    profile.fps = config.max_fps; profile.bitrate_bps = config.bitrate_bps; profile.gop_seconds = 1;
     sr::VideoEncoder encoder;
     if (!encoder.initialize(profile, hardware.dxgi_device_manager.Get(),
             hardware.d3d_device.Get(), hardware.d3d_context.Get()) ||
@@ -327,7 +346,7 @@ int wmain(int argc, wchar_t** argv) {
         capture.stop(); audio.stop(); encoder.shutdown(); writer.abort(); close_workload(); return 14;
     }
 
-    sr::AdaptiveFramePacer pacer({kFps, 500LL * 10'000});
+    sr::AdaptiveFramePacer pacer({config.max_fps, static_cast<int64_t>(config.heartbeat_ms) * 10'000});
     Coordinator coordinator({.max_pending_samples = 8, .max_retained_bytes = 16 * 1024 * 1024,
         .max_unresolved_age_100ns = 20 * kTicksPerSecond, .max_audio_lead_100ns = kAudioLeadTicks});
     sr::AdaptiveAudioProgression audio_clock(kReorderMargin);
@@ -397,7 +416,7 @@ int wmain(int argc, wchar_t** argv) {
         }
         timing_by_id.emplace(timing.submission_id, timing);
         if (!encoder.encode_frame_adaptive_probe(source->texture.Get(), timing.submission_id,
-                timing.pts_100ns, 10'000'000LL / kFps, source->lease)) {
+                timing.pts_100ns, 10'000'000LL / config.max_fps, source->lease)) {
             const auto cancelled = coordinator.cancel_submission(timing.submission_id, timing.epoch);
             ++coordinator_failures;
             if (cancelled.cancelled) {
@@ -503,7 +522,7 @@ int wmain(int argc, wchar_t** argv) {
 
     LARGE_INTEGER qpc_freq{}; QueryPerformanceFrequency(&qpc_freq);
     const int64_t clock_anchor_qpc = clock.anchor_qpc();
-    const ULONGLONG run_deadline = GetTickCount64() + (kDurationSeconds + 8) * 1000;
+    const ULONGLONG run_deadline = GetTickCount64() + (config.duration_seconds + 8) * 1000;
     int64_t stop_session_cutoff = -1;
     while (!failed && GetTickCount64() < run_deadline) {
         if (WaitForSingleObject(process.hProcess, 0) == WAIT_OBJECT_0) {
@@ -861,12 +880,16 @@ int wmain(int argc, wchar_t** argv) {
                 << ", \"system_status_flag_end\": " << static_cast<unsigned>(power_end.SystemStatusFlag) << "},\n";
             diagnostic_file << "  \"configuration\": {\"width\": " << encoder.output_width()
                 << ", \"height\": " << encoder.output_height()
-                << ", \"requested_max_fps\": " << kFps
+                << ", \"requested_max_fps\": " << config.max_fps
                 << ", \"actual_encoder_fps\": " << encoder.output_fps()
-                << ", \"requested_bitrate_bps\": " << kBitrate
+                << ", \"requested_bitrate_bps\": " << config.bitrate_bps
                 << ", \"actual_encoder_bitrate_bps\": " << encoder.output_bitrate()
-                << ", \"heartbeat_ms\": 500"
-                << ", \"duration_seconds_requested\": " << kDurationSeconds
+                << ", \"heartbeat_ms\": " << config.heartbeat_ms
+                << ", \"duration_seconds_requested\": " << config.duration_seconds
+                << ", \"scenario\": "; json_string(diagnostic_file, config.scenario);
+            diagnostic_file << ", \"workload_fps\": " << config.workload_fps
+                << ", \"audio_mode\": \"" << to_utf8(config.audio_mode) << "\""
+                << ", \"continuous_pcm\": " << (config.continuous_pcm ? "true" : "false")
                 << ", \"dirty_region_report_only_requested\": " << (report_dirty_regions ? "true" : "false")
                 << ", \"skip_empty_dirty_regions_requested\": " << (skip_empty_dirty_regions ? "true" : "false")
                 << "},\n";
@@ -1033,7 +1056,8 @@ int wmain(int argc, wchar_t** argv) {
         << L" tree_state=" << SR_BUILD_TREE_STATE << L" power="
         << (power.ACLineStatus == 1 ? L"AC" : L"battery_or_unknown")
         << L" battery_percent=" << static_cast<unsigned>(power.BatteryLifePercent)
-        << L" duration_seconds=" << kDurationSeconds << L" heartbeat_ms=500 fps=" << kFps
+        << L" duration_seconds=" << config.duration_seconds << L" heartbeat_ms=" << config.heartbeat_ms
+        << L" fps=" << config.max_fps << L" scenario=" << config.scenario
         << L" captured=" << capture.frames_captured() << L" capture_drops=" << frame_drops
         << L" capture_conversion_drops=" << capture.frames_dropped()
         << L" capture_queue_drops=" << capture.queue_drops()

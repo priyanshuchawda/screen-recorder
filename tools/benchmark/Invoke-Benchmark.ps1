@@ -23,6 +23,7 @@ param(
     [string] $FfprobePath,
     [string] $FfmpegPath,
     [switch] $ExpectedCfr,
+    [switch] $ContinuousPcm,
     [switch] $AllowDirtySource,
     [switch] $SmokeTest
 )
@@ -197,8 +198,10 @@ for ($runIndex = 1; $runIndex -le $Repetitions; $runIndex++) {
     $workloadPsi = [Diagnostics.ProcessStartInfo]::new()
     $workloadPsi.FileName = $workloadPath; $workloadPsi.UseShellExecute = $false; $workloadPsi.CreateNoWindow = $true
     $workloadPsi.RedirectStandardOutput = $true; $workloadPsi.RedirectStandardError = $true
-    foreach ($arg in @('--scenario',$Scenario,'--fps',[string]$WorkloadFps,'--duration',[string]$DurationSeconds,
-            '--ready-file',$workloadReadyPath,'--start-file',$workloadStartPath,'--stop-file',$workloadStopPath,'--events-file',$workloadEventsPath)) {
+    $workloadArgs = @('--scenario',$Scenario,'--fps',[string]$WorkloadFps,'--duration',[string]$DurationSeconds,
+            '--ready-file',$workloadReadyPath,'--start-file',$workloadStartPath,'--stop-file',$workloadStopPath,'--events-file',$workloadEventsPath)
+    if ($ContinuousPcm) { $workloadArgs += '--continuous-pcm' } else { $workloadArgs += '--no-continuous-pcm' }
+    foreach ($arg in $workloadArgs) {
         $workloadPsi.ArgumentList.Add([string]$arg)
     }
     $workloadProc = [Diagnostics.Process]::new(); $workloadProc.StartInfo = $workloadPsi
@@ -481,6 +484,7 @@ for ($runIndex = 1; $runIndex -le $Repetitions; $runIndex++) {
     $workloadElapsedValid = $null -ne $workloadElapsedValue -and [double]::TryParse([string]$workloadElapsedValue,[Globalization.NumberStyles]::Float,[Globalization.CultureInfo]::InvariantCulture,[ref]$workloadElapsed)
     $workloadSummaryValid = ($workloadExit -eq 0 -and -not $workloadTimedOut -and $workloadSummaryValues.scenario -eq $Scenario -and
         $workloadSummaryValues.workload_fps -eq [string]$WorkloadFps -and $null -ne $workloadSummaryValues.requested_updates -and
+        $workloadSummaryValues.continuous_pcm -eq $(if ($ContinuousPcm) { '1' } else { '0' }) -and
         $null -ne $workloadSummaryValues.generated_updates -and $null -ne $workloadSummaryValues.paint_completions -and
         $null -ne $workloadSummaryValues.missed_updates -and
         (Get-EventInteger $workloadSummaryValues 'requested_updates') -eq ((Get-EventInteger $workloadSummaryValues 'generated_updates') + (Get-EventInteger $workloadSummaryValues 'missed_updates')) -and
@@ -561,7 +565,8 @@ for ($runIndex = 1; $runIndex -le $Repetitions; $runIndex++) {
             normalized_cpu_percent = if ($null -ne $normalizedCpu) { [math]::Round($normalizedCpu, 3) } else { $null }
             private_bytes_sampled_peak = $privatePeak; working_set_bytes_sampled_peak = $workingPeak }
         workload = [ordered]@{ revision = (Get-FileHash -LiteralPath $scenarioPath -Algorithm SHA256).Hash.ToLowerInvariant()
-            scenario = $Scenario; requested_fps = $WorkloadFps; executable_sha256 = $workloadHash; process_id = $workloadProcessId
+            scenario = $Scenario; requested_fps = $WorkloadFps; continuous_pcm = ($workloadSummaryValues.continuous_pcm -eq '1')
+            executable_sha256 = $workloadHash; process_id = $workloadProcessId
             exit_code = $workloadExit; timed_out = $workloadTimedOut; summary_present = ($null -ne $workloadSummaryLine)
             requested_updates = $workloadRequested; generated_updates = $workloadGenerated; paint_completions = $workloadPresented
             presentation_evidence = 'gdi_paint_completion_only'

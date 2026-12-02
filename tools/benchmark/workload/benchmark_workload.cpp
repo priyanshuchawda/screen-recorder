@@ -467,12 +467,19 @@ int wmain(int argc, wchar_t** argv) {
         ((g_scenario != Scenario::Static && g_scenario != Scenario::FineText) && fps < 1)) return 2;
     g_fps = static_cast<uint32_t>(fps);
 
+    bool continuous_pcm_arg = false;
+    bool continuous_pcm_override = false;
+    for (int index = 1; index < argc; ++index) {
+        if (wcscmp(argv[index], L"--continuous-pcm") == 0) { continuous_pcm_arg = true; continuous_pcm_override = true; }
+        else if (wcscmp(argv[index], L"--no-continuous-pcm") == 0) { continuous_pcm_arg = false; continuous_pcm_override = true; }
+    }
+
     wchar_t continuous_pcm_value[16]{};
     const DWORD continuous_pcm_length = GetEnvironmentVariableW(
         L"SR_BENCHMARK_CONTINUOUS_PCM", continuous_pcm_value,
         static_cast<DWORD>(std::size(continuous_pcm_value)));
-    const bool continuous_pcm = continuous_pcm_length > 0 &&
-        (wcscmp(continuous_pcm_value, L"1") == 0 || _wcsicmp(continuous_pcm_value, L"true") == 0);
+    const bool continuous_pcm = continuous_pcm_override ? continuous_pcm_arg : (continuous_pcm_length > 0 &&
+        (wcscmp(continuous_pcm_value, L"1") == 0 || _wcsicmp(continuous_pcm_value, L"true") == 0));
 
     QueryPerformanceFrequency(&g_frequency);
     if (g_frequency.QuadPart <= 0) return 3;
@@ -615,8 +622,8 @@ int wmain(int argc, wchar_t** argv) {
     CloseHandle(timer);
     QueryPerformanceCounter(&now);
     const double elapsed = static_cast<double>(now.QuadPart - start_ticks) / g_frequency.QuadPart;
-    swprintf_s(event, L"event=workload_summary pid=%lu scenario=%s workload_fps=%u requested_updates=%llu generated_updates=%llu paint_completions=%llu missed_updates=%llu elapsed_seconds=%.6f qpc_frequency=%lld timing=absolute_qpc_deadlines",
-        GetCurrentProcessId(), scenario_name().c_str(), g_fps,
+    swprintf_s(event, L"event=workload_summary pid=%lu scenario=%s workload_fps=%u continuous_pcm=%u requested_updates=%llu generated_updates=%llu paint_completions=%llu missed_updates=%llu elapsed_seconds=%.6f qpc_frequency=%lld timing=absolute_qpc_deadlines",
+        GetCurrentProcessId(), scenario_name().c_str(), g_fps, continuous_pcm ? 1U : 0U,
         static_cast<unsigned long long>(g_fps ? requested : nominal_updates),
         static_cast<unsigned long long>(generated), static_cast<unsigned long long>(g_paint_count),
         static_cast<unsigned long long>(missed), elapsed, g_frequency.QuadPart);
