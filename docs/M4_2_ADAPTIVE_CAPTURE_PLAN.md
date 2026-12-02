@@ -993,17 +993,16 @@ the paired recording runs. The existing CFR runner records workload-process
 CPU alongside recorder CPU; the separate workload-only control supplies the
 no-recorder workload baseline.
 
-The machine was on battery at harness preparation (71% indicated), so no pilot
-or control recording was started. Only parser, build and local test validation
-is allowed until AC is reconnected. The eventual pilot remains one paired
-repetition per scenario; expand only a workload whose media passes and whose
-resource result warrants confirmation. Compare CPU seconds, normalized CPU,
-private memory, working set, capture/conversion and encoder counts, repeated
-frame counters where available, queues, wakeups, output bytes, decoded scene
-changes, audio continuity, keyframe intervals, and strict media verification.
-The control and recording manifests preserve power state and binary hashes.
-Battery percentage is not an energy measurement; energy claims require matched
-reliable telemetry.
+At initial harness preparation the machine was on battery (71% indicated), so
+no pilot or control recording was started at that time. The pilot remains one
+paired repetition per scenario; expand only a workload whose media passes and
+whose resource result warrants confirmation. Compare CPU seconds, normalized
+CPU, private memory, working set, capture/conversion and encoder counts,
+repeated-frame counters where available, queues, wakeups, output bytes, decoded
+scene changes, audio continuity, keyframe intervals, and strict media
+verification. The control and recording manifests preserve power state and
+binary hashes. Battery percentage is not an energy measurement; energy claims
+require matched reliable telemetry.
 
 Example commands after a clean Release build and clean commit (repeat per row
 above, using the scenario's listed update cadence):
@@ -1035,7 +1034,37 @@ pwsh -NoProfile -File "$repo\tools\experimental\Invoke-AdaptiveRecordingSample.p
 
 The scripts refuse dirty sources for measured runs. CFR and adaptive artifacts
 are exploratory single-run evidence, not official multi-repetition benchmarks.
-No command in this plan has been run on battery.
+
+### Initial static CFR pilot failure and startup-order correction (2026-12-02)
+
+The first Release 720p60 static CFR pilot was stopped by the recorder after
+approximately 1.045 s (about 0.067 s of media). FFmpeg decoded the partial
+file, but duration validation failed; the run is a preserved failure, not a
+benchmark result. The recorder binary was clean at `733b753`, but the manifest
+shows a stale dirty hardware-inventory helper and only one resource sample, so
+the run is not eligible for performance comparison. Its sidecar and raw
+diagnostics remain local under `m4.2-pilot/campaign-static-fe1285ba865d483cbe9992f81b00ded3/static-01-ba2b194e`.
+
+The QPC event sequence shows WGC capture started before the loopback source.
+The first captured image selected the media origin about 40 ms before
+`recording_started`; loopback startup completed at that boundary. Before the
+first loopback packets were admitted, the controller had already written two
+10 ms leading-silence blocks. The first packet overlapping the media origin
+was trimmed to 111 samples, and the mixer then reported late/dropped loopback
+frames (957 late frames total, two dropped packets). The strict audio-loss
+policy correctly marked the recording incomplete. There were no video
+deadline misses, capture drops, encoder backpressure, or writer losses in this
+short run.
+
+The supported cause is startup ordering: WGC can establish and advance the
+video timeline before WASAPI begins producing loopback packets. The correction
+starts enabled audio producers before WGC while preserving the first usable
+video frame as the shared media origin. Pre-origin audio continues to be
+trimmed under the existing policy; startup rollback shuts down already-started
+audio sources if capture startup fails. This is a source-level correction with
+deterministic mixer coverage; it requires a clean Release hardware rerun before
+the CFR pilot can be considered passing. Do not run the adaptive pair until
+the corrected CFR case passes.
 
 ## M4.2.0 feasibility validation record (historical)
 

@@ -476,13 +476,13 @@ bool SessionController::start() {
         return false;
     }
 
-    if (!capture_->start()) {
-        diagnostics_.write_event(L"event=start_stage stage=capture state=failed");
-        notify_error(L"Capture start failed");
-        rollback_startup(L"capture_start_failed");
-        return false;
-    }
-    diagnostics_.write_event(L"event=start_stage stage=capture state=complete");
+    // Start audio producers before WGC. The first WGC frame establishes the
+    // shared media origin and can reach the CFR pacer almost immediately. If
+    // capture starts first, its callbacks may advance the audio watermark and
+    // commit leading silence before WASAPI has delivered its first packet.
+    // Starting audio first lets the bounded source queues retain packets until
+    // the first video frame establishes the origin; pre-origin samples are
+    // still trimmed by the normal rebasing policy.
     const bool microphone_started = microphone_capture_enabled_ ? audio_->start() : true;
     const bool loopback_started = loopback_capture_enabled_ ? loopback_audio_->start() : true;
     diagnostics_.write_event(!microphone_capture_enabled_
@@ -524,6 +524,14 @@ bool SessionController::start() {
         : (loopback_started
             ? L"event=start_stage stage=loopback state=complete"
             : L"event=start_stage stage=loopback state=unavailable"));
+
+    if (!capture_->start()) {
+        diagnostics_.write_event(L"event=start_stage stage=capture state=failed");
+        notify_error(L"Capture start failed");
+        rollback_startup(L"capture_start_failed");
+        return false;
+    }
+    diagnostics_.write_event(L"event=start_stage stage=capture state=complete");
 
     try {
         // T031: Start async disk space polling — auto-stop on < 500 MB free

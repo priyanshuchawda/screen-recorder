@@ -909,6 +909,22 @@ TEST(AudioMixerTimelineTest, ReportsAudioPacketsThatArriveAfterTheirTimelineWasE
     EXPECT_EQ(mixer.stats().late_packet_frames, 480u);
 }
 
+TEST(AudioMixerTimelineTest, QueuedStartupAudioSurvivesVideoOriginAndLeadingWatermark) {
+    sr::AudioTimelineMixer mixer;
+    mixer.begin_timeline();
+
+    // Audio can start before WGC produces the first frame. Once the media
+    // origin is selected, the controller may advance the bounded audio
+    // watermark; already queued source audio must be mixed instead of being
+    // classified as late after leading silence has been committed.
+    ASSERT_TRUE(mixer.push(make_mixer_test_packet(0), false).accepted);
+    auto source = mixer.take_until(200'000);
+    ASSERT_TRUE(source.has_value());
+    EXPECT_EQ(source->pts, 0);
+    EXPECT_TRUE(source->has_source_audio);
+    EXPECT_EQ(mixer.stats().late_packet_frames, 0u);
+}
+
 TEST(AudioEngineStartupTest, RejectsStartBeforeSuccessfulInitialization) {
     sr::AudioEngine engine;
     EXPECT_FALSE(engine.start());
