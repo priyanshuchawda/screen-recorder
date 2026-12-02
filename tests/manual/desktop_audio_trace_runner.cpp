@@ -364,7 +364,7 @@ int wmain(int argc, wchar_t** argv) {
     const bool loopback_only = _wcsicmp(argv[4], L"loopback") == 0;
     const bool both_sources = _wcsicmp(argv[4], L"both") == 0 ||
         _wcsicmp(argv[4], L"both-muted") == 0;
-    const bool mute_microphone = _wcsicmp(argv[4], L"both-muted") == 0;
+    const bool mute_microphone = loopback_only || _wcsicmp(argv[4], L"both-muted") == 0;
     bool exercise_pause = false;
     bool force_cover_zorder_race = false;
     bool expect_adaptive = true;
@@ -571,6 +571,7 @@ int wmain(int argc, wchar_t** argv) {
            << L"pause_resume_passed=" << pause_passed << L"\n"
            << L"audio_mode=" << (loopback_only ? L"loopback_only" :
                 (mute_microphone ? L"microphone_and_loopback_microphone_muted" : L"microphone_and_loopback")) << L"\n"
+           << L"microphone_muted=" << (mute_microphone ? 1 : 0) << L"\n"
            << L"cover_zorder_race_injected=" << cover_zorder_race_injected << L"\n"
            << L"synthetic_workload_coverage_verified=" << covered_after << L"\n"
            << L"coverage_during_recording=" << coverage_during << L"\n"
