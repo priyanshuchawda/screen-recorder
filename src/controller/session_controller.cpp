@@ -234,7 +234,7 @@ bool SessionController::start() {
     pipeline_stall_events_.store(0, std::memory_order_relaxed);
     media_timeline_started_.store(false, std::memory_order_release);
     adaptive_resume_requested_.store(false, std::memory_order_release);
-    adaptive_encoder_flushed_.store(false, std::memory_order_release);
+    adaptive_encoder_drain_state_.reset();
     stop_cutoff_session_pts_.store(-1, std::memory_order_release);
 
     diagnostics_stage_.store(DiagnosticsStage::Starting, std::memory_order_relaxed);
@@ -636,10 +636,16 @@ bool SessionController::stop() {
         std::vector<VideoEncoder::AsyncEncodedOutput> leftover;
         const auto drain_started = std::chrono::steady_clock::now();
         if (adaptive_recording_enabled_) {
-            encoder_drain_ok = adaptive_encoder_flushed_.load(std::memory_order_acquire);
+            const auto drain_status = adaptive_encoder_drain_state_.status();
+            encoder_drain_ok = drain_status == AdaptiveEncoderDrainStatus::Complete;
             if (!encoder_drain_ok) {
-                diagnostics_.write_event(
-                    L"event=adaptive_encoder_drain state=not_routed_through_coordinator");
+                const bool attempted = drain_status != AdaptiveEncoderDrainStatus::NotAttempted;
+                diagnostics_.write_event(L"event=adaptive_encoder_drain state=" +
+                    std::wstring(drain_status == AdaptiveEncoderDrainStatus::NotAttempted
+                        ? L"not_attempted" : drain_status == AdaptiveEncoderDrainStatus::Failed
+                        ? L"failed" : L"incomplete") +
+                    L" attempted=" + std::to_wstring(attempted ? 1 : 0) +
+                    L" completed=0");
                 report_recording_loss(L"adaptive_encoder_drain_not_coordinated");
             }
         } else {

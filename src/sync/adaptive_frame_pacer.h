@@ -470,4 +470,56 @@ private:
     std::optional<Candidate> pending_change_;
 };
 
+// Owns the retry distinction for the opening image. A failed observation can
+// still register that image inside the pacer; in that case retries must call
+// advance(), not observe_capture() again with the same source timestamp.
+class AdaptiveOpeningAdmission {
+public:
+    AdaptiveFrameUpdate observe(AdaptiveFramePacer& pacer, uint64_t capture_id,
+                                int64_t source_pts_100ns, bool encoder_capacity,
+                                int64_t clock_pts_100ns) {
+        auto update = pacer.observe_capture(capture_id, source_pts_100ns, false,
+                                            encoder_capacity, clock_pts_100ns);
+        record(update);
+        return update;
+    }
+
+    AdaptiveFrameUpdate retry(AdaptiveFramePacer& pacer, uint64_t capture_id,
+                              int64_t source_pts_100ns, bool encoder_capacity,
+                              int64_t clock_pts_100ns) {
+        auto update = registered_with_pacer_
+            ? pacer.advance(clock_pts_100ns, encoder_capacity)
+            : pacer.observe_capture(capture_id, source_pts_100ns, false,
+                                    encoder_capacity, clock_pts_100ns);
+        record(update);
+        return update;
+    }
+
+    bool registered_with_pacer() const noexcept { return registered_with_pacer_; }
+
+private:
+    void record(const AdaptiveFrameUpdate& update) noexcept {
+        if (update.status == AdaptiveFrameStatus::Scheduled) {
+            registered_with_pacer_ = false;
+        } else if (update.status == AdaptiveFrameStatus::EncoderUnavailable ||
+                   update.status == AdaptiveFrameStatus::FutureCapture ||
+                   update.status == AdaptiveFrameStatus::NoDueSample) {
+            registered_with_pacer_ = true;
+        }
+    }
+
+    bool registered_with_pacer_ = false;
+};
+
+inline std::optional<int64_t> adaptive_next_wait_deadline(
+    bool opening_admission_pending, std::optional<int64_t> video_deadline,
+    std::optional<int64_t> audio_deadline) noexcept {
+    // Audio cannot be admitted until the opening image establishes the common
+    // media origin. An expired audio deadline must not turn that wait into spin.
+    if (opening_admission_pending) return std::nullopt;
+    if (!video_deadline) return audio_deadline;
+    if (!audio_deadline) return video_deadline;
+    return (std::min)(*video_deadline, *audio_deadline);
+}
+
 } // namespace sr

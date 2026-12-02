@@ -17,6 +17,7 @@
 #include <memory>
 #include <string>
 #include "controller/session_machine.h"
+#include "controller/adaptive_encoder_drain_state.h"
 #include "controller/recording_outcome.h"
 #include "controller/encoder_backpressure_metrics.h"
 #include "encoder/encoder_probe.h"
@@ -205,7 +206,7 @@ private:
     bool            loopback_capture_enabled_ = true;
     bool            adaptive_recording_enabled_ = false;
     std::atomic<bool> adaptive_resume_requested_{ false };
-    std::atomic<bool> adaptive_encoder_flushed_{ false };
+    AdaptiveEncoderDrainState adaptive_encoder_drain_state_;
     std::atomic<int64_t> stop_cutoff_session_pts_{ -1 };
 
     // Engines

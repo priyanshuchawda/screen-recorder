@@ -26,6 +26,50 @@ TEST(AdaptiveFramePacer, OpeningFrameIsScheduledWithoutASecondCapture) {
     EXPECT_FALSE(update.scheduled->duration_100ns.has_value());
 }
 
+TEST(AdaptiveOpeningAdmission, RetriesPacerOwnedOpeningThroughAdvance) {
+    sr::AdaptiveFramePacer pacer({60, 5'000'000});
+    sr::AdaptiveOpeningAdmission admission;
+
+    const auto blocked = admission.observe(pacer, 41, 0, false, 0);
+    EXPECT_EQ(blocked.status, sr::AdaptiveFrameStatus::EncoderUnavailable);
+    EXPECT_TRUE(admission.registered_with_pacer());
+
+    // Model pause-before-first-encode: the controller does not advance the
+    // opening while paused, then resumes after capacity becomes available.
+    const auto resumed = admission.retry(pacer, 41, 0, true, 0);
+    ASSERT_EQ(resumed.status, sr::AdaptiveFrameStatus::Scheduled);
+    ASSERT_TRUE(resumed.scheduled.has_value());
+    EXPECT_EQ(resumed.scheduled->source_capture_id, 41u);
+    EXPECT_EQ(resumed.scheduled->kind, sr::AdaptiveFrameKind::Opening);
+    EXPECT_FALSE(admission.registered_with_pacer());
+}
+
+TEST(AdaptiveOpeningAdmission, ControllerRetainedOpeningIsObservedOnceWhenResumed) {
+    sr::AdaptiveFramePacer pacer({60, 5'000'000});
+    sr::AdaptiveOpeningAdmission admission;
+
+    // A capture held only by the controller (for example, while paused or
+    // before the shared origin becomes current) has not yet reached the pacer.
+    const auto resumed = admission.retry(pacer, 73, 0, true, 0);
+    ASSERT_EQ(resumed.status, sr::AdaptiveFrameStatus::Scheduled);
+    ASSERT_TRUE(resumed.scheduled.has_value());
+    EXPECT_EQ(resumed.scheduled->source_capture_id, 73u);
+    EXPECT_EQ(resumed.scheduled->kind, sr::AdaptiveFrameKind::Opening);
+    EXPECT_FALSE(admission.registered_with_pacer());
+}
+
+TEST(AdaptiveOpeningAdmission, DoesNotArmExpiredAudioDeadlineBeforeOpening) {
+    EXPECT_FALSE(sr::adaptive_next_wait_deadline(true, std::nullopt, 0).has_value());
+    EXPECT_EQ(sr::adaptive_next_wait_deadline(true, 250, 0), std::nullopt);
+}
+
+TEST(AdaptiveOpeningAdmission, SelectsEarliestStreamDeadlineAfterOpening) {
+    EXPECT_EQ(sr::adaptive_next_wait_deadline(false, 250, 100),
+              std::optional<int64_t>(100));
+    EXPECT_EQ(sr::adaptive_next_wait_deadline(false, 250, std::nullopt),
+              std::optional<int64_t>(250));
+}
+
 TEST(AdaptiveFramePacer, FutureCaptureWaitsUntilItsTimestampBeforeScheduling) {
     auto pacer = make_pacer(60, 1'000);
     ASSERT_TRUE(pacer.observe_capture(1, 0, false, true, 0).scheduled.has_value());
