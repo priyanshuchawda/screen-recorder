@@ -1294,3 +1294,32 @@ Adaptive desktop sessions now write `*.diagnostics.timing.json` alongside the te
 The saved 2026-12-02 desktop smoke diagnostics do not contain the SyncManager QPC anchor. Their recording-start event is not an equivalent anchor, so formal marker-ID timing cannot be reconstructed without inventing data. Those existing decoded-content observations remain exploratory; the next controlled desktop run is the first one eligible for formal marker verification.
 
 Local Windows x64 Debug and Release builds succeeded and full CTest passed **423/423 in each configuration** after these changes. The verifier's local fixtures passed **21/21**. Existing MSVC C4324 bounded-queue alignment-padding warnings remain, as do older test warnings unrelated to this change. A clean-build desktop hardware acceptance run using the new sidecar is pending; adaptive mode remains experimental and CFR remains the default.
+
+### M4.2.9 targeted desktop hardware validation (2026-12-02)
+
+The clean Release `ScreenRecorder.exe` from commit `4ade56dfa5cf4e1b626bda80c01667d2e62c90c0` (`working_tree=clean`) was run on AC/Balanced with Battery Saver off. The temporary settings selected 720p, maximum 60 FPS, adaptive mode, and disabled the webcam overlay; the original `%APPDATA%\ScreenRecorder\settings.ini` was restored byte-for-byte. The microphone endpoint was enabled but muted through the desktop UI; WASAPI loopback captured the synthetic audio workload. The installed recorder, shortcut, and main branch were not changed.
+
+The first preserved attempt used continuous PCM, which suppresses the workload's discrete AV marker tones, and only 2 Hz visual updates. It produced a decodable MP4 and timing sidecar but was invalid for formal marker acceptance (no source tone markers and only 3/7 decoded flashes). The test script also initially searched only the output root for the sidecar; the actual sidecar was correctly written under `_diagnostics/`. This attempt is retained locally as `artifacts/m429-desktop-20261202-163440/` and is not counted as an AV validation pass.
+
+The corrected attempt used discrete tone markers and 30 Hz synthetic visual updates, with a pause/resume interval. Its evidence is retained locally under `artifacts/m429-desktop-20261202-163637/` (MP4, text diagnostics, timing sidecar, workload events, and verifier JSON). Results:
+
+| Check | Result |
+| --- | --- |
+| Controller outcome / encoder drain | Complete / passed |
+| Captured / encoded / written video | 464 / 453 / 453 |
+| Writer accepted / written packets | 1,803 / 1,803; zero rejects, discards, or write failures |
+| Capture drops / encoder errors | 0 / 0 |
+| Decoded packet timestamps | Strict per-stream PTS and DTS order; no gaps or overlaps |
+| Full FFmpeg decode / timestamp warnings | Passed / none |
+| Common stop cutoff / video end | 13.5085851 s / 13.508583 s (2.1 microseconds early) |
+| Audio end / absolute A/V stream-end difference | 13.504 s / 4.583 ms |
+| Decoded visual marker identities | 7/7; two visual source-reference errors were about 35 ms, slightly above the separate 33.3 ms source tolerance |
+| Decoded audio marker identities | 0/7 matched; 10 tone detections, including 3 unmatched early detections |
+| Decoded-content A/V acceptance | **Failed**; no matched pairs, so the unchanged 40 ms criterion was not met |
+| NV12 surface telemetry | Capacity 18; actual lease high-water 3; one lease remained at the controller's final snapshot after capture teardown |
+
+For the seven audio markers, the nearest decoded tone detections after the three unmatched early detections were approximately **310–323 ms later** than their pause-adjusted IAudioClock QPC references. The verifier's 250 ms identity association window therefore matched none. This is a real failed synchronization result for this trial; the recording's clean decode and near-equal stream ends do not establish content synchronization. The cause is not yet identified. The media and verifier were preserved without changing the 40 ms threshold or marker detector.
+
+The corrected surface tracker did not show pool exhaustion: its measured peak was 3/18 rather than the previous teardown-derived 18/18. The final controller snapshot still showed one live lease while the capture telemetry was inactive; this is recorded as a remaining lifetime/accounting observation, not declared a leak or a capacity problem. No pool capacity was increased.
+
+The corrected session demonstrates that the desktop adaptive controller, pause/resume, encoder drain, writer accounting, strict packet timing, stop cutoff, and full decoding work on this short AC trial. **M4.2.9 desktop AV acceptance remains open** because the decoded audio markers missed the existing 40 ms synchronization criterion. Keep adaptive recording experimental and opt-in; CFR remains the default. Do not attribute the measured audio offset to a specific device, renderer, timestamp mapping, or mixer stage until correlated evidence establishes the cause. Raw media and diagnostic artifacts remain local and are intentionally not committed.
