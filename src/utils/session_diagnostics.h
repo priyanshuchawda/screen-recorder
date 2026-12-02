@@ -88,7 +88,7 @@ public:
         uint64_t diagnostic_log_dropped = 0;
     };
 
-    struct AdaptiveTimingInfo {
+    struct RecordingTimingInfo {
         int64_t clock_anchor_qpc = -1;
         int64_t clock_qpc_frequency = 0;
         int64_t media_origin_session_pts = -1;
@@ -123,7 +123,7 @@ public:
     void write_stop(const StopInfo& info);
     void write_failure(const std::wstring& reason);
     void write_event(const std::wstring& event);
-    bool write_adaptive_timing_sidecar(const AdaptiveTimingInfo& info);
+    bool write_recording_timing_sidecar(const RecordingTimingInfo& info);
     bool write_audio_path_trace_artifact(
         const std::vector<std::string>& records,
         const std::vector<TraceCategoryCount>& category_counts,

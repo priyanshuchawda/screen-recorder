@@ -994,7 +994,7 @@ void SessionController::encode_adaptive_loop() {
     }
     audio_mixer_stats_ = mixer.stats();
 
-    SessionDiagnostics::AdaptiveTimingInfo timing_info;
+    SessionDiagnostics::RecordingTimingInfo timing_info;
     timing_info.clock_anchor_qpc = sync_.anchor_qpc();
     timing_info.clock_qpc_frequency = sync_.qpc_frequency();
     timing_info.media_origin_session_pts = origin_session_pts;
@@ -1015,8 +1015,8 @@ void SessionController::encode_adaptive_loop() {
     timing_info.bitrate_bps = encoder_->output_bitrate();
     timing_info.microphone_enabled = microphone_capture_enabled_;
     timing_info.loopback_enabled = loopback_capture_enabled_;
-    if (!diagnostics_.write_adaptive_timing_sidecar(timing_info))
-        diagnostics_.write_event(L"event=adaptive_timing_sidecar_write_failed");
+    if (!diagnostics_.write_recording_timing_sidecar(timing_info))
+        diagnostics_.write_event(L"event=recording_timing_sidecar_write_failed");
 }
 
 } // namespace sr

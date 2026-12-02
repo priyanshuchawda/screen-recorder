@@ -110,7 +110,7 @@ TEST(SessionDiagnosticsTest, StopSummaryMarksIncompleteEncoderDrain) {
     EXPECT_NE(summary.find(L"diagnostic_log_dropped=2"), std::wstring::npos);
 }
 
-TEST(SessionDiagnosticsTest, WritesStructuredAdaptiveTimingSidecarWithPauseIntervals) {
+TEST(SessionDiagnosticsTest, WritesStructuredRecordingTimingSidecarWithPauseIntervals) {
     const auto root = std::filesystem::temp_directory_path() / L"screen_recorder_timing_sidecar_test";
     std::error_code ec;
     std::filesystem::remove_all(root, ec);
@@ -123,7 +123,7 @@ TEST(SessionDiagnosticsTest, WritesStructuredAdaptiveTimingSidecarWithPauseInter
     sr::SessionDiagnostics::StartInfo start;
     start.power_state = L"AC";
     diagnostics.write_start(start);
-    sr::SessionDiagnostics::AdaptiveTimingInfo timing;
+    sr::SessionDiagnostics::RecordingTimingInfo timing;
     timing.clock_anchor_qpc = 1000;
     timing.clock_qpc_frequency = 10'000'000;
     timing.media_origin_session_pts = 50;
@@ -132,14 +132,14 @@ TEST(SessionDiagnosticsTest, WritesStructuredAdaptiveTimingSidecarWithPauseInter
     timing.build_commit = L"abc123";
     timing.build_tree = L"clean";
     timing.build_configuration = L"Release";
-    timing.encoder_mode = L"adaptive_experimental";
+    timing.encoder_mode = L"fixed_fps";
     timing.power_state_at_end = L"AC";
     timing.width = 1280;
     timing.height = 720;
     timing.max_fps = 60;
     timing.bitrate_bps = 5'000'000;
     timing.loopback_enabled = true;
-    ASSERT_TRUE(diagnostics.write_adaptive_timing_sidecar(timing));
+    ASSERT_TRUE(diagnostics.write_recording_timing_sidecar(timing));
 
     std::filesystem::path sidecar(diagnostics.path());
     sidecar.replace_extension(L".timing.json");
@@ -148,7 +148,9 @@ TEST(SessionDiagnosticsTest, WritesStructuredAdaptiveTimingSidecarWithPauseInter
     const std::string json((std::istreambuf_iterator<char>(input)), {});
     EXPECT_NE(json.find("\"clock_anchor_qpc\": 1000"), std::string::npos);
     EXPECT_NE(json.find("\"media_origin_session_pts\": 50"), std::string::npos);
+    EXPECT_NE(json.find("\"media_stop_cutoff_pts\": 60000000"), std::string::npos);
     EXPECT_NE(json.find("\"start_qpc\": 40000000, \"end_qpc\": -1"), std::string::npos);
+    EXPECT_NE(json.find("\"mode\": \"fixed_fps\""), std::string::npos);
     EXPECT_NE(json.find("\"working_tree\": \"clean\""), std::string::npos);
     EXPECT_NE(json.find("\"power_state_at_start\": \"AC\""), std::string::npos);
     EXPECT_NE(json.find("\"loopback_enabled\": true"), std::string::npos);

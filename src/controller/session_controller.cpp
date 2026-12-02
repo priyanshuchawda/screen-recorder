@@ -578,10 +578,11 @@ bool SessionController::stop() {
     bool was_recording = machine_.is_recording() || machine_.is_paused();
 
     if (!machine_.transition_with_action(SessionEvent::Stop, [this] {
+            // The stop cutoff and Stopping state share the admission
+            // linearization point in both recording modes; teardown latency
+            // cannot extend media or move the verification boundary.
+            stop_cutoff_session_pts_.store(sync_.now_pts(), std::memory_order_release);
             if (adaptive_recording_enabled_) {
-                // The stop cutoff and Stopping state share the admission
-                // linearization point; teardown latency cannot extend media.
-                stop_cutoff_session_pts_.store(sync_.now_pts(), std::memory_order_release);
                 adaptive_resume_requested_.store(false, std::memory_order_release);
             }
             return true;
@@ -2652,6 +2653,33 @@ void SessionController::encode_loop() {
         L" pre_origin_trimmed_frames=" + std::to_wstring(audio_preroll_trimmed_frames) +
         L" pre_origin_discarded_frames=" + std::to_wstring(audio_preroll_discarded_frames) +
         L" media_origin_session_pts=" + std::to_wstring(media_origin_session_pts));
+
+    if (!adaptive_recording_enabled_) {
+        SessionDiagnostics::RecordingTimingInfo timing_info;
+        timing_info.clock_anchor_qpc = sync_.anchor_qpc();
+        timing_info.clock_qpc_frequency = sync_.qpc_frequency();
+        timing_info.media_origin_session_pts = media_origin_session_pts;
+        const int64_t stop_session_pts = stop_cutoff_session_pts_.load(std::memory_order_acquire);
+        timing_info.media_stop_cutoff_pts = media_origin_session_pts >= 0 &&
+                stop_session_pts >= media_origin_session_pts
+            ? stop_session_pts - media_origin_session_pts : -1;
+        for (const auto& interval : sync_.pause_intervals_qpc_snapshot())
+            timing_info.pause_intervals_qpc.emplace_back(interval.start_qpc, interval.end_qpc);
+        timing_info.build_commit = SR_BUILD_COMMIT;
+        timing_info.build_tree = SR_BUILD_TREE_STATE;
+        timing_info.build_configuration = SR_BUILD_CONFIGURATION;
+        timing_info.encoder_mode = L"fixed_fps";
+        timing_info.power_state_at_end = last_power_ac_.load(std::memory_order_acquire)
+            ? L"AC" : L"Battery";
+        timing_info.width = encoder_->output_width();
+        timing_info.height = encoder_->output_height();
+        timing_info.max_fps = encoder_->output_fps();
+        timing_info.bitrate_bps = encoder_->output_bitrate();
+        timing_info.microphone_enabled = microphone_capture_enabled_;
+        timing_info.loopback_enabled = loopback_capture_enabled_;
+        if (!diagnostics_.write_recording_timing_sidecar(timing_info))
+            diagnostics_.write_event(L"event=recording_timing_sidecar_write_failed");
+    }
 }
 
 // ---------------------------------------------------------------------------

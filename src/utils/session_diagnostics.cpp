@@ -239,7 +239,7 @@ void SessionDiagnostics::write_event(const std::wstring& event) {
     append_line(event.empty() ? L"event=unknown" : event);
 }
 
-bool SessionDiagnostics::write_adaptive_timing_sidecar(const AdaptiveTimingInfo& info) {
+bool SessionDiagnostics::write_recording_timing_sidecar(const RecordingTimingInfo& info) {
     if (path_.empty()) return false;
     std::filesystem::path sidecar(path_);
     sidecar.replace_extension(L".timing.json");
@@ -275,7 +275,7 @@ bool SessionDiagnostics::write_adaptive_timing_sidecar(const AdaptiveTimingInfo&
         WriteFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr) &&
         static_cast<size_t>(written) == bytes.size();
     CloseHandle(file);
-    if (ok) append_line(L"event=adaptive_timing_sidecar_written path=" + sidecar.wstring());
+    if (ok) append_line(L"event=recording_timing_sidecar_written path=" + sidecar.wstring());
     return ok;
 }
 
