@@ -3,12 +3,49 @@
 
 #include <cstdio>
 #include <filesystem>
+#include <sstream>
 #include <system_error>
 
 #include <windows.h>
 #include <objbase.h>
 
 namespace sr {
+
+namespace {
+std::string utf8(const std::wstring& value) {
+    if (value.empty()) return {};
+    const int count = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.data(),
+        static_cast<int>(value.size()), nullptr, 0, nullptr, nullptr);
+    if (count <= 0) return {};
+    std::string result(static_cast<size_t>(count), '\0');
+    WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.data(),
+        static_cast<int>(value.size()), result.data(), count, nullptr, nullptr);
+    return result;
+}
+
+std::string json_string(const std::wstring& value) {
+    const auto bytes = utf8(value);
+    std::string result = "\"";
+    for (unsigned char ch : bytes) {
+        switch (ch) {
+            case '"': result += "\\\""; break;
+            case '\\': result += "\\\\"; break;
+            case '\n': result += "\\n"; break;
+            case '\r': result += "\\r"; break;
+            case '\t': result += "\\t"; break;
+            default:
+                if (ch < 0x20) {
+                    constexpr char hex[] = "0123456789abcdef";
+                    result += "\\u00";
+                    result += hex[ch >> 4];
+                    result += hex[ch & 0x0f];
+                } else result += static_cast<char>(ch);
+        }
+    }
+    result += '"';
+    return result;
+}
+}
 
 std::wstring SessionDiagnostics::path_for_output(const std::wstring& output_path) {
     const std::filesystem::path output(output_path);
@@ -161,6 +198,7 @@ bool SessionDiagnostics::open_for_output(const std::wstring& output_path) {
 }
 
 void SessionDiagnostics::write_start(const StartInfo& info) {
+    power_state_at_start_ = info.power_state;
     append_line(format_start_summary(info));
 }
 
@@ -174,6 +212,46 @@ void SessionDiagnostics::write_failure(const std::wstring& reason) {
 
 void SessionDiagnostics::write_event(const std::wstring& event) {
     append_line(event.empty() ? L"event=unknown" : event);
+}
+
+bool SessionDiagnostics::write_adaptive_timing_sidecar(const AdaptiveTimingInfo& info) {
+    if (path_.empty()) return false;
+    std::filesystem::path sidecar(path_);
+    sidecar.replace_extension(L".timing.json");
+    std::ostringstream json;
+    json << "{\n  \"schema_version\": 1,\n"
+         << "  \"session_id\": " << json_string(session_id_) << ",\n"
+         << "  \"timing\": {\"clock_anchor_qpc\": " << info.clock_anchor_qpc
+         << ", \"clock_qpc_frequency\": " << info.clock_qpc_frequency
+         << ", \"media_origin_session_pts\": " << info.media_origin_session_pts
+         << ", \"media_stop_cutoff_pts\": " << info.media_stop_cutoff_pts << "},\n"
+         << "  \"lifecycle\": {\"pause_intervals_qpc\": [";
+    for (size_t i = 0; i < info.pause_intervals_qpc.size(); ++i) {
+        if (i) json << ", ";
+        json << "{\"start_qpc\": " << info.pause_intervals_qpc[i].first
+             << ", \"end_qpc\": " << info.pause_intervals_qpc[i].second << "}";
+    }
+    json << "]},\n  \"recording\": {\"mode\": " << json_string(info.encoder_mode)
+         << ", \"power_state_at_start\": " << json_string(power_state_at_start_)
+         << ", \"power_state_at_end\": " << json_string(info.power_state_at_end)
+         << ", \"width\": " << info.width << ", \"height\": " << info.height
+         << ", \"max_fps\": " << info.max_fps << ", \"bitrate_bps\": " << info.bitrate_bps
+         << ", \"microphone_enabled\": " << (info.microphone_enabled ? "true" : "false")
+         << ", \"loopback_enabled\": " << (info.loopback_enabled ? "true" : "false")
+         << "},\n  \"build\": {\"commit\": " << json_string(info.build_commit)
+         << ", \"working_tree\": " << json_string(info.build_tree)
+         << ", \"configuration\": " << json_string(info.build_configuration) << "}\n}\n";
+    const auto bytes = json.str();
+    HANDLE file = CreateFileW(sidecar.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    const bool ok = bytes.size() <= MAXDWORD &&
+        WriteFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr) &&
+        static_cast<size_t>(written) == bytes.size();
+    CloseHandle(file);
+    if (ok) append_line(L"event=adaptive_timing_sidecar_written path=" + sidecar.wstring());
+    return ok;
 }
 
 void SessionDiagnostics::append_line(const std::wstring& line) const {

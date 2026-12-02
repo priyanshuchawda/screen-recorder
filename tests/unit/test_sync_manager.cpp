@@ -268,3 +268,30 @@ TEST_F(SyncManagerTest, AudioPacketOverlappingPauseIsRejected) {
     ASSERT_TRUE(sync_.try_map_qpc_100ns(anchor + 24 * 10'000'000LL, 100'000, pts));
     EXPECT_NEAR(static_cast<double>(pts), 40'000'000.0, 100'000.0);
 }
+
+TEST_F(SyncManagerTest, ExportsExactQpcBoundariesForMultiplePauses) {
+    sync_.start();
+    const int64_t anchor = sync_.anchor_qpc();
+    const int64_t freq = qpc_freq();
+    sync_.pause_at_qpc(anchor + 2 * freq);
+    sync_.resume_at_qpc(anchor + 5 * freq);
+    sync_.pause_at_qpc(anchor + 9 * freq);
+    sync_.resume_at_qpc(anchor + 12 * freq);
+
+    const auto intervals = sync_.pause_intervals_qpc_snapshot();
+    ASSERT_EQ(intervals.size(), 2u);
+    EXPECT_EQ(intervals[0].start_qpc, anchor + 2 * freq);
+    EXPECT_EQ(intervals[0].end_qpc, anchor + 5 * freq);
+    EXPECT_EQ(intervals[1].start_qpc, anchor + 9 * freq);
+    EXPECT_EQ(intervals[1].end_qpc, anchor + 12 * freq);
+}
+
+TEST_F(SyncManagerTest, ExportsOpenPauseWithExplicitMissingEnd) {
+    sync_.start();
+    const int64_t anchor = sync_.anchor_qpc();
+    sync_.pause_at_qpc(anchor + qpc_freq());
+    const auto intervals = sync_.pause_intervals_qpc_snapshot();
+    ASSERT_EQ(intervals.size(), 1u);
+    EXPECT_EQ(intervals[0].start_qpc, anchor + qpc_freq());
+    EXPECT_EQ(intervals[0].end_qpc, -1);
+}

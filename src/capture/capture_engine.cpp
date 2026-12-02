@@ -66,6 +66,7 @@ struct CaptureEngineImpl {
     std::array<winrt::com_ptr<ID3D11Texture2D>, kNv12TextureCount> nv12_tex{};
     std::array<winrt::com_ptr<ID3D11VideoProcessorOutputView>, kNv12TextureCount> vp_out_view{};
     std::array<std::shared_ptr<TextureSurfaceSlot>, kNv12TextureCount> nv12_slots{};
+    std::shared_ptr<Nv12SurfacePoolTelemetry> surface_pool_telemetry;
     uint32_t write_idx_ = 0;
 
     // Cache VP input views for rotating frame-pool textures (usually 2).
@@ -204,7 +205,7 @@ struct CaptureEngineImpl {
         // Release old GPU objects so they can be recreated
         for (auto& view : vp_out_view) { view = nullptr; }
         for (auto& tex  : nv12_tex)    { tex  = nullptr; }
-        for (auto& slot : nv12_slots) slot = std::make_shared<TextureSurfaceSlot>();
+        for (auto& slot : nv12_slots) slot = std::make_shared<TextureSurfaceSlot>(surface_pool_telemetry);
         for (auto& tex  : cached_in_tex)  { tex  = nullptr; }
         for (auto& view : cached_in_view) { view = nullptr; }
         write_idx_ = 0;
@@ -366,9 +367,7 @@ struct CaptureEngineImpl {
         bool found_free_surface = false;
         for (size_t attempt = 0; attempt < nv12_tex.size(); ++attempt) {
             const size_t idx = (write_idx_ + attempt) % nv12_tex.size();
-            bool expected = true;
-            if (nv12_slots[idx]->available.compare_exchange_strong(
-                    expected, false, std::memory_order_acq_rel)) {
+            if (nv12_slots[idx]->try_acquire()) {
                 out_idx = static_cast<uint32_t>(idx);
                 write_idx_ = static_cast<uint32_t>((idx + 1) % nv12_tex.size());
                 found_free_surface = true;
@@ -378,7 +377,7 @@ struct CaptureEngineImpl {
         if (!found_free_surface) return false;
         auto out_view = vp_out_view[out_idx];
         if (!out_view) {
-            nv12_slots[out_idx]->available.store(true, std::memory_order_release);
+            nv12_slots[out_idx]->release();
             return false;
         }
 
@@ -396,13 +395,13 @@ struct CaptureEngineImpl {
             } else {
                 SR_LOG_ERROR(L"VideoProcessorBlt failed: 0x%08X", hr);
             }
-            nv12_slots[out_idx]->available.store(true, std::memory_order_release);
+            nv12_slots[out_idx]->release();
             return false;
         }
         try {
             out_lease = std::make_shared<TextureSurfaceLease>(nv12_slots[out_idx]);
         } catch (...) {
-            nv12_slots[out_idx]->available.store(true, std::memory_order_release);
+            nv12_slots[out_idx]->release();
             return false;
         }
         return true;
@@ -713,17 +712,19 @@ bool CaptureEngine::configure_wgc_dirty_regions_report_only_for_experiment(bool 
     return impl_->configure_dirty_regions_report_only(enabled, skip_empty_frames);
 }
 
-size_t CaptureEngine::nv12_surface_pool_capacity() const noexcept {
-    return impl_ ? impl_->nv12_slots.size() : 0;
-}
-
-size_t CaptureEngine::nv12_surface_pool_available() const noexcept {
-    if (!impl_) return 0;
-    size_t available = 0;
-    for (const auto& slot : impl_->nv12_slots) {
-        if (slot && slot->available.load(std::memory_order_acquire)) ++available;
+CaptureEngine::Nv12SurfacePoolSnapshot CaptureEngine::nv12_surface_pool_snapshot() const {
+    std::shared_ptr<Nv12SurfacePoolTelemetry> telemetry;
+    {
+        std::lock_guard<std::mutex> lock(surface_pool_telemetry_mutex_);
+        telemetry = surface_pool_telemetry_;
     }
-    return available;
+    if (!telemetry) return {};
+    return {
+        telemetry->capacity.load(std::memory_order_acquire),
+        telemetry->leased.load(std::memory_order_acquire),
+        telemetry->leased_high_water.load(std::memory_order_acquire),
+        telemetry->active.load(std::memory_order_acquire)
+    };
 }
 
 bool CaptureEngine::initialize(ID3D11Device* device,
@@ -758,6 +759,13 @@ bool CaptureEngine::initialize_impl(ID3D11Device* device,
     device_lost_.store(false, std::memory_order_relaxed);
 
     impl_ = std::make_unique<CaptureEngineImpl>();
+    impl_->surface_pool_telemetry = std::make_shared<Nv12SurfacePoolTelemetry>();
+    impl_->surface_pool_telemetry->capacity.store(impl_->nv12_slots.size(), std::memory_order_release);
+    impl_->surface_pool_telemetry->active.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(surface_pool_telemetry_mutex_);
+        surface_pool_telemetry_ = impl_->surface_pool_telemetry;
+    }
     impl_->d3d_device  = device;
     impl_->d3d_context = context;
     impl_->queue       = queue;
@@ -939,6 +947,9 @@ void CaptureEngine::stop() {
     }
 
     SR_LOG_INFO(L"WGC stop: releasing capture resources");
+    if (impl_->surface_pool_telemetry) {
+        impl_->surface_pool_telemetry->active.store(false, std::memory_order_release);
+    }
     impl_.reset();
     SR_LOG_INFO(L"WGC capture stopped");
 }

@@ -2,6 +2,8 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace sr {
 
@@ -86,6 +88,25 @@ public:
         uint64_t diagnostic_log_dropped = 0;
     };
 
+    struct AdaptiveTimingInfo {
+        int64_t clock_anchor_qpc = -1;
+        int64_t clock_qpc_frequency = 0;
+        int64_t media_origin_session_pts = -1;
+        int64_t media_stop_cutoff_pts = -1;
+        std::vector<std::pair<int64_t, int64_t>> pause_intervals_qpc;
+        std::wstring build_commit;
+        std::wstring build_tree;
+        std::wstring build_configuration;
+        std::wstring encoder_mode;
+        std::wstring power_state_at_end;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        uint32_t max_fps = 0;
+        uint32_t bitrate_bps = 0;
+        bool microphone_enabled = false;
+        bool loopback_enabled = false;
+    };
+
     static std::wstring path_for_output(const std::wstring& output_path);
     static std::wstring format_start_summary(const StartInfo& info);
     static std::wstring format_stop_summary(const StopInfo& info);
@@ -95,6 +116,7 @@ public:
     void write_stop(const StopInfo& info);
     void write_failure(const std::wstring& reason);
     void write_event(const std::wstring& event);
+    bool write_adaptive_timing_sidecar(const AdaptiveTimingInfo& info);
 
     const std::wstring& path() const { return path_; }
 
@@ -103,6 +125,7 @@ private:
 
     std::wstring path_;
     std::wstring session_id_;
+    std::wstring power_state_at_start_;
     int64_t qpc_frequency_ = 0;
 };
 

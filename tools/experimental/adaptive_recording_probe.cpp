@@ -355,8 +355,6 @@ int wmain(int argc, wchar_t** argv) {
     uint64_t audio_written = 0, loopback_packets_count = 0, coordinator_failures = 0;
     uint64_t adaptive_submissions = 0, heartbeat_submissions = 0, change_submissions = 0;
     uint64_t source_surface_hold_peak = 0;
-    const size_t surface_pool_capacity = capture.nv12_surface_pool_capacity();
-    size_t min_surface_pool_available = surface_pool_capacity;
     uint64_t cancelled_capture_count = 0, cancelled_submission_count = 0;
     std::vector<uint64_t> cancelled_capture_ids, cancelled_submission_ids;
     int64_t first_video_pts = -1, last_video_end_pts = -1, max_sample_duration = 0;
@@ -391,14 +389,9 @@ int wmain(int argc, wchar_t** argv) {
         if (!failed) failure_reason = reason;
         failed = true;
     };
-    auto sample_surface_pool = [&] {
-        min_surface_pool_available = (std::min)(min_surface_pool_available,
-            capture.nv12_surface_pool_available());
-    };
     auto update_surface_hold_peak = [&] {
         source_surface_hold_peak = (std::max)(source_surface_hold_peak,
             static_cast<uint64_t>(retained_sources.held_capture_ids().size()));
-        sample_surface_pool();
     };
     auto write_audio = [&](const sr::MixedAudioBlock& block) {
         ComPtr<IMFSample> sample;
@@ -529,7 +522,6 @@ int wmain(int argc, wchar_t** argv) {
             stop_session_cutoff = clock.now_pts();
             break;
         }
-        sample_surface_pool();
         const auto wake_snapshot = wake->probe_snapshot();
         process_audio_packets();
         if (opening_wait_source && clock.now_pts() >= origin_session_pts) {
@@ -616,7 +608,6 @@ int wmain(int argc, wchar_t** argv) {
             }
         }
         if (failed) break;
-        sample_surface_pool();
         if (!drain_outputs()) break;
         process_audio_packets();
         if (origin_session_pts >= 0 && !pause_active) {
@@ -753,8 +744,8 @@ int wmain(int argc, wchar_t** argv) {
         else media_cutoff = stop_session_cutoff - origin_session_pts;
     }
     if (!touch(stop)) fail(L"workload_stop_signal");
-    sample_surface_pool();
     capture.stop(); audio.stop();
+    const auto surface_pool_stats = capture.nv12_surface_pool_snapshot();
     process_audio_packets();
     if (origin_session_pts >= 0) {
         const auto stopped = pacer.stop(media_cutoff);
@@ -933,9 +924,10 @@ int wmain(int argc, wchar_t** argv) {
                 << ", \"resize_failures\": " << capture.resize_failures()
                 << ", \"frame_queue_peak\": " << frames.high_watermark()
                 << ", \"pre_origin_coalesced_captures\": " << pre_origin_coalesced_captures
-                << ", \"surface_pool_capacity\": " << surface_pool_capacity
-                << ", \"surface_pool_min_available\": " << min_surface_pool_available
-                << ", \"surface_pool_peak_leased\": " << (surface_pool_capacity - min_surface_pool_available)
+                << ", \"surface_pool_capacity\": " << surface_pool_stats.capacity
+                << ", \"surface_pool_leased_at_end\": " << surface_pool_stats.leased
+                << ", \"surface_pool_peak_leased\": " << surface_pool_stats.leased_high_water
+                << ", \"surface_pool_telemetry_active\": " << (surface_pool_stats.active ? "true" : "false")
                 << ", \"source_surface_hold_peak\": " << source_surface_hold_peak
                 << ", \"conversion_samples\": " << conversion_latency.samples
                 << ", \"conversion_latency_total_us\": " << capture.conversion_submission_total_us()
@@ -1077,9 +1069,10 @@ int wmain(int argc, wchar_t** argv) {
         << L" late_audio_frames=" << mixer_stats.late_packet_frames
         << L" audio_mixer_drops=" << mixer_stats.dropped_packets
         << L" source_surface_hold_peak=" << source_surface_hold_peak
-        << L" surface_pool_capacity=" << surface_pool_capacity
-        << L" surface_pool_min_available=" << min_surface_pool_available
-        << L" surface_pool_peak_leased=" << (surface_pool_capacity - min_surface_pool_available)
+        << L" surface_pool_capacity=" << surface_pool_stats.capacity
+        << L" surface_pool_leased_at_end=" << surface_pool_stats.leased
+        << L" surface_pool_peak_leased=" << surface_pool_stats.leased_high_water
+        << L" surface_pool_telemetry_active=" << (surface_pool_stats.active ? L"true" : L"false")
         << L" cancelled_captures=" << cancelled_capture_count
         << L" pause_queued_capture_discards=" << pause_queued_capture_discards
         << L" cancelled_capture_ids=" << join_ids(cancelled_capture_ids)

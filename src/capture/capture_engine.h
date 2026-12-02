@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include "utils/render_frame.h"
 #include "utils/bounded_queue.h"
 #include "utils/latency_histogram.h"
@@ -36,6 +37,12 @@ using DeviceLostCallback = std::function<void()>;
 class CaptureEngine {
     friend struct CaptureEngineImpl;  // allows PIMPL to access private counters
 public:
+    struct Nv12SurfacePoolSnapshot {
+        size_t capacity = 0;
+        size_t leased = 0;
+        size_t leased_high_water = 0;
+        bool active = false;
+    };
     enum class FrameCallbackStage : uint32_t {
         Idle,
         GetFrame,
@@ -160,10 +167,9 @@ public:
     uint32_t width()  const { return capture_width_; }
     uint32_t height() const { return capture_height_; }
 
-    // Read-only NV12 pool pressure for local diagnostics. These counters
-    // reflect leases held by queued frames, the adaptive probe, and encoder.
-    size_t nv12_surface_pool_capacity() const noexcept;
-    size_t nv12_surface_pool_available() const noexcept;
+    // Lifetime-safe NV12 pool telemetry. Snapshot counters track actual slot
+    // leases and remain readable after capture implementation teardown.
+    Nv12SurfacePoolSnapshot nv12_surface_pool_snapshot() const;
 
 private:
     bool initialize_impl(ID3D11Device* device,
@@ -181,6 +187,8 @@ private:
     }
 
     std::unique_ptr<CaptureEngineImpl> impl_;
+    mutable std::mutex surface_pool_telemetry_mutex_;
+    std::shared_ptr<Nv12SurfacePoolTelemetry> surface_pool_telemetry_;
 
     std::atomic<bool>     running_          { false };
     std::atomic<bool>     device_lost_      { false }; // T039: set when DXGI device removed

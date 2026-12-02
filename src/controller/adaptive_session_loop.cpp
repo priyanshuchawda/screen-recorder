@@ -16,6 +16,7 @@
 #include "encoder/video_encoder.h"
 #include "storage/mux_writer.h"
 #include "utils/qpc_clock.h"
+#include "build_info.h"
 
 namespace sr {
 namespace {
@@ -368,13 +369,8 @@ void SessionController::encode_adaptive_loop() {
     uint64_t heartbeat_late_count = 0;
     uint64_t heartbeat_max_lateness_100ns = 0;
     uint64_t missed_refresh_deadlines = 0;
-    size_t surface_pool_capacity = capture_->nv12_surface_pool_capacity();
-    size_t minimum_surface_pool_available = surface_pool_capacity;
-    const auto sample_surface_pool = [this, surface_pool_capacity,
-                                      &minimum_surface_pool_available] {
-        minimum_surface_pool_available = (std::min)(minimum_surface_pool_available,
-            capture_->nv12_surface_pool_available());
-    };
+    const auto surface_pool_at_start = capture_->nv12_surface_pool_snapshot();
+    const size_t surface_pool_capacity = surface_pool_at_start.capacity;
     const ULONGLONG power_check_interval_ms = 10'000;
     ULONGLONG last_power_check_ms = GetTickCount64();
     diagnostics_.write_event(L"event=adaptive_controller_started max_fps=" +
@@ -386,7 +382,6 @@ void SessionController::encode_adaptive_loop() {
         // adaptive state transitions are handled from SessionMachine below.
         (void)pacer_reset_requested_.exchange(false, std::memory_order_acq_rel);
         const uint64_t observed_generation = pipeline_wake_->generation();
-        sample_surface_pool();
         if (!drain_outputs()) break;
         drain_audio_packets();
         if (failure) break;
@@ -586,7 +581,6 @@ void SessionController::encode_adaptive_loop() {
             }
         }
         if (failure) break;
-        sample_surface_pool();
 
         // The first WGC timestamp can be slightly ahead of the shared session
         // clock. Do not advance the media timeline or fall back to a long
@@ -798,6 +792,7 @@ void SessionController::encode_adaptive_loop() {
             std::to_wstring(encoder_drained ? 1 : 0) + L" coordinator_pending=" +
             std::to_wstring(coordinator.pending_samples()));
         advance_audio(true, cutoff);
+        const auto surface_pool = capture_->nv12_surface_pool_snapshot();
         diagnostics_.write_event(L"event=adaptive_controller_final encoded_inputs=" +
             std::to_wstring(encoded_inputs) + L" encoded_outputs=" +
             std::to_wstring(encoded_outputs) + L" video_written=" +
@@ -818,8 +813,11 @@ void SessionController::encode_adaptive_loop() {
             L" unresolved_age_peak_100ns=" +
             std::to_wstring(coordinator.unresolved_age_high_watermark_100ns()) +
             L" surface_pool_capacity=" + std::to_wstring(surface_pool_capacity) +
-            L" surface_pool_leased_peak=" +
-            std::to_wstring(surface_pool_capacity - minimum_surface_pool_available) +
+            L" surface_pool_telemetry_active_at_start=" +
+            (surface_pool_at_start.active ? L"true" : L"false") +
+            L" surface_pool_leased_peak=" + std::to_wstring(surface_pool.leased_high_water) +
+            L" surface_pool_leased_at_end=" + std::to_wstring(surface_pool.leased) +
+            L" surface_pool_telemetry_active=" + (surface_pool.active ? L"true" : L"false") +
             L" retained_capture_count=" +
             std::to_wstring(retained_sources.held_capture_ids().size()) +
             L" audio_preroll_peak_packets=" +
@@ -856,6 +854,30 @@ void SessionController::encode_adaptive_loop() {
         fail(L"adaptive_no_video_origin");
     }
     audio_mixer_stats_ = mixer.stats();
+
+    SessionDiagnostics::AdaptiveTimingInfo timing_info;
+    timing_info.clock_anchor_qpc = sync_.anchor_qpc();
+    timing_info.clock_qpc_frequency = sync_.qpc_frequency();
+    timing_info.media_origin_session_pts = origin_session_pts;
+    const int64_t stop_session_pts = stop_cutoff_session_pts_.load(std::memory_order_acquire);
+    timing_info.media_stop_cutoff_pts =
+        origin_session_pts >= 0 && stop_session_pts >= origin_session_pts
+            ? stop_session_pts - origin_session_pts : -1;
+    for (const auto& interval : sync_.pause_intervals_qpc_snapshot())
+        timing_info.pause_intervals_qpc.emplace_back(interval.start_qpc, interval.end_qpc);
+    timing_info.build_commit = SR_BUILD_COMMIT;
+    timing_info.build_tree = SR_BUILD_TREE_STATE;
+    timing_info.build_configuration = SR_BUILD_CONFIGURATION;
+    timing_info.encoder_mode = L"adaptive_experimental";
+    timing_info.power_state_at_end = last_power_ac_.load(std::memory_order_acquire) ? L"AC" : L"Battery";
+    timing_info.width = encoder_->output_width();
+    timing_info.height = encoder_->output_height();
+    timing_info.max_fps = encoder_->output_fps();
+    timing_info.bitrate_bps = encoder_->output_bitrate();
+    timing_info.microphone_enabled = microphone_capture_enabled_;
+    timing_info.loopback_enabled = loopback_capture_enabled_;
+    if (!diagnostics_.write_adaptive_timing_sidecar(timing_info))
+        diagnostics_.write_event(L"event=adaptive_timing_sidecar_write_failed");
 }
 
 } // namespace sr

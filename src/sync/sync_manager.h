@@ -14,6 +14,11 @@ enum class TimestampMappingStatus {
     OverlapsPause
 };
 
+struct QpcPauseInterval {
+    int64_t start_qpc = 0;
+    int64_t end_qpc = -1; // -1 means the pause remained open when recording stopped.
+};
+
 class SyncManager {
 public:
     SyncManager() : freq_(get_freq()) {}
@@ -39,7 +44,7 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         if (anchor_qpc_ == 0 || pause_start_100ns_ != 0) return;
         pause_start_100ns_ = ticks_to_100ns(qpc_ticks);
-        pause_intervals_.push_back({ pause_start_100ns_, 0 });
+        pause_intervals_.push_back({ pause_start_100ns_, 0, qpc_ticks, -1 });
     }
 
     void resume() {
@@ -54,6 +59,7 @@ public:
         const int64_t end = ticks_to_100ns(qpc_ticks);
         const int64_t duration = (end > pause_start_100ns_) ? end - pause_start_100ns_ : 0;
         pause_intervals_.back().end_100ns = end;
+        pause_intervals_.back().end_qpc = qpc_ticks;
         paused_accum_100ns_ += duration;
         pause_start_100ns_ = 0;
     }
@@ -121,9 +127,24 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         return anchor_100ns_;
     }
+    int64_t qpc_frequency() const { return freq_; }
+    std::vector<QpcPauseInterval> pause_intervals_qpc_snapshot() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        std::vector<QpcPauseInterval> result;
+        result.reserve(pause_intervals_.size());
+        for (const auto& interval : pause_intervals_) {
+            result.push_back({interval.start_qpc, interval.end_qpc});
+        }
+        return result;
+    }
 
 private:
-    struct PauseInterval { int64_t start_100ns; int64_t end_100ns; };
+    struct PauseInterval {
+        int64_t start_100ns;
+        int64_t end_100ns;
+        int64_t start_qpc;
+        int64_t end_qpc;
+    };
     int64_t anchor_qpc_ = 0;
     int64_t anchor_100ns_ = 0;
     int64_t paused_accum_100ns_ = 0;

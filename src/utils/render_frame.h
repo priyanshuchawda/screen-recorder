@@ -5,6 +5,7 @@
 #include <d3d11.h>
 #include <wrl/client.h>
 #include <cstdint>
+#include <cstddef>
 #include <atomic>
 #include <memory>
 #include <vector>
@@ -14,15 +15,44 @@ namespace sr {
 
 using Microsoft::WRL::ComPtr;
 
+struct Nv12SurfacePoolTelemetry {
+    std::atomic<size_t> capacity{0};
+    std::atomic<size_t> leased{0};
+    std::atomic<size_t> leased_high_water{0};
+    std::atomic<bool> active{false};
+
+    void acquire() noexcept {
+        const size_t now = leased.fetch_add(1, std::memory_order_acq_rel) + 1;
+        size_t high = leased_high_water.load(std::memory_order_relaxed);
+        while (now > high && !leased_high_water.compare_exchange_weak(
+                   high, now, std::memory_order_relaxed, std::memory_order_relaxed)) {}
+    }
+    void release() noexcept { leased.fetch_sub(1, std::memory_order_acq_rel); }
+};
+
 struct TextureSurfaceSlot {
+    explicit TextureSurfaceSlot(std::shared_ptr<Nv12SurfacePoolTelemetry> owner = {})
+        : telemetry(std::move(owner)) {}
+
     std::atomic<bool> available{ true };
+    std::shared_ptr<Nv12SurfacePoolTelemetry> telemetry;
+
+    bool try_acquire() noexcept {
+        bool expected = true;
+        if (!available.compare_exchange_strong(expected, false, std::memory_order_acq_rel)) return false;
+        if (telemetry) telemetry->acquire();
+        return true;
+    }
+    void release() noexcept {
+        if (!available.exchange(true, std::memory_order_acq_rel) && telemetry) telemetry->release();
+    }
 };
 
 struct TextureSurfaceLease {
     explicit TextureSurfaceLease(std::shared_ptr<TextureSurfaceSlot> owner_slot)
         : slot(std::move(owner_slot)) {}
     ~TextureSurfaceLease() {
-        if (slot) slot->available.store(true, std::memory_order_release);
+        if (slot) slot->release();
     }
     TextureSurfaceLease(const TextureSurfaceLease&) = delete;
     TextureSurfaceLease& operator=(const TextureSurfaceLease&) = delete;

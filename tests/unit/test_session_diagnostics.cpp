@@ -1,5 +1,10 @@
 #include <gtest/gtest.h>
 
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
+
 #include "utils/session_diagnostics.h"
 
 TEST(SessionDiagnosticsTest, PathForOutputReplacesMp4Suffix) {
@@ -103,6 +108,51 @@ TEST(SessionDiagnosticsTest, StopSummaryMarksIncompleteEncoderDrain) {
     EXPECT_NE(summary.find(L"terminal_pipeline_failures=1"), std::wstring::npos);
     EXPECT_NE(summary.find(L"audio_source_start_failures=2"), std::wstring::npos);
     EXPECT_NE(summary.find(L"diagnostic_log_dropped=2"), std::wstring::npos);
+}
+
+TEST(SessionDiagnosticsTest, WritesStructuredAdaptiveTimingSidecarWithPauseIntervals) {
+    const auto root = std::filesystem::temp_directory_path() / L"screen_recorder_timing_sidecar_test";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::create_directories(root, ec);
+    ASSERT_FALSE(ec);
+
+    sr::SessionDiagnostics diagnostics;
+    const auto output = (root / L"sample.mp4").wstring();
+    ASSERT_TRUE(diagnostics.open_for_output(output));
+    sr::SessionDiagnostics::StartInfo start;
+    start.power_state = L"AC";
+    diagnostics.write_start(start);
+    sr::SessionDiagnostics::AdaptiveTimingInfo timing;
+    timing.clock_anchor_qpc = 1000;
+    timing.clock_qpc_frequency = 10'000'000;
+    timing.media_origin_session_pts = 50;
+    timing.media_stop_cutoff_pts = 60'000'000;
+    timing.pause_intervals_qpc = {{20'000'000, 30'000'000}, {40'000'000, -1}};
+    timing.build_commit = L"abc123";
+    timing.build_tree = L"clean";
+    timing.build_configuration = L"Release";
+    timing.encoder_mode = L"adaptive_experimental";
+    timing.power_state_at_end = L"AC";
+    timing.width = 1280;
+    timing.height = 720;
+    timing.max_fps = 60;
+    timing.bitrate_bps = 5'000'000;
+    timing.loopback_enabled = true;
+    ASSERT_TRUE(diagnostics.write_adaptive_timing_sidecar(timing));
+
+    std::filesystem::path sidecar(diagnostics.path());
+    sidecar.replace_extension(L".timing.json");
+    std::ifstream input(sidecar, std::ios::binary);
+    ASSERT_TRUE(input.good());
+    const std::string json((std::istreambuf_iterator<char>(input)), {});
+    EXPECT_NE(json.find("\"clock_anchor_qpc\": 1000"), std::string::npos);
+    EXPECT_NE(json.find("\"media_origin_session_pts\": 50"), std::string::npos);
+    EXPECT_NE(json.find("\"start_qpc\": 40000000, \"end_qpc\": -1"), std::string::npos);
+    EXPECT_NE(json.find("\"working_tree\": \"clean\""), std::string::npos);
+    EXPECT_NE(json.find("\"power_state_at_start\": \"AC\""), std::string::npos);
+    EXPECT_NE(json.find("\"loopback_enabled\": true"), std::string::npos);
+    std::filesystem::remove_all(root, ec);
 }
 
 TEST(SessionDiagnosticsTest, StopSummaryIncludesCaptureSetupFailures) {
