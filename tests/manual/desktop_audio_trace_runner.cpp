@@ -473,6 +473,7 @@ int wmain(int argc, wchar_t** argv) {
     bool expect_adaptive = true;
     bool performance_mode = false;
     bool performance_mode_selected = false;
+    bool require_battery = false;
     unsigned performance_duration_seconds = 60;
     for (int i = 5; i < argc; ++i) {
         if (_wcsicmp(argv[i], L"pause") == 0) exercise_pause = true;
@@ -486,6 +487,9 @@ int wmain(int argc, wchar_t** argv) {
         } else if (_wcsicmp(argv[i], L"--performance-adaptive") == 0) {
             if (performance_mode_selected) return 2;
             performance_mode = true; performance_mode_selected = true; expect_adaptive = true;
+        } else if (_wcsicmp(argv[i], L"--require-battery") == 0) {
+            if (require_battery) return 2;
+            require_battery = true;
         } else if (_wcsicmp(argv[i], L"--duration-seconds") == 0 && i + 1 < argc) {
             const long parsed = std::wcstol(argv[++i], nullptr, 10);
             if (parsed < 30 || parsed > 600) return 2;
@@ -493,6 +497,7 @@ int wmain(int argc, wchar_t** argv) {
         }
         else return 2;
     }
+    if (require_battery && !performance_mode) return 2;
     if (performance_mode && (exercise_pause || force_cover_zorder_race)) return 2;
     if (!SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) &&
         GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext()) !=
@@ -504,8 +509,14 @@ int wmain(int argc, wchar_t** argv) {
     if (performance_mode &&
         fs::path(argv[1]).filename().wstring().find(L"ScreenRecorderPerfTest") == std::wstring::npos)
         return 2;
-    if (performance_mode && (performance_power_start.ac != 1 || performance_power_start.saver != 0)) {
-        std::wcerr << L"performance_preflight_rejected=requires_ac_and_windows_energy_saver_off\n";
+    const bool power_source_valid = require_battery
+        ? performance_power_start.ac == 0 && performance_power_start.battery != 255 &&
+            performance_power_start.battery >= 30
+        : performance_power_start.ac == 1;
+    if (performance_mode && (!power_source_valid || performance_power_start.saver != 0)) {
+        std::wcerr << (require_battery
+            ? L"performance_preflight_rejected=requires_battery_at_least_30_percent_and_windows_energy_saver_off\n"
+            : L"performance_preflight_rejected=requires_ac_and_windows_energy_saver_off\n");
         return 11;
     }
     if (!loopback_only && !both_sources) return 2;
@@ -689,6 +700,8 @@ int wmain(int argc, wchar_t** argv) {
         const PowerSnapshot current = power_snapshot();
         if (current.ac != performance_power_start.ac || current.saver != performance_power_start.saver)
             perf_power_consistent = false;
+        if (require_battery && (current.battery == 255 || current.battery < 30))
+            perf_power_consistent = false;
     };
     touch(start);
     DWORD workload_wait = WAIT_TIMEOUT; bool coverage_during = true;
@@ -858,6 +871,7 @@ int wmain(int argc, wchar_t** argv) {
            << L"performance_nominal_fps=" << (performance_mode ? 60 : 0) << L"\n"
            << L"performance_bitrate_bps=" << (performance_mode ? 5000000 : 0) << L"\n"
            << L"performance_audio=" << (performance_mode ? L"loopback_only_continuous_pcm" : L"not_applicable") << L"\n"
+           << L"performance_required_power_source=" << (require_battery ? L"battery" : L"ac") << L"\n"
            << L"performance_camera_overlay=0\n"
            << L"performance_dirty_region_filtering=disabled_by_default_capture_path\n"
            << L"performance_ac_status_start=" << static_cast<unsigned>(performance_power_start.ac) << L"\n"
@@ -883,7 +897,9 @@ int wmain(int argc, wchar_t** argv) {
     return workload_exit == 0 && workload_wait == WAIT_OBJECT_0 && event_log_valid &&
         recording_artifacts_valid && coverage_during && !coverage_failure && covered_after && pause_passed && stopped &&
         app_wait == WAIT_OBJECT_0 && mp4_count == 1 &&
-        (!performance_mode || (performance_power_end.ac == 1 && performance_power_end.saver == 0 &&
+        (!performance_mode || (performance_power_end.ac == (require_battery ? 0 : 1) &&
+            performance_power_end.saver == 0 &&
+            (!require_battery || (performance_power_end.battery != 255 && performance_power_end.battery >= 30)) &&
             perf_power_consistent && perf_cpu_valid && perf_samples_valid &&
             performance_wall_seconds >= performance_duration_seconds))
         ? 0 : 10;
