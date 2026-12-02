@@ -24,6 +24,7 @@ param(
     [string] $FfmpegPath,
     [switch] $ExpectedCfr,
     [switch] $ContinuousPcm,
+    [switch] $RequireAcBalanced,
     [switch] $AllowDirtySource,
     [switch] $SmokeTest
 )
@@ -121,6 +122,28 @@ $os = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
 $powerPlanLines = @(& powercfg.exe /getactivescheme 2>&1)
 $powerPlanExit = $LASTEXITCODE
 $powerPlan = if ($powerPlanExit -eq 0) { $powerPlanLines -join ' ' } else { $null }
+if ($RequireAcBalanced) {
+    if (-not ('CfrBenchmarkPowerStatus' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System.Runtime.InteropServices;
+public static class CfrBenchmarkPowerStatus {
+  [StructLayout(LayoutKind.Sequential)] public struct Status {
+    public byte ACLineStatus, BatteryFlag, BatteryLifePercent, SystemStatusFlag;
+    public int BatteryLifeTime, BatteryFullLifeTime;
+  }
+  [DllImport("kernel32.dll")] public static extern bool GetSystemPowerStatus(out Status status);
+}
+'@
+    }
+    $powerStatus = [CfrBenchmarkPowerStatus+Status]::new()
+    if (-not [CfrBenchmarkPowerStatus]::GetSystemPowerStatus([ref]$powerStatus) -or $powerStatus.ACLineStatus -ne 1) {
+        throw 'AC is not connected; no CFR benchmark was started.'
+    }
+    if (($powerStatus.SystemStatusFlag -band 1) -ne 0) { throw 'Battery Saver is active; no CFR benchmark was started.' }
+    if ($powerPlanExit -ne 0 -or $powerPlan -notmatch '381b4222-f694-41f0-9685-ff5bb260df2e') {
+        throw "Balanced power plan is not active; no CFR benchmark was started. Current plan: $powerPlan"
+    }
+}
 $volumeFreeBytes = $null
 try {
     $root = [IO.Path]::GetPathRoot($outRoot)

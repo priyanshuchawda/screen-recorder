@@ -963,7 +963,9 @@ filtering off:
 
 For each case, collect an equal-duration idle control, a workload-only control,
 one CFR run via `Invoke-Benchmark.ps1 -SmokeTest -Repetitions 1 -ExpectedCfr`,
-and one adaptive run via `Invoke-AdaptiveRecordingSample.ps1`. Use identical
+and one adaptive run via `Invoke-AdaptiveRecordingSample.ps1`. Add the CFR
+runner's `-RequireAcBalanced` switch to enforce its own no-mutation AC/Balanced
+preflight. Use identical
 scenario JSON revision, update cadence, dimensions, target FPS, bitrate, audio
 capture, continuous PCM, workload binary hash, power plan, and build commit for
 the paired recording runs. The existing CFR runner records workload-process
@@ -1003,7 +1005,7 @@ pwsh -NoProfile -File "$repo\tools\benchmark\Invoke-Benchmark.ps1" `
   -RecordingProbe $cfrProbe -OutputDirectory $evidence -Scenario $scenario `
   -Width 1280 -Height 720 -Fps 60 -BitrateBps 5000000 `
   -WorkloadFps $workloadFps -DurationSeconds 60 -Repetitions 1 `
-  -AudioMode loopback-only -ContinuousPcm -ExpectedCfr -SmokeTest
+  -AudioMode loopback-only -ContinuousPcm -ExpectedCfr -RequireAcBalanced -SmokeTest
 pwsh -NoProfile -File "$repo\tools\experimental\Invoke-AdaptiveRecordingSample.ps1" `
   -ProbePath $probe -OutputDirectory $evidence -Scenario $scenario `
   -AudioMode loopback-only -DurationSeconds 60 -WorkloadFps $workloadFps `
