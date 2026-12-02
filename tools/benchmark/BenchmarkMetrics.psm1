@@ -19,4 +19,20 @@ function Test-BenchmarkPowerBoundary {
         $PlanGuidStart -eq $balanced -and $PlanGuidEnd -eq $balanced
 }
 
-Export-ModuleMember -Function Get-NormalizedProcessCpuPercent, Test-BenchmarkPowerBoundary
+function Get-BenchmarkSampleSchedule {
+    [CmdletBinding()]
+    param([double]$NextDeadlineSeconds, [double]$CurrentElapsedSeconds)
+    if ($NextDeadlineSeconds -lt 0 -or $CurrentElapsedSeconds -lt 0) {
+        throw 'Sample deadlines and elapsed time must be nonnegative.'
+    }
+    $missed = 0
+    $deadline = $NextDeadlineSeconds
+    if ($deadline -le $CurrentElapsedSeconds) {
+        $missed = [int][math]::Floor($CurrentElapsedSeconds - $deadline) + 1
+        $deadline += $missed
+    }
+    $sleepMilliseconds = [int][math]::Ceiling([math]::Max(0, ($deadline - $CurrentElapsedSeconds) * 1000))
+    return [pscustomobject]@{ next_deadline_seconds=$deadline; sleep_milliseconds=$sleepMilliseconds; missed_slots=$missed }
+}
+
+Export-ModuleMember -Function Get-NormalizedProcessCpuPercent, Test-BenchmarkPowerBoundary, Get-BenchmarkSampleSchedule

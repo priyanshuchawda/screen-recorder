@@ -958,7 +958,9 @@ It records workload CPU/memory, system CPU and available-memory samples. Its
 workload-only CPU total is sampled from the process at exit, normalized to the
 same process wall interval, and reconciled with the workload's requested,
 generated and missed update counters. Missing system resource samples or a
-power-condition change invalidate the control. Both recording and control
+power-condition change invalidate the control. All samplers use absolute
+one-second deadlines, subtract query time from the wait, and skip overdue slots
+instead of accumulating query latency. Both recording and control
 outputs are required to live outside the Git worktree.
 The harnesses are experimental; configuration parsing or plan-only output is
 not a performance result.
@@ -967,6 +969,12 @@ The first pilot is prepared as three single-run paired cases, all 1280x720,
 maximum 60 FPS, 5 Mbps H.264 Quick Sync, 60 seconds, 500 ms adaptive heartbeat,
 loopback-only capture, controlled continuous PCM, AC/Balanced, and dirty-region
 filtering off:
+
+The initial static idle-control attempt on 2026-12-02 is preserved locally but
+ineligible: it sampled only 41 times over 61.16 seconds (1.36–1.48 second sample
+intervals), below the 80% completeness gate. AC and Balanced remained matched;
+no workload-only or recording cases were started from that attempt. The sampler
+was corrected to use absolute one-second deadlines before retrying this group.
 
 | Workload | Scenario cadence | Expected workload class |
 | --- | ---: | --- |

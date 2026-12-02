@@ -277,6 +277,7 @@ for ($runIndex = 1; $runIndex -le $Repetitions; $runIndex++) {
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $timedOut = $false
     $samples = [System.Collections.Generic.List[object]]::new()
+    $nextSampleElapsed = 0.0
     $procCpuStart = 0.0; $procCpuEnd = 0.0; $privatePeak = 0L; $workingPeak = 0L
     while (-not $process.HasExited) {
         if ($watch.Elapsed.TotalSeconds -ge $TimeoutSeconds) {
@@ -303,7 +304,10 @@ for ($runIndex = 1; $runIndex -le $Repetitions; $runIndex++) {
                 threads = $process.Threads.Count
             })
         } catch [System.ArgumentException] { break }
-        Start-Sleep -Milliseconds 1000
+        $nextSampleElapsed += 1.0
+        $sampleSchedule = Get-BenchmarkSampleSchedule -NextDeadlineSeconds $nextSampleElapsed -CurrentElapsedSeconds $watch.Elapsed.TotalSeconds
+        $nextSampleElapsed = $sampleSchedule.next_deadline_seconds
+        if ($sampleSchedule.sleep_milliseconds -gt 0) { Start-Sleep -Milliseconds $sampleSchedule.sleep_milliseconds }
     }
     if (-not $process.HasExited) { [void]$process.WaitForExit(10000) }
     if (-not $process.HasExited) { try { $process.Kill($true); [void]$process.WaitForExit(5000) } catch { } }

@@ -17,6 +17,13 @@ if (-not (Test-BenchmarkPowerBoundary -AcStart $true -AcEnd $true -BatterySaverS
     (Test-BenchmarkPowerBoundary -AcStart $true -AcEnd $true -BatterySaverStart $false -BatterySaverEnd $false -PlanGuidStart $balancedGuid -PlanGuidEnd 'a1841308-3541-4fab-bc81-f71556f20b4a' -RequireAcBalanced)) {
     throw 'Matched-pilot eligibility did not reject changed AC or power-plan boundary conditions.'
 }
+if ((Get-BenchmarkSampleSchedule -NextDeadlineSeconds 1 -CurrentElapsedSeconds 0.35).sleep_milliseconds -ne 650) {
+    throw 'Sampling work duration was not subtracted from the next absolute sample interval.'
+}
+$lateSample = Get-BenchmarkSampleSchedule -NextDeadlineSeconds 1 -CurrentElapsedSeconds 1.35
+if ($lateSample.next_deadline_seconds -ne 2 -or $lateSample.sleep_milliseconds -ne 650 -or $lateSample.missed_slots -ne 1) {
+    throw 'Late sample scheduling did not skip the elapsed slot without accumulating drift.'
+}
 Write-Output 'PASS uses final process CPU over the bounded wall interval and invalidates unmatched power boundaries'
 $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ('sr-benchmark-integrity-' + [guid]::NewGuid().ToString('N'))
 [IO.Directory]::CreateDirectory($tempRoot) | Out-Null

@@ -115,6 +115,7 @@ $samples = [Collections.Generic.List[object]]::new()
 $sampleErrors = [Collections.Generic.List[string]]::new()
 $timeoutSeconds = $DurationSeconds + 180
 $lastWorkloadCpu = 0.0; $lastWorkloadPrivate = 0L; $lastWorkloadWorking = 0L
+$nextSampleElapsed = 0.0
 while (-not $process.HasExited) {
     if ($stopwatch.Elapsed.TotalSeconds -gt $timeoutSeconds) { try { $process.Kill($true) } catch {}; break }
     try {
@@ -138,7 +139,10 @@ while (-not $process.HasExited) {
             workload_working_set_bytes=$workloadWorking
         })
     } catch { $sampleErrors.Add($_.Exception.Message) }
-    Start-Sleep -Seconds 1
+    $nextSampleElapsed += 1.0
+    $schedule = Get-BenchmarkSampleSchedule -NextDeadlineSeconds $nextSampleElapsed -CurrentElapsedSeconds $stopwatch.Elapsed.TotalSeconds
+    $nextSampleElapsed = $schedule.next_deadline_seconds
+    if ($schedule.sleep_milliseconds -gt 0) { Start-Sleep -Milliseconds $schedule.sleep_milliseconds }
 }
 [void]$process.WaitForExit(10000)
 $process.Refresh(); $exitCode=$process.ExitCode

@@ -61,14 +61,17 @@ try {
         if(-not(Test-Path $ready)){throw 'Workload control did not become ready.'}
         $proc.Refresh();$procCpuBaseline=$proc.TotalProcessorTime.TotalSeconds;[IO.File]::WriteAllText($start,'',[Text.UTF8Encoding]::new($false));$procWatch=[Diagnostics.Stopwatch]::StartNew()
     }
-    $watch=[Diagnostics.Stopwatch]::StartNew();$deadline=[DateTime]::UtcNow.AddSeconds($DurationSeconds)
+    $watch=[Diagnostics.Stopwatch]::StartNew();$deadline=[DateTime]::UtcNow.AddSeconds($DurationSeconds);$nextSampleSeconds=0.0
     while([DateTime]::UtcNow-lt$deadline){
       try {
         if($proc){$proc.Refresh();$cpuLast=$proc.TotalProcessorTime.TotalSeconds-$procCpuBaseline;$privateLast=$proc.PrivateMemorySize64;$workingLast=$proc.WorkingSet64}
         $totalCpu=$null;try{$totalCpu=[double](Get-CimInstance Win32_PerfFormattedData_PerfOS_Processor -Filter "Name='_Total'" -ErrorAction Stop).PercentProcessorTime}catch{}
         $freeMemory=$null;try{$freeMemory=[long](Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).FreePhysicalMemory*1KB}catch{}
         $samples.Add([pscustomobject]@{qpc_ticks=[Diagnostics.Stopwatch]::GetTimestamp();utc=[DateTime]::UtcNow.ToString('o');elapsed_seconds=[math]::Round($watch.Elapsed.TotalSeconds,3);workload_cpu_seconds=[math]::Round($cpuLast,6);workload_private_bytes=$privateLast;workload_working_set_bytes=$workingLast;system_cpu_percent=$totalCpu;available_memory_bytes=$freeMemory})
-        Start-Sleep -Seconds 1
+        $nextSampleSeconds+=1.0
+        $schedule=Get-BenchmarkSampleSchedule -NextDeadlineSeconds $nextSampleSeconds -CurrentElapsedSeconds $watch.Elapsed.TotalSeconds
+        $nextSampleSeconds=$schedule.next_deadline_seconds
+        if($schedule.sleep_milliseconds-gt0){Start-Sleep -Milliseconds $schedule.sleep_milliseconds}
       } catch { $sampleErrors.Add($_.Exception.Message) }
     }
 } finally {
