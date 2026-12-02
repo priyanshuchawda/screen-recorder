@@ -153,6 +153,7 @@ bool cursor_covers_sample(int x, int y) {
 
 struct CoverageResult {
     bool ok = true;
+    unsigned failure_code = 0;
     unsigned checked = 0;
     unsigned skipped_cursor = 0;
     bool has_mismatch = false;
@@ -190,22 +191,23 @@ void report_coverage(const wchar_t* stage, const CoverageResult& result) {
             L" got #" << result.actual << std::dec << L"; checked=" << result.checked <<
             L" cursor_samples_skipped=" << result.skipped_cursor;
     }
+    if (!result.ok) std::wcerr << stage << L" coverage_failure_code=" << result.failure_code;
     if (result.z_order_recovery_attempted)
         std::wcerr << stage << L" workload_z_order_recovery="
             << (result.z_order_recovery_succeeded ? L"succeeded" : L"failed");
-    if (result.has_mismatch || result.z_order_recovery_attempted) std::wcerr << L"\n";
+    if (!result.ok || result.z_order_recovery_attempted) std::wcerr << L"\n";
 }
 bool verify_cover(CoverageResult& result) {
     const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN), vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
     const int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN), vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-    HDC dc = GetDC(nullptr); if (!dc) return false;
+    HDC dc = GetDC(nullptr); if (!dc) { result.ok = false; result.failure_code = 5; return false; }
     for (int r = 0; r < 5; ++r) for (int c = 0; c < 5; ++c) {
         const int x = c == 0 ? vx + 2 : (c == 4 ? vx + vw - 3 : vx + c * vw / 4);
         const int y = r == 0 ? vy + 2 : (r == 4 ? vy + vh - 3 : vy + r * vh / 4);
         check_pixel_color(dc, x, y, kCoverColor, result);
     }
     ReleaseDC(nullptr, dc);
-    if (result.checked < 16) result.ok = false;
+    if (result.checked < 16) { result.ok = false; result.failure_code = 6; }
     return result.ok;
 }
 bool cover_window_is_at_point(HWND cover, int x, int y) {
@@ -215,19 +217,27 @@ bool cover_window_is_at_point(HWND cover, int x, int y) {
 
 bool verify_workload_and_cover(HWND workload, HWND cover, CoverageResult& result,
                                bool motion_workload) {
-    RECT wr{}; if (!GetWindowRect(workload, &wr)) return false;
+    RECT wr{};
+    if (!GetWindowRect(workload, &wr)) { result.ok = false; result.failure_code = 1; return false; }
     const int pw = GetSystemMetrics(SM_CXSCREEN), ph = GetSystemMetrics(SM_CYSCREEN);
-    if (wr.left != 0 || wr.top != 0 || wr.right != pw || wr.bottom != ph ||
-        !(GetWindowLongPtrW(workload, GWL_EXSTYLE) & WS_EX_TOPMOST)) {
-        result.ok = false;
+    if (wr.left != 0 || wr.top != 0 || wr.right != pw || wr.bottom != ph) {
+        result.ok = false; result.failure_code = 2;
         return false;
+    }
+    if (!(GetWindowLongPtrW(workload, GWL_EXSTYLE) & WS_EX_TOPMOST)) {
+        const UINT flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
+        if (!SetWindowPos(workload, HWND_TOPMOST, 0, 0, 0, 0, flags) || FAILED(DwmFlush()) ||
+            !(GetWindowLongPtrW(workload, GWL_EXSTYLE) & WS_EX_TOPMOST)) {
+            result.ok = false; result.failure_code = 3;
+            return false;
+        }
     }
     std::vector<Monitor> monitors; EnumDisplayMonitors(nullptr, nullptr, monitor_enum,
         reinterpret_cast<LPARAM>(&monitors));
     const COLORREF primary_color = motion_workload ? kMotionWorkloadColor : kWorkloadColor;
     const auto sample = [&](CoverageResult& sampled) {
-        HDC dc = GetDC(nullptr); if (!dc) { sampled.ok = false; return false; }
-        if (monitors.empty()) sampled.ok = false;
+        HDC dc = GetDC(nullptr); if (!dc) { sampled.ok = false; sampled.failure_code = 5; return false; }
+        if (monitors.empty()) { sampled.ok = false; sampled.failure_code = 4; }
         for (const auto& monitor : monitors) {
             const bool primary = monitor.rc.left == 0 && monitor.rc.top == 0 &&
                 monitor.rc.right == pw && monitor.rc.bottom == ph;
@@ -249,7 +259,7 @@ bool verify_workload_and_cover(HWND workload, HWND cover, CoverageResult& result
             }
         }
         ReleaseDC(nullptr, dc);
-        if (sampled.checked < monitors.size() * 16) sampled.ok = false;
+        if (sampled.checked < monitors.size() * 16) { sampled.ok = false; sampled.failure_code = 6; }
         return sampled.ok;
     };
     sample(result);
@@ -751,7 +761,7 @@ int wmain(int argc, wchar_t** argv) {
     CoverageResult final_cover;
     const bool covered_after = workload_wait == WAIT_OBJECT_0 && verify_cover(final_cover);
     if (!covered_after && workload_wait == WAIT_OBJECT_0) report_coverage(L"after workload", final_cover);
-    CoverageResult coverage_report = coverage_failure_samples.has_mismatch || coverage_failure_samples.checked
+    CoverageResult coverage_report = !coverage_failure_samples.ok || coverage_failure_samples.has_mismatch || coverage_failure_samples.checked
         ? coverage_failure_samples : final_cover;
     coverage_report.z_order_recovery_attempted = coverage_z_order_recovery_attempted;
     coverage_report.z_order_recovery_succeeded = coverage_z_order_recovery_succeeded;
@@ -807,6 +817,7 @@ int wmain(int argc, wchar_t** argv) {
            << L"coverage_failure_detail=" << coverage_failure_detail.c_str() << L"\n"
            << L"stopped_immediately_on_coverage_failure=" << stopped_immediately_on_coverage_failure << L"\n"
            << L"coverage_samples_checked=" << coverage_report.checked << L"\n"
+           << L"coverage_failure_code=" << coverage_report.failure_code << L"\n"
            << L"coverage_cursor_samples_skipped=" << coverage_report.skipped_cursor << L"\n"
            << L"coverage_mismatch_present=" << coverage_report.has_mismatch << L"\n"
            << L"coverage_mismatch_x=" << coverage_report.mismatch_x << L"\n"
