@@ -976,8 +976,9 @@ bool VideoEncoder::encode_frame_vfr_probe(ID3D11Texture2D* nv12_texture, int64_t
     return encode_frame_impl(nv12_texture, pts, out_sample,
                              std::move(surface_lease), false, duration_100ns);
 }
+#endif
 
-bool VideoEncoder::encode_frame_adaptive_probe(
+bool VideoEncoder::encode_frame_adaptive(
     ID3D11Texture2D* nv12_texture, uint64_t submission_id, int64_t pts,
     int64_t duration_hint_100ns,
     std::shared_ptr<TextureSurfaceLease> surface_lease) {
@@ -1002,7 +1003,6 @@ bool VideoEncoder::encode_frame_adaptive_probe(
         std::move(surface_lease), false, duration_hint_100ns,
         submission_id, true);
 }
-#endif
 
 bool VideoEncoder::encode_frame_impl(ID3D11Texture2D* nv12_texture, int64_t pts,
                                       ComPtr<IMFSample>& out_sample,

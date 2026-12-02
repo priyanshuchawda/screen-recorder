@@ -233,6 +233,8 @@ bool SessionController::start() {
     last_recording_outcome_.store(RecordingOutcome::NotRun, std::memory_order_release);
     pipeline_stall_events_.store(0, std::memory_order_relaxed);
     media_timeline_started_.store(false, std::memory_order_release);
+    adaptive_encoder_flushed_.store(false, std::memory_order_release);
+    stop_cutoff_session_pts_.store(-1, std::memory_order_release);
 
     diagnostics_stage_.store(DiagnosticsStage::Starting, std::memory_order_relaxed);
 
@@ -339,6 +341,11 @@ bool SessionController::start() {
         rollback_startup(L"video_encoder_initialization_failed");
         return false;
     }
+    if (adaptive_recording_enabled_ && !encoder_->supports_adaptive_submission()) {
+        notify_error(L"Adaptive recording requires the asynchronous hardware encoder; no recording was started.");
+        rollback_startup(L"adaptive_encoder_identity_unavailable");
+        return false;
+    }
 
     // ---------------------------------------------------------------
     // Initialize MuxWriter
@@ -373,6 +380,10 @@ bool SessionController::start() {
     diagnostics_start.fps = encoder_->output_fps();
     diagnostics_start.bitrate_bps = encoder_->output_bitrate();
     diagnostics_.write_start(diagnostics_start);
+    diagnostics_.write_event(L"event=recording_mode cadence=" +
+        std::wstring(adaptive_recording_enabled_ ? L"adaptive_experimental" : L"fixed_fps") +
+        L" adaptive_heartbeat_ms=" +
+        std::to_wstring(adaptive_recording_enabled_ ? 500 : 0));
 
     wchar_t build_line[1536]{};
     swprintf_s(build_line,
@@ -563,6 +574,10 @@ bool SessionController::stop() {
         stopping_from_pause_.store(false, std::memory_order_release);
         return false;
     }
+    if (adaptive_recording_enabled_) {
+        // Freeze the adaptive media boundary before producer shutdown latency.
+        stop_cutoff_session_pts_.store(sync_.now_pts(), std::memory_order_release);
+    }
     if (was_paused) {
         // Keep the session clock frozen while producers stop and queued media
         // drains. This prevents a brief post-stop resume window from admitting
@@ -615,7 +630,8 @@ bool SessionController::stop() {
         diagnostics_.write_event(L"event=stop_stage stage=encoder_flush state=begin");
         std::vector<VideoEncoder::AsyncEncodedOutput> leftover;
         const auto drain_started = std::chrono::steady_clock::now();
-        encoder_drain_ok = encoder_->flush(leftover);
+        encoder_drain_ok = adaptive_encoder_flushed_.load(std::memory_order_acquire)
+            ? true : encoder_->flush(leftover);
         encoder_drain_ms = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - drain_started).count());
         encoder_final_state = encoder_->diagnostics_snapshot();
@@ -697,19 +713,23 @@ bool SessionController::stop() {
         ? L"event=stop_stage stage=finalize_mp4 state=complete"
         : L"event=stop_stage stage=finalize_mp4 state=failed");
     const auto writer_final = muxer_->snapshot();
-    const int64_t first_video_pts = first_scheduled_video_pts_.load(std::memory_order_relaxed);
-    const int64_t last_video_pts = last_scheduled_video_pts_.load(std::memory_order_relaxed);
-    const uint64_t scheduled_duration_100ns = first_video_pts >= 0 && last_video_pts >= first_video_pts
-        ? static_cast<uint64_t>(last_video_pts - first_video_pts +
-            10'000'000LL / (std::max)(1u, encoder_->output_fps())) : 0;
-    const uint64_t written_output_fps_milli = scheduled_duration_100ns > 0
-        ? writer_final.video_samples_written * 10'000'000'000ULL / scheduled_duration_100ns : 0;
-    diagnostics_.write_event(
-        L"event=fixed_fps_final requested_fps=" + std::to_wstring(encoder_->output_fps()) +
-        L" scheduled_frames=" + std::to_wstring(scheduled_video_frames_.load(std::memory_order_relaxed)) +
-        L" written_frames=" + std::to_wstring(writer_final.video_samples_written) +
-        L" video_duration_100ns=" + std::to_wstring(scheduled_duration_100ns) +
-        L" actual_written_fps_milli=" + std::to_wstring(written_output_fps_milli));
+    if (!adaptive_recording_enabled_) {
+        const int64_t first_video_pts = first_scheduled_video_pts_.load(std::memory_order_relaxed);
+        const int64_t last_video_pts = last_scheduled_video_pts_.load(std::memory_order_relaxed);
+        const uint64_t scheduled_duration_100ns =
+            first_video_pts >= 0 && last_video_pts >= first_video_pts
+                ? static_cast<uint64_t>(last_video_pts - first_video_pts +
+                    10'000'000LL / (std::max)(1u, encoder_->output_fps())) : 0;
+        const uint64_t written_output_fps_milli = scheduled_duration_100ns > 0
+            ? writer_final.video_samples_written * 10'000'000'000ULL / scheduled_duration_100ns : 0;
+        diagnostics_.write_event(
+            L"event=fixed_fps_final requested_fps=" + std::to_wstring(encoder_->output_fps()) +
+            L" scheduled_frames=" +
+                std::to_wstring(scheduled_video_frames_.load(std::memory_order_relaxed)) +
+            L" written_frames=" + std::to_wstring(writer_final.video_samples_written) +
+            L" video_duration_100ns=" + std::to_wstring(scheduled_duration_100ns) +
+            L" actual_written_fps_milli=" + std::to_wstring(written_output_fps_milli));
+    }
     diagnostics_.write_event(
         L"event=writer_final accepted=" + std::to_wstring(writer_final.samples_enqueued) +
         L" written=" + std::to_wstring(writer_final.samples_written) +
@@ -1471,6 +1491,10 @@ TelemetrySnapshot SessionController::telemetry_snapshot() const {
 // T038: FramePacer normalises jittery WGC timestamps
 // ---------------------------------------------------------------------------
 void SessionController::encode_loop() {
+    if (adaptive_recording_enabled_) {
+        encode_adaptive_loop();
+        return;
+    }
     // Register this thread with MMCSS for higher priority
     // (same priority class as capture)
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);

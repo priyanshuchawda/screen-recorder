@@ -86,6 +86,14 @@ public:
                       std::shared_ptr<TextureSurfaceLease> surface_lease = {},
                       bool synthetic = false);
 
+    // Explicit-ID variable-duration submission for the opt-in adaptive session.
+    // Only asynchronous hardware MFT mode is supported; every output must be
+    // correlated by submission_id before it is offered to the muxer.
+    bool encode_frame_adaptive(ID3D11Texture2D* nv12_texture,
+                               uint64_t submission_id, int64_t pts,
+                               int64_t duration_hint_100ns,
+                               std::shared_ptr<TextureSurfaceLease> surface_lease);
+
 #ifdef SR_LOCAL_VFR_PROBE
     // Experimental-only entry point. The normal recorder keeps the legacy
     // fixed-FPS duration; this method exists only in the excluded VFR probe.
@@ -95,10 +103,6 @@ public:
                                 std::shared_ptr<TextureSurfaceLease> surface_lease);
     // Adaptive experiments carry the coordinator's immutable submission ID
     // through MFT acceptance and output instead of inferring it from counters.
-    bool encode_frame_adaptive_probe(ID3D11Texture2D* nv12_texture,
-                                     uint64_t submission_id, int64_t pts,
-                                     int64_t duration_hint_100ns,
-                                     std::shared_ptr<TextureSurfaceLease> surface_lease);
     std::wstring active_mft_name_for_probe() const { return active_mft_name_; }
     std::wstring active_mft_clsid_for_probe() const { return active_mft_clsid_; }
 #endif
@@ -174,6 +178,7 @@ public:
     bool input_capacity_available() const {
         return !hw_async_mft_ || async_scheduler_->input_capacity_available();
     }
+    bool supports_adaptive_submission() const noexcept { return hw_async_mft_; }
     bool register_input_capacity_waiter() {
         return !hw_async_mft_ || async_scheduler_->register_input_capacity_waiter();
     }

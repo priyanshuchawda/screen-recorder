@@ -23,6 +23,10 @@
 #include "encoder/power_mode.h"      // T042
 #include "sync/sync_manager.h"
 #include "sync/frame_pacer.h"        // T038
+#include "sync/adaptive_frame_pacer.h"
+#include "sync/adaptive_sample_coordinator.h"
+#include "sync/adaptive_source_retention.h"
+#include "audio/adaptive_audio_progression.h"
 #include "app/telemetry.h"           // T037
 #include "utils/render_frame.h"
 #include "utils/bounded_queue.h"
@@ -88,6 +92,13 @@ public:
         if (!machine_.is_idle()) return false;
         microphone_capture_enabled_ = microphone;
         loopback_capture_enabled_ = loopback;
+        return true;
+    }
+
+    // Experimental adaptive cadence is opt-in and can only change between sessions.
+    bool set_adaptive_recording_enabled(bool enabled) {
+        if (!machine_.is_idle()) return false;
+        adaptive_recording_enabled_ = enabled;
         return true;
     }
 
@@ -174,6 +185,7 @@ private:
 
     // Encode/mux pipeline — runs on encode_thread_
     void encode_loop();
+    void encode_adaptive_loop();
     static const wchar_t* diagnostics_stage_label(DiagnosticsStage stage);
     void start_diagnostics_monitor();
     void stop_diagnostics_monitor();
@@ -191,6 +203,9 @@ private:
     bool            mf_initialized_ = false;
     bool            microphone_capture_enabled_ = true;
     bool            loopback_capture_enabled_ = true;
+    bool            adaptive_recording_enabled_ = false;
+    std::atomic<bool> adaptive_encoder_flushed_{ false };
+    std::atomic<int64_t> stop_cutoff_session_pts_{ -1 };
 
     // Engines
     std::unique_ptr<CaptureEngine> capture_;

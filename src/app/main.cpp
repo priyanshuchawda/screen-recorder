@@ -188,6 +188,7 @@ static void ApplyEncoderProfileFromSettings()
     profile.width       = resolution.width;
     profile.height      = resolution.height;
     g_controller.set_encoder_profile(profile, g_settings.is_high_quality());
+    g_controller.set_adaptive_recording_enabled(g_settings.adaptive_recording_enabled);
 }
 
 static void ApplyCameraProfileFromSettings()

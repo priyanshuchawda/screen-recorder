@@ -1,6 +1,6 @@
 # M4.2 Adaptive Capture: Feasibility and Design
 
-Status: **M4.2.5 lifecycle corrections and the opt-in experimental pause/resume path are implemented locally. One clean Release AC pause/resume recording passed strict media verification; the queued-capture race itself was not observed in that run. M4.2.6 short-file compatibility and marker-bearing pause/resume checks pass for the tested files. Long-static adaptive keyframe spacing remains unverified. M4.2.7 static, scrolling, and continuous-motion single-pair pilots are complete on clean Release commit `f29c16f`; results are exploratory. Static showed lower CPU and file size, scrolling showed fewer samples and a smaller file but nearly flat CPU, and continuous motion showed little sample/file reduction with higher CPU in one valid pair. No energy benefit is established. Adaptive recording is not production-integrated.**
+Status: **M4.2.5 lifecycle corrections and the opt-in experimental pause/resume path are implemented locally. One clean Release AC pause/resume recording passed strict media verification; the queued-capture race itself was not observed in that run. M4.2.6 short-file compatibility and marker-bearing pause/resume checks pass for the tested files. Long-static adaptive keyframe spacing remains unverified. M4.2.7 static, scrolling, and continuous-motion single-pair pilots are complete on clean Release commit `f29c16f`; results are exploratory. Static showed lower CPU and file size, scrolling showed fewer samples and a smaller file but nearly flat CPU, and continuous motion showed little sample/file reduction with higher CPU in one valid pair. No energy benefit is established. M4.2.8 is now integrated locally into the desktop SessionController behind a persisted opt-in setting; CFR remains the default. Desktop adaptive hardware behavior has not yet been validated.**
 
 The fixed-FPS recording path remains the default and production behavior. The local-only `vfr_feasibility_probe` target is excluded from normal builds and exercises explicit sample timing through the installed Intel Quick Sync encoder and the project's Media Foundation Sink Writer.
 
@@ -1214,3 +1214,32 @@ reliability issue remains open.
 - All eight completed Debug/Release media files passed the expanded VFR verifier, including full decode, five frame-content checks, video PTS/duration continuity, continuous AAC timestamps, and five seek/decode checks.
 - The Release hardware probe ran with AC online and Balanced plan active. The Debug probe's power state was not captured, so those runs are exploratory.
 - These measurements came from the uncommitted working tree based on `03027e20f88074ce94c59893dd6ea978651b1532`; probe manifests mark it dirty. No hosted CI, deployment, release publishing, installed-app change, or shortcut change was performed.
+
+## M4.2.8 desktop controller integration (local, unvalidated)
+
+The desktop Settings dialog now persists an **Experimental adaptive cadence**
+opt-in. Its default remains off, so existing recordings continue through the
+fixed-FPS controller path. When enabled, the same `SessionController` capture,
+WASAPI, Quick Sync encoder, mixer, bounded queues, and `MuxWriter` instances are
+used; only the encode-loop scheduling policy changes. The adaptive path uses a
+500 ms static heartbeat, the bounded sample coordinator, explicit encoder
+submission identities, and explicit sample-duration finalization.
+
+Adaptive startup fails before recording if the selected encoder is not an
+asynchronous hardware MFT that supports the explicit-ID contract. It does not
+switch cadence after media starts. The controller records a stop cutoff before
+producer teardown; pause/resume use the shared `SyncManager` timeline, adaptive
+pacer epoch, and resume keyframe request. Unknown output IDs, unresolved
+samples, writer errors, and accounting mismatches are recording failures. The
+experimental path treats every usable WGC callback as a possible visual
+change; dirty-region filtering remains disabled.
+
+Local Debug and Release desktop builds pass, with 403/403 tests in each
+configuration. No actual desktop adaptive recording has yet been made from
+this integration, so pause/resume, stop cutoff, audio continuity, Quick Sync
+output ordering, keyframe spacing, and independent VFR verification remain
+hardware acceptance gates. The UI labels the mode experimental and CFR
+continues to be the default. AC is reconciled on the existing ten-second
+interval before adaptive waits; this changes capture cadence only and does not
+implement Battery Saver/Energy Saver handling. The 500 ms heartbeat is an
+initial fixed policy, not the future automatic AC/battery/Energy Saver policy.

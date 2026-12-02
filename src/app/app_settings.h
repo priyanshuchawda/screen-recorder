@@ -26,6 +26,8 @@ struct AppSettings {
     uint32_t bitrate_bps = 4'000'000;
     std::wstring output_dir;
     bool camera_overlay_enabled = false;
+    // Experimental adaptive cadence is opt-in; fixed FPS remains the default.
+    bool adaptive_recording_enabled = false;
 
     bool is_high_quality() const noexcept { return resolution_height >= 720; }
 
@@ -52,6 +54,8 @@ struct AppSettings {
         output_dir = buf;
         camera_overlay_enabled = GetPrivateProfileIntW(
             L"Camera", L"overlay_enabled", 0, ini.c_str()) != 0;
+        adaptive_recording_enabled = GetPrivateProfileIntW(
+            L"Video", L"adaptive_recording", 0, ini.c_str()) != 0;
 
         SR_LOG_INFO(L"Settings loaded: fps=%u, resolution=%up, bitrate=%u, output_dir=%s, camera_overlay=%s",
                     fps, resolution_height, bitrate_bps,
@@ -79,6 +83,8 @@ struct AppSettings {
         WritePrivateProfileStringW(L"Storage", L"output_dir", output_dir.c_str(), ini.c_str());
         WritePrivateProfileStringW(L"Camera", L"overlay_enabled",
                                    camera_overlay_enabled ? L"1" : L"0", ini.c_str());
+        WritePrivateProfileStringW(L"Video", L"adaptive_recording",
+                                   adaptive_recording_enabled ? L"1" : L"0", ini.c_str());
 
         SR_LOG_INFO(L"Settings saved: fps=%u, resolution=%up, output_dir=%s, camera_overlay=%s",
                     fps, resolution_height,

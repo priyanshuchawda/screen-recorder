@@ -415,7 +415,7 @@ int wmain(int argc, wchar_t** argv) {
             ++coordinator_failures; fail(L"coordinator_register"); return;
         }
         timing_by_id.emplace(timing.submission_id, timing);
-        if (!encoder.encode_frame_adaptive_probe(source->texture.Get(), timing.submission_id,
+        if (!encoder.encode_frame_adaptive(source->texture.Get(), timing.submission_id,
                 timing.pts_100ns, 10'000'000LL / config.max_fps, source->lease)) {
             const auto cancelled = coordinator.cancel_submission(timing.submission_id, timing.epoch);
             ++coordinator_failures;
