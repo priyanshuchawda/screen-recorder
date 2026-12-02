@@ -1,7 +1,9 @@
 # M5 Power-Aware Recording Plan
 
-Status: design and source audit only. No automatic power policy, Energy Saver
-response, or battery-energy benefit has been implemented or measured.
+Status: M5.0 source audit and measurement design. No automatic Windows power
+policy, Energy Saver response, or battery-energy benefit has been implemented
+or measured. See [M5_SOURCE_PERFORMANCE_AUDIT.md](M5_SOURCE_PERFORMANCE_AUDIT.md)
+for exact source references, confidence labels, and the ranked backlog.
 
 ## Existing behavior found in source
 
@@ -76,6 +78,135 @@ mid-file.
    encoder queue residence, memory, GPU activity, and system energy only with
    reliable telemetry. Keep CPU, frame count, and battery percentage separate
    from energy claims.
+
+## Expanded M5 scope
+
+M5 covers the full capture-to-file path, not only power policy:
+
+| Phase | Area | M5 question |
+| --- | --- | --- |
+| M5.0 | Integrated performance audit | Which costs are visible in source, and which are measured bottlenecks? |
+| M5.1 | Power and scheduling | How should one recording behave on AC, battery, Windows Energy Saver, and the user's app mode? |
+| M5.2 | CPU and hybrid-core scheduling | Which threads consume CPU or miss deadlines, and does QoS/core placement help? |
+| M5.3 | Capture and GPU | How much time is spent acquiring WGC frames, converting BGRA to NV12, copying, and waiting on surfaces? |
+| M5.4 | Hardware encoder | Is the current Quick Sync Media Foundation path limiting throughput or efficiency? |
+| M5.5 | Memory and allocations | Which repeated allocations, retained samples, and surface leases matter at measured workloads? |
+| M5.6 | Audio | What do packet, resampling, mixing, and synchronization costs contribute? |
+| M5.7 | Writer and storage | Are queue residence, sink-writer blocking, or disk writes limiting the recorder? |
+| M5.8 | Build optimization | Do release PGO, LTCG, or targeted SIMD changes improve measured hot paths? |
+| M5.9 | Sustained system validation | Are performance, thermal behavior, and reliability stable across power conditions? |
+
+Do not start an encoder-backend rewrite or broad compiler optimization before a
+matched profile shows the relevant stage is material. Keep source-level
+opportunities distinct from profiler-confirmed costs.
+
+## Power-state vocabulary and policy boundary
+
+The word “Power Saver” in the app is the opt-in adaptive recording mode. It is
+not Windows Energy Saver. The policy and diagnostic model must keep these
+independent dimensions separate:
+
+1. **App mode:** Normal/fixed-CFR (the default) or app Power Saver/adaptive.
+2. **Power source:** AC, battery, short-term/UPS, unknown, or API failure.
+3. **Windows Energy Saver:** on, off, unsupported, or unavailable.
+4. **Windows power scheme/personality:** observed system preference; the app
+   must not change it.
+5. **User recording selection:** requested FPS, resolution, bitrate, audio,
+   and any explicit quality override.
+
+The active MP4's codec and stream format stay fixed. A power transition may
+change only a separately validated capture cadence or optional work. It must
+not silently rewrite the user's explicit quality selection or switch encoder
+mode mid-file. The existing startup battery clamp is a separate legacy policy
+for non-HQ profiles; its limits and user-facing semantics should be reviewed
+before redesign, not broadened by M5.
+
+For future state detection, prefer registering for AC/DC and saver notifications
+and reconciling from `GetSystemPowerStatus` after startup, resume, or missed
+notifications. Microsoft documents `GUID_ACDC_POWER_SOURCE` and
+`GUID_POWER_SAVING_STATUS` for these changes; the callback should publish a
+small immutable state snapshot and wake policy code, not perform pipeline work
+inside the window-message callback. Keep a low-frequency reconciliation path
+until notification loss and lifecycle behavior are tested. See Microsoft's
+[power event registration](https://learn.microsoft.com/windows/win32/power/registering-for-power-events),
+[power-setting GUIDs](https://learn.microsoft.com/windows/win32/power/power-setting-guids),
+[thread QoS guidance](https://learn.microsoft.com/windows/win32/procthread/quality-of-service),
+and [SetThreadInformation](https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-setthreadinformation).
+
+Do not apply blanket EcoQoS, process-wide throttling, forced core affinity, or
+real-time priority. Audio and deadline-sensitive encode work already have
+special scheduling treatment; any QoS experiment must target a specific
+noncritical thread and measure deadline impact as well as power. Retain MMCSS
+for the audio capture worker unless evidence supports a carefully scoped
+change. Windows says EcoQoS is intended for work that is not part of the
+foreground experience; this is not a blanket recording-thread setting.
+
+## M5.0 measurement gates
+
+Before changing the hot path, establish a clean Release baseline using the
+existing local benchmark runner and desktop verifier. Start with a small
+matched set; do not run a full cross-product campaign. Hold build hash, profile,
+workload events, audio sources, power scheme, power source, saver state, and
+thermal starting conditions constant within each comparison.
+
+Collect process CPU seconds over the actual recording-process lifetime and
+normalized utilization from the exact wall interval. Also collect private bytes,
+working set, frame callbacks/acquisitions, BGRA-to-NV12 conversions, encoder
+inputs/outputs, queue high-water marks/residence, surface leases, writer wait,
+output size, decoded content correctness, and keyframe interval including the
+final unkeyed tail. Capture per-thread CPU and processor/core-class scheduling
+in a separate sampled trace. Keep heap/ETW tracing out of the baseline run when
+it changes timing; use it only to explain an already observed cost.
+
+Measure GPU engine activity only with telemetry that identifies the video
+encode, copy, and 3D engines for the active Intel adapter. Existing DXGI memory
+budget/usage telemetry is memory accounting, not GPU utilization or encode
+attribution. If engine attribution is unavailable or ambiguous, report it as
+unavailable. Do not call fewer samples or lower CPU utilization “energy saved.”
+Energy claims require a validated system-level energy measurement with matched
+idle and workload controls; battery percentage alone is too coarse. Thermal
+claims require named sensor provenance and sampling limits.
+
+Use a staged plan: (1) validate the same-build instrumentation on one Normal/CFR
+and one app Power Saver/adaptive short run; (2) compare static, intermittent
+scrolling, and continuous motion only where the first measurements justify it;
+(3) add AC, normal battery, and Windows Energy Saver comparisons after the
+state snapshot is trustworthy; (4) repeat promising or regressing comparisons
+three times before accepting a change. A source audit alone is not permission
+to start long recordings. The battery testing floor and privacy-safe workload
+rules remain in force.
+
+## M5.0 first implementation candidate
+
+The first narrow candidate is reducing per-sample adaptive bookkeeping
+allocations, because the integrated adaptive loop constructs a shared source
+object for each admitted capture, a shared payload object for each encoder
+output, and performs per-ID ordered-map operations, while the earlier
+continuous-motion pilot reported higher CPU in one single-pair experimental
+comparison. This is a **candidate**, not an established cause: first capture
+allocation counts and per-stage CPU in the integrated desktop path. If confirmed,
+prototype reusable bounded slots for the already bounded pending-sample set and
+compare correctness, allocations, CPU, and wakeups against the baseline. Do not
+remove identity checks or weaken ownership accounting. The source-level audit
+also identifies a recurring 10 ms audio-mixer block allocation; profile that
+common path before selecting it over the adaptive-path candidate.
+
+## M5 carry-forward issues
+
+- Intermittent approximately 320 ms audio displacement: not established as
+  fixed; later short passes do not erase the earlier evidence.
+- Sustained 720p60 battery-motion reliability: open; the successful 33-minute
+  720p30 battery recording is a different profile and does not close it.
+- Continuous-motion adaptive CPU overhead: one exploratory probe comparison;
+  integrated repeatability and cause remain unknown.
+- Long-static keyframe spacing and final unkeyed tail: initial files showed
+  long intervals; media-time keyframe policy remains unvalidated.
+- GPU engine activity, system energy, and thermal attribution: not established
+  by the existing frame-count, CPU, or DXGI memory measurements.
+- Microphone, webcam, and less common lifecycle combinations: bounded coverage
+  remains incomplete.
+- No automatic power policy is accepted until transition correctness,
+  configuration immutability, and reliability have been demonstrated.
 
 ## Acceptance gates
 
