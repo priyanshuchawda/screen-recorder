@@ -389,24 +389,35 @@ int wmain(int argc, wchar_t** argv) {
     const ULONGLONG workload_deadline = GetTickCount64() + 25000;
     const ULONGLONG pause_deadline = GetTickCount64() + 5000;
     bool pause_attempted = false;
+    bool stopped = false;
+    bool stopped_immediately_on_coverage_failure = false;
+    const auto stop_recording = [&]() {
+        if (!stopped) stopped = click(recorder, kStopId) && wait_enabled(recorder, kStartId, true, 90000);
+    };
     while (GetTickCount64() < workload_deadline) {
         workload_wait = WaitForSingleObject(wp.hProcess, 250);
         if (workload_wait == WAIT_OBJECT_0) break;
         if (workload_wait != WAIT_TIMEOUT) {
             coverage_during = false; coverage_failure = true;
-            coverage_failure_detail = "workload_wait_failed"; touch(stop); break;
+            coverage_failure_detail = "workload_wait_failed";
+            stop_recording();
+            touch(stop); break;
         }
         CoverageResult live_cover;
         if (!verify_workload_and_cover(workload, live_cover)) {
             report_coverage(L"during recording", live_cover);
             coverage_during = false; coverage_failure = true;
             coverage_failure_samples = live_cover;
-            coverage_failure_detail = "live_workload_coverage_failed"; touch(stop); break;
+            coverage_failure_detail = "live_workload_coverage_failed";
+            stop_recording();
+            stopped_immediately_on_coverage_failure = stopped;
+            touch(stop); break;
         }
         if (exercise_pause && !pause_attempted && GetTickCount64() >= pause_deadline) {
             pause_attempted = true;
             if (!click(recorder, kPauseId) || !wait_caption(recorder, kPauseId, L"Resume", 10000)) {
                 coverage_failure = true; coverage_failure_detail = "pause_transition_failed";
+                stop_recording();
                 touch(stop); break;
             }
             const ULONGLONG resume_at = GetTickCount64() + 1500;
@@ -419,12 +430,15 @@ int wmain(int argc, wchar_t** argv) {
                     coverage_during = false; coverage_failure = true;
                     coverage_failure_samples = paused_cover;
                     coverage_failure_detail = "paused_workload_coverage_failed";
+                    stop_recording();
+                    stopped_immediately_on_coverage_failure = stopped;
                     touch(stop); break;
                 }
             }
             if (coverage_failure || workload_wait == WAIT_OBJECT_0) break;
             if (!click(recorder, kPauseId) || !wait_caption(recorder, kPauseId, L"Pause", 10000)) {
                 coverage_failure = true; coverage_failure_detail = "resume_transition_failed";
+                stop_recording();
                 touch(stop); break;
             }
             pause_passed = true;
@@ -443,7 +457,7 @@ int wmain(int argc, wchar_t** argv) {
     std::string event_log_result;
     const bool event_log_valid = workload_wait == WAIT_OBJECT_0 && workload_exit == 0 &&
         validate_workload_events(events, event_log_result);
-    const bool stopped = click(recorder, kStopId) && wait_enabled(recorder, kStartId, true, 90000);
+    if (!stopped) stop_recording();
     if (IsWindow(recorder)) PostMessageW(recorder, WM_CLOSE, 0, 0);
     const DWORD app_wait = WaitForSingleObject(ap.hProcess, 15000);
     if (app_wait == WAIT_TIMEOUT) { best_effort_stop(recorder); TerminateProcess(ap.hProcess, 99); WaitForSingleObject(ap.hProcess, 5000); }
@@ -470,6 +484,7 @@ int wmain(int argc, wchar_t** argv) {
            << L"coverage_during_recording=" << coverage_during << L"\n"
            << L"coverage_failure=" << coverage_failure << L"\n"
            << L"coverage_failure_detail=" << coverage_failure_detail.c_str() << L"\n"
+           << L"stopped_immediately_on_coverage_failure=" << stopped_immediately_on_coverage_failure << L"\n"
            << L"coverage_samples_checked=" << coverage_report.checked << L"\n"
            << L"coverage_cursor_samples_skipped=" << coverage_report.skipped_cursor << L"\n"
            << L"coverage_mismatch_present=" << coverage_report.has_mismatch << L"\n"
