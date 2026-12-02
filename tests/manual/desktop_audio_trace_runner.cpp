@@ -257,13 +257,12 @@ bool verify_workload_and_cover(HWND workload, HWND cover, CoverageResult& result
     // privacy cover are topmost. Windows can temporarily put the cover above
     // the workload in that shared z-order band. Recover only when the first
     // mismatch is exactly our own cover color and hit-testing confirms that
-    // the cover owns that pixel. Place the cover behind the workload in the
-    // topmost band so it still protects secondary displays; all other
-    // mismatches remain strict failures.
+    // the cover owns that pixel. Raise the verified full-screen workload over
+    // the cover; the cover remains topmost and still protects other displays.
     if (!result.ok && result.has_mismatch && result.expected == primary_color &&
         result.actual == kCoverColor && cover_window_is_at_point(cover, result.mismatch_x, result.mismatch_y)) {
         result.z_order_recovery_attempted = true;
-        if (SetWindowPos(cover, workload, 0, 0, 0, 0,
+        if (SetWindowPos(workload, HWND_TOPMOST, 0, 0, 0, 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW) && SUCCEEDED(DwmFlush())) {
             CoverageResult retried;
             retried.z_order_recovery_attempted = true;
