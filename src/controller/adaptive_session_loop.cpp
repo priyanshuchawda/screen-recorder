@@ -78,6 +78,25 @@ void SessionController::encode_adaptive_loop() {
     AdaptiveOpeningAdmission opening_admission;
     std::map<uint64_t, AdaptiveVideoSampleTiming> timing_by_id;
     AdaptiveAudioPreroll audio_preroll;
+    bool audio_path_trace_enabled = audio_->audio_path_trace_enabled() ||
+        loopback_audio_->audio_path_trace_enabled();
+    std::vector<AudioPathMixedTrace> mixed_audio_trace;
+    size_t mixed_audio_trace_count = 0;
+    uint64_t mixed_audio_trace_dropped = 0;
+    std::vector<AudioPathRebaseTrace> audio_rebase_trace;
+    size_t audio_rebase_trace_count = 0;
+    uint64_t audio_rebase_trace_dropped = 0;
+    if (audio_path_trace_enabled) {
+        try {
+            mixed_audio_trace.resize(2048);
+            audio_rebase_trace.resize(4096);
+        } catch (...) {
+            mixed_audio_trace.clear();
+            audio_rebase_trace.clear();
+            audio_path_trace_enabled = false;
+            diagnostics_.write_event(L"event=audio_path_trace state=disabled reason=bounded_buffer_allocation_failed");
+        }
+    }
 
     int64_t origin_session_pts = -1;
     uint64_t capture_id = 0;
@@ -280,7 +299,22 @@ void SessionController::encode_adaptive_loop() {
     };
 
     const auto write_audio = [this, &audio_written, &last_audio_end_pts_100ns,
+                              audio_path_trace_enabled, &mixed_audio_trace,
+                              &mixed_audio_trace_count, &mixed_audio_trace_dropped,
                               &fail](const MixedAudioBlock& block) {
+        if (audio_path_trace_enabled) {
+            if (mixed_audio_trace_count < mixed_audio_trace.size()) {
+                auto& trace = mixed_audio_trace[mixed_audio_trace_count++];
+                trace.block_pts_100ns = block.pts;
+                const auto tone = find_audio_tone_window_10ms(
+                    block.stereo.data(), block.frames, AudioTimelineMixer::kOutputRate, 2);
+                trace.metrics = tone.metrics;
+                trace.tone_offset_frames = tone.offset_frames == UINT32_MAX
+                    ? -1 : static_cast<int64_t>(tone.offset_frames);
+            } else {
+                ++mixed_audio_trace_dropped;
+            }
+        }
         if (block.stereo.size() > MAXDWORD / sizeof(float)) {
             fail(L"adaptive_audio_block_size");
             return false;
@@ -316,10 +350,23 @@ void SessionController::encode_adaptive_loop() {
         return true;
     };
 
-    const auto admit_audio = [this, &mixer, &origin_session_pts, &fail](
+    const auto admit_audio = [this, &mixer, &origin_session_pts, &fail,
+                              audio_path_trace_enabled, &audio_rebase_trace,
+                              &audio_rebase_trace_count, &audio_rebase_trace_dropped](
                                  AudioPacket packet, bool microphone) {
         if (origin_session_pts < 0) return false;
+        const int64_t input_pts = packet.pts;
+        const uint32_t input_frames = packet.frame_count;
         const auto rebased = rebase_audio_packet_to_origin(packet, origin_session_pts);
+        if (audio_path_trace_enabled) {
+            if (audio_rebase_trace_count < audio_rebase_trace.size()) {
+                audio_rebase_trace[audio_rebase_trace_count++] = {
+                    input_pts, origin_session_pts, rebased.retained ? packet.pts : -1,
+                    input_frames, rebased.trimmed_frames, rebased.discarded_frames, microphone};
+            } else {
+                ++audio_rebase_trace_dropped;
+            }
+        }
         if (!rebased.retained) return true;
         const auto pushed = mixer.push(std::move(packet), microphone);
         if (!pushed.accepted || pushed.rejected || pushed.dropped_packets || pushed.late_frames) {
@@ -793,6 +840,72 @@ void SessionController::encode_adaptive_loop() {
             std::to_wstring(coordinator.pending_samples()));
         advance_audio(true, cutoff);
         const auto surface_pool = capture_->nv12_surface_pool_snapshot();
+        if (audio_path_trace_enabled) {
+            const auto write_packet_trace = [this](const wchar_t* source,
+                                                    const AudioEngine& engine) {
+                const auto records = engine.audio_path_trace_snapshot();
+                for (size_t i = 0; i < records.size(); ++i) {
+                    const auto& r = records[i];
+                    diagnostics_.write_event(L"event=audio_path_packet source=" +
+                        std::wstring(source) + L" index=" + std::to_wstring(i) +
+                        L" arrival_qpc=" + std::to_wstring(r.arrival_qpc_ticks) +
+                        L" device_qpc_100ns=" + std::to_wstring(r.device_qpc_100ns) +
+                        L" device_position=" + std::to_wstring(r.device_position) +
+                        L" flags=" + std::to_wstring(r.flags) +
+                        L" timestamp_valid=" + std::to_wstring(r.timestamp_valid ? 1 : 0) +
+                        L" timestamp_mapped=" + std::to_wstring(r.timestamp_mapped ? 1 : 0) +
+                        L" mapped_session_pts_100ns=" + std::to_wstring(r.mapped_session_pts_100ns) +
+                        L" input_frames=" + std::to_wstring(r.input_frames) +
+                        L" input_rate=" + std::to_wstring(r.input_sample_rate) +
+                        L" input_rms=" + std::to_wstring(r.input_tone.rms) +
+                        L" input_200hz=" + std::to_wstring(r.input_tone.amplitude_200_hz) +
+                        L" input_440hz=" + std::to_wstring(r.input_tone.amplitude_440_hz) +
+                        L" input_1khz=" + std::to_wstring(r.input_tone.amplitude_1000_hz) +
+                        L" input_tone_offset_frames=" + std::to_wstring(r.input_tone_offset_frames) +
+                        L" resampler_output_pts_100ns=" + std::to_wstring(r.resampler_output_pts_100ns) +
+                        L" output_frames=" + std::to_wstring(r.output_frames) +
+                        L" output_rate=" + std::to_wstring(r.output_sample_rate) +
+                        L" output_rms=" + std::to_wstring(r.output_tone.rms) +
+                        L" output_200hz=" + std::to_wstring(r.output_tone.amplitude_200_hz) +
+                        L" output_440hz=" + std::to_wstring(r.output_tone.amplitude_440_hz) +
+                        L" output_1khz=" + std::to_wstring(r.output_tone.amplitude_1000_hz) +
+                        L" output_tone_offset_frames=" + std::to_wstring(r.output_tone_offset_frames));
+                }
+                diagnostics_.write_event(L"event=audio_path_packet_trace_summary source=" +
+                    std::wstring(source) + L" records=" + std::to_wstring(records.size()) +
+                    L" dropped=" + std::to_wstring(engine.audio_path_trace_dropped()));
+            };
+            write_packet_trace(L"microphone", *audio_);
+            write_packet_trace(L"loopback", *loopback_audio_);
+            for (size_t i = 0; i < mixed_audio_trace_count; ++i) {
+                const auto& r = mixed_audio_trace[i];
+                diagnostics_.write_event(L"event=audio_path_mixer_block index=" +
+                    std::to_wstring(i) + L" pts_100ns=" + std::to_wstring(r.block_pts_100ns) +
+                    L" tone_offset_frames=" + std::to_wstring(r.tone_offset_frames) +
+                    L" rms=" + std::to_wstring(r.metrics.rms) +
+                    L" 200hz=" + std::to_wstring(r.metrics.amplitude_200_hz) +
+                    L" 440hz=" + std::to_wstring(r.metrics.amplitude_440_hz) +
+                    L" 1khz=" + std::to_wstring(r.metrics.amplitude_1000_hz));
+            }
+            diagnostics_.write_event(L"event=audio_path_mixer_trace_summary records=" +
+                std::to_wstring(mixed_audio_trace_count) + L" dropped=" +
+                std::to_wstring(mixed_audio_trace_dropped));
+            for (size_t i = 0; i < audio_rebase_trace_count; ++i) {
+                const auto& r = audio_rebase_trace[i];
+                diagnostics_.write_event(L"event=audio_path_rebase index=" +
+                    std::to_wstring(i) + L" source=" +
+                    std::wstring(r.microphone ? L"microphone" : L"loopback") +
+                    L" input_pts_100ns=" + std::to_wstring(r.input_pts_100ns) +
+                    L" origin_pts_100ns=" + std::to_wstring(r.media_origin_pts_100ns) +
+                    L" rebased_pts_100ns=" + std::to_wstring(r.rebased_pts_100ns) +
+                    L" frames=" + std::to_wstring(r.frames) +
+                    L" trimmed_frames=" + std::to_wstring(r.trimmed_frames) +
+                    L" discarded_frames=" + std::to_wstring(r.discarded_frames));
+            }
+            diagnostics_.write_event(L"event=audio_path_rebase_trace_summary records=" +
+                std::to_wstring(audio_rebase_trace_count) + L" dropped=" +
+                std::to_wstring(audio_rebase_trace_dropped));
+        }
         diagnostics_.write_event(L"event=adaptive_controller_final encoded_inputs=" +
             std::to_wstring(encoded_inputs) + L" encoded_outputs=" +
             std::to_wstring(encoded_outputs) + L" video_written=" +

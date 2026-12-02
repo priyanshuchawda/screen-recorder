@@ -17,9 +17,18 @@
 #include <cmath>
 #include <exception>
 #include <system_error>
+#include <vector>
 #pragma comment(lib, "avrt.lib")
 
 namespace sr {
+
+std::vector<AudioPathPacketTrace> AudioEngine::audio_path_trace_snapshot() const {
+    if (!audio_path_trace_enabled_) return {};
+    const size_t count = (std::min)(audio_path_trace_.size(), static_cast<size_t>(
+        audio_path_trace_count_.load(std::memory_order_acquire)));
+    return {audio_path_trace_.begin(), audio_path_trace_.begin() +
+        static_cast<std::ptrdiff_t>(count)};
+}
 
 bool AudioEngine::initialize(AudioQueue* queue, AudioCaptureMode mode) {
     shutdown();
@@ -241,6 +250,26 @@ bool AudioEngine::start() {
         return false;
     }
     sample_count_ = 0;
+    audio_path_trace_enabled_ = false;
+    audio_path_trace_count_.store(0, std::memory_order_relaxed);
+    audio_path_trace_dropped_.store(0, std::memory_order_relaxed);
+    wchar_t trace_setting[8]{};
+    const DWORD trace_setting_length = GetEnvironmentVariableW(
+        L"SR_AUDIO_PATH_TRACE", trace_setting, static_cast<DWORD>(std::size(trace_setting)));
+    const bool trace_requested = trace_setting_length == 1 && trace_setting[0] == L'1';
+    if (trace_requested) {
+        try {
+            audio_path_trace_.resize(2048);
+            audio_path_trace_enabled_ = true;
+        } catch (...) {
+            std::vector<AudioPathPacketTrace>().swap(audio_path_trace_);
+            SR_LOG_WARN(L"Audio path trace disabled: bounded trace buffer allocation failed");
+        }
+    } else {
+        // A previous opt-in diagnostic session must not leave trace capacity
+        // resident during later ordinary recordings on this controller.
+        std::vector<AudioPathPacketTrace>().swap(audio_path_trace_);
+    }
     packets_observed_.store(0, std::memory_order_relaxed);
     started_.store(false, std::memory_order_release);
     queue_drops_.store(0, std::memory_order_relaxed);
@@ -391,6 +420,16 @@ void AudioEngine::capture_loop() {
     std::vector<uint8_t> resampled_buf;
     bool logged_timestamp_error = false;
     int64_t last_packet_end_pts = -1;
+    const auto save_audio_trace = [this](const AudioPathPacketTrace& record) {
+        if (!audio_path_trace_enabled_) return;
+        const uint64_t index = audio_path_trace_count_.load(std::memory_order_relaxed);
+        if (index >= audio_path_trace_.size()) {
+            audio_path_trace_dropped_.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        audio_path_trace_[static_cast<size_t>(index)] = record;
+        audio_path_trace_count_.store(index + 1, std::memory_order_release);
+    };
     while (running_.load(std::memory_order_acquire)) {
         DWORD wait_result = WaitForSingleObject(event_handle_, 200 /*ms timeout*/);
         if (wait_result != WAIT_OBJECT_0) {
@@ -403,11 +442,27 @@ void AudioEngine::capture_loop() {
         BYTE*  data             = nullptr;
         DWORD  flags            = 0;
 
+        UINT64 device_position = 0;
         UINT64 qpc_position = 0;
         while (SUCCEEDED(capture_client_->GetBuffer(
-                &data, &frames_available, &flags, nullptr, &qpc_position))
+                &data, &frames_available, &flags, &device_position, &qpc_position))
                && frames_available > 0)
         {
+            AudioPathPacketTrace path_trace{};
+            if (audio_path_trace_enabled_) {
+                LARGE_INTEGER arrival_qpc{};
+                QueryPerformanceCounter(&arrival_qpc);
+                path_trace.arrival_qpc_ticks = arrival_qpc.QuadPart;
+                path_trace.device_qpc_100ns = static_cast<int64_t>(qpc_position);
+                path_trace.device_position = device_position;
+                path_trace.flags = flags;
+                path_trace.input_frames = frames_available;
+                path_trace.input_sample_rate = sample_rate_;
+                path_trace.output_sample_rate = resampler_.is_passthrough()
+                    ? sample_rate_ : resampler_.output_rate();
+                path_trace.timestamp_valid = qpc_position != 0 &&
+                    !(flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR);
+            }
             int64_t pts = last_packet_end_pts >= 0
                 ? last_packet_end_pts
                 : start_pts_100ns_ + static_cast<int64_t>(sample_count_) *
@@ -431,6 +486,10 @@ void AudioEngine::capture_loop() {
                 logged_timestamp_error = true;
                 SR_LOG_WARN(L"[%s] WASAPI timestamp uncertain; using sample clock",
                             mode_ == AudioCaptureMode::Loopback ? L"Loopback" : L"Microphone");
+            }
+            if (audio_path_trace_enabled_) {
+                path_trace.timestamp_mapped = timestamp_mapped;
+                path_trace.mapped_session_pts_100ns = timestamp_mapped ? pts : -1;
             }
             if (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) {
                 const uint64_t total = discontinuities_.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -460,6 +519,13 @@ void AudioEngine::capture_loop() {
 
             bool silence = muted_.load(std::memory_order_relaxed)
                           || (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
+            if (audio_path_trace_enabled_ && !silence && data && byte_count > 0) {
+                const auto tone = find_audio_tone_window_10ms(
+                    data, byte_count, sample_rate_, channels_,
+                    static_cast<uint16_t>(bits_per_sample_), is_float_);
+                path_trace.input_tone = tone.metrics;
+                path_trace.input_tone_offset_frames = tone.offset_frames;
+            }
             float mic_rms = 0.0f;
 
             // Measure microphone level for automatic gain control. Do not
@@ -525,6 +591,20 @@ void AudioEngine::capture_loop() {
                 pkt_bytes = static_cast<uint32_t>(resampled_buf.size());
             } else {
                 pkt_data = data;
+            }
+
+            if (audio_path_trace_enabled_) {
+                path_trace.resampler_output_pts_100ns = packet_pts;
+                path_trace.output_frames = block_align_ > 0
+                    ? static_cast<uint32_t>(pkt_bytes / block_align_) : 0;
+                if (!silence && pkt_data && pkt_bytes > 0) {
+                    const auto tone = find_audio_tone_window_10ms(
+                        pkt_data, pkt_bytes, path_trace.output_sample_rate, channels_,
+                        static_cast<uint16_t>(bits_per_sample_), is_float_);
+                    path_trace.output_tone = tone.metrics;
+                    path_trace.output_tone_offset_frames = tone.offset_frames;
+                }
+                save_audio_trace(path_trace);
             }
 
             // A resampler can legitimately buffer its first input while its

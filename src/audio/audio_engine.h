@@ -10,11 +10,13 @@
 #include <audioclient.h>
 #include <wrl/client.h>
 #include <atomic>
+#include <vector>
 #include <thread>
 #include <functional>
 #include "utils/render_frame.h"
 #include "utils/bounded_queue.h"
 #include "audio/audio_resampler.h"
+#include "audio/audio_path_trace.h"
 
 namespace sr {
 
@@ -165,6 +167,13 @@ public:
         info.packets_observed = packets_observed_.load(std::memory_order_relaxed);
         return info;
     }
+    // Available only when SR_AUDIO_PATH_TRACE=1 was present before start().
+    // Read after stop() has joined the capture thread.
+    std::vector<AudioPathPacketTrace> audio_path_trace_snapshot() const;
+    bool audio_path_trace_enabled() const { return audio_path_trace_enabled_; }
+    uint64_t audio_path_trace_dropped() const {
+        return audio_path_trace_dropped_.load(std::memory_order_relaxed);
+    }
 
     // Set QPC anchor for PTS calculation (call just before start())
     void set_sync_anchor_100ns(int64_t anchor) { pts_anchor_100ns_ = anchor; }
@@ -206,6 +215,10 @@ private:
     std::atomic<uint32_t> resampler_failures_{ 0 };
     std::atomic<uint64_t> discontinuities_{ 0 };
     std::atomic<uint64_t> estimated_missing_duration_100ns_{ 0 };
+    bool audio_path_trace_enabled_ = false;
+    std::vector<AudioPathPacketTrace> audio_path_trace_;
+    std::atomic<uint64_t> audio_path_trace_count_{ 0 };
+    std::atomic<uint64_t> audio_path_trace_dropped_{ 0 };
     std::thread       thread_;
 
     int64_t  pts_anchor_100ns_ = 0;   // 100ns epoch offset

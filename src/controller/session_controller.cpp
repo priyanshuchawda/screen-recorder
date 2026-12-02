@@ -117,6 +117,12 @@ SessionController::~SessionController() {
         encoder_->shutdown();
         muxer_->abort();
     }
+    const auto surface_pool_after_encoder_shutdown = capture_->nv12_surface_pool_snapshot();
+    diagnostics_.write_event(L"event=surface_pool_after_controller_loop_and_encoder_shutdown leased=" +
+        std::to_wstring(surface_pool_after_encoder_shutdown.leased) +
+        L" high_water=" + std::to_wstring(surface_pool_after_encoder_shutdown.leased_high_water) +
+        L" capacity=" + std::to_wstring(surface_pool_after_encoder_shutdown.capacity) +
+        L" active=" + std::to_wstring(surface_pool_after_encoder_shutdown.active ? 1 : 0));
     if (mf_initialized_) {
         probe_.dxgi_device_manager.Reset();
         MFShutdown();
@@ -720,6 +726,12 @@ bool SessionController::stop() {
         encoder_->shutdown();
         encoder_final_state = encoder_->diagnostics_snapshot();
         encoder_pending_inputs = encoder_final_state.pending_inputs;
+        const auto surface_pool_after_encoder_shutdown = capture_->nv12_surface_pool_snapshot();
+        diagnostics_.write_event(L"event=surface_pool_after_controller_loop_and_encoder_shutdown leased=" +
+            std::to_wstring(surface_pool_after_encoder_shutdown.leased) +
+            L" high_water=" + std::to_wstring(surface_pool_after_encoder_shutdown.leased_high_water) +
+            L" capacity=" + std::to_wstring(surface_pool_after_encoder_shutdown.capacity) +
+            L" active=" + std::to_wstring(surface_pool_after_encoder_shutdown.active ? 1 : 0));
         const auto drain_mux_timing = video_mux_timing_.snapshot();
         diagnostics_.write_event(L"event=encoder_drain_enqueue_timing samples=" +
             std::to_wstring(drain_mux_timing.samples) + L" total_us=" +
@@ -734,6 +746,12 @@ bool SessionController::stop() {
     const bool finalized = muxer_->finalize();
     const uint64_t finalize_ms = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - finalize_started).count());
+    const auto surface_pool_after_writer_finalize = capture_->nv12_surface_pool_snapshot();
+    diagnostics_.write_event(L"event=surface_pool_after_writer_finalize leased=" +
+        std::to_wstring(surface_pool_after_writer_finalize.leased) +
+        L" high_water=" + std::to_wstring(surface_pool_after_writer_finalize.leased_high_water) +
+        L" capacity=" + std::to_wstring(surface_pool_after_writer_finalize.capacity) +
+        L" active=" + std::to_wstring(surface_pool_after_writer_finalize.active ? 1 : 0));
     diagnostics_.write_event(finalized
         ? L"event=stop_stage stage=finalize_mp4 state=complete"
         : L"event=stop_stage stage=finalize_mp4 state=failed");

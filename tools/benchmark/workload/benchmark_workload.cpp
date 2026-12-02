@@ -306,18 +306,21 @@ private:
                             if (reported_marker_index_ != marker_index) {
                                 reported_marker_index_ = marker_index;
                                 ++rendered_markers_;
+                                LARGE_INTEGER marker_fill_qpc{};
+                                QueryPerformanceCounter(&marker_fill_qpc);
                                 const int64_t target_qpc = origin_qpc +
                                     static_cast<int64_t>(g_frequency.QuadPart) +
                                     static_cast<int64_t>(marker_index) * 2 * g_frequency.QuadPart;
                                 wchar_t marker_event[512]{};
                                 swprintf_s(marker_event,
-                                    L"event=avsync_audio_marker marker_id=%llu target_qpc=%lld target_qpc_100ns=%lld device_position=%llu clock_frequency=%llu clock_qpc_100ns=%llu estimated_output_qpc_100ns=%lld first_tone_sample_offset_us=%lld padding_frames=%u clock_read=%ls",
+                                    L"event=avsync_audio_marker marker_id=%llu target_qpc=%lld target_qpc_100ns=%lld device_position=%llu clock_frequency=%llu clock_qpc_100ns=%llu estimated_output_qpc_100ns=%lld marker_buffer_fill_qpc=%lld first_tone_sample_offset_us=%lld padding_frames=%u clock_read=%ls",
                                     static_cast<unsigned long long>(marker_index + 1), target_qpc,
                                     marker_start,
                                     static_cast<unsigned long long>(device_position),
                                     static_cast<unsigned long long>(clock_frequency_),
                                     static_cast<unsigned long long>(qpc_100ns),
                                     buffer_start_100ns + static_cast<int64_t>(first * 10'000'000ULL / sample_rate_),
+                                    static_cast<long long>(marker_fill_qpc.QuadPart),
                                     (buffer_start_100ns + static_cast<int64_t>(first * 10'000'000ULL / sample_rate_) - marker_start) / 10,
                                     padding,
                                     clock_result == S_OK ? L"accurate" : L"inaccurate");

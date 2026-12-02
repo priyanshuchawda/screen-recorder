@@ -285,20 +285,42 @@ def _detect_visual_transitions(luma: list[float], frame_pts: list[Decimal]):
 
 def _detect_tones_in_mono(mono: list[float], sample_rate: int, start: Decimal):
     win = max(1, sample_rate // 100)  # 10 ms windows
-    detected = []
+    active_windows: list[int] = []
     for offset in range(0, len(mono) - win + 1, win):
-        # Correlate a 1 kHz tone; require sustained amplitude above the known low-level marker.
-        c = s = 0.0
-        for j, sample in enumerate(mono[offset:offset + win]):
-            phase = 2.0 * math.pi * 1000.0 * j / sample_rate
-            c += sample * math.cos(phase)
-            s += sample * math.sin(phase)
-        amplitude = 2.0 * math.hypot(c, s) / win
-        if amplitude >= 0.012:
-            at = start + Decimal(offset) / Decimal(sample_rate)
-            if not detected or at - detected[-1] > Decimal("0.2"):
-                detected.append(at)
-    return detected
+        window = mono[offset:offset + win]
+        rms = math.sqrt(sum(sample * sample for sample in window) / win)
+
+        def goertzel_amplitude(frequency: float) -> float:
+            coefficient = 2.0 * math.cos(2.0 * math.pi * frequency / sample_rate)
+            previous = previous2 = 0.0
+            for sample in window:
+                current = sample + coefficient * previous - previous2
+                previous2, previous = previous, current
+            power = max(0.0, previous * previous + previous2 * previous2 -
+                        coefficient * previous * previous2)
+            return 2.0 * math.sqrt(power) / win
+
+        amp_1000 = goertzel_amplitude(1000.0)
+        # Keep the original absolute floor, but require the 1 kHz component to
+        # carry a meaningful fraction of the whole-window energy. This rejects
+        # low-frequency transients whose finite-window leakage crossed the old
+        # amplitude-only test without rejecting a real marker over low hum.
+        is_marker = (amp_1000 >= 0.012 and rms > 0.0 and
+                     amp_1000 >= rms * 0.55)
+        if is_marker:
+            active_windows.append(offset // win)
+
+    # Group short capture/codec fragments separated by no more than 50 ms.
+    # At least two 10 ms windows must carry the marker-like spectrum, so a
+    # single transient cannot pass by crossing the amplitude floor once.
+    groups: list[list[int]] = []
+    for index in active_windows:
+        if not groups or index - groups[-1][-1] > 5:
+            groups.append([index])
+        else:
+            groups[-1].append(index)
+    return [start + Decimal(group[0] * win) / Decimal(sample_rate)
+            for group in groups if len(group) >= 2]
 
 
 def _detect_audio_tones(media: Path, ffmpeg: str, sample_rate: int, channels: int, start: Decimal):
@@ -599,6 +621,23 @@ def run_self_tests() -> None:
     tone_hits = _detect_tones_in_mono(pcm, rate, Decimal(0))
     assert len(tone_hits) == 1 and abs(tone_hits[0] - Decimal(1)) <= Decimal("0.01")
     assert not _detect_tones_in_mono([0.0] * rate, rate, Decimal(0))
+    low_200 = [0.10 * math.sin(2 * math.pi * 200 * i / rate) for i in range(rate // 5)]
+    low_440 = [0.005 * math.sin(2 * math.pi * 440 * i / rate) for i in range(rate // 5)]
+    assert not _detect_tones_in_mono(low_200, rate, Decimal(0))
+    assert not _detect_tones_in_mono(low_440, rate, Decimal(0))
+    # A lossy/quantized-style decoded marker retains its 1 kHz identity.
+    decoded_style = [round(0.035 * math.sin(2 * math.pi * 1000 * i / rate) * 32767) / 32767
+                     for i in range(rate // 10)]
+    assert len(_detect_tones_in_mono(decoded_style, rate, Decimal(0))) == 1
+    short_fragment = [0.04 * math.sin(2 * math.pi * 1000 * i / rate)
+                      if i < rate // 100 else 0.0 for i in range(rate // 10)]
+    assert not _detect_tones_in_mono(short_fragment, rate, Decimal(0))
+    fragmented = []
+    for _ in range(3):
+        fragmented.extend(0.04 * math.sin(2 * math.pi * 1000 * i / rate)
+                          for i in range(rate * 3 // 100))
+        fragmented.extend([0.0] * (rate // 100))
+    assert len(_detect_tones_in_mono(fragmented, rate, Decimal(0))) == 1
     expected = [(11, Decimal("1")), (22, Decimal("3")), (33, Decimal("5"))]
     matched, missing, extra, ambiguous = _match_by_identity(
         expected, [Decimal("5.01"), Decimal("1.01")], Decimal("0.2"), Decimal("0.001"))
@@ -654,7 +693,7 @@ def run_self_tests() -> None:
         sidecar = _parse_diagnostics(diagnostics_file)
         assert sidecar["clock_anchor_qpc"] == 1000 and sidecar["media_stop_cutoff_pts"] == 60_000_000
         assert len(sidecar["lifecycle"]["pause_intervals_qpc"]) == 2
-    print("adaptive verifier self-tests: 21/21 passed (packet integrity, strict per-stream PTS/DTS order, stop cutoff, marker IDs, paint parsing, multiple/open-pause QPC, sidecar/QPC units, missing/ambiguous markers, AV threshold)")
+    print("adaptive verifier self-tests: 26/26 passed (packet integrity, strict per-stream PTS/DTS order, stop cutoff, marker IDs, paint parsing, multiple/open-pause QPC, sidecar/QPC units, missing/ambiguous markers, AV threshold, tone frequency discrimination and duration)")
 
 
 def main() -> int:
