@@ -25,6 +25,16 @@ def dec(value: Any) -> Decimal | None:
         return None
 
 
+def _resolve_stop_cutoff(diagnostic_cutoff: Decimal | None,
+                         explicit_cutoff: Decimal | None) -> Decimal | None:
+    if explicit_cutoff is not None and explicit_cutoff < 0:
+        raise ValueError("stop cutoff must be nonnegative")
+    if (diagnostic_cutoff is not None and explicit_cutoff is not None and
+            diagnostic_cutoff != explicit_cutoff):
+        raise ValueError("explicit stop cutoff disagrees with diagnostics sidecar")
+    return explicit_cutoff if explicit_cutoff is not None else diagnostic_cutoff
+
+
 def _quantum(stream: dict[str, Any]) -> Decimal:
     value = str(stream.get("time_base", "0/1"))
     if "/" not in value:
@@ -547,6 +557,13 @@ def run_self_tests() -> None:
     over_cutoff = json.loads(json.dumps(boundary))
     over_cutoff["packets"][1]["duration_time"] = "0.5026"
     assert not analyze(over_cutoff, 500, 60, Decimal("1"))["valid"]
+    assert _resolve_stop_cutoff(None, Decimal("1.25")) == Decimal("1.25")
+    assert _resolve_stop_cutoff(Decimal("1.25"), Decimal("1.25")) == Decimal("1.25")
+    try:
+        _resolve_stop_cutoff(Decimal("1"), Decimal("1.1"))
+        raise AssertionError("mismatched cutoffs must be rejected")
+    except ValueError:
+        pass
     # Explicit decoded marker detector fixtures: a 3-frame flash and known 1 kHz pulse.
     hits = _detect_visual_transitions([16.0, 200.0, 200.0, 16.0, 16.0, 200.0],
                                       [Decimal(i) / 60 for i in range(6)])
@@ -609,6 +626,8 @@ def main() -> int:
                         help="maximum distance from source reference when assigning decoded marker IDs")
     parser.add_argument("--diagnostics", type=Path)
     parser.add_argument("--workload-events", type=Path)
+    parser.add_argument("--stop-cutoff-seconds", type=Decimal,
+                        help="independently recorded common media stop cutoff; does not enable marker analysis")
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--ffprobe", default="ffprobe")
     parser.add_argument("--ffmpeg", default="ffmpeg")
@@ -632,7 +651,9 @@ def main() -> int:
             document["packets"] = [item for item in combined if item.get("type") == "packet"]
             document["frames"] = [item for item in combined if item.get("type") == "frame"]
         diag = _parse_diagnostics(args.diagnostics) if args.diagnostics else {}
-        cutoff = Decimal(diag["media_stop_cutoff_pts"]) / Decimal(10_000_000) if diag else None
+        diagnostic_cutoff = (Decimal(diag["media_stop_cutoff_pts"]) / Decimal(10_000_000)
+                             if diag else None)
+        cutoff = _resolve_stop_cutoff(diagnostic_cutoff, args.stop_cutoff_seconds)
         result = analyze(document, args.max_heartbeat_ms, args.max_fps, cutoff)
         if args.diagnostics:
             marker_result = _marker_check(document, args.media, args.ffmpeg, diag, args.workload_events,

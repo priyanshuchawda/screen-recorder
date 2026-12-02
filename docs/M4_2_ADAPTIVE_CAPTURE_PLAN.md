@@ -1,6 +1,6 @@
 # M4.2 Adaptive Capture: Feasibility and Design
 
-Status: **M4.2.5 lifecycle corrections and the opt-in experimental pause/resume path are implemented locally. One clean Release AC pause/resume recording passed strict media verification; the queued-capture race itself was not observed in that run. M4.2.6 short-file compatibility and marker-bearing pause/resume checks pass for the tested files. Long-static adaptive keyframe spacing remains unverified. M4.2.7 resource benchmarking is planned, not run. Adaptive recording is not production-integrated.**
+Status: **M4.2.5 lifecycle corrections and the opt-in experimental pause/resume path are implemented locally. One clean Release AC pause/resume recording passed strict media verification; the queued-capture race itself was not observed in that run. M4.2.6 short-file compatibility and marker-bearing pause/resume checks pass for the tested files. Long-static adaptive keyframe spacing remains unverified. M4.2.7 measurement corrections are implemented locally; matched hardware pilot is pending AC preflight. Adaptive recording is not production-integrated.**
 
 The fixed-FPS recording path remains the default and production behavior. The local-only `vfr_feasibility_probe` target is excluded from normal builds and exercises explicit sample timing through the installed Intel Quick Sync encoder and the project's Media Foundation Sink Writer.
 
@@ -934,19 +934,32 @@ used on the recorder. The switch defaults off so existing benchmark behavior
 is unchanged. The CFR manifest records whether controlled PCM was enabled.
 
 `Invoke-AdaptiveRecordingSample.ps1` samples adaptive-probe CPU time, private
-bytes, working set and its child workload process once per second. It writes a
-manifest, CSV, stdout/stderr, keeps the probe's JSON diagnostics and workload
-event log, runs the strict adaptive packet/decode verifier, records decoded
-scene-change count as a diagnostic, and extracts keyframe timestamps and the
-largest elapsed-media-time keyframe gap. It refuses a non-Release executable,
-a dirty source tree, insufficient free space, Battery Saver, a non-Balanced
-plan, or disconnected AC. It never changes Windows power settings.
+bytes, working set and its child workload process once per second. Its CPU
+window begins at probe launch and ends immediately at process exit; final
+`TotalProcessorTime` is read at that boundary, before FFmpeg/FFprobe or Python
+verification starts. The manifest keeps process wall/CPU time separate from
+workload active duration and labels startup/teardown partitioning unavailable.
+Sampling errors and missing samples invalidate the measurement rather than
+being silently ignored. The adaptive verifier receives the sidecar's common
+stop cutoff through `--stop-cutoff-seconds`; this cutoff check does not require
+AV marker analysis. Probe build commit/tree/configuration and actual run
+configuration must match the requested clean Release executable. Start/end AC,
+Battery Saver and power-plan snapshots are recorded, and a boundary change
+makes the run ineligible. Workload update counts, misses and elapsed duration
+are checked in both modes. Decoded scene-change count remains diagnostic only.
+CPU normalization is calculated by the shared `BenchmarkMetrics.psm1` helper and covered with a 18 s / 60 s / 12-processor fixture (2.5%). The same helper rejects invalid intervals and boundary power changes; the existing campaign comparison tests continue to cover provenance eligibility. Keyframe gaps and the final unkeyed tail are reported separately. Wakeup
+accounting is explicitly marked non-comparable until both runners use an
+equivalent definition. The runner never changes Windows power settings.
 
 `Invoke-AdaptiveBenchmarkControl.ps1` supplies equal-duration idle and
 workload-only controls. The latter uses the same frozen workload executable,
 scenario cadence and optional continuous PCM, without starting a recorder.
-It records workload CPU/memory, system CPU and available-memory samples. Both
-recording and control outputs are required to live outside the Git worktree.
+It records workload CPU/memory, system CPU and available-memory samples. Its
+workload-only CPU total is sampled from the process at exit, normalized to the
+same process wall interval, and reconciled with the workload's requested,
+generated and missed update counters. Missing system resource samples or a
+power-condition change invalidate the control. Both recording and control
+outputs are required to live outside the Git worktree.
 The harnesses are experimental; configuration parsing or plan-only output is
 not a performance result.
 

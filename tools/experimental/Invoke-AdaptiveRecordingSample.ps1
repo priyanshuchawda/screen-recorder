@@ -20,6 +20,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+Import-Module (Join-Path $PSScriptRoot '..\benchmark\BenchmarkMetrics.psm1') -Force
 if ($DurationSeconds -lt 30 -or $DurationSeconds -gt 3600) { throw 'DurationSeconds must be 30..3600 for performance runs.' }
 if ($MaxFps -lt 1 -or $MaxFps -gt 60) { throw 'MaxFps must be 1..60.' }
 if ($BitrateBps -lt 100000 -or $BitrateBps -gt 50000000) { throw 'BitrateBps must be 100000..50000000.' }
@@ -104,11 +105,14 @@ foreach ($arg in @('--output',$media,'--scenario',$Scenario,'--duration-seconds'
 if ($ContinuousPcm) { $psi.ArgumentList.Add('--continuous-pcm') }
 $process = [Diagnostics.Process]::new(); $process.StartInfo = $psi
 $startedUtc = [DateTime]::UtcNow
-$stopwatch = [Diagnostics.Stopwatch]::StartNew()
+$stopwatch = [Diagnostics.Stopwatch]::new()
 if (-not $process.Start()) { throw 'Could not launch adaptive recording probe.' }
-$process.Refresh(); $recorderCpuBaseline = $process.TotalProcessorTime.TotalSeconds
+$stopwatch.Start()
+$process.Refresh()
+$processStartUtc = [DateTime]::UtcNow
 $stdoutTask = $process.StandardOutput.ReadToEndAsync(); $stderrTask = $process.StandardError.ReadToEndAsync()
 $samples = [Collections.Generic.List[object]]::new()
+$sampleErrors = [Collections.Generic.List[string]]::new()
 $timeoutSeconds = $DurationSeconds + 180
 $lastWorkloadCpu = 0.0; $lastWorkloadPrivate = 0L; $lastWorkloadWorking = 0L
 while (-not $process.HasExited) {
@@ -128,16 +132,25 @@ while (-not $process.HasExited) {
         $samples.Add([pscustomobject]@{
             qpc_ticks=[Diagnostics.Stopwatch]::GetTimestamp(); utc=[DateTime]::UtcNow.ToString('o')
             elapsed_seconds=[math]::Round($stopwatch.Elapsed.TotalSeconds,3)
-            recorder_cpu_seconds=[math]::Round(($process.TotalProcessorTime.TotalSeconds-$recorderCpuBaseline),6)
+            recorder_cpu_seconds=[math]::Round($process.TotalProcessorTime.TotalSeconds,6)
             recorder_private_bytes=$process.PrivateMemorySize64; recorder_working_set_bytes=$process.WorkingSet64
             workload_cpu_seconds=[math]::Round($workloadCpu,6); workload_private_bytes=$workloadPrivate
             workload_working_set_bytes=$workloadWorking
         })
-    } catch { }
+    } catch { $sampleErrors.Add($_.Exception.Message) }
     Start-Sleep -Seconds 1
 }
 [void]$process.WaitForExit(10000)
 $process.Refresh(); $exitCode=$process.ExitCode
+$recordingCompletedUtc = [DateTime]::UtcNow
+$stopwatch.Stop()
+$processElapsedSeconds = $stopwatch.Elapsed.TotalSeconds
+$process.Refresh()
+$recorderCpuFinal = $process.TotalProcessorTime.TotalSeconds
+$cpuSeconds = $recorderCpuFinal
+try {
+    $samples.Add([pscustomobject]@{qpc_ticks=[Diagnostics.Stopwatch]::GetTimestamp();utc=$recordingCompletedUtc.ToString('o');elapsed_seconds=[math]::Round($processElapsedSeconds,3);recorder_cpu_seconds=[math]::Round($cpuSeconds,6);recorder_private_bytes=$process.PrivateMemorySize64;recorder_working_set_bytes=$process.WorkingSet64;workload_cpu_seconds=$lastWorkloadCpu;workload_private_bytes=$lastWorkloadPrivate;workload_working_set_bytes=$lastWorkloadWorking})
+} catch { $sampleErrors.Add("final_process_sample: $($_.Exception.Message)") }
 [IO.File]::WriteAllText($stdoutPath,$stdoutTask.GetAwaiter().GetResult(),[Text.UTF8Encoding]::new($false))
 [IO.File]::WriteAllText($stderrPath,$stderrTask.GetAwaiter().GetResult(),[Text.UTF8Encoding]::new($false))
 $samples | Export-Csv -LiteralPath $samplesPath -NoTypeInformation -Encoding utf8
@@ -152,6 +165,10 @@ if ($exitCode -eq 0 -and (Test-Path -LiteralPath $media)) {
     $ffmpeg = (Get-Command ffmpeg.exe -ErrorAction Stop).Source
     $verifyArgs = @((Join-Path $repoRoot 'tools\experimental\verify_adaptive_recording.py'),$media,
         '--max-fps',[string]$MaxFps,'--max-heartbeat-ms',[string]$HeartbeatMs,'--ffprobe',$ffprobe,'--ffmpeg',$ffmpeg)
+    if ($diag -and $null -ne $diag.timing.media_stop_cutoff_pts) {
+        $cutoffSeconds = [decimal]$diag.timing.media_stop_cutoff_pts / 10000000
+        $verifyArgs += @('--stop-cutoff-seconds',[string]::Format([Globalization.CultureInfo]::InvariantCulture,'{0}', $cutoffSeconds))
+    }
     & $python @verifyArgs 2>&1 | Set-Content -LiteralPath (Join-Path $runDir 'media-verification.json') -Encoding utf8
     $verifyExit = $LASTEXITCODE
     try { $verification=Get-Content (Join-Path $runDir 'media-verification.json') -Raw | ConvertFrom-Json } catch { }
@@ -163,21 +180,51 @@ if ($exitCode -eq 0 -and (Test-Path -LiteralPath $media)) {
     if ($LASTEXITCODE -eq 0) { $sceneChangeCount = @($sceneOutput | Where-Object { $_ -match 'Parsed_showinfo.*pts_time:' }).Count }
 }
 $sampleRows = @($samples)
-$cpuSeconds = if ($sampleRows.Count) { [double]$sampleRows[-1].recorder_cpu_seconds } else { $null }
-$elapsed = $stopwatch.Elapsed.TotalSeconds
 $logicalProcessors = [int](Get-CimInstance Win32_ComputerSystem).NumberOfLogicalProcessors
+$powerEnd = [AdaptivePilotPower+Status]::new()
+$powerEndOk = [AdaptivePilotPower]::GetSystemPowerStatus([ref]$powerEnd)
+$powerPlanEnd = (& powercfg.exe /getactivescheme 2>&1) -join ' '
+$powerPlanEndExit = $LASTEXITCODE
+$powerPlanGuidStart = if ($powerPlan -match '(?i)GUID:\s*([0-9a-f-]{36})') { $Matches[1].ToLowerInvariant() } else { $null }
+$powerPlanGuidEnd = if ($powerPlanEnd -match '(?i)GUID:\s*([0-9a-f-]{36})') { $Matches[1].ToLowerInvariant() } else { $null }
+$powerMatched = $powerPlanEndExit -eq 0 -and (Test-BenchmarkPowerBoundary -AcStart ($power.ACLineStatus -eq 1) -AcEnd ($powerEndOk -and $powerEnd.ACLineStatus -eq 1) `
+    -BatterySaverStart (($power.SystemStatusFlag -band 1) -ne 0) -BatterySaverEnd (($powerEnd.SystemStatusFlag -band 1) -ne 0) `
+    -PlanGuidStart $powerPlanGuidStart -PlanGuidEnd $powerPlanGuidEnd -RequireAcBalanced)
+$workloadSummaryLine = if (Test-Path -LiteralPath $eventsPath) { Get-Content -LiteralPath $eventsPath | Where-Object { $_ -match 'event=workload_summary ' } | Select-Object -Last 1 } else { $null }
+$workloadFields = @{}
+if ($workloadSummaryLine) { foreach ($m in [regex]::Matches($workloadSummaryLine,'(?:^|\s)(\w+)=([^\s]+)')) { $workloadFields[$m.Groups[1].Value]=$m.Groups[2].Value } }
+$workloadElapsed = if ($workloadFields.ContainsKey('elapsed_seconds')) { [double]::Parse($workloadFields.elapsed_seconds,[Globalization.CultureInfo]::InvariantCulture) } else { $null }
+$workloadUpdatesValid = $false
+if ($workloadFields.ContainsKey('requested_updates') -and $workloadFields.ContainsKey('generated_updates') -and $workloadFields.ContainsKey('missed_updates') -and $null -ne $workloadElapsed) {
+    $requested=[long]$workloadFields.requested_updates; $generated=[long]$workloadFields.generated_updates; $missed=[long]$workloadFields.missed_updates
+    $workloadUpdatesValid=($requested -eq ($generated+$missed)) -and $missed -eq 0 -and [math]::Abs($workloadElapsed-$DurationSeconds) -le [math]::Max(2.0,$DurationSeconds*0.03)
+}
+$probeConfig = if ($diag) { $diag.configuration } else { $null }
+$diagnosticConfigMatches = $probeConfig -and $probeConfig.scenario -eq $Scenario -and $probeConfig.workload_fps -eq $WorkloadFps -and
+    $probeConfig.width -eq 1280 -and $probeConfig.height -eq 720 -and $probeConfig.requested_max_fps -eq $MaxFps -and
+    $probeConfig.requested_bitrate_bps -eq $BitrateBps -and $probeConfig.heartbeat_ms -eq $HeartbeatMs -and
+    $probeConfig.audio_mode -eq $AudioMode -and [bool]$probeConfig.continuous_pcm -eq [bool]$ContinuousPcm
+$samplesComplete = $sampleRows.Count -ge [math]::Floor($DurationSeconds*0.8) -and $sampleErrors.Count -eq 0 -and $null -ne $cpuSeconds
+$binaryProvenanceValid = $diag -and $diag.build_commit -eq $commit -and $diag.tree_state -eq 'clean' -and $diag.build_configuration -eq 'Release'
+$runValid = [bool]($verification.valid) -and $exitCode -eq 0 -and $powerMatched -and $samplesComplete -and $workloadUpdatesValid -and $binaryProvenanceValid -and $diagnosticConfigMatches -and $diag -and $null -ne $diag.timing.media_stop_cutoff_pts
 $manifest = [ordered]@{
     schema_version=1; run_id=$runId; mode='adaptive'; scenario=$Scenario; outcome=if($diag){$diag.outcome}else{'missing_diagnostics'}
     configuration=$plan; started_utc=$startedUtc.ToString('o'); completed_utc=[DateTime]::UtcNow.ToString('o')
-    exit_code=$exitCode; verifier_exit_code=$verifyExit; validation_success=([bool]($verification.valid) -and $exitCode -eq 0)
-    normalized_cpu_percent=if($elapsed -gt 0 -and $null -ne $cpuSeconds){100*$cpuSeconds/($elapsed*$logicalProcessors)}else{$null}
+    exit_code=$exitCode; verifier_exit_code=$verifyExit; validation_success=$runValid
+    measurement=[ordered]@{process_wall_seconds=$processElapsedSeconds;process_cpu_seconds=$cpuSeconds;normalized_cpu_interval='probe process start through process exit';active_workload_seconds=$workloadElapsed;startup_teardown_partition='not independently available';sample_count=$sampleRows.Count;sample_errors=@($sampleErrors);samples_complete=$samplesComplete;recording_process_started_utc=$processStartUtc.ToString('o');recording_process_exited_utc=$recordingCompletedUtc.ToString('o');verification_excluded_from_cpu_window=$true;wakeup_accounting='not equivalently instrumented; do not compare'}
+    workload=[ordered]@{summary_present=[bool]$workloadSummaryLine;requested_updates=$workloadFields.requested_updates;generated_updates=$workloadFields.generated_updates;missed_updates=$workloadFields.missed_updates;elapsed_seconds=$workloadElapsed;accounting_valid=$workloadUpdatesValid;decoded_scene_change_count_is_diagnostic_only=$true}
+    power_boundary=[ordered]@{ac_start=($power.ACLineStatus -eq 1);ac_end=($powerEndOk -and $powerEnd.ACLineStatus -eq 1);battery_saver_start=(($power.SystemStatusFlag-band 1)-ne 0);battery_saver_end=(($powerEnd.SystemStatusFlag-band 1)-ne 0);power_plan_start=$powerPlan;power_plan_end=$powerPlanEnd;balanced_guid_start=$powerPlanGuidStart;balanced_guid_end=$powerPlanGuidEnd;conditions_matched=$powerMatched}
+    provenance=[ordered]@{source_commit=$commit;tree_state=$treeState;configuration='Release';probe_sha256=$plan.probe_sha256;diagnostics_match=$binaryProvenanceValid;configuration_match=$diagnosticConfigMatches}
+    normalized_cpu_percent=Get-NormalizedProcessCpuPercent -CpuSeconds $cpuSeconds -WallSeconds $processElapsedSeconds -LogicalProcessors $logicalProcessors
     peak_private_bytes=if($sampleRows.Count){($sampleRows|Measure-Object recorder_private_bytes -Maximum).Maximum}else{$null}
     peak_working_set_bytes=if($sampleRows.Count){($sampleRows|Measure-Object recorder_working_set_bytes -Maximum).Maximum}else{$null}
     keyframe_times_seconds=$keyframeTimes; max_keyframe_gap_seconds=if($keyframeTimes.Count -gt 1){(($keyframeTimes | Select-Object -Skip 1 | ForEach-Object -Begin {$i=0} -Process {$gap=$_-$keyframeTimes[$i];$i++;$gap} | Measure-Object -Maximum).Maximum)}else{$null}
+    final_unkeyed_tail_seconds=if($keyframeTimes.Count -and $diag -and $null -ne $diag.timing.media_stop_cutoff_pts){([double]$diag.timing.media_stop_cutoff_pts/10000000)-[double]$keyframeTimes[-1]}else{$null}
     decoded_scene_change_count=$sceneChangeCount
+    decoded_scene_change_count_is_diagnostic_only=$true
     power=$diag.power; encoder=$diag.encoder; capture=$diag.capture; adaptive=$diag.adaptive; audio=$diag.audio; writer=$diag.writer
     files=[ordered]@{media=$media; diagnostics=$diagPath; workload_events=$eventsPath; samples=$samplesPath; stdout=$stdoutPath; stderr=$stderrPath}
 }
 [IO.File]::WriteAllText($manifestPath,($manifest|ConvertTo-Json -Depth 12),[Text.UTF8Encoding]::new($false))
 $manifest | ConvertTo-Json -Depth 12
-if ($exitCode -ne 0 -or $verifyExit -ne 0) { exit 1 }
+if (-not $runValid -or $verifyExit -ne 0) { exit 1 }

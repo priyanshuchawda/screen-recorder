@@ -870,6 +870,7 @@ int wmain(int argc, wchar_t** argv) {
             diagnostic_file << ",\n  \"failure\": "; json_string(diagnostic_file, failure_text);
             diagnostic_file << ",\n  \"build_commit\": "; json_string(diagnostic_file, SR_BUILD_COMMIT);
             diagnostic_file << ",\n  \"tree_state\": "; json_string(diagnostic_file, SR_BUILD_TREE_STATE);
+            diagnostic_file << ",\n  \"build_configuration\": "; json_string(diagnostic_file, SR_BUILD_CONFIGURATION);
             diagnostic_file << ",\n  \"workload_events_file\": "; json_string(diagnostic_file, workload_log.filename().wstring());
             diagnostic_file << ",\n  \"output_file\": "; json_string(diagnostic_file, output.filename().wstring());
             diagnostic_file << ",\n  \"power\": {\"ac_line_status_start\": " << static_cast<unsigned>(power.ACLineStatus)
