@@ -1066,6 +1066,60 @@ deterministic mixer coverage; it requires a clean Release hardware rerun before
 the CFR pilot can be considered passing. Do not run the adaptive pair until
 the corrected CFR case passes.
 
+The corrected static CFR retry and its adaptive counterpart both completed on
+clean Release commit `2ac420fc4d7fbce66c7473f4514748392c8e5e28`, with the same
+1280x720, maximum 60 FPS, 5 Mbps Quick Sync profile, static workload revision,
+loopback-only capture, continuous PCM, AC/Balanced conditions, and dirty-region
+filtering disabled. Start/end AC, power plan and Battery Saver state matched in
+both runs. The retained idle and workload-only controls were collected earlier
+on clean commit `733b753`; they used AC/Balanced and the same static scenario,
+but their workload executable hash/build commit differs, so treat them as
+context rather than an exact binary-matched control.
+
+| Static 60-second result | CFR | Adaptive, 500 ms heartbeat |
+| --- | ---: | ---: |
+| Recorder process CPU | 7.250 s / 0.990% | 3.969 s / 0.542% |
+| Peak private memory | 182.2 MiB | 181.5 MiB |
+| Peak working set | 178.3 MiB | 177.4 MiB |
+| Captured WGC frames | 465 | 307 |
+| GPU conversions | 463 | 307 |
+| Encoded video samples | 3,600 | 378 (306 content, 72 heartbeat) |
+| Video output size | 38.91 MB | 5.71 MB |
+| Writer losses | 0 | 0 |
+| Full decode and timestamp verification | Pass | Pass |
+
+In this single exploratory pair, adaptive submitted 89.5% fewer video samples,
+used 45.2% less measured recorder process CPU time, and produced an 85.3%
+smaller file. Peak private memory and working set were effectively unchanged.
+These measurements do not establish energy savings, and the static workload
+does not establish behavior for scrolling or motion. Battery percentage rose
+while charging; it is not an energy metric. CFR resource sampling was complete
+(61 samples over 61.008 s); adaptive sampling was complete (62 samples over
+61.004 s), and both CPU windows ended at recorder exit before verification.
+
+Both recording diagnostics report zero audio late frames, mixer drops,
+encoder/writer losses, CFR missed slots, capture drops, or queue drops. CFR
+accounting reconciled 3,600/3,600 video frames and 6,000/6,000 audio writer
+samples. Adaptive accounting reconciled 378/378 video samples and 6,012/6,012
+PCM blocks submitted to the writer (not AAC packets). The static workload had
+one requested/generated visual update and no misses, but the desktop pixel
+content was not independently held constant; the adaptive path treated the
+307 acquired WGC frames conservatively as changes. FFmpeg fully decoded the
+adaptive file; per-stream PTS/DTS were strictly
+increasing, and the verifier found no audio/video gaps, overlaps, or stop-cutoff
+boundary errors. Its audio stream ends 18.5 ms after video, within AAC/container
+padding allowance. This static workload has no decoded A/V marker sequence,
+so these results verify continuous audio timing, not marker synchronization.
+
+The adaptive sample's longest video duration was 501.650 ms, 1.650 ms beyond
+the nominal 500 ms heartbeat. The probe counted 66 refresh deadlines exceeded;
+the configured verifier allows one nominal 60 FPS frame beyond the heartbeat,
+so the file passed, but exact 500 ms heartbeat punctuality is not established.
+The clip had a 14.590 s maximum keyframe interval and an 8.775 s final unkeyed
+tail; FFmpeg seeks at 10, 30 and 55 seconds each decoded a frame. This does not
+establish long-recording keyframe behavior. No scrolling or motion pilot was
+started; review this static result before expanding the campaign.
+
 ## M4.2.0 feasibility validation record (historical)
 
 - Windows x64, Visual Studio 18 2026, Windows SDK 10.0.26100.0.
