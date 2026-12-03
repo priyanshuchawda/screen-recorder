@@ -277,6 +277,19 @@ target_compile_definitions(audio_mixer_allocation_benchmark PRIVATE
     WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE WINRT_LEAN_AND_MEAN
 )
 
+# Isolated Media Foundation AAC sink-writer experiment comparing fresh audio
+# samples/buffers with tracked sample reuse. Excluded from default builds.
+add_executable(mf_audio_sample_reuse_probe EXCLUDE_FROM_ALL
+    tools/benchmark/mf_audio_sample_reuse_probe.cpp
+)
+target_include_directories(mf_audio_sample_reuse_probe PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_definitions(mf_audio_sample_reuse_probe PRIVATE
+    WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE
+)
+target_link_libraries(mf_audio_sample_reuse_probe PRIVATE
+    mfplat mfreadwrite mfuuid ole32 psapi
+)
+
 # Packaging
 set(CPACK_PACKAGE_NAME "ScreenRecorder")
 set(CPACK_PACKAGE_VENDOR "ScreenRecorder")

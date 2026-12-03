@@ -697,3 +697,69 @@ maximum simultaneous lease count can be safely constrained or provisioned
 off-callback without capture misses. The local Release output is stored in
 `%TEMP%\nv12_surface_pool_release_touched.txt`; no raw GPU allocations or
 recordings are committed.
+
+## M5.6.2 Media Foundation audio sample reuse experiment
+
+The CFR and adaptive loops each prepare one 480-frame, 48 kHz stereo float
+sample every 10 ms. The current path calls `MFCreateSample` and
+`MFCreateMemoryBuffer`, locks the buffer, copies 3,840 PCM bytes, sets the
+current length and sample timing, then enqueues an owning `ComPtr<IMFSample>`.
+The independent writer calls `IMFSinkWriter::WriteSample` on its worker and
+releases its queued reference after that call; the sink writer may retain its
+own references. Therefore, returning from `WriteSample` is not used as a reuse
+signal.
+
+Microsoft documents `IMFTrackedSample::SetAllocator` as invoking the owner
+callback after other references to the sample have been released, and describes
+that callback as a way to identify reusable samples. The interface documentation
+describes tracked video samples, so this experiment tested its behavior rather
+than assuming audio support. An isolated Release executable,
+`mf_audio_sample_reuse_probe`, compared fresh sample+buffer creation against a
+16-entry pool of `MFCreateTrackedSample` samples with 48 kHz stereo float AAC
+sink-writer input. The sink writer used its default throttling, and all output
+was finalized and decoded with FFmpeg. Each process wrote five seconds (500
+blocks) to a temporary audio-only MP4; no WGC or desktop recording was involved.
+
+Four fresh and four tracked-pool runs were interleaved. The fresh path created
+500 samples and 500 buffers per run. The pool created 16 tracked samples and 16
+buffers once, then received exactly 500 release callbacks, with a maximum of 16
+samples outstanding. This directly exercised downstream retention and a safe
+reuse point on this machine and Windows configuration. It does not establish
+that every Media Foundation transform supports or behaves identically with
+tracked audio samples.
+
+All eight AAC files finalized successfully, had matching stream metadata and
+packet counts (48 kHz stereo AAC, 235 packets, approximately 5.0133 seconds),
+and fully decoded. The decoded float PCM SHA-256 was identical for every run:
+`5E32C5941179998FD5C8B86901939F96A434296B27E01019B79681B5AD43B61C`.
+
+| Measure, four-run median unless noted | Fresh sample and buffer | Tracked pool of 16 |
+| --- | ---: | ---: |
+| Sample creations per 500 blocks | 500 | 16 |
+| Buffer creations per 500 blocks | 500 | 16 |
+| Factory/pool construction time | 1.089 ms total | 0.057 ms total |
+| Producer-thread cycles over submission loop | 5.80 million | 15.33 million |
+| Process cycles over submission loop | 16.12 million | 302.38 million |
+| Maximum outstanding tracked samples | n/a | 16 |
+| Release callbacks after sink use | n/a | 500/500 |
+
+The pool sharply reduces object creation calls and measured construction time,
+but both producer-thread and process cycles were higher, especially with tracked
+callbacks. `IMFMediaBuffer::Lock`/`Unlock`, the 3,840-byte `memcpy`, and sample
+metadata operations were measured separately; short-run timing ranges were
+noisy, so these figures are exploratory and do not predict whole-recorder CPU
+or energy changes. Private bytes and working set did not show a reliable
+reduction; the pool keeps buffers resident. The fresh path's 500 buffer payloads
+represent 1.92 MB of cumulative allocation capacity per five-second run, not
+1.92 MB of additional simultaneous memory. MF internal heap allocations were
+not counted, so object-creation API counts are not reported as total allocator
+calls or bytes.
+
+The raw JSON and MP4/decoded artifacts remain outside Git under
+`%TEMP%\sr-mf-audio-reuse-final2-ca0bf64cefaf4aaea8c4efa006244efa`. The probe
+is excluded from default builds. The experiment supports **no production
+reuse change**: the current factory cost is small, while the tracked pool adds
+callback and ownership complexity and higher measured cycles. Keep fresh
+per-block samples and buffers unless a later whole-recorder profile establishes
+a meaningful benefit with a simpler lifetime-safe mechanism. No audio timing,
+AAC, recording quality, MuxWriter, or production ownership behavior changed.
