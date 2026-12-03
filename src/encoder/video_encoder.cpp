@@ -19,6 +19,9 @@
 #include <algorithm>
 #include <cstdlib>
 #include <atomic>
+#ifdef SR_LOCAL_VFR_PROBE
+#include <cstdio>
+#endif
 
 #pragma comment(lib, "mfplat.lib")
 #pragma comment(lib, "mfuuid.lib")
@@ -140,38 +143,189 @@ static HRESULT ConfigureInputType(IMFTransform* mft,
     return mft->SetInputType(0, in_type.Get(), 0);
 }
 
+#ifdef SR_LOCAL_VFR_PROBE
+static std::wstring CodecVariantText(const VARIANT& value) {
+    switch (value.vt) {
+    case VT_EMPTY: return L"empty";
+    case VT_BOOL: return value.boolVal == VARIANT_TRUE ? L"true" : L"false";
+    case VT_UI1: return std::to_wstring(value.bVal);
+    case VT_I2: return std::to_wstring(value.iVal);
+    case VT_UI2: return std::to_wstring(value.uiVal);
+    case VT_I4: return std::to_wstring(value.lVal);
+    case VT_UI4: return std::to_wstring(value.ulVal);
+    case VT_I8: return std::to_wstring(value.llVal);
+    case VT_UI8: return std::to_wstring(value.ullVal);
+    case VT_R4: return std::to_wstring(value.fltVal);
+    case VT_R8: return std::to_wstring(value.dblVal);
+    default: return L"unsupported_variant_type";
+    }
+}
+
+static void LogCodecProperty(ICodecAPI* codec_api, REFGUID key,
+                             const wchar_t* name, const VARIANT* requested) {
+    if (!codec_api) return;
+    const HRESULT supported_hr = codec_api->IsSupported(&key);
+    const HRESULT modifiable_hr = codec_api->IsModifiable(&key);
+    VARIANT before{};
+    const HRESULT before_hr = codec_api->GetValue(&key, &before);
+    VARIANT min_value{}, max_value{}, step{};
+    const HRESULT range_hr = codec_api->GetParameterRange(
+        &key, &min_value, &max_value, &step);
+    VARIANT* supported_values = nullptr;
+    ULONG supported_value_count = 0;
+    const HRESULT values_hr = codec_api->GetParameterValues(
+        &key, &supported_values, &supported_value_count);
+    std::wstring values_text;
+    if (SUCCEEDED(values_hr) && supported_values) {
+        for (ULONG i = 0; i < supported_value_count; ++i) {
+            if (!values_text.empty()) values_text += L",";
+            values_text += CodecVariantText(supported_values[i]);
+        }
+    }
+
+    HRESULT set_hr = E_NOTIMPL;
+    VARIANT after{};
+    HRESULT after_hr = E_NOTIMPL;
+    if (requested) {
+        set_hr = codec_api->SetValue(&key, const_cast<VARIANT*>(requested));
+        after_hr = codec_api->GetValue(&key, &after);
+    }
+
+    std::wprintf(L"event=codecapi_property name=%s supported_hr=0x%08X modifiable_hr=0x%08X before_hr=0x%08X before_vt=%u before=%s range_hr=0x%08X min_vt=%u min=%s max_vt=%u max=%s step_vt=%u step=%s values_hr=0x%08X values=%s requested_vt=%u requested=%s set_hr=0x%08X readback_hr=0x%08X readback_vt=%u readback=%s\n",
+        name, static_cast<unsigned>(supported_hr), static_cast<unsigned>(modifiable_hr),
+        static_cast<unsigned>(before_hr), before.vt, CodecVariantText(before).c_str(),
+        static_cast<unsigned>(range_hr), min_value.vt, CodecVariantText(min_value).c_str(),
+        max_value.vt, CodecVariantText(max_value).c_str(), step.vt,
+        CodecVariantText(step).c_str(), static_cast<unsigned>(values_hr),
+        values_text.empty() ? L"none_or_unavailable" : values_text.c_str(),
+        requested ? requested->vt : 0,
+        requested ? CodecVariantText(*requested).c_str() : L"not_requested",
+        static_cast<unsigned>(set_hr), static_cast<unsigned>(after_hr), after.vt,
+        requested ? CodecVariantText(after).c_str() : L"not_requested");
+
+    VariantClear(&before);
+    VariantClear(&min_value);
+    VariantClear(&max_value);
+    VariantClear(&step);
+    VariantClear(&after);
+    if (supported_values) {
+        for (ULONG i = 0; i < supported_value_count; ++i) VariantClear(&supported_values[i]);
+        CoTaskMemFree(supported_values);
+    }
+}
+
+static void LogProbeOutputType(IMFTransform* mft) {
+    ComPtr<IMFMediaType> type;
+    const HRESULT type_hr = mft->GetOutputCurrentType(0, &type);
+    if (FAILED(type_hr) || !type) {
+        std::wprintf(L"event=encoder_output_type_readback hr=0x%08X\n", static_cast<unsigned>(type_hr));
+        return;
+    }
+    UINT32 profile = 0, level = 0, bitrate = 0, width = 0, height = 0;
+    UINT32 fps_num = 0, fps_den = 0;
+    const HRESULT profile_hr = type->GetUINT32(MF_MT_MPEG2_PROFILE, &profile);
+    const HRESULT level_hr = type->GetUINT32(MF_MT_MPEG2_LEVEL, &level);
+    const HRESULT bitrate_hr = type->GetUINT32(MF_MT_AVG_BITRATE, &bitrate);
+    const HRESULT size_hr = MFGetAttributeSize(type.Get(), MF_MT_FRAME_SIZE, &width, &height);
+    const HRESULT fps_hr = MFGetAttributeRatio(type.Get(), MF_MT_FRAME_RATE, &fps_num, &fps_den);
+    std::wprintf(L"event=encoder_output_type_readback hr=0x%08X profile_hr=0x%08X profile=%u level_hr=0x%08X level=%u bitrate_hr=0x%08X bitrate_bps=%u size_hr=0x%08X width=%u height=%u fps_hr=0x%08X fps_num=%u fps_den=%u\n",
+        static_cast<unsigned>(type_hr), static_cast<unsigned>(profile_hr), profile,
+        static_cast<unsigned>(level_hr), level, static_cast<unsigned>(bitrate_hr), bitrate,
+        static_cast<unsigned>(size_hr), width, height, static_cast<unsigned>(fps_hr), fps_num, fps_den);
+}
+
+static std::wstring LocalCodecExperiment() {
+    wchar_t* value = nullptr;
+    size_t value_length = 0;
+    if (_wdupenv_s(&value, &value_length, L"SR_CODEC_EXPERIMENT") != 0 || !value) {
+        return L"baseline";
+    }
+    std::wstring result(value);
+    std::free(value);
+    return result;
+}
+#endif
+
 // Apply encoder codec attributes (CBR, low-latency, no B-frames, ~1s GOP)
 static void ApplyEncoderAttributes(IMFTransform* mft, uint32_t fps,
                                    uint32_t bitrate, bool is_hw)
 {
     ComPtr<ICodecAPI> codec_api;
-    if (FAILED(mft->QueryInterface(IID_PPV_ARGS(&codec_api)))) return;
+    const HRESULT codec_api_hr = mft->QueryInterface(IID_PPV_ARGS(&codec_api));
+    if (FAILED(codec_api_hr)) {
+#ifdef SR_LOCAL_VFR_PROBE
+        std::wprintf(L"event=codecapi_interface hr=0x%08X is_hw=%u\n",
+                    static_cast<unsigned>(codec_api_hr), is_hw ? 1u : 0u);
+#endif
+        return;
+    }
+
+#ifdef SR_LOCAL_VFR_PROBE
+    const auto experiment = LocalCodecExperiment();
+    auto set_value = [&](REFGUID key, const wchar_t* name, VARIANT& value) {
+        LogCodecProperty(codec_api.Get(), key, name, &value);
+    };
+#else
+    auto set_value = [&](REFGUID key, const wchar_t*, VARIANT& value) {
+        codec_api->SetValue(&key, &value);
+    };
+#endif
 
     // Rate control mode: CBR
     VARIANT v{};
     v.vt   = VT_UI4;
     v.ulVal = eAVEncCommonRateControlMode_CBR;
-    codec_api->SetValue(&CODECAPI_AVEncCommonRateControlMode, &v);
+    set_value(CODECAPI_AVEncCommonRateControlMode, L"rate_control", v);
 
     // Bitrate
     v.vt   = VT_UI4;
     v.ulVal = bitrate;
-    codec_api->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
+    set_value(CODECAPI_AVEncCommonMeanBitRate, L"mean_bitrate", v);
 
     // Low latency
     v.vt      = VT_BOOL;
     v.boolVal = VARIANT_TRUE;
-    codec_api->SetValue(&CODECAPI_AVLowLatencyMode, &v);
+#ifdef SR_LOCAL_VFR_PROBE
+    if (experiment == L"low_latency_off") v.boolVal = VARIANT_FALSE;
+#endif
+    set_value(CODECAPI_AVLowLatencyMode, L"low_latency", v);
 
     // No B-frames
     v.vt   = VT_UI4;
     v.ulVal = 0;
-    codec_api->SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &v);
+#ifdef SR_LOCAL_VFR_PROBE
+    if (experiment == L"bframes_2") v.ulVal = 2;
+#endif
+    set_value(CODECAPI_AVEncMPVDefaultBPictureCount, L"b_frames", v);
 
     // GOP size = 1 * fps (about 1 second)
     v.vt   = VT_UI4;
     v.ulVal = fps;
-    codec_api->SetValue(&CODECAPI_AVEncMPVGOPSize, &v);
+#ifdef SR_LOCAL_VFR_PROBE
+    if (experiment == L"gop_2s") v.ulVal = fps * 2;
+#endif
+    set_value(CODECAPI_AVEncMPVGOPSize, L"gop_frames", v);
+
+#ifdef SR_LOCAL_VFR_PROBE
+    if (experiment == L"quality_speed_0") {
+        v.vt = VT_UI4;
+        v.ulVal = 0;
+        set_value(CODECAPI_AVEncCommonQualityVsSpeed, L"quality_vs_speed", v);
+    } else {
+        LogCodecProperty(codec_api.Get(), CODECAPI_AVEncCommonQualityVsSpeed,
+                         L"quality_vs_speed", nullptr);
+    }
+    LogCodecProperty(codec_api.Get(), CODECAPI_AVEncCommonMaxBitRate,
+                     L"maximum_bitrate", nullptr);
+    LogCodecProperty(codec_api.Get(), CODECAPI_AVEncCommonBufferSize,
+                     L"rate_control_buffer_size", nullptr);
+    LogCodecProperty(codec_api.Get(), CODECAPI_AVEncVideoMaxNumRefFrame,
+                     L"maximum_reference_frames", nullptr);
+    LogCodecProperty(codec_api.Get(), CODECAPI_AVEncNumWorkerThreads,
+                     L"encoder_worker_threads", nullptr);
+    std::wprintf(L"event=codecapi_experiment name=%s is_hw=%u gop_frames_requested=%u\n",
+        experiment.c_str(), is_hw ? 1u : 0u, fps);
+#endif
 
     (void)is_hw;
 }
@@ -280,6 +434,9 @@ bool VideoEncoder::try_init_hw(const EncoderProfile& profile,
         }
 
         ApplyEncoderAttributes(mft.Get(), profile.fps, profile.bitrate_bps, true);
+#ifdef SR_LOCAL_VFR_PROBE
+        LogProbeOutputType(mft.Get());
+#endif
 
         MFT_OUTPUT_STREAM_INFO output_stream_info{};
         hr = mft->GetOutputStreamInfo(0, &output_stream_info);

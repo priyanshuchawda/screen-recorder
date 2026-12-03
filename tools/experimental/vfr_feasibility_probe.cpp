@@ -4,7 +4,9 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -35,6 +37,7 @@ struct InputFrame {
     int64_t duration = 0;
     uint8_t luma = 64;
     std::string phase;
+    uint32_t ordinal = 0;
 };
 
 struct EncodedFrame {
@@ -52,7 +55,7 @@ bool parse_refresh_ms(const wchar_t* value, uint32_t& refresh_ms) {
     wchar_t* end = nullptr;
     const unsigned long parsed = wcstoul(value, &end, 10);
     if (!end || *end != L'\0' ||
-        (parsed != 250 && parsed != 500 && parsed != 1000 && parsed != 2000)) {
+        (parsed != 17 && parsed != 250 && parsed != 500 && parsed != 1000 && parsed != 2000)) {
         return false;
     }
     refresh_ms = static_cast<uint32_t>(parsed);
@@ -61,21 +64,21 @@ bool parse_refresh_ms(const wchar_t* value, uint32_t& refresh_ms) {
 
 std::vector<InputFrame> make_schedule(uint32_t refresh_ms) {
     const int64_t refresh_ticks = static_cast<int64_t>(refresh_ms) * 10'000;
-    constexpr int64_t fast_ticks = 100 * 10'000;
     std::vector<InputFrame> frames;
 
     auto append_periodic = [&](int64_t begin, int64_t end, uint8_t luma,
                                const char* phase) {
+        uint32_t ordinal = 0;
         for (int64_t pts = begin; pts < end; pts += refresh_ticks) {
-            frames.push_back({pts, 0, luma, phase});
+            frames.push_back({pts, 0, luma, phase, ordinal++});
         }
     };
     auto append_rapid = [&](int64_t begin, int64_t end, const char* phase,
                             uint32_t phase_offset) {
         uint32_t ordinal = 0;
-        for (int64_t pts = begin; pts < end; pts += fast_ticks, ++ordinal) {
+        for (int64_t pts = begin; pts < end; pts += refresh_ticks, ++ordinal) {
             const uint8_t luma = static_cast<uint8_t>(48 + ((ordinal + phase_offset) % 6) * 32);
-            frames.push_back({pts, 0, luma, phase});
+            frames.push_back({pts, 0, luma, phase, ordinal});
         }
     };
 
@@ -96,7 +99,7 @@ std::vector<InputFrame> make_schedule(uint32_t refresh_ms) {
 }
 
 HRESULT create_nv12_texture(ID3D11Device* device, ID3D11DeviceContext* context,
-                            uint8_t luma, ComPtr<ID3D11Texture2D>& texture) {
+                            const InputFrame& frame, ComPtr<ID3D11Texture2D>& texture) {
     if (!device || !context) return E_POINTER;
     D3D11_TEXTURE2D_DESC desc{};
     desc.Width = kWidth;
@@ -112,8 +115,30 @@ HRESULT create_nv12_texture(ID3D11Device* device, ID3D11DeviceContext* context,
     if (FAILED(hr)) return hr;
 
     const size_t y_bytes = static_cast<size_t>(kWidth) * kHeight;
-    std::vector<uint8_t> pixels(y_bytes + y_bytes / 2, 128);
-    std::fill(pixels.begin(), pixels.begin() + static_cast<ptrdiff_t>(y_bytes), luma);
+    static thread_local std::vector<uint8_t> pixels(y_bytes + y_bytes / 2, 128);
+    std::fill(pixels.begin(), pixels.begin() + static_cast<ptrdiff_t>(y_bytes), frame.luma);
+    std::fill(pixels.begin() + static_cast<ptrdiff_t>(y_bytes), pixels.end(), static_cast<uint8_t>(128));
+    const bool scrolling = frame.phase == "rapid_a";
+    const bool motion = frame.phase == "rapid_b";
+    const uint32_t scroll_offset = (frame.ordinal * 7) % kHeight;
+    const uint32_t box_x = (frame.ordinal * 19) % kWidth;
+    const uint32_t box_y = kHeight / 3 + (frame.ordinal % 11) * 3;
+    for (uint32_t y = 0; y < kHeight; ++y) {
+        auto* row = pixels.data() + static_cast<size_t>(y) * kWidth;
+        const uint32_t content_y = scrolling ? (y + scroll_offset) % kHeight : y;
+        const bool text_line = (content_y % 40) >= 8 && (content_y % 40) <= 12;
+        if (text_line) {
+            for (uint32_t x = 48; x < kWidth - 48; ++x) {
+                const bool glyph = ((x / 9 + content_y / 3) % 7) != 0;
+                if (glyph && x % 37 < 24) row[x] = 38;
+            }
+        }
+        if (motion && y >= box_y && y < box_y + 96) {
+            for (uint32_t x = box_x; x < (std::min)(kWidth, box_x + 192); ++x) {
+                row[x] = static_cast<uint8_t>(235 - frame.luma / 2);
+            }
+        }
+    }
     context->UpdateSubresource(texture.Get(), 0, nullptr, pixels.data(), kWidth,
                                static_cast<UINT>(pixels.size()));
     return S_OK;
@@ -178,12 +203,12 @@ struct RuntimeGuard {
 
 int wmain(int argc, wchar_t** argv) {
     if (argc != 4 || wcscmp(argv[1], L"--refresh-ms") != 0) {
-        std::wcerr << L"Usage: vfr_feasibility_probe.exe --refresh-ms 250|500|1000|2000 <output.mp4>\n";
+        std::wcerr << L"Usage: vfr_feasibility_probe.exe --refresh-ms 17|250|500|1000|2000 <output.mp4>\n";
         return 2;
     }
     uint32_t refresh_ms = 0;
     if (!parse_refresh_ms(argv[2], refresh_ms)) {
-        std::wcerr << L"Refresh interval must be 250, 500, 1000, or 2000 ms.\n";
+        std::wcerr << L"Refresh interval must be 17, 250, 500, 1000, or 2000 ms.\n";
         return 2;
     }
     const std::wstring output_path = argv[3];
@@ -222,11 +247,14 @@ int wmain(int argc, wchar_t** argv) {
     profile.gop_seconds = 1;
 
     sr::VideoEncoder encoder;
+    const auto encoder_init_begin = std::chrono::steady_clock::now();
     if (!encoder.initialize(profile, hardware.dxgi_device_manager.Get(),
                             hardware.d3d_device.Get(), hardware.d3d_context.Get())) {
         std::wcerr << L"VideoEncoder initialization failed.\n";
         return 5;
     }
+    const auto encoder_init_us = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - encoder_init_begin).count();
     if (encoder.mode() != sr::EncoderMode::HardwareMFT) {
         std::wcerr << L"Hardware MFT unavailable; software fallback is rejected for this feasibility test.\n";
         return 6;
@@ -235,8 +263,12 @@ int wmain(int argc, wchar_t** argv) {
     const auto schedule = make_schedule(refresh_ms);
     std::vector<EncodedFrame> encoded;
     encoded.reserve(schedule.size());
+    uint64_t texture_create_update_us = 0;
+    uint64_t input_submit_call_us = 0;
+    uint64_t capacity_wait_us = 0;
     for (const auto& frame : schedule) {
         const auto wait_started = GetTickCount64();
+        const auto capacity_wait_begin = std::chrono::steady_clock::now();
         while (!encoder.input_capacity_available()) {
             if (!collect_async_outputs(encoder, encoded) || GetTickCount64() - wait_started > 5'000) {
                 std::wcerr << L"Timed out waiting for hardware encoder input capacity.\n";
@@ -245,10 +277,15 @@ int wmain(int argc, wchar_t** argv) {
             }
             Sleep(1);
         }
+        capacity_wait_us += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - capacity_wait_begin).count());
 
         ComPtr<ID3D11Texture2D> texture;
+        const auto texture_begin = std::chrono::steady_clock::now();
         hr = create_nv12_texture(hardware.d3d_device.Get(), hardware.d3d_context.Get(),
-                                 frame.luma, texture);
+                                 frame, texture);
+        texture_create_update_us += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - texture_begin).count());
         if (FAILED(hr)) {
             std::wcerr << L"NV12 texture creation/update failed: 0x" << std::hex << hr << L"\n";
             encoder.shutdown();
@@ -257,12 +294,15 @@ int wmain(int argc, wchar_t** argv) {
         auto slot = std::make_shared<sr::TextureSurfaceSlot>();
         auto lease = std::make_shared<sr::TextureSurfaceLease>(slot);
         ComPtr<IMFSample> synchronous_output;
+        const auto submit_begin = std::chrono::steady_clock::now();
         if (!encoder.encode_frame_vfr_probe(texture.Get(), frame.pts, frame.duration,
                                              synchronous_output, std::move(lease))) {
             std::wcerr << L"Hardware MFT rejected frame at PTS " << frame.pts << L".\n";
             encoder.shutdown();
             return 9;
         }
+        input_submit_call_us += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - submit_begin).count());
         if (synchronous_output) {
             sr::VideoEncoder::AsyncEncodedOutput output{};
             output.sample = std::move(synchronous_output);
@@ -277,11 +317,14 @@ int wmain(int argc, wchar_t** argv) {
     }
 
     std::vector<sr::VideoEncoder::AsyncEncodedOutput> drained;
+    const auto drain_begin = std::chrono::steady_clock::now();
     if (!encoder.flush(drained)) {
         std::wcerr << L"Hardware MFT drain failed.\n";
         encoder.shutdown();
         return 11;
     }
+    const auto encoder_drain_us = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - drain_begin).count();
     for (auto& output : drained) encoded.push_back({std::move(output)});
     if (!collect_async_outputs(encoder, encoded)) {
         std::wcerr << L"Hardware MFT worker failed after drain.\n";
@@ -403,11 +446,15 @@ int wmain(int argc, wchar_t** argv) {
     csv.close();
 
     const auto file_size = std::filesystem::file_size(output_path, fs_error);
+    char* codec_experiment = nullptr;
+    size_t codec_experiment_length = 0;
+    _dupenv_s(&codec_experiment, &codec_experiment_length, "SR_CODEC_EXPERIMENT");
     std::ofstream json(output_path + L".probe.json", std::ios::binary | std::ios::trunc);
     json << "{\n"
          << "  \"build_commit\": \"" << narrow(SR_BUILD_COMMIT) << "\",\n"
          << "  \"build_tree_state\": \"" << narrow(SR_BUILD_TREE_STATE) << "\",\n"
          << "  \"configuration\": \"" << narrow(SR_BUILD_CONFIGURATION) << "\",\n"
+         << "  \"codec_experiment\": \"" << (codec_experiment ? codec_experiment : "baseline") << "\",\n"
          << "  \"profile\": \"1280x720@60,5000000\",\n"
          << "  \"d3d_adapter\": \"" << narrow(hardware.adapter_name) << "\",\n"
          << "  \"refresh_ms\": " << refresh_ms << ",\n"
@@ -423,8 +470,19 @@ int wmain(int argc, wchar_t** argv) {
          << "  \"writer_losses\": " << writer_stats.write_failures << ",\n"
          << "  \"encoder_accepted_inputs\": " << encoder_stats.input_samples_accepted << ",\n"
          << "  \"encoder_outputs\": " << encoder_stats.output_samples_produced << ",\n"
+         << "  \"encoder_pending_inputs_peak\": " << encoder_stats.pending_inputs_high_watermark << ",\n"
+         << "  \"encoder_queue_residence_p95_us\": " << encoder_stats.async_input_queue_residence_us.p95_upper_us << ",\n"
+         << "  \"encoder_process_input_p95_us\": " << encoder_stats.async_process_input_us.p95_upper_us << ",\n"
+         << "  \"encoder_process_output_p95_us\": " << encoder_stats.async_process_output_us.p95_upper_us << ",\n"
+         << "  \"encoder_accept_to_output_p95_us\": " << encoder_stats.async_accept_to_output_us.p95_upper_us << ",\n"
+         << "  \"encoder_init_us\": " << encoder_init_us << ",\n"
+         << "  \"encoder_input_submit_call_total_us\": " << input_submit_call_us << ",\n"
+         << "  \"input_texture_create_update_total_us\": " << texture_create_update_us << ",\n"
+         << "  \"encoder_capacity_wait_total_us\": " << capacity_wait_us << ",\n"
+         << "  \"encoder_drain_us\": " << encoder_drain_us << ",\n"
          << "  \"output_bytes\": " << (fs_error ? 0 : file_size) << "\n"
          << "}\n";
+    std::free(codec_experiment);
     if (!json) {
         std::wcerr << L"Could not write JSON summary.\n";
         return 18;

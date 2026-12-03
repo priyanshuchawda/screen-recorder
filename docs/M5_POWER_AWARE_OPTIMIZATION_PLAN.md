@@ -840,3 +840,115 @@ excluded from default builds and has no recording or desktop-capture path. No
 production code, encoder setting, power configuration, or installed app was
 changed. The existing source evidence and single matched motion run are not
 proof of zero conversion waste under all queue-pressure workloads.
+
+## M5.4.1 Quick Sync encoder configuration audit
+
+The active Release hardware inventory and synthetic VFR probe were run on the
+Intel Iris Xe adapter (`LUID 0000C183`) using the Intel Quick Sync H.264 MFT
+(`{4BE8D3C0-0515-4A37-AD55-E4BAE19AF471}`). Adapter-filtered `MFTEnum2`
+enumeration returned two H.264 candidates and associated this MFT with the
+active adapter. The existing global `MFTEnumEx` production path selected the
+same CLSID. Adapter filtering is therefore confirmed for this device, but no
+selection-path replacement is justified. The inventory also found an Intel
+hardware HEVC MFT (`{BC10864D-2B34-408F-912A-102B1B867B6C}`); this is enumeration
+only, not HEVC profile negotiation or an application recording path.
+
+The probe-only `ICodecAPI` audit recorded `IsSupported`, `IsModifiable`, current
+value, range/enumeration query result, SetValue HRESULT, and post-set readback.
+On this Intel MFT, the current configuration was accepted and read back:
+
+| Property | Probe request | Intel MFT result | Interpretation |
+| --- | --- | --- | --- |
+| H.264 profile | Main in output media type | Main (`77`) read back | Confirmed |
+| Output level | Not explicitly set | No level attribute in current MF media type; encoded MP4 reports level 3.2 | Bitstream/container report is separate from MF type attribute |
+| Rate control | CBR (`0`) | Supported/modifiable; SetValue `S_OK`; readback `0` | Accepted |
+| Mean bitrate | 5,000,000 bit/s | Supported/modifiable; SetValue `S_OK`; readback `5,000,000` | Accepted |
+| Low latency | `true` | Supported/modifiable; previous value `false`; SetValue `S_OK`; readback `true` | Accepted |
+| B-picture count | `0` | Supported/modifiable; SetValue `S_OK`; readback `0` | Accepted |
+| GOP size | 60 pictures at nominal 60 FPS | Supported/modifiable; previous value `128`; SetValue `S_OK`; readback `60` | Accepted as picture-count policy |
+| Quality versus speed | Default left unchanged | Supported/modifiable; current value `50` | Driver reports `GetParameterRange` as `E_NOTIMPL` |
+| Maximum bitrate | Query only | Supported; `IsModifiable` returned `S_FALSE`; no current value or range | Not available to set/read back |
+| Rate-control buffer size | Query only | Supported/modifiable; current value `0`; range query returned `E_NOTIMPL` | No alternative value was selected |
+| Maximum reference frames | Query only | Supported/modifiable; no current value; range `0..16`, step `1` | No alternative value was selected |
+| Worker-thread count | Query only | `IsSupported` returned `E_NOTIMPL` | Not exposed by this MFT |
+
+For several properties the driver returned `E_NOTIMPL` for range/value queries,
+or reported no current value. That is missing capability metadata, not a
+failed configuration. The probe did not infer an effective value where
+readback was absent. Microsoft documents the separate range and enumerated-
+value query paths in [`ICodecAPI::GetParameterRange`](https://learn.microsoft.com/en-us/windows/win32/api/strmif/nf-strmif-icodecapi-getparameterrange).
+
+An excluded local probe variant added a deterministic 12-second, 708-input
+sequence at a 17 ms cadence: stationary document-like scenes, scrolling, and a
+moving object. It used 1280x720 NV12, nominal 60 FPS and 5 Mbps H.264, then
+drained the asynchronous MFT and wrote continuous silent audio for MP4
+verification. The four one-shot variants all accepted and wrote 708/708 video
+samples and 1,200 PCM blocks with zero writer losses. Each MP4 was 12.000 s,
+7,038,586 bytes, and fully decoded. These runs are a bounded settings and
+integrity check, not a repeatable throughput benchmark: process CPU includes
+synthetic texture preparation and mux writing, and the inputs were submitted
+faster than real time.
+
+| Variant | Process CPU / wall time | Decoded video comparison | Keyframes |
+| --- | ---: | --- | --- |
+| Existing baseline | 2.281 s / 3.278 s | Reference | 12 I, 696 P, 0 B |
+| Quality/speed = 0 | 1.984 s / 3.497 s | PSNR 68.94 dB vs baseline | Same positions/count |
+| Low latency = false | 2.031 s / 2.300 s | Decoded frame hashes identical to baseline | Same positions/count |
+| B-picture count = 2 | 1.750 s / 3.468 s | Decoded frame hashes identical to baseline | Still 0 B frames |
+
+The process timing differences are single-run noise-sensitive totals, not
+encoder-only CPU time. No speed improvement is established. The QvS candidate
+changed decoded pixels slightly but remained highly similar in this synthetic
+comparison; its identical file size is consistent with the configured CBR
+target and is not itself a quality measure. Low-latency-off and B-frame
+readback changes did not change the decoded picture sequence, and the B-frame
+request produced no B pictures. Property readback therefore does not prove
+that a requested feature changed encoder behavior.
+
+FFprobe found 708 packets per file with strictly increasing video PTS and DTS.
+The actual keyframe intervals were about 1.008–1.020 s, with a final unkeyed
+tail of 0.807 s. The default FFmpeg decode-to-null command printed two
+non-monotonic decoded-frame output timestamp warnings, but packet timestamp
+inspection showed no packet-order issue and full decode exited successfully.
+Using passthrough output frame timing avoided those null-mux warnings. Keep
+those decoder-output warnings distinct from encoded packet DTS validation.
+
+`EncoderProfile::gop_seconds` is present in the profile type, but the current
+attribute path sets `CODECAPI_AVEncMPVGOPSize` from nominal FPS instead. That
+property counts pictures rather than elapsed media time. The integrated
+adaptive controller separately forces a keyframe on resume; the bounded probe
+does not establish long-static keyframe spacing in sparse adaptive media.
+Keep the existing GOP configuration for now, and evaluate explicit
+elapsed-media-time keyframe requests using encoded keyframe output before any
+policy change. Microsoft's [H.264 encoder property reference](https://learn.microsoft.com/en-us/windows/win32/medfound/h-264-video-encoder)
+describes the quality/speed and GOP properties; the [`MFT_ENUM_ADAPTER_LUID`
+attribute](https://learn.microsoft.com/en-us/windows/win32/medfound/mft-enum-adapter-luid)
+is the documented adapter-filtering input to `MFTEnum2`.
+
+Intel oneVPL, HEVC recording and D3D12 Video were not adopted. No `vpl-inspect`
+or `onevpl-info` command was installed, while the existing driver MFT already
+provided Quick Sync H.264 and enumerated an HEVC candidate. Intel describes
+oneVPL as a separate API/runtime option with device discovery and video
+processing/encoding capabilities ([oneVPL overview](https://www.intel.com/content/www/us/en/developer/articles/technical/overview-of-onevpl-examples-and-tools.html));
+no measured benefit here warrants adding a second backend. D3D12 Video would
+also require a new encoding and ownership path without an identified limitation
+in the current MFT.
+
+No production encoder settings, backend selection, recording behavior, user
+power settings, installed app, shortcut, or `main` branch changed. Probe raw
+media and logs remain local outside Git under
+`%LOCALAPPDATA%\\Temp\\ScreenRecorder-M5-QuickSync-20261204`. A post-change
+probe rerun was deferred after the local read-only inventory reported battery
+at 23%, below the project's 30% battery testing floor; the existing four
+probe outputs predate the final timing-field addition. Debug and Release
+regression suites were rebuilt and passed 467/467 each. Retain the existing
+Quick Sync configuration and move to another measured optimization; revisit
+encoder tuning only with repeatable, encoder-attributed measurements or a
+quality/compatibility defect.
+
+The MP4 sidecars identify source commit `c3b45ed` and a dirty local tree; an
+executable hash was not captured for the four runs. The final excluded probe
+build adds initialization, texture-preparation, capacity-wait, input-call,
+drain, and encoder histogram fields for the next eligible run, but those new
+fields have not yet been collected. Re-run only when the machine is on AC or
+above the existing battery floor, and record the executable hash then.

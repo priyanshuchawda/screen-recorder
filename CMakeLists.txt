@@ -183,7 +183,7 @@ add_library(screen_recorder_vfr_probe_core STATIC EXCLUDE_FROM_ALL ${SCREEN_RECO
 add_dependencies(screen_recorder_vfr_probe_core refresh_build_info)
 target_include_directories(screen_recorder_vfr_probe_core PUBLIC ${CMAKE_SOURCE_DIR}/src PRIVATE ${SCREEN_RECORDER_GENERATED_DIR})
 target_compile_definitions(screen_recorder_vfr_probe_core PUBLIC SR_LOCAL_VFR_PROBE)
-target_link_libraries(screen_recorder_vfr_probe_core PUBLIC ${WIN_LIBS})
+target_link_libraries(screen_recorder_vfr_probe_core PUBLIC ${WIN_LIBS} oleaut32)
 
 add_executable(vfr_feasibility_probe EXCLUDE_FROM_ALL
     tools/experimental/vfr_feasibility_probe.cpp
