@@ -382,3 +382,107 @@ pipeline wait, but did not identify a dominant application bottleneck. Driver
 symbols and per-core frequency/P/E-core placement remained unresolved. Do not
 repeat the same pair or implement allocation pooling without a new measurement
 hypothesis.
+
+## 2026-12-03 long battery recording: deadline incident
+
+The user-produced recording `ScreenRec_2026-12-03_18-08-36.mp4` was made by the
+clean `e4a6645` Release desktop build in Normal/CFR mode at 1280x720, 30 FPS,
+5 Mbps, using Intel Quick Sync H.264. It ran for 1,952.448 seconds (32m32s)
+while unplugged. Battery fell from 35% to 14%; Windows Energy Saver changed from
+Off to On at 21% battery. This is useful incidental Windows Energy Saver
+evidence, not a controlled power-transition or energy-efficiency benchmark.
+
+The MP4 was independently decoded in full with FFmpeg. It contains 58,566 video
+frames and 91,521 AAC packets. The diagnostics report exact encoder input/output
+accounting of 58,566/58,566 and writer accounting of 253,809/253,809 total
+accepted/written samples, comprising 58,566 video samples and 195,243 mixed PCM
+submissions. The latter count is not an AAC packet count. The writer reported
+zero rejections, discards, sink failures, or drain timeouts; capture queue drops
+and encoder backpressure were zero. All capture-surface leases were released at
+shutdown (peak 3 of 18). The recording is nevertheless classified `incomplete`
+because seven scheduled CFR deadlines were missed: 7 of 58,566 slots (0.012%).
+The saved file remains useful and playable; playability does not erase that
+reliability result.
+
+There were 389 periodic resource samples. Recalculation from those rows gives
+3.943% average normalized recorder CPU, 191.3 MB average and 200 MB peak private
+memory, 199.6 MB average and 208 MB peak working set, and about 80.2 MB average
+process DXGI local-memory usage. The lowest sampled available system RAM was
+2,509 MB and sampled system memory load ranged from 80% to 84%. Average capture
+arrival rate was about 17.9 FPS; the controller scheduled 58,566 CFR frames,
+including 23,816 repeated-image submissions. These are process/resource
+measurements, not GPU utilization or energy measurements.
+
+The seven misses form one concentrated incident at 18:29:23.491 and
+18:29:23.524, approximately 52 seconds before Energy Saver was observed On at
+18:30:15.291. The two incident records account for six and one missed slots.
+At both records encoder capacity was available, no backpressure had occurred,
+the encoder pending-input count was zero, and the video queue was empty or had
+one item. Timer availability was true at both session boundaries; aggregate
+deadline diagnostics report no timer creation, wait, fallback, signal, or
+cancellation errors. Cumulative conversion and MFT timing percentiles do not
+show a long encoder operation at the incident. Resource samples immediately
+around it show 2.6%–3.4% process CPU, no capture/queue drops, and roughly 2.97 GB
+available system RAM. These observations make encoder saturation and Energy
+Saver activation unsupported explanations. They do not identify whether the
+controller was delayed by OS scheduling, an uninstrumented blocking operation,
+or another short-lived condition.
+
+The final audio summary reports three microphone discontinuities and 2.356
+million missing 100 ns units (about 235.6 ms), with 11,040 silence frames
+(230 ms) generated. The missing-audio estimate is close to seven 30 FPS slots
+(233.3 ms), but the logger does not retain per-discontinuity QPC timestamps, so
+temporal correlation is not established. Do not infer a shared scheduling stall
+or change audio/video timing from the duration similarity alone. The startup
+CPU-set snapshot reports eight E-core logical processors parked, but it is a
+single startup observation and does not establish core placement or parking at
+the incident.
+
+### Bounded incident history design for M5.2
+
+Existing production diagnostics cannot attribute the incident. The current
+controller contains an eight-entry, allocation-free wait-history ring only
+under `SR_LOCAL_RECORDING_PROBE` (`src/controller/session_controller.cpp`,
+`WaitHistoryEntry` and `kWaitHistoryCapacity` near lines 1696–1712). That probe
+captures requested deadline, wait plan/entry/return QPC, controller thread ID,
+wait result, deadline state, wake-source deltas, and queue depths; a missed-slot
+event emits recent entries. The ordinary desktop Release build used for this
+recording did not include that probe history.
+
+For a targeted follow-up, reuse and extend that bounded mechanism behind an
+explicit local diagnostic opt-in. Keep the Normal Release fast path free of
+ring writes, allocations, string formatting, and additional locks. In the
+opt-in build, retain a fixed-size preallocated ring of recent controller
+iterations with QPC stage boundaries (queue drain, encode/admission, power
+application, wait plan, wait entry/return, deadline observation), deadline and
+media PTS, thread ID, wake-source deltas, queue depths, capture progress,
+encoder capacity/pending state, and relevant audio notification counts. On a
+miss, preserve the ring and emit one bounded incident record after the
+deadline-critical work; include overflow counts and never discard the first
+failure cause. Keep per-event kernel scheduling evidence separate: WPR, WPA,
+and xperf are installed locally, WPR reports idle, and its `CPU`,
+`GeneralProfile`, `Audio`, and `Power` profiles are available. A short external
+ETW capture can measure ready-thread/context-switch and audio scheduling data
+if a controlled reproduction is later authorized. No ETW trace was collected
+for this recording.
+
+The missing 199 updates in the earlier 30-second adaptive Battery-to-AC
+transition run are a separate workload-validity problem. Its workload JSONL
+reports 1,800 requested, 1,601 generated/painted, and 199 missed updates; the
+runner correctly rejected workload accounting. The power log separately shows
+Battery to AC, AC to Battery, then Battery to AC, so the run was not a single
+controlled transition. The MP4 itself fully decodes: 910 encoded/written video
+samples, 3,056 written audio samples, zero writer losses, and 980 capture
+callbacks with 71 coalesced captures. The contact sheet confirms the moving
+synthetic content appears. This does not convert the invalid workload into a
+passing transition trial or prove every intended visual update was represented.
+The 30-second CFR AC-to-Battery retry had complete 1,800/1,800 workload
+accounting and clean decode, so it is not repeated here.
+
+M5.1 remains open pending one valid adaptive Battery-to-AC transition run when
+workload and battery conditions permit. M5.2 should investigate the isolated
+deadline incident with opt-in wait history and, if needed, a separate bounded
+ETW capture. Do not repeat the 32-minute recording, force processor placement,
+change power settings, or attribute the incident to Energy Saver, E-cores,
+audio, or the encoder without correlated evidence. Raw MP4s and diagnostic logs
+remain local and are not committed.
