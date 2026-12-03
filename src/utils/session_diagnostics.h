@@ -135,6 +135,12 @@ public:
         const std::vector<std::string>& records,
         const std::vector<TraceCategoryCount>& category_counts,
         uint32_t* error_code = nullptr) const;
+    bool write_incident_trace_artifact(const std::vector<std::string>& records,
+                                       uint64_t expected_records,
+                                       uint64_t overwritten_records,
+                                       uint64_t discarded_records,
+                                       bool first_incident_captured,
+                                       uint32_t* error_code = nullptr) const;
 
     const std::wstring& path() const { return path_; }
 

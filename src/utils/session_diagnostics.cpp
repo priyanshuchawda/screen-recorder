@@ -420,6 +420,78 @@ bool SessionDiagnostics::write_audio_path_trace_artifact(
     return true;
 }
 
+bool SessionDiagnostics::write_incident_trace_artifact(
+    const std::vector<std::string>& records, uint64_t expected_records,
+    uint64_t overwritten_records, uint64_t discarded_records,
+    bool first_incident_captured,
+    uint32_t* error_code) const {
+    if (error_code) *error_code = ERROR_SUCCESS;
+    if (path_.empty()) {
+        if (error_code) *error_code = ERROR_INVALID_NAME;
+        return false;
+    }
+    std::ostringstream jsonl;
+    jsonl << "{\"type\":\"summary\",\"schema_version\":1,\"session_id\":"
+          << json_string(session_id_) << ",\"expected_records\":" << expected_records
+          << ",\"exported_records\":" << records.size()
+          << ",\"overwritten_records\":" << overwritten_records
+          << ",\"discarded_records\":" << discarded_records
+          << ",\"first_incident_captured\":"
+          << (first_incident_captured ? "true" : "false")
+          << ",\"complete\":"
+          << ((expected_records == records.size() + overwritten_records + discarded_records)
+                ? "true" : "false")
+          << "}\n";
+    for (const auto& record : records) {
+        if (record.empty() || record.front() != '{' || record.back() != '}' ||
+            record.find_first_of("\r\n") != std::string::npos) {
+            if (error_code) *error_code = ERROR_INVALID_DATA;
+            return false;
+        }
+        jsonl << record << '\n';
+    }
+
+    std::filesystem::path artifact(path_);
+    artifact.replace_extension(L".incident-trace.jsonl");
+    std::filesystem::path temporary = artifact;
+    temporary += L".tmp";
+    const std::string bytes = jsonl.str();
+    HANDLE file = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr,
+                              CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        if (error_code) *error_code = GetLastError();
+        return false;
+    }
+    size_t offset = 0;
+    bool ok = true;
+    while (offset < bytes.size()) {
+        const DWORD request = static_cast<DWORD>((std::min)(
+            bytes.size() - offset, static_cast<size_t>((std::numeric_limits<DWORD>::max)())));
+        DWORD written = 0;
+        if (!WriteFile(file, bytes.data() + offset, request, &written, nullptr) || written != request) {
+            ok = false;
+            break;
+        }
+        offset += written;
+    }
+    if (ok && !FlushFileBuffers(file)) ok = false;
+    const DWORD write_error = ok ? ERROR_SUCCESS : GetLastError();
+    CloseHandle(file);
+    if (!ok) {
+        DeleteFileW(temporary.c_str());
+        if (error_code) *error_code = write_error;
+        return false;
+    }
+    if (!MoveFileExW(temporary.c_str(), artifact.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        const DWORD move_error = GetLastError();
+        DeleteFileW(temporary.c_str());
+        if (error_code) *error_code = move_error;
+        return false;
+    }
+    return true;
+}
+
 void SessionDiagnostics::append_line(const std::wstring& line) const {
     if (path_.empty()) return;
     LARGE_INTEGER qpc{};

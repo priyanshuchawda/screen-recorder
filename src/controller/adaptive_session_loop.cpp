@@ -425,17 +425,83 @@ void SessionController::encode_adaptive_loop() {
     uint64_t missed_refresh_deadlines = 0;
     const auto surface_pool_at_start = capture_->nv12_surface_pool_snapshot();
     const size_t surface_pool_capacity = surface_pool_at_start.capacity;
+    const auto make_incident_event = [this](ControllerIncidentEventKind kind) {
+        ControllerIncidentEvent event{};
+        if (!incident_history_.enabled()) return event;
+        LARGE_INTEGER qpc{};
+        QueryPerformanceCounter(&qpc);
+        event.kind = kind;
+        event.qpc_ticks = qpc.QuadPart;
+        event.qpc_frequency = QPCClock::instance().frequency();
+        event.controller_thread_id = GetCurrentThreadId();
+        event.encoder_pending_inputs = encoder_->diagnostics_snapshot().pending_inputs;
+        event.encoder_capacity_available = encoder_->input_capacity_available() ? 1u : 0u;
+        event.capture_frames_captured = capture_->frames_captured();
+        event.microphone_packets_observed = audio_->runtime_info().packets_observed;
+        event.loopback_packets_observed = loopback_audio_->runtime_info().packets_observed;
+        event.capture_queue_depth = static_cast<uint32_t>(frame_queue_->size());
+        event.microphone_queue_depth = static_cast<uint32_t>(audio_queue_->size());
+        event.loopback_queue_depth = static_cast<uint32_t>(loopback_queue_->size());
+        event.capture_notifications = pipeline_wake_->notification_count(PipelineWakeSource::CaptureFrame);
+        event.microphone_audio_notifications = pipeline_wake_->notification_count(PipelineWakeSource::MicrophoneAudio);
+        event.loopback_audio_notifications = pipeline_wake_->notification_count(PipelineWakeSource::LoopbackAudio);
+        event.encoder_output_notifications = pipeline_wake_->notification_count(PipelineWakeSource::EncoderOutput);
+        event.encoder_capacity_notifications = pipeline_wake_->notification_count(PipelineWakeSource::EncoderInputCapacity);
+        event.power_snapshot_version = applied_power_snapshot_version_.load(std::memory_order_acquire);
+        event.stage = static_cast<uint32_t>(diagnostics_stage_.load(std::memory_order_relaxed));
+        return event;
+    };
+    const auto set_incident_stage = [this, &make_incident_event](DiagnosticsStage stage) {
+        const DiagnosticsStage previous = diagnostics_stage_.exchange(
+            stage, std::memory_order_relaxed);
+        if (incident_history_.enabled() && previous != stage) {
+            auto event = make_incident_event(ControllerIncidentEventKind::StageBoundary);
+            event.stage = static_cast<uint32_t>(stage);
+            incident_history_.record(event);
+        }
+    };
+    const auto record_adaptive_wait = [this, &make_incident_event](
+        int64_t iteration_start_qpc, int64_t deadline_qpc, int64_t entry_qpc,
+        const PipelineWakeSignal::DeadlineWaitResult* result, bool changed) {
+        if (!incident_history_.enabled()) return;
+        auto event = make_incident_event(ControllerIncidentEventKind::Wait);
+        event.iteration_start_qpc = iteration_start_qpc;
+        event.requested_deadline_qpc = deadline_qpc;
+        event.wait_entry_qpc = entry_qpc;
+        event.wait_return_qpc = event.qpc_ticks;
+        event.wait_result = changed ? 1u : 0u;
+        if (result) {
+            event.wait_error = result->wait_error;
+            event.wait_flags = (result->used_high_resolution_timer ? 1u : 0u) |
+                               (result->fallback_used ? 2u : 0u);
+            event.timer_create_error = result->timer_create_error;
+            event.notification_event_create_error = result->notification_event_create_error;
+            event.fallback_error = result->fallback_error;
+            event.notification_signal_error = result->notification_signal_error;
+            event.timer_cancel_error = result->timer_cancel_error;
+        }
+        incident_history_.record(event);
+    };
     diagnostics_.write_event(L"event=adaptive_controller_started max_fps=" +
         std::to_wstring(encoder_->output_fps()) + L" heartbeat_100ns=" +
         std::to_wstring(kHeartbeat100ns) + L" encoder_mode=async_hardware_mft");
 
     while (!failure && !output_failure_reported_.load(std::memory_order_acquire)) {
+        int64_t incident_iteration_start_qpc = 0;
+        if (incident_history_.enabled()) {
+            auto event = make_incident_event(ControllerIncidentEventKind::Iteration);
+            incident_iteration_start_qpc = event.qpc_ticks;
+            event.iteration_start_qpc = event.qpc_ticks;
+            incident_history_.record(event);
+        }
         // pause()/resume() publish this lifecycle wake for both cadence modes;
         // adaptive state transitions are handled from SessionMachine below.
         (void)pacer_reset_requested_.exchange(false, std::memory_order_acq_rel);
         const uint64_t observed_generation = pipeline_wake_->generation();
+        set_incident_stage(DiagnosticsStage::MuxingVideo);
         apply_power_state_change();
         if (!drain_outputs()) break;
+        set_incident_stage(DiagnosticsStage::MixingAudio);
         drain_audio_packets();
         if (failure) break;
 
@@ -648,13 +714,21 @@ void SessionController::encode_adaptive_loop() {
             if (frequency > 0) {
                 const int64_t deadline_qpc = now_qpc.QuadPart + static_cast<int64_t>(
                     static_cast<long double>(remaining) * frequency / kTicksPerSecond);
+                LARGE_INTEGER entry_qpc{};
+                QueryPerformanceCounter(&entry_qpc);
                 const auto result = pipeline_wake_->wait_for_change_until_qpc_deadline(
                     observed_generation, deadline_qpc);
                 if (result.changed) ++controller_wakeups;
+                record_adaptive_wait(incident_iteration_start_qpc, deadline_qpc,
+                    entry_qpc.QuadPart, &result, result.changed);
             } else {
-                (void)pipeline_wake_->wait_for_change(observed_generation,
+                LARGE_INTEGER entry_qpc{};
+                QueryPerformanceCounter(&entry_qpc);
+                const bool changed = pipeline_wake_->wait_for_change(observed_generation,
                     std::chrono::milliseconds((std::max)(int64_t{1},
                         (remaining + 9'999) / 10'000)));
+                record_adaptive_wait(incident_iteration_start_qpc, 0,
+                    entry_qpc.QuadPart, nullptr, changed);
             }
             continue;
         }
@@ -675,6 +749,7 @@ void SessionController::encode_adaptive_loop() {
                 });
                 if (!admitted) continue;
                 if (update.status == AdaptiveFrameStatus::Scheduled) {
+                    set_incident_stage(DiagnosticsStage::EncodingVideo);
                     opening_wait_session_pts = -1;
                     opening_wait_capture_id = 0;
                     handle_update(update, opening, true);
@@ -704,7 +779,26 @@ void SessionController::encode_adaptive_loop() {
             });
             if (admitted) {
                 missed_refresh_deadlines += update.missed_refresh_deadlines;
+                if (update.missed_refresh_deadlines != 0 && incident_history_.enabled()) {
+                    auto incident = make_incident_event(ControllerIncidentEventKind::MissedDeadline);
+                    incident.iteration_start_qpc = incident_iteration_start_qpc;
+                    incident.missed_slots = update.missed_refresh_deadlines;
+                    const int64_t frequency = QPCClock::instance().frequency();
+                    const int64_t incident_session_pts = sync_.to_pts(incident.qpc_ticks);
+                    const int64_t incident_media_pts = (std::max)(int64_t{0},
+                        incident_session_pts - origin_session_pts);
+                    const int64_t late_100ns = next_deadline && incident_media_pts > *next_deadline
+                        ? incident_media_pts - *next_deadline : 0;
+                    incident.lateness_qpc_ticks = frequency > 0
+                        ? static_cast<uint64_t>(static_cast<long double>(late_100ns) *
+                            frequency / kTicksPerSecond) : 0;
+                    incident.requested_deadline_qpc = incident.qpc_ticks -
+                        static_cast<int64_t>(incident.lateness_qpc_ticks);
+                    if (!incident_history_.capture_first_incident(incident))
+                        incident_history_.record(incident);
+                }
                 if (update.status == AdaptiveFrameStatus::Scheduled) {
+                    set_incident_stage(DiagnosticsStage::EncodingVideo);
                     if (update.scheduled->kind == AdaptiveFrameKind::StaticHeartbeat) {
                         ++heartbeat_submissions;
                         const uint64_t lateness = next_deadline && now_media > *next_deadline
@@ -759,16 +853,30 @@ void SessionController::encode_adaptive_loop() {
             if (frequency > 0) {
                 const int64_t deadline_qpc = now_qpc.QuadPart + static_cast<int64_t>(
                     static_cast<long double>(remaining) * frequency / kTicksPerSecond);
+                set_incident_stage(DiagnosticsStage::WaitingForFrame);
+                LARGE_INTEGER entry_qpc{};
+                QueryPerformanceCounter(&entry_qpc);
                 const auto result = pipeline_wake_->wait_for_change_until_qpc_deadline(
                     observed_generation, deadline_qpc);
                 if (result.changed) ++controller_wakeups;
+                record_adaptive_wait(incident_iteration_start_qpc, deadline_qpc,
+                    entry_qpc.QuadPart, &result, result.changed);
                 continue;
             }
             wait_for = std::chrono::milliseconds((std::max)(int64_t{1},
                 (remaining + 9'999) / 10'000));
         }
         if (!frame_queue_->empty() || !audio_queue_->empty() || !loopback_queue_->empty()) continue;
-        (void)pipeline_wake_->wait_for_change(observed_generation, wait_for);
+        set_incident_stage(DiagnosticsStage::WaitingForFrame);
+        LARGE_INTEGER wait_entry_qpc{};
+        if (incident_history_.enabled()) QueryPerformanceCounter(&wait_entry_qpc);
+        const bool changed = pipeline_wake_->wait_for_change(observed_generation, wait_for);
+        if (incident_history_.enabled()) {
+            LARGE_INTEGER wait_return_qpc{};
+            QueryPerformanceCounter(&wait_return_qpc);
+            record_adaptive_wait(incident_iteration_start_qpc, 0,
+                wait_entry_qpc.QuadPart, nullptr, changed);
+        }
     }
 
     // All producers have been stopped before encode_running_ is cleared by stop().

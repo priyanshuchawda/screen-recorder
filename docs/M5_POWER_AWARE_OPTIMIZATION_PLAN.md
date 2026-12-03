@@ -1,16 +1,13 @@
 # M5 Power-Aware Recording Plan
 
-Status: M5.1 shared power observation and policy foundation plus source-review
-hardening are implemented locally on `feat/m4.2-adaptive-capture`. Debug and
-Release each pass 442/442 tests. State observation is read-only; no Windows
-power settings are changed and no Energy Saver quality policy or energy benefit
-is claimed. Live hardware transition acceptance remains pending. See
+Status: M5.1 shared power observation and policy foundation plus M5.2.1 bounded
+incident diagnostics are implemented locally on `feat/m4.2-adaptive-capture`.
+M5.1's adaptive Battery-to-AC workload acceptance remains pending. The incident
+trace is opt-in and has not yet been exercised in a desktop recording. State
+observation is read-only; no Windows power settings are changed and no Energy
+Saver quality policy or energy benefit is claimed. See
 [M5_SOURCE_PERFORMANCE_AUDIT.md](M5_SOURCE_PERFORMANCE_AUDIT.md) for source
 audit confidence and the ranked optimization backlog.
-
-Local validation: Debug and Release each pass 439/439 tests. A short desktop
-power-transition recording remains pending; the pure model and monitor
-start/reconcile/stop behavior are covered locally.
 
 ## Existing behavior found in source
 
@@ -438,33 +435,66 @@ CPU-set snapshot reports eight E-core logical processors parked, but it is a
 single startup observation and does not establish core placement or parking at
 the incident.
 
-### Bounded incident history design for M5.2
+### M5.2.1 bounded incident history implementation
 
-Existing production diagnostics cannot attribute the incident. The current
-controller contains an eight-entry, allocation-free wait-history ring only
+Existing production diagnostics cannot attribute the incident. Before M5.2.1,
+the controller had an eight-entry, allocation-free wait-history ring only
 under `SR_LOCAL_RECORDING_PROBE` (`src/controller/session_controller.cpp`,
 `WaitHistoryEntry` and `kWaitHistoryCapacity` near lines 1696–1712). That probe
-captures requested deadline, wait plan/entry/return QPC, controller thread ID,
-wait result, deadline state, wake-source deltas, and queue depths; a missed-slot
-event emits recent entries. The ordinary desktop Release build used for this
-recording did not include that probe history.
+captured requested deadline, wait plan/entry/return QPC, controller thread ID,
+wait result, deadline state, wake-source deltas, and queue depths; the ordinary
+desktop Release build used for the 32-minute recording did not include it.
 
-For a targeted follow-up, reuse and extend that bounded mechanism behind an
-explicit local diagnostic opt-in. Keep the Normal Release fast path free of
-ring writes, allocations, string formatting, and additional locks. In the
-opt-in build, retain a fixed-size preallocated ring of recent controller
-iterations with QPC stage boundaries (queue drain, encode/admission, power
-application, wait plan, wait entry/return, deadline observation), deadline and
-media PTS, thread ID, wake-source deltas, queue depths, capture progress,
-encoder capacity/pending state, and relevant audio notification counts. On a
-miss, preserve the ring and emit one bounded incident record after the
-deadline-critical work; include overflow counts and never discard the first
-failure cause. Keep per-event kernel scheduling evidence separate: WPR, WPA,
-and xperf are installed locally, WPR reports idle, and its `CPU`,
-`GeneralProfile`, `Audio`, and `Power` profiles are available. A short external
-ETW capture can measure ready-thread/context-switch and audio scheduling data
-if a controlled reproduction is later authorized. No ETW trace was collected
-for this recording.
+The implementation is enabled by the explicit process environment opt-in
+`SR_RECORDING_INCIDENT_TRACE=1`. It reuses a fixed-capacity history rather than
+adding a second tracing subsystem. The shared controller ring retains 256
+iteration, wait, stage-boundary, power-application, and missed-deadline records
+for both CFR and adaptive controller loops. It captures the first CFR missed
+deadline or adaptive missed refresh with its preceding chronological history,
+then freezes controller collection so later events cannot overwrite that
+incident evidence. The microphone and
+loopback each retain up to 64 WASAPI discontinuity records. Ring entries are
+plain fixed-size records; the normal disabled path performs no ring writes,
+heap allocations, string formatting, or additional locking. The fixed backing
+storage is reserved in the owning objects (`src/diagnostics/bounded_incident_history.h`,
+`src/diagnostics/incident_trace.h`, and `src/controller/session_controller.h`).
+On the first scheduled-deadline incident, the controller freezes its preceding
+chronological history and the miss event; subsequent misses do not replace
+that first incident. Raw QPC
+timestamps/frequency, requested deadline, wait entry/return and result/error
+flags, controller thread ID, queue depths, capture/audio progress, encoder
+capacity/pending inputs, power generation and stage are retained. Audio records
+separately retain packet-arrival QPC, WASAPI device QPC/position/flags, mapped
+session PTS, estimated gap, source, packet size/rate, and audio thread ID. The
+records do not change audio timestamps or mixing behavior.
+
+After the audio producers and controller thread have stopped, the application
+exports the bounded records to a separate `.incident-trace.jsonl` artifact.
+Its summary reports exported and expected record counts, overwritten and
+post-incident-discarded records, and whether the first incident was captured.
+An export error is also written
+to the ordinary diagnostics log. Collection is in `src/controller/session_controller.cpp`
+and `src/audio/audio_engine.cpp`; post-shutdown JSONL output is in
+`src/utils/session_diagnostics.cpp`. No JSON formatting or file I/O runs on a
+deadline-critical thread. The earlier 32-minute recording was not rerun, and
+the original cause remains unknown. This trace can correlate an audio gap with
+a controller incident, but does not itself identify kernel scheduling cause.
+
+WPR, WPA, and xperf are installed locally. Read-only `wpr -profiles` confirms
+the `CPU`, `GeneralProfile`, `Audio`, `Power`, `GPU`, and `Thermal` profiles;
+WPR was not recording during this implementation. No ETW trace has been
+collected. A future bounded ETW capture can use WPA context-switch/ready-thread
+and CPU scheduling views, correlated against the artifact's native thread IDs
+and QPC values. Actual P-core/E-core execution, ready-thread delay, effective
+frequency, and time-varying core parking have not yet been measured or validated
+for this device. Do not force affinity, unpark cores, or change Windows power
+settings.
+
+The incident-trace changes built in Debug and Release, including the
+`SR_LOCAL_RECORDING_PROBE` core. The full local CTest suite passed 449/449 in
+both Debug and Release. These software checks do not exercise trace collection
+in a desktop recording; the opt-in JSONL artifact still needs one controlled
+incident-monitoring session before it can be relied on for diagnosis.
 
 The missing 199 updates in the earlier 30-second adaptive Battery-to-AC
 transition run are a separate workload-validity problem. Its workload JSONL
@@ -480,9 +510,10 @@ The 30-second CFR AC-to-Battery retry had complete 1,800/1,800 workload
 accounting and clean decode, so it is not repeated here.
 
 M5.1 remains open pending one valid adaptive Battery-to-AC transition run when
-workload and battery conditions permit. M5.2 should investigate the isolated
-deadline incident with opt-in wait history and, if needed, a separate bounded
-ETW capture. Do not repeat the 32-minute recording, force processor placement,
-change power settings, or attribute the incident to Energy Saver, E-cores,
-audio, or the encoder without correlated evidence. Raw MP4s and diagnostic logs
-remain local and are not committed.
+workload and battery conditions permit. M5.2.1 instrumentation is implemented,
+but no desktop recording has yet exercised it and the isolated deadline cause
+remains unknown. If the bounded trace does not identify the process-side delay,
+consider one separate, bounded ETW capture. Do not repeat the 32-minute
+recording, force processor placement, change power settings, or attribute the
+incident to Energy Saver, E-cores, audio, or the encoder without correlated
+evidence. Raw MP4s and diagnostic logs remain local and are not committed.

@@ -240,6 +240,39 @@ TEST(SessionDiagnosticsTest, AudioPathTraceArtifactReportsSourceBufferDrops) {
     std::filesystem::remove_all(root, ec);
 }
 
+TEST(SessionDiagnosticsTest, WritesIncidentTraceWithOverwriteAndFirstIncidentCounts) {
+    const auto root = std::filesystem::temp_directory_path() / L"screen_recorder_incident_trace_test";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::create_directories(root, ec);
+    ASSERT_FALSE(ec);
+
+    sr::SessionDiagnostics diagnostics;
+    ASSERT_TRUE(diagnostics.open_for_output((root / L"sample.mp4").wstring()));
+    const std::vector<std::string> records{
+        R"({"type":"controller","kind":"missed_deadline","qpc_ticks":123})"};
+    uint32_t error = 0;
+    ASSERT_TRUE(diagnostics.write_incident_trace_artifact(records, 3, 1, 1, true, &error));
+    EXPECT_EQ(error, 0u);
+
+    std::filesystem::path artifact(diagnostics.path());
+    artifact.replace_extension(L".incident-trace.jsonl");
+    std::ifstream input(artifact, std::ios::binary);
+    ASSERT_TRUE(input.good());
+    const std::string jsonl((std::istreambuf_iterator<char>(input)), {});
+    EXPECT_NE(jsonl.find(R"("expected_records":3)"), std::string::npos);
+    EXPECT_NE(jsonl.find(R"("exported_records":1)"), std::string::npos);
+    EXPECT_NE(jsonl.find(R"("overwritten_records":1)"), std::string::npos);
+    EXPECT_NE(jsonl.find(R"("discarded_records":1)"), std::string::npos);
+    EXPECT_NE(jsonl.find(R"("first_incident_captured":true)"), std::string::npos);
+    EXPECT_NE(jsonl.find(R"("complete":true)"), std::string::npos);
+
+    const std::vector<std::string> malformed{"{\"type\":\"bad\"}\n{"};
+    EXPECT_FALSE(diagnostics.write_incident_trace_artifact(malformed, 1, 0, 0, false, &error));
+    EXPECT_EQ(error, ERROR_INVALID_DATA);
+    std::filesystem::remove_all(root, ec);
+}
+
 TEST(SessionDiagnosticsTest, StopSummaryIncludesCaptureSetupFailures) {
     sr::SessionDiagnostics::StopInfo info;
     info.status = L"incomplete";

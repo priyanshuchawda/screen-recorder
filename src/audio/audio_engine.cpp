@@ -5,6 +5,7 @@
 // Supports Microphone (eCapture) and Loopback (eRender) capture modes.
 
 #include "audio/audio_engine.h"
+#include "diagnostics/incident_trace_time.h"
 #include "sync/sync_manager.h"
 #include "utils/logging.h"
 
@@ -32,6 +33,9 @@ std::vector<AudioPathPacketTrace> AudioEngine::audio_path_trace_snapshot() const
 
 bool AudioEngine::initialize(AudioQueue* queue, AudioCaptureMode mode) {
     shutdown();
+    incident_trace_.clear();
+    incident_trace_.set_enabled(false);
+    incident_qpc_frequency_ = 0;
     discontinuities_.store(0, std::memory_order_relaxed);
     estimated_missing_duration_100ns_.store(0, std::memory_order_relaxed);
     runtime_info_ = {};
@@ -250,6 +254,16 @@ bool AudioEngine::start() {
         return false;
     }
     sample_count_ = 0;
+    incident_trace_.clear();
+    wchar_t incident_setting[8]{};
+    const DWORD incident_setting_length = GetEnvironmentVariableW(
+        L"SR_RECORDING_INCIDENT_TRACE", incident_setting,
+        static_cast<DWORD>(std::size(incident_setting)));
+    incident_trace_.set_enabled(incident_setting_length == 1 && incident_setting[0] == L'1');
+    LARGE_INTEGER incident_frequency{};
+    incident_qpc_frequency_ = 0;
+    if (incident_trace_.enabled() && QueryPerformanceFrequency(&incident_frequency))
+        incident_qpc_frequency_ = incident_frequency.QuadPart;
     audio_path_trace_enabled_ = false;
     audio_path_trace_count_.store(0, std::memory_order_relaxed);
     audio_path_trace_dropped_.store(0, std::memory_order_relaxed);
@@ -498,6 +512,27 @@ void AudioEngine::capture_loop() {
                     estimated_gap_100ns = pts - last_packet_end_pts;
                     estimated_missing_duration_100ns_.fetch_add(
                         static_cast<uint64_t>(estimated_gap_100ns), std::memory_order_relaxed);
+                }
+                if (incident_trace_.enabled()) {
+                    LARGE_INTEGER arrival_qpc{};
+                    QueryPerformanceCounter(&arrival_qpc);
+                    AudioDiscontinuityEvent incident{};
+                    incident.arrival_qpc_ticks = arrival_qpc.QuadPart;
+                    incident.qpc_frequency = incident_qpc_frequency_;
+                    incident.device_qpc_100ns = static_cast<int64_t>(qpc_position);
+                    incident.mapped_session_pts_100ns = timestamp_mapped ? pts : -1;
+                    incident.estimated_gap_100ns = estimated_gap_100ns;
+                    incident.device_position = device_position;
+                    incident.source = mode_ == AudioCaptureMode::Loopback
+                        ? static_cast<uint32_t>(AudioIncidentSource::Loopback)
+                        : static_cast<uint32_t>(AudioIncidentSource::Microphone);
+                    incident.flags = flags;
+                    incident.packet_frames = frames_available;
+                    incident.sample_rate = sample_rate_;
+                    incident.timestamp_valid = timestamp_valid ? 1u : 0u;
+                    incident.timestamp_mapped = timestamp_mapped ? 1u : 0u;
+                    incident.thread_id = GetCurrentThreadId();
+                    incident_trace_.record(incident);
                 }
                 if (total == 1 || (total % 100) == 0) {
                     SR_LOG_WARN(L"[%s] WASAPI discontinuity count=%llu estimated_gap_ms=%lld",

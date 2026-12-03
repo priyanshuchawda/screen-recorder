@@ -33,6 +33,8 @@
 #include "utils/bounded_queue.h"
 #include "utils/session_diagnostics.h"
 #include "utils/latency_histogram.h"
+#include "diagnostics/bounded_incident_history.h"
+#include "diagnostics/incident_trace.h"
 #include "capture/capture_engine.h"  // for FrameQueue typedef
 #include "audio/audio_engine.h"     // for AudioQueue typedef
 #include "audio/audio_mixer.h"
@@ -278,6 +280,7 @@ private:
     std::wstring current_output_path_;
     std::wstring current_partial_path_;
     SessionDiagnostics diagnostics_;
+    BoundedIncidentHistory<ControllerIncidentEvent, 256> incident_history_;
 
     // Optional encoder profile override (set via set_encoder_profile before start)
     EncoderProfile pending_profile_;

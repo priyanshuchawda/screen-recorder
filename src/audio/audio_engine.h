@@ -17,6 +17,8 @@
 #include "utils/bounded_queue.h"
 #include "audio/audio_resampler.h"
 #include "audio/audio_path_trace.h"
+#include "diagnostics/bounded_incident_history.h"
+#include "diagnostics/incident_trace.h"
 
 namespace sr {
 
@@ -174,6 +176,11 @@ public:
     uint64_t audio_path_trace_dropped() const {
         return audio_path_trace_dropped_.load(std::memory_order_relaxed);
     }
+    using IncidentTraceSnapshot = BoundedIncidentHistory<AudioDiscontinuityEvent, 64>::Snapshot;
+    IncidentTraceSnapshot incident_trace_snapshot() const noexcept {
+        return incident_trace_.snapshot();
+    }
+    bool incident_trace_enabled() const noexcept { return incident_trace_.enabled(); }
 
     // Set QPC anchor for PTS calculation (call just before start())
     void set_sync_anchor_100ns(int64_t anchor) { pts_anchor_100ns_ = anchor; }
@@ -219,6 +226,8 @@ private:
     std::vector<AudioPathPacketTrace> audio_path_trace_;
     std::atomic<uint64_t> audio_path_trace_count_{ 0 };
     std::atomic<uint64_t> audio_path_trace_dropped_{ 0 };
+    BoundedIncidentHistory<AudioDiscontinuityEvent, 64> incident_trace_;
+    int64_t incident_qpc_frequency_ = 0;
     std::thread       thread_;
 
     int64_t  pts_anchor_100ns_ = 0;   // 100ns epoch offset
