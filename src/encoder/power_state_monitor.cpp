@@ -47,13 +47,15 @@ void PowerStateModel::apply_notification(PowerStateSnapshot& snapshot,
                                          int64_t qpc) {
     bool valid = false;
     bool duplicate = false;
+    const bool stale = qpc > 0 && snapshot.observed_qpc > 0 &&
+        qpc <= snapshot.observed_qpc;
     switch (kind) {
         case PowerNotificationKind::PowerSource:
             if (value <= 2) {
                 const auto next = value == 0 ? PowerSource::Ac
                     : value == 1 ? PowerSource::Battery : PowerSource::UpsShortTerm;
                 duplicate = snapshot.source == next;
-                snapshot.source = next;
+                if (!stale) snapshot.source = next;
                 valid = true;
             }
             break;
@@ -61,7 +63,7 @@ void PowerStateModel::apply_notification(PowerStateSnapshot& snapshot,
             if (value <= 1) {
                 const auto next = value ? EnergySaverState::On : EnergySaverState::Off;
                 duplicate = snapshot.energy_saver == next;
-                snapshot.energy_saver = next;
+                if (!stale) snapshot.energy_saver = next;
                 valid = true;
             }
             break;
@@ -70,16 +72,21 @@ void PowerStateModel::apply_notification(PowerStateSnapshot& snapshot,
             // represented here; the worker retrieves the authoritative value.
             valid = true;
             break;
+        case PowerNotificationKind::SuspendResume:
+            valid = true;
+            break;
         case PowerNotificationKind::None:
             break;
     }
     if (!valid) return;
     ++snapshot.notification_count;
     if (duplicate) ++snapshot.duplicate_notification_count;
-    snapshot.notification_qpc = qpc;
-    snapshot.last_notification = kind;
-    snapshot.provenance = PowerObservationProvenance::Notification;
-    snapshot.observed_qpc = qpc;
+    if (stale) ++snapshot.stale_notification_count;
+    if (qpc >= snapshot.notification_qpc) {
+        snapshot.notification_qpc = qpc;
+        snapshot.last_notification = kind;
+    }
+    if (!stale) snapshot.provenance = PowerObservationProvenance::Notification;
     ++snapshot.version;
 }
 
@@ -88,6 +95,7 @@ void PowerStateModel::apply_sample(PowerStateSnapshot& snapshot,
                                    PowerObservationProvenance reason,
                                    int64_t qpc) {
     snapshot.observed_qpc = qpc;
+    snapshot.last_reconciliation_qpc = qpc;
     snapshot.provenance = sample.status_call_succeeded
         ? reason : PowerObservationProvenance::ApiFailure;
     snapshot.reconciliation_provenance = reason;
@@ -97,7 +105,13 @@ void PowerStateModel::apply_sample(PowerStateSnapshot& snapshot,
 
     if (sample.status_call_succeeded) {
         switch (sample.status.ACLineStatus) {
-            case 0: snapshot.source = PowerSource::Battery; break;
+            // GetSystemPowerStatus cannot distinguish an active UPS from an
+            // ordinary battery. Keep the more specific source event until a
+            // later AC/unknown result or a new source notification.
+            case 0:
+                if (snapshot.source != PowerSource::UpsShortTerm)
+                    snapshot.source = PowerSource::Battery;
+                break;
             case 1: snapshot.source = PowerSource::Ac; break;
             default: snapshot.source = PowerSource::Unknown; break;
         }
@@ -122,8 +136,11 @@ void PowerStateModel::apply_sample(PowerStateSnapshot& snapshot,
     snapshot.scheme_error = sample.scheme_call_succeeded ? ERROR_SUCCESS
         : (sample.scheme_error == ERROR_SUCCESS ? ERROR_GEN_FAILURE : sample.scheme_error);
     snapshot.active_scheme_guid = sample.scheme_call_succeeded ? sample.scheme_guid : L"";
-    snapshot.notification_to_observation_qpc = snapshot.notification_qpc > 0 && qpc >= snapshot.notification_qpc
-        ? qpc - snapshot.notification_qpc : -1;
+    if ((reason == PowerObservationProvenance::Notification ||
+         reason == PowerObservationProvenance::SystemResume) &&
+        snapshot.notification_qpc > 0 && qpc >= snapshot.notification_qpc) {
+        snapshot.notification_to_observation_qpc = qpc - snapshot.notification_qpc;
+    }
     ++snapshot.version;
 }
 
@@ -164,6 +181,7 @@ std::wstring format_power_state_snapshot(const PowerStateSnapshot& s) {
         L" api_error=" + std::to_wstring(s.api_error) +
         L" last_valid_qpc=" + std::to_wstring(s.last_valid_observation_qpc) +
         L" observed_qpc=" + std::to_wstring(s.observed_qpc) +
+        L" last_reconciliation_qpc=" + std::to_wstring(s.last_reconciliation_qpc) +
         L" provenance=" + power_provenance_name(s.provenance) +
         L" reconciliation_provenance=" + power_provenance_name(s.reconciliation_provenance) +
         L" notification=" + std::to_wstring(static_cast<unsigned>(s.last_notification)) +
@@ -172,10 +190,16 @@ std::wstring format_power_state_snapshot(const PowerStateSnapshot& s) {
         L" scheme=" + (s.scheme_available ? s.active_scheme_guid : L"unavailable") +
         L" scheme_error=" + std::to_wstring(s.scheme_error) +
         L" source_notify_registered=" + std::to_wstring(s.source_notification_registered ? 1 : 0) +
+        L" source_notify_error=" + std::to_wstring(s.source_notification_error) +
         L" saver_notify_registered=" + std::to_wstring(s.saver_notification_registered ? 1 : 0) +
+        L" saver_notify_error=" + std::to_wstring(s.saver_notification_error) +
         L" scheme_notify_registered=" + std::to_wstring(s.scheme_notification_registered ? 1 : 0) +
+        L" scheme_notify_error=" + std::to_wstring(s.scheme_notification_error) +
+        L" suspend_resume_notify_registered=" + std::to_wstring(s.suspend_resume_notification_registered ? 1 : 0) +
+        L" suspend_resume_notify_error=" + std::to_wstring(s.suspend_resume_notification_error) +
         L" notification_count=" + std::to_wstring(s.notification_count) +
         L" duplicate_notifications=" + std::to_wstring(s.duplicate_notification_count) +
+        L" stale_notifications=" + std::to_wstring(s.stale_notification_count) +
         L" notification_queue_dropped=" + std::to_wstring(s.notification_queue_dropped_count) +
         L" transition_history_dropped=" + std::to_wstring(s.transition_history_dropped_count);
 }
@@ -199,6 +223,7 @@ bool PowerStateMonitor::start(ChangedCallback callback) {
     } catch (...) {
         CloseHandle(stop_event_);
         stop_event_ = nullptr;
+        observer_running_.store(false, std::memory_order_release);
         return false;
     }
     std::unique_lock<std::mutex> lock(ready_mutex_);
@@ -209,6 +234,7 @@ bool PowerStateMonitor::start(ChangedCallback callback) {
 void PowerStateMonitor::stop() {
     if (stop_event_) SetEvent(stop_event_);
     if (thread_.joinable()) thread_.join();
+    observer_running_.store(false, std::memory_order_release);
     if (stop_event_) CloseHandle(stop_event_);
     stop_event_ = nullptr;
 }
@@ -216,6 +242,18 @@ void PowerStateMonitor::stop() {
 PowerStateSnapshot PowerStateMonitor::snapshot() const {
     std::lock_guard<std::mutex> lock(snapshot_mutex_);
     return snapshot_;
+}
+
+PowerStateChangeBatch PowerStateMonitor::take_changes() {
+    std::lock_guard<std::mutex> lock(snapshot_mutex_);
+    PowerStateChangeBatch result;
+    result.current = snapshot_;
+    result.transitions.reserve(transition_snapshots_.size());
+    while (!transition_snapshots_.empty()) {
+        result.transitions.push_back(std::move(transition_snapshots_.front()));
+        transition_snapshots_.pop_front();
+    }
+    return result;
 }
 
 std::vector<PowerStateSnapshot> PowerStateMonitor::take_transition_snapshots() {
@@ -242,22 +280,52 @@ PowerStateSnapshot PowerStateMonitor::reconcile(PowerObservationProvenance reaso
     {
         std::lock_guard<std::mutex> lock(snapshot_mutex_);
         const auto previous = snapshot_;
-        PowerStateModel::apply_sample(snapshot_, sample,
-            sample.status_call_succeeded ? reason : PowerObservationProvenance::ApiFailure, qpc);
+        PowerStateModel::apply_sample(snapshot_, sample, reason, qpc);
         remember_transition_locked(previous);
         result = snapshot_;
     }
-    publish_change();
+    LARGE_INTEGER frequency{};
+    if (QueryPerformanceFrequency(&frequency) && frequency.QuadPart > 0) {
+        const int64_t interval = frequency.QuadPart * static_cast<int64_t>(kReconciliationIntervalMs) / 1000;
+        fallback_due_qpc_.store(qpc + interval, std::memory_order_release);
+    }
+    publish_change(result.version);
     return result;
 }
 
-void PowerStateMonitor::publish_change() {
+void PowerStateMonitor::publish_change(uint64_t generation) {
+    auto published = published_generation_.load(std::memory_order_relaxed);
+    while (published < generation &&
+           !published_generation_.compare_exchange_weak(
+               published, generation, std::memory_order_release,
+               std::memory_order_relaxed)) {}
     ChangedCallback callback;
     {
         std::lock_guard<std::mutex> lock(callback_mutex_);
         callback = changed_callback_;
     }
     if (callback) callback();
+}
+
+bool PowerStateMonitor::poll_fallback_if_due() {
+    if (observer_running_.load(std::memory_order_acquire)) return false;
+    LARGE_INTEGER now{};
+    LARGE_INTEGER frequency{};
+    if (!QueryPerformanceCounter(&now) || !QueryPerformanceFrequency(&frequency) ||
+        frequency.QuadPart <= 0) return false;
+    const int64_t interval = frequency.QuadPart * static_cast<int64_t>(kReconciliationIntervalMs) / 1000;
+    int64_t due = fallback_due_qpc_.load(std::memory_order_acquire);
+    if (due == 0) {
+        (void)fallback_due_qpc_.compare_exchange_strong(
+            due, now.QuadPart + interval, std::memory_order_acq_rel);
+        return false;
+    }
+    if (now.QuadPart < due) return false;
+    const int64_t next_due = now.QuadPart + interval;
+    if (!fallback_due_qpc_.compare_exchange_strong(
+            due, next_due, std::memory_order_acq_rel, std::memory_order_acquire)) return false;
+    (void)reconcile(PowerObservationProvenance::Reconciliation);
+    return true;
 }
 
 void PowerStateMonitor::set_registration_state(PowerNotificationKind kind,
@@ -273,6 +341,9 @@ void PowerStateMonitor::set_registration_state(PowerNotificationKind kind,
     } else if (kind == PowerNotificationKind::PowerScheme) {
         snapshot_.scheme_notification_registered = handle != nullptr;
         snapshot_.scheme_notification_error = handle ? ERROR_SUCCESS : error;
+    } else if (kind == PowerNotificationKind::SuspendResume) {
+        snapshot_.suspend_resume_notification_registered = handle != nullptr;
+        snapshot_.suspend_resume_notification_error = handle ? ERROR_SUCCESS : error;
     }
 }
 
@@ -311,29 +382,44 @@ void PowerStateMonitor::dispatch_pending_notification() {
     }
     const auto sample = sample_system();
     const auto observed = qpc_now();
+    uint64_t generation = 0;
     {
         std::lock_guard<std::mutex> lock(snapshot_mutex_);
-        const auto previous = snapshot_;
-        PowerStateModel::apply_sample(snapshot_, sample,
-            sample.status_call_succeeded ? reason : PowerObservationProvenance::ApiFailure,
-            observed);
-        remember_transition_locked(previous);
+        PowerStateSnapshot notification_metadata = snapshot_;
+        if (pending_dropped == 0) {
+            // Apply queued event payloads in their arrival order first. The
+            // API sample below is newer and wins for values it can observe.
+            for (size_t i = 0; i < pending_count; ++i) {
+                if (!pending[i].valid) continue;
+                const auto before_notification = snapshot_;
+                PowerStateModel::apply_notification(snapshot_, pending[i].kind,
+                    pending[i].value, pending[i].qpc);
+                remember_transition_locked(before_notification);
+            }
+        } else {
+            // We lost part of the event sequence. Keep the API sample as the
+            // sole authority for state, and retain only notification metadata.
+            for (size_t i = 0; i < pending_count; ++i) {
+                if (pending[i].valid)
+                    PowerStateModel::apply_notification(notification_metadata,
+                        pending[i].kind, pending[i].value, pending[i].qpc);
+            }
+            snapshot_.notification_count = notification_metadata.notification_count;
+            snapshot_.duplicate_notification_count = notification_metadata.duplicate_notification_count;
+            snapshot_.stale_notification_count = notification_metadata.stale_notification_count;
+            snapshot_.notification_qpc = notification_metadata.notification_qpc;
+            snapshot_.last_notification = notification_metadata.last_notification;
+        }
         snapshot_.notification_queue_dropped_count += pending_dropped;
-        for (size_t i = 0; i < pending_count; ++i) {
-            if (!pending[i].valid) continue;
-            const auto before_notification = snapshot_;
-            PowerStateModel::apply_notification(snapshot_, pending[i].kind,
-                pending[i].value, pending[i].qpc);
-            remember_transition_locked(before_notification);
-        }
-        if (pending_count > 0) {
-            snapshot_.observed_qpc = observed;
-            snapshot_.notification_to_observation_qpc =
-                snapshot_.notification_qpc > 0 && observed >= snapshot_.notification_qpc
-                    ? observed - snapshot_.notification_qpc : -1;
-        }
+        const auto before_sample = snapshot_;
+        const auto prior_notification_latency = snapshot_.notification_to_observation_qpc;
+        PowerStateModel::apply_sample(snapshot_, sample, reason, observed);
+        if (pending_dropped > 0)
+            snapshot_.notification_to_observation_qpc = prior_notification_latency;
+        remember_transition_locked(before_sample);
+        generation = snapshot_.version;
     }
-    publish_change();
+    publish_change(generation);
 }
 
 LRESULT CALLBACK PowerStateMonitor::window_proc(HWND hwnd, UINT message,
@@ -377,10 +463,20 @@ LRESULT CALLBACK PowerStateMonitor::window_proc(HWND hwnd, UINT message,
             return TRUE;
         }
         if (wparam == PBT_APMRESUMEAUTOMATIC || wparam == PBT_APMRESUMESUSPEND ||
-            wparam == PBT_APMPOWERSTATUSCHANGE) {
+            wparam == PBT_APMRESUMECRITICAL || wparam == PBT_APMPOWERSTATUSCHANGE) {
             std::lock_guard<std::mutex> lock(self->pending_mutex_);
+            if (self->pending_notification_count_ == kPendingNotificationCapacity) {
+                ++self->pending_notification_dropped_count_;
+            } else {
+                const size_t tail = (self->pending_notification_head_ +
+                    self->pending_notification_count_) % kPendingNotificationCapacity;
+                self->pending_notifications_[tail] = {
+                    PowerNotificationKind::SuspendResume,
+                    static_cast<uint32_t>(wparam), qpc_now(), true};
+                ++self->pending_notification_count_;
+            }
             self->pending_reason_ = (wparam == PBT_APMRESUMEAUTOMATIC ||
-                wparam == PBT_APMRESUMESUSPEND)
+                wparam == PBT_APMRESUMESUSPEND || wparam == PBT_APMRESUMECRITICAL)
                 ? PowerObservationProvenance::SystemResume
                 : PowerObservationProvenance::Reconciliation;
             self->reconcile_requested_.store(true, std::memory_order_release);
@@ -393,6 +489,7 @@ LRESULT CALLBACK PowerStateMonitor::window_proc(HWND hwnd, UINT message,
 
 void PowerStateMonitor::run() {
     thread_id_ = GetCurrentThreadId();
+    observer_running_.store(true, std::memory_order_release);
     WNDCLASSW klass{};
     klass.lpfnWndProc = &PowerStateMonitor::window_proc;
     klass.hInstance = GetModuleHandleW(nullptr);
@@ -408,6 +505,7 @@ void PowerStateMonitor::run() {
                    stop_event_, kReconciliationIntervalMs) == WAIT_TIMEOUT) {
             (void)reconcile(PowerObservationProvenance::Reconciliation);
         }
+        observer_running_.store(false, std::memory_order_release);
         return;
     }
 
@@ -426,11 +524,16 @@ void PowerStateMonitor::run() {
             window_, &GUID_ACTIVE_POWERSCHEME, DEVICE_NOTIFY_WINDOW_HANDLE);
         set_registration_state(PowerNotificationKind::PowerScheme, scheme_notification_,
             scheme_notification_ ? ERROR_SUCCESS : GetLastError());
+        suspend_resume_notification_ = RegisterSuspendResumeNotification(
+            static_cast<HANDLE>(window_), DEVICE_NOTIFY_WINDOW_HANDLE);
+        set_registration_state(PowerNotificationKind::SuspendResume,
+            suspend_resume_notification_, suspend_resume_notification_ ? ERROR_SUCCESS : GetLastError());
     } else {
         const DWORD error = GetLastError();
         set_registration_state(PowerNotificationKind::PowerSource, nullptr, error);
         set_registration_state(PowerNotificationKind::EnergySaver, nullptr, error);
         set_registration_state(PowerNotificationKind::PowerScheme, nullptr, error);
+        set_registration_state(PowerNotificationKind::SuspendResume, nullptr, error);
     }
     (void)reconcile(PowerObservationProvenance::Startup);
     {
@@ -460,12 +563,16 @@ void PowerStateMonitor::run() {
     }
 
 done:
+    if (suspend_resume_notification_)
+        UnregisterSuspendResumeNotification(suspend_resume_notification_);
+    suspend_resume_notification_ = nullptr;
     if (source_notification_) UnregisterPowerSettingNotification(source_notification_);
     if (saver_notification_) UnregisterPowerSettingNotification(saver_notification_);
     if (scheme_notification_) UnregisterPowerSettingNotification(scheme_notification_);
     source_notification_ = saver_notification_ = scheme_notification_ = nullptr;
     if (window_) DestroyWindow(window_);
     window_ = nullptr;
+    observer_running_.store(false, std::memory_order_release);
 }
 
 } // namespace sr

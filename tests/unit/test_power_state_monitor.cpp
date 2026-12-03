@@ -114,6 +114,51 @@ TEST(M5PowerSnapshot, ResumeReconciliationRecordsProvenanceAndNotificationLatenc
     EXPECT_EQ(snapshot.notification_to_observation_qpc, 45);
 }
 
+TEST(M5PowerSnapshot, StaleNotificationCannotOverrideANewerApiObservation) {
+    sr::PowerStateSnapshot snapshot{};
+    sr::PowerStateModel::apply_sample(snapshot, successful_sample(1, 0),
+        sr::PowerObservationProvenance::Startup, 200);
+    sr::PowerStateModel::apply_notification(snapshot,
+        sr::PowerNotificationKind::PowerSource, 1, 190);
+    EXPECT_EQ(snapshot.source, sr::PowerSource::Ac);
+    EXPECT_EQ(snapshot.stale_notification_count, 1u);
+    EXPECT_EQ(snapshot.notification_qpc, 190);
+    EXPECT_EQ(snapshot.observed_qpc, 200);
+}
+
+TEST(M5PowerSnapshot, NewerApiSampleWinsAndUpsRemainsMoreSpecificThanBatteryApiState) {
+    sr::PowerStateSnapshot snapshot{};
+    sr::PowerStateModel::apply_sample(snapshot, successful_sample(1, 0),
+        sr::PowerObservationProvenance::Startup, 100);
+    sr::PowerStateModel::apply_notification(snapshot,
+        sr::PowerNotificationKind::PowerSource, 2, 110);
+    sr::PowerStateModel::apply_sample(snapshot, successful_sample(0, 0),
+        sr::PowerObservationProvenance::Notification, 120);
+    EXPECT_EQ(snapshot.source, sr::PowerSource::UpsShortTerm);
+
+    sr::PowerStateModel::apply_notification(snapshot,
+        sr::PowerNotificationKind::PowerSource, 1, 130);
+    sr::PowerStateModel::apply_sample(snapshot, successful_sample(0, 0),
+        sr::PowerObservationProvenance::Notification, 140);
+    EXPECT_EQ(snapshot.source, sr::PowerSource::Battery);
+}
+
+TEST(M5PowerSnapshot, NotificationLatencyIsHistoricalAndReconciliationTimeAdvances) {
+    sr::PowerStateSnapshot snapshot{};
+    sr::PowerStateModel::apply_sample(snapshot, successful_sample(1, 0),
+        sr::PowerObservationProvenance::Startup, 1000);
+    sr::PowerStateModel::apply_notification(snapshot,
+        sr::PowerNotificationKind::PowerSource, 1, 1010);
+    sr::PowerStateModel::apply_sample(snapshot, successful_sample(0, 0),
+        sr::PowerObservationProvenance::Notification, 1050);
+    EXPECT_EQ(snapshot.notification_to_observation_qpc, 40);
+
+    sr::PowerStateModel::apply_sample(snapshot, successful_sample(0, 0),
+        sr::PowerObservationProvenance::Reconciliation, 9000);
+    EXPECT_EQ(snapshot.notification_to_observation_qpc, 40);
+    EXPECT_EQ(snapshot.last_reconciliation_qpc, 9000);
+}
+
 TEST(M5PowerPolicy, CfrAndAdaptiveSharePreserveAndClampSemantics) {
     const auto requested = requested_profile();
     for (const auto source : {sr::PowerSource::Ac, sr::PowerSource::Unknown,
@@ -147,8 +192,14 @@ TEST(M5PowerMonitor, StartsReconcilesAndStopsRepeatedlyDuringStateObservation) {
             startup.source_notification_error != ERROR_SUCCESS);
         EXPECT_TRUE(startup.saver_notification_registered ||
             startup.saver_notification_error != ERROR_SUCCESS);
+        EXPECT_TRUE(startup.suspend_resume_notification_registered ||
+            startup.suspend_resume_notification_error != ERROR_SUCCESS);
+        EXPECT_EQ(monitor.generation(), startup.version);
+        const auto initial_changes = monitor.take_changes();
+        EXPECT_EQ(initial_changes.current.version, monitor.generation());
         const auto snapshot = monitor.reconcile_now(sr::PowerObservationProvenance::SystemResume);
         EXPECT_GT(snapshot.version, 0u);
+        EXPECT_EQ(monitor.generation(), snapshot.version);
         std::atomic<bool> observing{true};
         std::thread observer([&monitor, &observing] {
             while (observing.load(std::memory_order_acquire))

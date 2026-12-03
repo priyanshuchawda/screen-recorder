@@ -1580,12 +1580,18 @@ TelemetrySnapshot SessionController::telemetry_snapshot() const {
 }
 
 void SessionController::apply_power_state_change() {
-    for (const auto& transition : power_state_monitor_.take_transition_snapshots()) {
+    // Normal recording iterations only read the published generation. Snapshot
+    // copies, mutexes, and transition-history work run solely after a change.
+    (void)power_state_monitor_.poll_fallback_if_due();
+    if (power_state_monitor_.generation() ==
+        applied_power_snapshot_version_.load(std::memory_order_acquire)) return;
+
+    auto changes = power_state_monitor_.take_changes();
+    for (const auto& transition : changes.transitions) {
         diagnostics_.write_event(L"event=power_state_transition " +
             format_power_state_snapshot(transition));
     }
-    const auto power = power_state_monitor_.snapshot();
-    if (power.version == applied_power_snapshot_version_.load(std::memory_order_acquire)) return;
+    const auto& power = changes.current;
 
     const auto previous = applied_power_snapshot_;
     applied_power_snapshot_ = power;
@@ -1598,10 +1604,16 @@ void SessionController::apply_power_state_change() {
             encoder_->output_fps(), power.source, active_high_quality_);
         capture_->set_target_fps(target_fps);
     }
-    if (source_changed || previous.energy_saver != power.energy_saver ||
+    const bool current_already_logged = !changes.transitions.empty() &&
+        changes.transitions.back().source == power.source &&
+        changes.transitions.back().energy_saver == power.energy_saver &&
+        changes.transitions.back().active_scheme_guid == power.active_scheme_guid &&
+        changes.transitions.back().api_sample_valid == power.api_sample_valid &&
+        changes.transitions.back().api_error == power.api_error;
+    if (!current_already_logged && (source_changed || previous.energy_saver != power.energy_saver ||
         previous.active_scheme_guid != power.active_scheme_guid ||
-        (!power.api_sample_valid && previous.api_error != power.api_error)) {
-        diagnostics_.write_event(L"event=power_state_transition " +
+        (!power.api_sample_valid && previous.api_error != power.api_error))) {
+        diagnostics_.write_event(L"event=power_state_observation " +
             format_power_state_snapshot(power) + L" capture_target_fps=" +
             std::to_wstring(target_fps));
     }

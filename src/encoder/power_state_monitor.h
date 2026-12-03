@@ -21,7 +21,9 @@ enum class EnergySaverState : uint8_t { Unavailable, Off, On };
 enum class PowerObservationProvenance : uint8_t {
     NeverObserved, Startup, Notification, Reconciliation, SystemResume, ApiFailure
 };
-enum class PowerNotificationKind : uint8_t { None, PowerSource, EnergySaver, PowerScheme };
+enum class PowerNotificationKind : uint8_t {
+    None, PowerSource, EnergySaver, PowerScheme, SuspendResume
+};
 
 struct PowerStateSnapshot {
     PowerSource source = PowerSource::Unknown;
@@ -35,11 +37,13 @@ struct PowerStateSnapshot {
     uint8_t battery_percent = 0;
     int64_t observed_qpc = 0;
     int64_t last_valid_observation_qpc = 0;
+    int64_t last_reconciliation_qpc = 0;
     int64_t notification_qpc = 0;
     int64_t notification_to_observation_qpc = -1;
     uint64_t version = 0;
     uint64_t notification_count = 0;
     uint64_t duplicate_notification_count = 0;
+    uint64_t stale_notification_count = 0;
     uint64_t notification_queue_dropped_count = 0;
     uint64_t transition_history_dropped_count = 0;
     uint32_t api_error = ERROR_SUCCESS;
@@ -49,9 +53,16 @@ struct PowerStateSnapshot {
     bool source_notification_registered = false;
     bool saver_notification_registered = false;
     bool scheme_notification_registered = false;
+    bool suspend_resume_notification_registered = false;
     uint32_t source_notification_error = ERROR_SUCCESS;
     uint32_t saver_notification_error = ERROR_SUCCESS;
     uint32_t scheme_notification_error = ERROR_SUCCESS;
+    uint32_t suspend_resume_notification_error = ERROR_SUCCESS;
+};
+
+struct PowerStateChangeBatch {
+    PowerStateSnapshot current;
+    std::vector<PowerStateSnapshot> transitions;
 };
 
 struct PowerApiSample {
@@ -97,8 +108,16 @@ public:
     bool start(ChangedCallback callback = {});
     void stop();
     PowerStateSnapshot snapshot() const;
+    uint64_t generation() const noexcept {
+        return published_generation_.load(std::memory_order_acquire);
+    }
+    PowerStateChangeBatch take_changes();
     std::vector<PowerStateSnapshot> take_transition_snapshots();
     PowerStateSnapshot reconcile_now(PowerObservationProvenance reason);
+    bool poll_fallback_if_due();
+    bool observer_running() const noexcept {
+        return observer_running_.load(std::memory_order_acquire);
+    }
 
 private:
     struct PendingNotification {
@@ -113,7 +132,7 @@ private:
     void dispatch_pending_notification();
     PowerApiSample sample_system() const;
     PowerStateSnapshot reconcile(PowerObservationProvenance reason);
-    void publish_change();
+    void publish_change(uint64_t generation);
     void set_registration_state(PowerNotificationKind kind, HPOWERNOTIFY handle, DWORD error);
     void remember_transition_locked(const PowerStateSnapshot& previous);
 
@@ -140,6 +159,10 @@ private:
     std::condition_variable ready_cv_;
     bool ready_ = false;
     std::deque<PowerStateSnapshot> transition_snapshots_;
+    std::atomic<uint64_t> published_generation_{ 0 };
+    std::atomic<bool> observer_running_{ false };
+    std::atomic<int64_t> fallback_due_qpc_{ 0 };
+    HPOWERNOTIFY suspend_resume_notification_ = nullptr;
 };
 
 } // namespace sr

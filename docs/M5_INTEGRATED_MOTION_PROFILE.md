@@ -282,3 +282,14 @@ startup, resume, on changes, and every 60 seconds as fallback. CFR and adaptive
 use the same policy while preserving current quality behavior. This is an
 architecture change, not a measured CPU or energy optimization. A short
 desktop transition check remains before cross-power benchmarking.
+
+The M5.1 hardening adds explicit suspend/resume registration for the
+message-only observer, a lock-free generation check on the unchanged controller
+loop path, ordered notification/API reconciliation, stale-event accounting,
+UPS-specific state retention, and a recording-loop polling fallback if the
+observer thread is unavailable. Local Debug and Release suites pass 442/442.
+Hardware transition validation remains pending. A later read-only preflight
+confirmed AC connected, Balanced plan, Windows Energy Saver off, and 13% battery.
+No recording or system power-setting change had been made at that check; an
+AC-side short desktop validation can proceed, while unplugged transition testing
+is deferred because charge is below the established 30% floor.

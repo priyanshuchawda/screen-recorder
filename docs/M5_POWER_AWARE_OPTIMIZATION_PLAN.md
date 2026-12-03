@@ -1,10 +1,12 @@
 # M5 Power-Aware Recording Plan
 
-Status: M5.1 shared power observation and policy foundation are implemented
-locally on `feat/m4.2-adaptive-capture`. State observation is read-only; no
-Windows power settings are changed and no Energy Saver quality policy or energy
-benefit is claimed. See [M5_SOURCE_PERFORMANCE_AUDIT.md](M5_SOURCE_PERFORMANCE_AUDIT.md)
-for source audit confidence and the ranked optimization backlog.
+Status: M5.1 shared power observation and policy foundation plus source-review
+hardening are implemented locally on `feat/m4.2-adaptive-capture`. Debug and
+Release each pass 442/442 tests. State observation is read-only; no Windows
+power settings are changed and no Energy Saver quality policy or energy benefit
+is claimed. Live hardware transition acceptance remains pending. See
+[M5_SOURCE_PERFORMANCE_AUDIT.md](M5_SOURCE_PERFORMANCE_AUDIT.md) for source
+audit confidence and the ranked optimization backlog.
 
 Local validation: Debug and Release each pass 439/439 tests. A short desktop
 power-transition recording remains pending; the pure model and monitor
@@ -18,10 +20,12 @@ start/reconcile/stop behavior are covered locally.
 - At session start, non-high-quality profiles are clamped on battery to at
   most 15 FPS, 1.5 Mbps, and 848x480. The explicit high-quality profile bypasses
   that clamp. The chosen stream profile is fixed for the file.
-- A message-only observer registers for AC/DC, Energy Saver, and active scheme
-  notifications. It reconciles at startup, resume, notification, and every 60
-  seconds as a missed-event fallback. Window callbacks only copy bounded event
-  data; API sampling and policy wakeups happen after message dispatch.
+- A message-only observer registers for AC/DC, Energy Saver, active scheme, and
+  explicit suspend/resume notifications using
+  [`RegisterSuspendResumeNotification`](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-registersuspendresumenotification).
+  It reconciles at startup, resume, notification, and every 60 seconds as a
+  missed-event fallback. Window callbacks only copy bounded event data; API
+  sampling and policy wakeups happen after message dispatch.
 - CFR and adaptive use the shared `RecordingPowerPolicy`. Existing startup
   battery clamping remains limited to confirmed battery and non-HQ profiles;
   runtime transitions preserve the existing capture-cadence behavior. Encoder
@@ -238,12 +242,30 @@ Implemented locally:
   API error and last-valid QPC; active scheme; notification/reconciliation
   provenance; and registration/error counts.
 - The observer registers for AC/DC, Energy Saver, and active power scheme
-  notifications. Its window callback only copies bounded event data. The
-  observer reconciles outside the callback at startup, after resume or a power
-  event, and every 60 seconds. Notification handles are unregistered on stop.
+  notifications, plus explicit suspend/resume delivery to its message-only
+  window. Its window callback only copies bounded event data. The observer
+  reconciles outside the callback at startup, after resume or a power event, and
+  every 60 seconds. Registration status/errors are recorded and all
+  notification handles are unregistered on stop.
 - Rapid notifications are held in a bounded queue and changed snapshots in a
   bounded transition history. Overflow is counted. CFR and adaptive consumers
   use the same recording policy and are woken by the shared pipeline signal.
+- A release-published atomic generation guards the controller's unchanged-state
+  path. That path returns before copying the snapshot or draining transition
+  history. A single locked change batch keeps snapshot and transition history
+  consistent when an event races the controller.
+- Queued notifications are applied in arrival order before the later API
+  reconciliation sample. Stale events cannot overwrite newer observations;
+  on queue overflow, notification payloads cannot change current state and a
+  successful API sample is authoritative; a failed sample retains the previous
+  last-valid state while counting the dropped notifications.
+  `GetSystemPowerStatus` cannot distinguish UPS from ordinary battery, so a more specific UPS
+  notification is retained until a later source notification or AC/unknown
+  observation. Notification callback-to-observation latency remains historical
+  data; each reconciliation has its own QPC timestamp.
+- If the monitor thread cannot start or exits, the recording loop performs a
+  low-frequency reconciliation fallback. The normal active-observer path uses
+  only atomic checks and performs no snapshot lock or scheme-string copy.
 - Diagnostics write requested and effective profiles separately, plus power
   snapshots at recording start, transitions, and Stop. The timing sidecar also
   includes start and stop snapshots. Energy Saver is observed only; it does not
@@ -255,9 +277,20 @@ Implemented locally:
 Deterministic tests cover AC/battery/UPS/unknown mapping, Energy Saver changes,
 duplicate and rapid events, missed-event reconciliation, API failure and stale
 last-valid values, resume provenance/latency, shared CFR/adaptive policy,
-explicit HQ override, and repeated observer start/reconcile/stop. A short
-desktop transition check remains the next validation step; no full power-state
-matrix is authorized by this implementation phase.
+explicit HQ override, stale notification rejection, API-versus-notification
+ordering, historical latency, generation publication, suspend/resume
+registration, and repeated observer start/reconcile/stop. The complete local
+Debug and Release suites each pass 442/442. A short desktop transition check
+remains the next validation step; no full power-state matrix is authorized by
+this implementation phase.
+
+Hardware transition validation is pending. The initial preflight found AC
+disconnected, low battery, and Windows Energy Saver active; a later read-only
+check confirmed AC connected, Balanced plan, Energy Saver off, and 13% battery.
+No power setting or saved recording profile was changed. Short AC-side desktop
+checks can proceed with temporary test settings. Do not unplug for a transition
+trial at this charge level; any physical charger transition remains user-
+controlled.
 
 After the asynchronous diagnostics writer is flushed before sidecar inspection,
 the full local Debug and Release suites each pass 439/439. This validates the
