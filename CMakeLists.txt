@@ -165,6 +165,16 @@ add_dependencies(nv12_surface_pool_probe refresh_build_info)
 target_include_directories(nv12_surface_pool_probe PRIVATE ${CMAKE_SOURCE_DIR}/src ${SCREEN_RECORDER_GENERATED_DIR})
 target_link_libraries(nv12_surface_pool_probe PRIVATE screen_recorder_core psapi)
 
+# Isolated D3D11 VideoProcessor probe. Measures CPU-side command submission
+# for scaling and same-resolution BGRA->NV12 work; it does not claim GPU time.
+add_executable(d3d11_conversion_timing_probe EXCLUDE_FROM_ALL
+    tools/d3d11_conversion_timing_probe.cpp
+)
+add_dependencies(d3d11_conversion_timing_probe refresh_build_info)
+target_include_directories(d3d11_conversion_timing_probe PRIVATE
+    ${CMAKE_SOURCE_DIR}/src ${SCREEN_RECORDER_GENERATED_DIR})
+target_link_libraries(d3d11_conversion_timing_probe PRIVATE screen_recorder_core)
+
 # Local-only M4.2 feasibility experiment. This duplicates the core only for
 # probe diagnostics and the explicit-duration feasibility helper. The desktop
 # app now exposes adaptive submission behind a persisted opt-in; CFR remains

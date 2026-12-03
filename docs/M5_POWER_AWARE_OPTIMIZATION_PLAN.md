@@ -763,3 +763,80 @@ callback and ownership complexity and higher measured cycles. Keep fresh
 per-block samples and buffers unless a later whole-recorder profile establishes
 a meaningful benefit with a simpler lifetime-safe mechanism. No audio timing,
 AAC, recording quality, MuxWriter, or production ownership behavior changed.
+
+## M5.3.1 capture and conversion audit
+
+The production capture path was reviewed before making changes. In
+`src/capture/capture_engine.cpp`, the callback applies `CaptureCadence::accept`
+before calling `frame.Surface`, acquiring an NV12 lease, obtaining or creating
+a video-processor input view, and issuing `VideoProcessorBlt` (around lines
+553-628). Thus cadence-rejected callbacks do not perform BGRA-to-NV12
+conversion. The WGC `MinUpdateInterval` is applied from the selected capture
+rate at startup (around lines 100 and 841-853), subject to runtime/API support.
+It is a capture-request control, not evidence that the runtime will deliver
+exactly that callback cadence.
+
+The cached input-view table has two texture/view entries (around lines 73-74
+and 334-358), matching the configured two-buffer WGC frame pool (around line
+841). A cache miss creates a view and replaces one entry. NV12 output textures
+are acquired from the existing pool; a lease remains attached to each queued
+`RenderFrame`. Conversion precedes `queue->try_push_latest` (around lines
+362-399 and 628-672), so a full queue can discard an already-converted frame.
+That is a real architectural ordering opportunity, but the available matched
+motion run did not exercise it: adaptive reported 3,376 conversions, 3,376
+encoder inputs, zero coalesced captures, zero cadence rejections, zero queue
+drops, and zero capture losses. CFR reported 3,354 converted captures and
+3,610 encoder inputs; its additional CFR inputs reused the current image rather
+than causing another WGC conversion. The 32-minute battery run also reported
+no capture/queue drops, but did not provide the same detailed conversion
+reconciliation. These results do not establish that conversion-before-queue
+never wastes work; they show no measured waste in the available controlled
+motion pair.
+
+The existing input-view cache is already a two-entry reuse mechanism. The
+isolated probe confirmed repeated lookup hits for its two fixed source textures,
+but its synthetic tight-loop lookup timing is not treated as a production
+performance result. No production hit/miss telemetry was available. The earlier
+ReportOnly dirty-region experiment observed no empty dirty-region arrivals and
+no skipped conversions on its tested changing workload. Dirty-region skipping
+therefore remains deferred; unavailable or ambiguous metadata must continue to
+use conservative full-frame conversion.
+
+An isolated local Release probe, `d3d11_conversion_timing_probe`, used the
+Intel-preferred D3D11 adapter, two 1920x1080 BGRA inputs and a pre-created NV12
+output to compare same-resolution BGRA-to-NV12 processing with 1080p-to-720p
+scaling. It warmed each case, then measured five batches of 200
+`VideoProcessorBlt` calls. Across the five batches, the median of the per-call
+CPU wall-time medians was 0.922 ms for same-resolution conversion and 0.885 ms
+for scaling. Median per-call p95 was 1.072 ms and 1.006 ms respectively. The
+first same-resolution batch was slower (1.189 ms average per call), consistent
+with initialization or transient driver work; this short probe does not isolate
+that cause. These are calling-thread wall times around the API call, including
+any driver/runtime blocking. They are neither GPU execution durations nor a
+whole-recorder CPU attribution, and the small difference between cases is not
+evidence that scaling is free or faster in general.
+
+The probe initially attempted D3D11 timestamp/event queries, but those
+measurements were not credible for this workload. Microsoft documents that
+`VideoProcessorBlt` may not be accounted for by D3D11 event or timestamp queries
+on feature levels below 11, and that pipeline statistics do not include the
+operation at any feature level ([`VideoProcessorBlt` remarks](https://learn.microsoft.com/windows/win32/api/d3d11/nf-d3d11-id3d11videocontext-videoprocessorblt#remarks)). The observed timestamp interval was implausibly small relative to the measured call wall time. The probe no longer reports a GPU time; actual GPU execution/engine utilization remains unmeasured. CPU call timing must not be represented as GPU time.
+
+No WGC frame-lifetime behavior was changed; no CPU readback or new full-frame
+copy was introduced, and no production capture behavior changed.
+The production path already rejects over-cadence frames before conversion,
+uses a cached input view for the two WGC buffers, and showed no post-conversion
+coalescing in the saved matched run. Therefore this investigation found no
+evidence sufficient to justify delaying conversion, changing WGC cadence,
+adding dirty-region filtering, or changing the conversion backend. Keep the
+current conversion and 18-surface ownership path. Revisit conversion ordering
+only if integrated diagnostics show queue drops/coalescing after conversion;
+measure GPU-engine work with a tool/provider that can attribute the video
+processor engine rather than relying on unsupported D3D11 queries.
+
+The Release probe was built and run locally on the Intel Iris Xe. Raw output is
+preserved outside Git at `%TEMP%\\sr-d3d11-conv-final.txt`. The probe target is
+excluded from default builds and has no recording or desktop-capture path. No
+production code, encoder setting, power configuration, or installed app was
+changed. The existing source evidence and single matched motion run are not
+proof of zero conversion waste under all queue-pressure workloads.
