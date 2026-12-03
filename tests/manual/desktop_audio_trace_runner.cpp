@@ -126,6 +126,27 @@ struct Monitor { RECT rc; };
 BOOL CALLBACK monitor_enum(HMONITOR, HDC, LPRECT rc, LPARAM p) {
     reinterpret_cast<std::vector<Monitor>*>(p)->push_back({*rc}); return TRUE;
 }
+HRGN make_secondary_display_region(int vx, int vy, int primary_width, int primary_height) {
+    std::vector<Monitor> monitors;
+    EnumDisplayMonitors(nullptr, nullptr, monitor_enum,
+        reinterpret_cast<LPARAM>(&monitors));
+    HRGN combined = CreateRectRgn(0, 0, 0, 0);
+    if (!combined) return nullptr;
+    for (const auto& monitor : monitors) {
+        const bool primary = monitor.rc.left == 0 && monitor.rc.top == 0 &&
+            monitor.rc.right == primary_width && monitor.rc.bottom == primary_height;
+        if (primary) continue;
+        HRGN display = CreateRectRgn(monitor.rc.left - vx, monitor.rc.top - vy,
+            monitor.rc.right - vx, monitor.rc.bottom - vy);
+        if (!display || CombineRgn(combined, combined, display, RGN_OR) == ERROR) {
+            if (display) DeleteObject(display);
+            DeleteObject(combined);
+            return nullptr;
+        }
+        DeleteObject(display);
+    }
+    return combined;
+}
 bool cursor_covers_sample(int x, int y) {
     CURSORINFO cursor{};
     cursor.cbSize = sizeof(cursor);
@@ -210,16 +231,30 @@ void report_coverage(const wchar_t* stage, const CoverageResult& result) {
     if (!result.ok || result.z_order_recovery_attempted) std::wcerr << L"\n";
 }
 bool verify_cover(CoverageResult& result) {
-    const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN), vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-    const int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN), vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    const int pw = GetSystemMetrics(SM_CXSCREEN), ph = GetSystemMetrics(SM_CYSCREEN);
     HDC dc = GetDC(nullptr); if (!dc) { result.ok = false; result.failure_code = 5; return false; }
-    for (int r = 0; r < 5; ++r) for (int c = 0; c < 5; ++c) {
-        const int x = c == 0 ? vx + 2 : (c == 4 ? vx + vw - 3 : vx + c * vw / 4);
-        const int y = r == 0 ? vy + 2 : (r == 4 ? vy + vh - 3 : vy + r * vh / 4);
-        check_pixel_color(dc, x, y, kCoverColor, result);
+    std::vector<Monitor> monitors;
+    EnumDisplayMonitors(nullptr, nullptr, monitor_enum,
+        reinterpret_cast<LPARAM>(&monitors));
+    size_t secondary_count = 0;
+    for (const auto& monitor : monitors) {
+        const bool primary = monitor.rc.left == 0 && monitor.rc.top == 0 &&
+            monitor.rc.right == pw && monitor.rc.bottom == ph;
+        if (primary) continue;
+        ++secondary_count;
+        const int width = monitor.rc.right - monitor.rc.left;
+        const int height = monitor.rc.bottom - monitor.rc.top;
+        for (int r = 0; r < 5; ++r) for (int c = 0; c < 5; ++c) {
+            const int x = monitor.rc.left + (c == 0 ? 2 : (c == 4 ? width - 3 : c * width / 4));
+            const int y = monitor.rc.top + (r == 0 ? 2 : (r == 4 ? height - 3 : r * height / 4));
+            check_pixel_color(dc, x, y, kCoverColor, result);
+        }
     }
     ReleaseDC(nullptr, dc);
-    if (result.checked < 16) { result.ok = false; result.failure_code = 6; }
+    if (secondary_count > 0 && result.checked < secondary_count * 16) {
+        result.ok = false;
+        result.failure_code = 6;
+    }
     return result.ok;
 }
 bool cover_window_is_at_point(HWND cover, int x, int y) {
@@ -228,7 +263,8 @@ bool cover_window_is_at_point(HWND cover, int x, int y) {
 }
 
 bool verify_workload_and_cover(HWND workload, HWND cover, CoverageResult& result,
-                               bool motion_workload) {
+                               bool motion_workload, bool avsync_workload,
+                               bool reassert_topmost) {
     RECT wr{};
     if (!GetWindowRect(workload, &wr)) { result.ok = false; result.failure_code = 1; return false; }
     const int pw = GetSystemMetrics(SM_CXSCREEN), ph = GetSystemMetrics(SM_CYSCREEN);
@@ -236,18 +272,23 @@ bool verify_workload_and_cover(HWND workload, HWND cover, CoverageResult& result
         result.ok = false; result.failure_code = 2;
         return false;
     }
-    // Reassert topmost z-order every time the live coverage guard runs. Other
-    // topmost windows (including the recorder UI) can be created after the
-    // workload and otherwise cover pixels without changing WS_EX_TOPMOST.
+    // Raise once after workload creation and once after the recorder UI is
+    // created. Reordering on every 250 ms guard tick can itself race DWM and
+    // briefly put the privacy cover above the synthetic primary image.
+    const bool topmost_style =
+        (GetWindowLongPtrW(workload, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
     const UINT flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
-    if (!SetWindowPos(workload, HWND_TOPMOST, 0, 0, 0, 0, flags) || FAILED(DwmFlush()) ||
-        !(GetWindowLongPtrW(workload, GWL_EXSTYLE) & WS_EX_TOPMOST)) {
+    const bool raised = !reassert_topmost ||
+        (SetWindowPos(workload, HWND_TOPMOST, 0, 0, 0, 0, flags) != FALSE &&
+         SUCCEEDED(DwmFlush()));
+    if (!topmost_style || !raised) {
         result.ok = false; result.failure_code = 3;
         return false;
     }
     std::vector<Monitor> monitors; EnumDisplayMonitors(nullptr, nullptr, monitor_enum,
         reinterpret_cast<LPARAM>(&monitors));
-    const COLORREF primary_color = motion_workload ? kMotionWorkloadColor : kWorkloadColor;
+    const COLORREF primary_color = motion_workload || avsync_workload
+        ? kMotionWorkloadColor : kWorkloadColor;
     const auto sample = [&](CoverageResult& sampled) {
         HDC dc = GetDC(nullptr); if (!dc) { sampled.ok = false; sampled.failure_code = 5; return false; }
         if (monitors.empty()) { sampled.ok = false; sampled.failure_code = 4; }
@@ -260,13 +301,13 @@ bool verify_workload_and_cover(HWND workload, HWND cover, CoverageResult& result
                 const int y = monitor.rc.top + (r == 0 ? 2 : r == 4 ? (monitor.rc.bottom-monitor.rc.top-3)
                     : r * (monitor.rc.bottom-monitor.rc.top) / 4);
                 // AV marker flashes are confined to a small top-left region.
-                // Motion is confined vertically to the center band; sample
-                // stable top/bottom strips while the full-screen window bounds
-                // and topmost state prove that synthetic content covers the
-                // primary display. Secondary displays remain behind the cover.
-                if (primary && !motion_workload && x >= 16 && x < 112 && y >= 16 && y < 112)
+                // Moving content is confined vertically to the center band.
+                // Skip only those known dynamic regions; stable primary pixels
+                // and secondary privacy covers remain checked.
+                if (primary && avsync_workload && x >= 16 && x < 112 && y >= 16 && y < 112)
                     continue;
-                if (primary && motion_workload && y >= ph / 2 - 160 && y <= ph / 2 + 160)
+                if (primary && (motion_workload || avsync_workload) &&
+                    y >= ph / 2 - 160 && y <= ph / 2 + 160)
                     continue;
                 check_pixel_color(dc, x, y, primary ? primary_color : kCoverColor, sampled);
             }
@@ -301,8 +342,10 @@ bool verify_workload_and_cover(HWND workload, HWND cover, CoverageResult& result
 
 bool verify_workload_and_cover_tracked(HWND workload, HWND cover, CoverageResult& result,
                                       bool& recovery_attempted, bool& recovery_succeeded,
-                                      bool motion_workload) {
-    const bool verified = verify_workload_and_cover(workload, cover, result, motion_workload);
+                                      bool motion_workload, bool avsync_workload,
+                                      bool reassert_topmost = false) {
+    const bool verified = verify_workload_and_cover(
+        workload, cover, result, motion_workload, avsync_workload, reassert_topmost);
     if (result.z_order_recovery_attempted) {
         if (!recovery_attempted) recovery_succeeded = result.z_order_recovery_succeeded;
         else recovery_succeeded = recovery_succeeded && result.z_order_recovery_succeeded;
@@ -335,7 +378,8 @@ std::string json_number_value(const std::string& line, const char* key) {
     return line.substr(value_start, end == std::string::npos ? end : end - value_start);
 }
 
-bool validate_workload_events(const fs::path& path, std::string& reason) {
+bool validate_workload_events(const fs::path& path, std::string& reason,
+                              bool require_continuous_motion) {
     std::ifstream input(path, std::ios::binary);
     if (!input) { reason = "event_log_unreadable"; return false; }
     std::string line, workload_summary, audio_summary;
@@ -351,10 +395,13 @@ bool validate_workload_events(const fs::path& path, std::string& reason) {
         } catch (...) { reason = "invalid_marker_identity"; return false; }
     }
     if (workload_summary.empty()) { reason = "workload_summary_missing"; return false; }
-    if (field_value(workload_summary, "requested_updates") != "420" ||
-        field_value(workload_summary, "generated_updates") != "420" ||
+    const std::string expected_updates = require_continuous_motion ? "840" : "420";
+    const std::string expected_fps = require_continuous_motion ? "60" : "30";
+    if (field_value(workload_summary, "requested_updates") != expected_updates ||
+        field_value(workload_summary, "generated_updates") != expected_updates ||
         field_value(workload_summary, "missed_updates") != "0" ||
-        field_value(workload_summary, "workload_fps") != "30") {
+        field_value(workload_summary, "workload_fps") != expected_fps ||
+        field_value(workload_summary, "continuous_motion") != (require_continuous_motion ? "1" : "0")) {
         reason = "workload_update_accounting_failed"; return false;
     }
     try {
@@ -470,6 +517,7 @@ int wmain(int argc, wchar_t** argv) {
     const bool mute_microphone = loopback_only || _wcsicmp(argv[4], L"both-muted") == 0;
     bool exercise_pause = false;
     bool force_cover_zorder_race = false;
+    bool continuous_motion_workload = false;
     bool expect_adaptive = true;
     bool performance_mode = false;
     bool performance_mode_selected = false;
@@ -481,6 +529,8 @@ int wmain(int argc, wchar_t** argv) {
             force_cover_zorder_race = true;
         else if (_wcsicmp(argv[i], L"--expect-fixed-fps") == 0)
             expect_adaptive = false;
+        else if (_wcsicmp(argv[i], L"--continuous-motion") == 0)
+            continuous_motion_workload = true;
         else if (_wcsicmp(argv[i], L"--performance-cfr") == 0) {
             if (performance_mode_selected) return 2;
             performance_mode = true; performance_mode_selected = true; expect_adaptive = false;
@@ -498,7 +548,7 @@ int wmain(int argc, wchar_t** argv) {
         else return 2;
     }
     if (require_battery && !performance_mode) return 2;
-    if (performance_mode && (exercise_pause || force_cover_zorder_race)) return 2;
+    if (performance_mode && (exercise_pause || force_cover_zorder_race || continuous_motion_workload)) return 2;
     if (!SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) &&
         GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext()) !=
             DPI_AWARENESS_PER_MONITOR_AWARE) {
@@ -551,6 +601,17 @@ int wmain(int argc, wchar_t** argv) {
         kCoverClass, L"Synthetic-only audio diagnostic cover", WS_POPUP,
         vx, vy, vw, vh, nullptr, nullptr, wc.hInstance, nullptr);
     if (!cover) return 4;
+    // Keep the privacy cover off the primary display. The synthetic workload
+    // must be the only window supplying primary-capture pixels; covering the
+    // workload created a recurring topmost z-order race at edge sample points.
+    HRGN secondary_region = make_secondary_display_region(
+        vx, vy, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+    if (!secondary_region || !SetWindowRgn(cover, secondary_region, FALSE)) {
+        if (secondary_region) DeleteObject(secondary_region);
+        DestroyWindow(cover);
+        UnregisterClassW(kCoverClass, wc.hInstance);
+        return 4;
+    }
     SetWindowPos(cover, HWND_TOPMOST, vx, vy, vw, vh, SWP_SHOWWINDOW | SWP_NOACTIVATE);
     ShowWindow(cover, SW_SHOWNOACTIVATE); UpdateWindow(cover); Sleep(200);
     CoverageResult initial_cover;
@@ -566,7 +627,9 @@ int wmain(int argc, wchar_t** argv) {
     bool coverage_z_order_recovery_succeeded = false;
     std::wstring workload_args = performance_mode
         ? L"--scenario motion --fps 60 --duration " + std::to_wstring(performance_duration_seconds)
-        : L"--scenario av-sync --fps 30 --duration 14";
+        : continuous_motion_workload
+            ? L"--scenario av-sync --fps 60 --duration 14 --continuous-motion"
+            : L"--scenario av-sync --fps 30 --duration 14";
     workload_args += L" --ready-file " + quote(ready.wstring()) +
         L" --start-file " + quote(start.wstring()) +
         L" --stop-file " + quote(stop.wstring()) + L" --events-file " + quote(events.wstring());
@@ -586,10 +649,11 @@ int wmain(int argc, wchar_t** argv) {
             return 7;
         }
     }
+    const bool avsync_workload = !performance_mode;
     CoverageResult initial_workload_cover;
     if (!workload || !fs::exists(ready) || !verify_workload_and_cover_tracked(
             workload, cover, initial_workload_cover, coverage_z_order_recovery_attempted,
-            coverage_z_order_recovery_succeeded, performance_mode)) {
+            coverage_z_order_recovery_succeeded, performance_mode, avsync_workload, true)) {
         report_coverage(L"workload preflight", initial_workload_cover);
         touch(stop); WaitForSingleObject(wp.hProcess, 5000);
         CloseHandle(wp.hThread); CloseHandle(wp.hProcess); DestroyWindow(cover); return 7;
@@ -619,7 +683,8 @@ int wmain(int argc, wchar_t** argv) {
     CoverageResult before_start_cover;
     const bool controls_ready = recorder &&
         verify_workload_and_cover_tracked(workload, cover, before_start_cover,
-            coverage_z_order_recovery_attempted, coverage_z_order_recovery_succeeded, performance_mode) &&
+            coverage_z_order_recovery_attempted, coverage_z_order_recovery_succeeded,
+            performance_mode, avsync_workload, true) &&
         wait_enabled(recorder, kStartId, true, 10000);
     if (!controls_ready) {
         report_coverage(L"before recording start", before_start_cover);
@@ -746,7 +811,8 @@ int wmain(int argc, wchar_t** argv) {
         }
         CoverageResult live_cover;
         if (!verify_workload_and_cover_tracked(workload, cover, live_cover,
-                coverage_z_order_recovery_attempted, coverage_z_order_recovery_succeeded, performance_mode)) {
+                coverage_z_order_recovery_attempted, coverage_z_order_recovery_succeeded,
+                performance_mode, avsync_workload)) {
             report_coverage(L"during recording", live_cover);
             coverage_during = false; coverage_failure = true;
             coverage_failure_samples = live_cover;
@@ -769,7 +835,7 @@ int wmain(int argc, wchar_t** argv) {
                 CoverageResult paused_cover;
                 if (workload_wait != WAIT_TIMEOUT || !verify_workload_and_cover_tracked(
                         workload, cover, paused_cover, coverage_z_order_recovery_attempted,
-                        coverage_z_order_recovery_succeeded, performance_mode)) {
+                        coverage_z_order_recovery_succeeded, performance_mode, avsync_workload)) {
                     report_coverage(L"during pause", paused_cover);
                     coverage_during = false; coverage_failure = true;
                     coverage_failure_samples = paused_cover;
@@ -804,7 +870,7 @@ int wmain(int argc, wchar_t** argv) {
     const bool event_log_valid = workload_wait == WAIT_OBJECT_0 && workload_exit == 0 &&
         (performance_mode
             ? validate_performance_workload(events, performance_duration_seconds, event_log_result)
-            : validate_workload_events(events, event_log_result));
+            : validate_workload_events(events, event_log_result, continuous_motion_workload));
     if (performance_mode) collect_performance_sample();
     if (!stopped) stop_recording();
     check_performance_power();
@@ -866,6 +932,7 @@ int wmain(int argc, wchar_t** argv) {
            << L"app_exited=" << (app_wait == WAIT_OBJECT_0) << L"\n"
            << L"mp4_count=" << mp4_count << L"\n"
            << L"performance_mode=" << performance_mode << L"\n"
+           << L"continuous_motion_workload=" << continuous_motion_workload << L"\n"
            << L"performance_duration_seconds=" << (performance_mode ? performance_duration_seconds : 0) << L"\n"
            << L"performance_resolution=" << (performance_mode ? L"1280x720" : L"not_applicable") << L"\n"
            << L"performance_nominal_fps=" << (performance_mode ? 60 : 0) << L"\n"

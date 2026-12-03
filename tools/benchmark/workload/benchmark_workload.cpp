@@ -19,6 +19,7 @@
 
 namespace {
 enum class Scenario { Static, FineText, Cursor, Scrolling, Coding, Motion, AvSync };
+constexpr COLORREF kMotionWorkloadColor = RGB(24, 27, 33);
 Scenario g_scenario = Scenario::Static;
 uint32_t g_fps = 0;
 uint64_t g_update_index = 0;
@@ -28,6 +29,7 @@ std::wstring g_event_path;
 std::wstring g_done_path;
 std::mutex g_event_mutex;
 bool g_avsync_flash_active = false;
+bool g_continuous_motion = false;
 uint64_t g_avsync_marker_id = 0;
 uint64_t g_avsync_painted_marker_id = 0;
 int64_t g_avsync_flash_end_qpc = 0;
@@ -396,6 +398,18 @@ void draw_avsync_marker(HDC dc) {
     }
 }
 
+void draw_motion_shape(HDC dc, const RECT& rect) {
+    const int width = (std::max)(1L, rect.right - rect.left);
+    const int height = (std::max)(1L, rect.bottom - rect.top);
+    const int x = static_cast<int>((g_update_index * 13) % static_cast<uint64_t>(width + 180)) - 90;
+    const int y = height / 2 + static_cast<int>(80 * std::sin(static_cast<double>(g_update_index) / 19.0));
+    HBRUSH marker = CreateSolidBrush(RGB(40, 160, 245));
+    HBRUSH old = static_cast<HBRUSH>(SelectObject(dc, marker));
+    Ellipse(dc, x, y - 70, x + 140, y + 70);
+    SelectObject(dc, old);
+    DeleteObject(marker);
+}
+
 LRESULT CALLBACK workload_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
     switch (message) {
     case WM_PAINT: {
@@ -404,19 +418,12 @@ LRESULT CALLBACK workload_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lp
         RECT rect{};
         GetClientRect(hwnd, &rect);
         if (g_scenario == Scenario::AvSync) {
-            fill_background(dc, rect, RGB(16, 16, 16));
+            fill_background(dc, rect, g_continuous_motion ? kMotionWorkloadColor : RGB(16, 16, 16));
+            if (g_continuous_motion) draw_motion_shape(dc, rect);
             draw_avsync_marker(dc);
         } else if (g_scenario == Scenario::Motion) {
             fill_background(dc, rect, RGB(24, 27, 33));
-            const int width = (std::max)(1L, rect.right - rect.left);
-            const int height = (std::max)(1L, rect.bottom - rect.top);
-            const int x = static_cast<int>((g_update_index * 13) % static_cast<uint64_t>(width + 180)) - 90;
-            const int y = height / 2 + static_cast<int>(80 * std::sin(static_cast<double>(g_update_index) / 19.0));
-            HBRUSH marker = CreateSolidBrush(RGB(40, 160, 245));
-            HBRUSH old = static_cast<HBRUSH>(SelectObject(dc, marker));
-            Ellipse(dc, x, y - 70, x + 140, y + 70);
-            SelectObject(dc, old);
-            DeleteObject(marker);
+            draw_motion_shape(dc, rect);
         } else {
             draw_document(dc, rect, g_scenario == Scenario::Coding);
         }
@@ -477,6 +484,7 @@ int wmain(int argc, wchar_t** argv) {
     for (int index = 1; index < argc; ++index) {
         if (wcscmp(argv[index], L"--continuous-pcm") == 0) { continuous_pcm_arg = true; continuous_pcm_override = true; }
         else if (wcscmp(argv[index], L"--no-continuous-pcm") == 0) { continuous_pcm_arg = false; continuous_pcm_override = true; }
+        else if (wcscmp(argv[index], L"--continuous-motion") == 0) g_continuous_motion = true;
     }
 
     wchar_t continuous_pcm_value[16]{};
@@ -627,8 +635,9 @@ int wmain(int argc, wchar_t** argv) {
     CloseHandle(timer);
     QueryPerformanceCounter(&now);
     const double elapsed = static_cast<double>(now.QuadPart - start_ticks) / g_frequency.QuadPart;
-    swprintf_s(event, L"event=workload_summary pid=%lu scenario=%s workload_fps=%u continuous_pcm=%u requested_updates=%llu generated_updates=%llu paint_completions=%llu missed_updates=%llu elapsed_seconds=%.6f qpc_frequency=%lld timing=absolute_qpc_deadlines",
+    swprintf_s(event, L"event=workload_summary pid=%lu scenario=%s workload_fps=%u continuous_pcm=%u continuous_motion=%u requested_updates=%llu generated_updates=%llu paint_completions=%llu missed_updates=%llu elapsed_seconds=%.6f qpc_frequency=%lld timing=absolute_qpc_deadlines",
         GetCurrentProcessId(), scenario_name().c_str(), g_fps, continuous_pcm ? 1U : 0U,
+        g_continuous_motion ? 1U : 0U,
         static_cast<unsigned long long>(g_fps ? requested : nominal_updates),
         static_cast<unsigned long long>(generated), static_cast<unsigned long long>(g_paint_count),
         static_cast<unsigned long long>(missed), elapsed, g_frequency.QuadPart);
