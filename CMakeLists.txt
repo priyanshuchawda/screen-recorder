@@ -256,6 +256,17 @@ add_executable(scheduler_wait_probe EXCLUDE_FROM_ALL
 )
 target_compile_definitions(scheduler_wait_probe PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
 
+# Local Release experiment for audio mixer output allocation strategies. It is
+# standalone, excludes desktop capture/encoding, and is not part of CI.
+add_executable(audio_mixer_allocation_benchmark EXCLUDE_FROM_ALL
+    tools/benchmark/audio_mixer_allocation_benchmark.cpp
+    tools/benchmark/audio_mixer_allocation_sink.cpp
+)
+target_include_directories(audio_mixer_allocation_benchmark PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_definitions(audio_mixer_allocation_benchmark PRIVATE
+    WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE WINRT_LEAN_AND_MEAN
+)
+
 # Packaging
 set(CPACK_PACKAGE_NAME "ScreenRecorder")
 set(CPACK_PACKAGE_VENDOR "ScreenRecorder")

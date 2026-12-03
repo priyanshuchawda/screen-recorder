@@ -423,6 +423,7 @@ bool SessionDiagnostics::write_audio_path_trace_artifact(
 bool SessionDiagnostics::write_incident_trace_artifact(
     const std::vector<std::string>& records, uint64_t expected_records,
     uint64_t overwritten_records, uint64_t discarded_records,
+    uint64_t microphone_overwritten_records, uint64_t loopback_overwritten_records,
     bool first_incident_captured,
     uint32_t* error_code) const {
     if (error_code) *error_code = ERROR_SUCCESS;
@@ -436,6 +437,11 @@ bool SessionDiagnostics::write_incident_trace_artifact(
           << ",\"exported_records\":" << records.size()
           << ",\"overwritten_records\":" << overwritten_records
           << ",\"discarded_records\":" << discarded_records
+          << ",\"audio_history_policy\":\"latest_events_per_source\""
+          << ",\"microphone_history_capacity\":64"
+          << ",\"loopback_history_capacity\":64"
+          << ",\"microphone_overwritten_records\":" << microphone_overwritten_records
+          << ",\"loopback_overwritten_records\":" << loopback_overwritten_records
           << ",\"first_incident_captured\":"
           << (first_incident_captured ? "true" : "false")
           << ",\"complete\":"

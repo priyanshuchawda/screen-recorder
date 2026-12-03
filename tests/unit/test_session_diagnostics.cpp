@@ -252,7 +252,7 @@ TEST(SessionDiagnosticsTest, WritesIncidentTraceWithOverwriteAndFirstIncidentCou
     const std::vector<std::string> records{
         R"({"type":"controller","kind":"missed_deadline","qpc_ticks":123})"};
     uint32_t error = 0;
-    ASSERT_TRUE(diagnostics.write_incident_trace_artifact(records, 3, 1, 1, true, &error));
+    ASSERT_TRUE(diagnostics.write_incident_trace_artifact(records, 3, 1, 1, 1, 0, true, &error));
     EXPECT_EQ(error, 0u);
 
     std::filesystem::path artifact(diagnostics.path());
@@ -264,11 +264,15 @@ TEST(SessionDiagnosticsTest, WritesIncidentTraceWithOverwriteAndFirstIncidentCou
     EXPECT_NE(jsonl.find(R"("exported_records":1)"), std::string::npos);
     EXPECT_NE(jsonl.find(R"("overwritten_records":1)"), std::string::npos);
     EXPECT_NE(jsonl.find(R"("discarded_records":1)"), std::string::npos);
+    EXPECT_NE(jsonl.find(R"("audio_history_policy":"latest_events_per_source")"), std::string::npos);
+    EXPECT_NE(jsonl.find(R"("microphone_history_capacity":64)"), std::string::npos);
+    EXPECT_NE(jsonl.find(R"("microphone_overwritten_records":1)"), std::string::npos);
+    EXPECT_NE(jsonl.find(R"("loopback_overwritten_records":0)"), std::string::npos);
     EXPECT_NE(jsonl.find(R"("first_incident_captured":true)"), std::string::npos);
     EXPECT_NE(jsonl.find(R"("complete":true)"), std::string::npos);
 
     const std::vector<std::string> malformed{"{\"type\":\"bad\"}\n{"};
-    EXPECT_FALSE(diagnostics.write_incident_trace_artifact(malformed, 1, 0, 0, false, &error));
+    EXPECT_FALSE(diagnostics.write_incident_trace_artifact(malformed, 1, 0, 0, 0, 0, false, &error));
     EXPECT_EQ(error, ERROR_INVALID_DATA);
     std::filesystem::remove_all(root, ec);
 }

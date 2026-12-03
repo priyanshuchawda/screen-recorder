@@ -139,6 +139,8 @@ public:
                                        uint64_t expected_records,
                                        uint64_t overwritten_records,
                                        uint64_t discarded_records,
+                                       uint64_t microphone_overwritten_records,
+                                       uint64_t loopback_overwritten_records,
                                        bool first_incident_captured,
                                        uint32_t* error_code = nullptr) const;
 

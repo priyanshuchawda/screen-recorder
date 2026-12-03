@@ -80,6 +80,9 @@ void SessionController::encode_adaptive_loop() {
         .max_audio_lead_100ns = 15'000'000}); // 1.5 s, matching the live feasibility probe.
     AdaptiveAudioProgression audio_clock(kAudioReorder100ns);
     AudioTimelineMixer mixer;
+    // write_audio copies samples into an owned Media Foundation buffer before
+    // returning, so the mixer block's vector storage is safe to reuse.
+    MixedAudioBlock mixed_audio_storage;
     mixer.begin_timeline(0);
     AdaptiveSourceRetention<AdaptiveControllerSource> retained_sources;
     AdaptiveOpeningAdmission opening_admission;
@@ -401,6 +404,7 @@ void SessionController::encode_adaptive_loop() {
     };
 
     const auto advance_audio = [this, &audio_clock, &coordinator, &mixer,
+                                &mixed_audio_storage,
                                 &write_audio, &fail](bool final = false,
                                                     int64_t cutoff = 0) {
         const auto watermark = final
@@ -409,10 +413,10 @@ void SessionController::encode_adaptive_loop() {
                                          coordinator.audio_admission_limit_100ns());
         if (!watermark) return;
         for (unsigned blocks = 0; blocks < (final ? 1000u : 100u); ++blocks) {
-            auto block = mixer.take_until(*watermark,
-                                          coordinator.audio_admission_limit_100ns());
-            if (!block) break;
-            if (!write_audio(*block)) { fail(L"adaptive_audio_drain"); return; }
+            if (!mixer.take_until_into(*watermark,
+                                       coordinator.audio_admission_limit_100ns(),
+                                       mixed_audio_storage)) break;
+            if (!write_audio(mixed_audio_storage)) { fail(L"adaptive_audio_drain"); return; }
         }
     };
 
@@ -452,9 +456,13 @@ void SessionController::encode_adaptive_loop() {
         return event;
     };
     const auto set_incident_stage = [this, &make_incident_event](DiagnosticsStage stage) {
+        if (!incident_history_.enabled()) {
+            diagnostics_stage_.store(stage, std::memory_order_relaxed);
+            return;
+        }
         const DiagnosticsStage previous = diagnostics_stage_.exchange(
             stage, std::memory_order_relaxed);
-        if (incident_history_.enabled() && previous != stage) {
+        if (previous != stage) {
             auto event = make_incident_event(ControllerIncidentEventKind::StageBoundary);
             event.stage = static_cast<uint32_t>(stage);
             incident_history_.record(event);
@@ -715,7 +723,7 @@ void SessionController::encode_adaptive_loop() {
                 const int64_t deadline_qpc = now_qpc.QuadPart + static_cast<int64_t>(
                     static_cast<long double>(remaining) * frequency / kTicksPerSecond);
                 LARGE_INTEGER entry_qpc{};
-                QueryPerformanceCounter(&entry_qpc);
+                if (incident_history_.enabled()) QueryPerformanceCounter(&entry_qpc);
                 const auto result = pipeline_wake_->wait_for_change_until_qpc_deadline(
                     observed_generation, deadline_qpc);
                 if (result.changed) ++controller_wakeups;
@@ -723,7 +731,7 @@ void SessionController::encode_adaptive_loop() {
                     entry_qpc.QuadPart, &result, result.changed);
             } else {
                 LARGE_INTEGER entry_qpc{};
-                QueryPerformanceCounter(&entry_qpc);
+                if (incident_history_.enabled()) QueryPerformanceCounter(&entry_qpc);
                 const bool changed = pipeline_wake_->wait_for_change(observed_generation,
                     std::chrono::milliseconds((std::max)(int64_t{1},
                         (remaining + 9'999) / 10'000)));
@@ -855,7 +863,7 @@ void SessionController::encode_adaptive_loop() {
                     static_cast<long double>(remaining) * frequency / kTicksPerSecond);
                 set_incident_stage(DiagnosticsStage::WaitingForFrame);
                 LARGE_INTEGER entry_qpc{};
-                QueryPerformanceCounter(&entry_qpc);
+                if (incident_history_.enabled()) QueryPerformanceCounter(&entry_qpc);
                 const auto result = pipeline_wake_->wait_for_change_until_qpc_deadline(
                     observed_generation, deadline_qpc);
                 if (result.changed) ++controller_wakeups;

@@ -9,8 +9,10 @@
 #include <limits>
 #include <optional>
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <deque>
+#include <type_traits>
 #include <vector>
 
 namespace sr {
@@ -53,12 +55,18 @@ inline std::optional<size_t> find_loopback_mix_candidate(
     return best_index;
 }
 
-struct MixedAudioBlock {
+inline constexpr size_t kMixedAudioSamplesPerBlock = 480u * 2u;
+
+template <typename SampleStorage>
+struct BasicMixedAudioBlock {
     int64_t pts = 0;
     uint32_t frames = 0;
-    std::vector<float> stereo;
+    SampleStorage stereo{};
     bool has_source_audio = false;
 };
+
+using MixedAudioBlock = BasicMixedAudioBlock<std::vector<float>>;
+using InlineMixedAudioBlock = BasicMixedAudioBlock<std::array<float, kMixedAudioSamplesPerBlock>>;
 
 struct AudioMixerStats {
     uint64_t dropped_packets = 0;
@@ -236,19 +244,20 @@ public:
     }
 
     std::optional<MixedAudioBlock> take(bool flush = false) {
-        if (!initialized_) return std::nullopt;
-        const int64_t block_end = next_frame_ + kBlockFrames;
-        if (!flush && latest_end_ < block_end + kReorderFrames) return std::nullopt;
-        if (flush && next_frame_ >= latest_end_) return std::nullopt;
-
         MixedAudioBlock block;
-        block.pts = frames_to_pts(next_frame_);
-        block.frames = kBlockFrames;
-        block.stereo.assign(static_cast<size_t>(kBlockFrames) * 2, 0.0f);
-        block.has_source_audio = mix_source(microphone_.packets, block, next_frame_, block_end, true);
-        block.has_source_audio = mix_source(loopback_.packets, block, next_frame_, block_end, false) ||
-                                 block.has_source_audio;
-        limit(block.stereo);
+        if (!take_into(block, flush)) return std::nullopt;
+        return block;
+    }
+
+    // Caller-owned forms let a producer reuse the output vector or compare an
+    // inline fixed-size block without changing the mix/timeline algorithm.
+    bool take_into(MixedAudioBlock& block, bool flush = false) {
+        if (!initialized_) return false;
+        const int64_t block_end = next_frame_ + kBlockFrames;
+        if (!flush && latest_end_ < block_end + kReorderFrames) return false;
+        if (flush && next_frame_ >= latest_end_) return false;
+
+        populate_block(block, next_frame_, block_end);
 
         emitted_ = true;
         next_frame_ = block_end;
@@ -258,26 +267,45 @@ public:
             initialized_ = false;
             emitted_ = false;
         }
-        return block;
+        return true;
+    }
+
+    template <typename SampleStorage>
+    bool take_into(BasicMixedAudioBlock<SampleStorage>& block, bool flush = false) {
+        if (!initialized_) return false;
+        const int64_t block_end = next_frame_ + kBlockFrames;
+        if (!flush && latest_end_ < block_end + kReorderFrames) return false;
+        if (flush && next_frame_ >= latest_end_) return false;
+
+        populate_block(block, next_frame_, block_end);
+
+        emitted_ = true;
+        next_frame_ = block_end;
+        discard_consumed(microphone_, next_frame_);
+        discard_consumed(loopback_, next_frame_);
+        if (next_frame_ >= latest_end_) {
+            initialized_ = false;
+            emitted_ = false;
+        }
+        return true;
     }
 
     // Emit complete 10 ms blocks through the caller's safe common-clock
     // watermark. The caller keeps a reorder margin so normally late WASAPI
     // packets can still be mixed before silence is committed to output.
     std::optional<MixedAudioBlock> take_until(int64_t watermark_pts_100ns) {
-        if (!timeline_started_ || watermark_pts_100ns < 0) return std::nullopt;
+        MixedAudioBlock block;
+        if (!take_until_into(watermark_pts_100ns, block)) return std::nullopt;
+        return block;
+    }
+
+    bool take_until_into(int64_t watermark_pts_100ns, MixedAudioBlock& block) {
+        if (!timeline_started_ || watermark_pts_100ns < 0) return false;
         const int64_t watermark_frame = to_frame(watermark_pts_100ns);
         const int64_t block_end = next_frame_ + kBlockFrames;
-        if (block_end > watermark_frame) return std::nullopt;
+        if (block_end > watermark_frame) return false;
 
-        MixedAudioBlock block;
-        block.pts = frames_to_pts(next_frame_);
-        block.frames = kBlockFrames;
-        block.stereo.assign(static_cast<size_t>(kBlockFrames) * 2, 0.0f);
-        block.has_source_audio = mix_source(microphone_.packets, block, next_frame_, block_end, true);
-        block.has_source_audio = mix_source(loopback_.packets, block, next_frame_, block_end, false) ||
-                                 block.has_source_audio;
-        limit(block.stereo);
+        populate_block(block, next_frame_, block_end);
 
         if (!block.has_source_audio) {
             ++stats_.generated_silence_blocks;
@@ -288,7 +316,28 @@ public:
         discard_consumed(microphone_, next_frame_);
         discard_consumed(loopback_, next_frame_);
         initialized_ = true;
-        return block;
+        return true;
+    }
+
+    template <typename SampleStorage>
+    bool take_until_into(int64_t watermark_pts_100ns,
+                         BasicMixedAudioBlock<SampleStorage>& block) {
+        if (!timeline_started_ || watermark_pts_100ns < 0) return false;
+        const int64_t watermark_frame = to_frame(watermark_pts_100ns);
+        const int64_t block_end = next_frame_ + kBlockFrames;
+        if (block_end > watermark_frame) return false;
+
+        populate_block(block, next_frame_, block_end);
+        if (!block.has_source_audio) {
+            ++stats_.generated_silence_blocks;
+            stats_.generated_silence_frames += kBlockFrames;
+        }
+        emitted_ = true;
+        next_frame_ = block_end;
+        discard_consumed(microphone_, next_frame_);
+        discard_consumed(loopback_, next_frame_);
+        initialized_ = true;
+        return true;
     }
 
     // Adaptive interleave variant: the complete PCM block must fit both the
@@ -301,6 +350,16 @@ public:
         const int64_t block_end = next_frame_ + kBlockFrames;
         if (frames_to_pts(block_end) > admission_limit_100ns) return std::nullopt;
         return take_until(watermark_pts_100ns);
+    }
+
+    template <typename SampleStorage>
+    bool take_until_into(int64_t watermark_pts_100ns, int64_t admission_limit_100ns,
+                         BasicMixedAudioBlock<SampleStorage>& block) {
+        if (!timeline_started_ || watermark_pts_100ns < 0 ||
+            admission_limit_100ns < 0) return false;
+        const int64_t block_end = next_frame_ + kBlockFrames;
+        if (frames_to_pts(block_end) > admission_limit_100ns) return false;
+        return take_until_into(watermark_pts_100ns, block);
     }
 
     AudioMixerStats stats() const {
@@ -328,6 +387,24 @@ public:
     }
 
 private:
+    template <typename SampleStorage>
+    void populate_block(BasicMixedAudioBlock<SampleStorage>& block,
+                        int64_t block_start, int64_t block_end) {
+        block.pts = frames_to_pts(block_start);
+        block.frames = kBlockFrames;
+        if constexpr (std::is_same_v<SampleStorage, std::vector<float>>) {
+            block.stereo.assign(kMixedAudioSamplesPerBlock, 0.0f);
+        } else {
+            block.stereo.fill(0.0f);
+        }
+        block.has_source_audio = mix_source(microphone_.packets, block,
+                                             block_start, block_end, true);
+        block.has_source_audio = mix_source(loopback_.packets, block,
+                                             block_start, block_end, false) ||
+                                 block.has_source_audio;
+        limit(block.stereo);
+    }
+
     struct PacketQueue {
         std::deque<AudioPacket> packets;
         size_t bytes = 0;
@@ -369,7 +446,9 @@ private:
         std::memcpy(&value, packet.buffer.data() + index * sizeof(int16_t), sizeof(int16_t));
         return static_cast<float>(value) / 32768.0f;
     }
-    static bool mix_source(std::deque<AudioPacket>& packets, MixedAudioBlock& block,
+    template <typename SampleStorage>
+    static bool mix_source(std::deque<AudioPacket>& packets,
+                           BasicMixedAudioBlock<SampleStorage>& block,
                            int64_t block_start, int64_t block_end, bool microphone) {
         bool has_source_audio = false;
         for (const auto& packet : packets) {
@@ -426,7 +505,8 @@ private:
             queue.packets.pop_front();
         }
     }
-    static void limit(std::vector<float>& samples) {
+    template <typename SampleStorage>
+    static void limit(SampleStorage& samples) {
         constexpr float start = 0.82f;
         constexpr float knee = 0.12f;
         for (float& sample : samples) {

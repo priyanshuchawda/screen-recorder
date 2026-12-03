@@ -669,9 +669,11 @@ bool SessionController::stop() {
     if (encode_thread_.joinable()) encode_thread_.join();
     diagnostics_.write_event(L"event=stop_stage stage=join_encode_thread state=complete");
 
-    // Incident history is copied and exported only after the controller and
-    // audio producer threads have stopped. No file I/O occurs on media threads.
-    if (incident_history_.enabled()) {
+    // Capture/export runs after the media writer has finalized, so diagnostic
+    // serialization cannot delay securing the recording file.
+    const auto export_incident_trace = [this]() noexcept {
+      try {
+        if (!incident_history_.enabled()) return;
         const auto controller_recent = incident_history_.snapshot();
         const auto first_incident = incident_history_.first_incident();
         const auto microphone_incidents = audio_->incident_trace_snapshot();
@@ -762,7 +764,8 @@ bool SessionController::stop() {
         const uint64_t expected = records.size() + overwritten + discarded;
         uint32_t export_error = ERROR_SUCCESS;
         const bool exported = diagnostics_.write_incident_trace_artifact(
-            records, expected, overwritten, discarded, first_incident.captured, &export_error);
+            records, expected, overwritten, discarded, microphone_incidents.overwritten,
+            loopback_incidents.overwritten, first_incident.captured, &export_error);
         diagnostics_.write_event(L"event=incident_trace_export enabled=1 first_incident=" +
             std::to_wstring(first_incident.captured ? 1 : 0) +
             L" exported_records=" + std::to_wstring(records.size()) +
@@ -770,7 +773,13 @@ bool SessionController::stop() {
             L" discarded_records=" + std::to_wstring(discarded) +
             L" complete=" + std::to_wstring(exported ? 1 : 0) +
             L" error=" + std::to_wstring(export_error));
-    }
+      } catch (...) {
+        // Trace export is best-effort and happens only after finalization.
+        try {
+            diagnostics_.write_event(L"event=incident_trace_export enabled=1 complete=0 error=exception");
+        } catch (...) {}
+      }
+    };
 
     // Flush encoder and write remaining samples
     bool encoder_drain_ok = true;
@@ -898,6 +907,7 @@ bool SessionController::stop() {
         ? L"event=stop_stage stage=finalize_mp4 state=complete"
         : L"event=stop_stage stage=finalize_mp4 state=failed");
     const auto writer_final = muxer_->snapshot();
+    export_incident_trace();
     if (!adaptive_recording_enabled_) {
         const int64_t first_video_pts = first_scheduled_video_pts_.load(std::memory_order_relaxed);
         const int64_t last_video_pts = last_scheduled_video_pts_.load(std::memory_order_relaxed);
@@ -1863,6 +1873,8 @@ void SessionController::encode_loop() {
     constexpr uint32_t kAudioOutputRate = 48'000;
 
     AudioTimelineMixer audio_mixer;
+    // write_mixed_audio synchronously copies PCM into its own MF buffer.
+    MixedAudioBlock mixed_audio_storage;
     audio_mixer.begin_timeline(0);
 
     auto encode_frame_timed = [this
@@ -2607,10 +2619,9 @@ void SessionController::encode_loop() {
                 ? (std::max)(int64_t{0}, last_paced_pts - audio_reorder_margin_100ns)
                 : 0;
             for (unsigned blocks = 0; blocks < 200; ++blocks) {
-                auto mixed = audio_mixer.take_until(audio_watermark);
-                if (!mixed) break;
-                if (!write_mixed_audio(*mixed)) break;
-                if (!continue_audio_pass(blocks + 1, mixed->pts,
+                if (!audio_mixer.take_until_into(audio_watermark, mixed_audio_storage)) break;
+                if (!write_mixed_audio(mixed_audio_storage)) break;
+                if (!continue_audio_pass(blocks + 1, mixed_audio_storage.pts,
                                          last_paced_pts, have_last_frame)) break;
             }
             set_encode_diagnostics_stage(DiagnosticsStage::WaitingForFrame);
@@ -2981,8 +2992,8 @@ void SessionController::encode_loop() {
                 ? stop_session_pts - media_origin_session_pts : -1;
             const int64_t final_audio_watermark = cfr_final_audio_watermark(
                 last_paced_pts, pacer_.fps(), stop_media_pts);
-            while (auto mixed = audio_mixer.take_until(final_audio_watermark)) {
-                if (!write_mixed_audio(*mixed)) break;
+            while (audio_mixer.take_until_into(final_audio_watermark, mixed_audio_storage)) {
+                if (!write_mixed_audio(mixed_audio_storage)) break;
             }
         }
     }

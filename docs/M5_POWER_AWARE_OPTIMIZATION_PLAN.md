@@ -468,13 +468,20 @@ separately retain packet-arrival QPC, WASAPI device QPC/position/flags, mapped
 session PTS, estimated gap, source, packet size/rate, and audio thread ID. The
 records do not change audio timestamps or mixing behavior.
 
-After the audio producers and controller thread have stopped, the application
-exports the bounded records to a separate `.incident-trace.jsonl` artifact.
-Its summary reports exported and expected record counts, overwritten and
-post-incident-discarded records, and whether the first incident was captured.
-An export error is also written
-to the ordinary diagnostics log. Collection is in `src/controller/session_controller.cpp`
-and `src/audio/audio_engine.cpp`; post-shutdown JSONL output is in
+After the audio producers and controller thread stop, the application drains
+the encoder and finalizes the MP4 before exporting the bounded records to a
+separate `.incident-trace.jsonl` artifact. Trace export is best-effort: an
+exception or file error is reported but cannot block already completed media
+finalization. Its summary reports exported and expected record counts,
+overwritten and post-incident-discarded records, and whether the first
+incident was captured. Audio history retains the latest 64 discontinuities
+per source (rather than the events nearest the first controller incident),
+so the artifact explicitly reports that retention policy and per-source
+overwrite counts. The unchanged-tracing path avoids diagnostic QPC reads and
+stage exchanges; ordinary scheduling QPC reads that are required to compute
+deadlines remain active. Collection is in
+`src/controller/session_controller.cpp` and
+`src/audio/audio_engine.cpp`; post-finalization JSONL output is in
 `src/utils/session_diagnostics.cpp`. No JSON formatting or file I/O runs on a
 deadline-critical thread. The earlier 32-minute recording was not rerun, and
 the original cause remains unknown. This trace can correlate an audio gap with
@@ -517,3 +524,98 @@ consider one separate, bounded ETW capture. Do not repeat the 32-minute
 recording, force processor placement, change power settings, or attribute the
 incident to Energy Saver, E-cores, audio, or the encoder without correlated
 evidence. Raw MP4s and diagnostic logs remain local and are not committed.
+
+## M5.6.1 audio mixer output-storage experiment
+
+The mixer emits 480-frame, 48 kHz stereo float PCM blocks: 960 floats or 3,840
+payload bytes per 10 ms block. The original `take()` and `take_until()` forms
+created a new vector for each block. The controller consumers synchronously
+copy each block into an owned Media Foundation buffer before returning, so a
+single caller-owned output vector can safely be reused on the next iteration.
+
+`tools/benchmark/audio_mixer_allocation_benchmark.cpp` compares the existing
+fresh-vector return path, a caller-owned reusable vector, and caller-owned
+inline `std::array` storage. It uses six deterministic inputs (silence,
+microphone, loopback, simultaneous sources, overlapping/out-of-order packets,
+and limiter/clipping), seven Release repetitions, 32 banks of 129 measured
+blocks per repetition, a separate non-inlined consumer sink, and an optional
+3,840-byte downstream-copy pass. Global allocation counters are enabled only
+in a separate allocation-counting pass so their per-allocation work does not
+pollute the timing samples. The local CSV is stored under `%LOCALAPPDATA%\Temp`
+and excluded from Git. The local build reports base source commit
+`677bad1a9a31dea2d232b072e39116e572201677` plus a dirty experiment tree, MSVC
+19.52.37029.0, Windows SDK 10.0.26100.0 and Visual Studio 18 2026. AC/battery
+state was not recorded, so this is a local microbenchmark rather than a
+power-condition comparison.
+
+In the 32-bank run, the baseline allocated exactly 4,128 output vectors and
+15,851,520 bytes per sample set (3,840 bytes per block); both caller-owned
+representations allocated zero output vectors after one warm-up allocation for
+the reusable vector. Each correctness fixture produced bit-identical samples,
+PTS, frame counts, source flags and relevant mixer statistics across all three
+storage strategies. The following are Release medians with a simulated
+consumer copy of each block; the min/max ranges across the seven timing repeats
+show the variability. Times are per mixed block, and the checksum consumer is
+in a separate translation unit to prevent the compiler from dropping output
+work.
+
+| Input | Fresh vector | Reused vector | Inline array |
+| --- | ---: | ---: | ---: |
+| Silence | 0.724 us (0.716–0.732) | 0.665 us (0.661–0.775) | 0.712 us (0.668–0.760) |
+| Microphone | 4.985 us (4.399–6.486) | 4.792 us (4.385–5.883) | 4.764 us (4.264–5.284) |
+| Loopback | 7.588 us (5.142–9.954) | 7.680 us (5.286–9.696) | 7.148 us (5.818–9.253) |
+| Both sources | 14.195 us (13.575–14.557) | 14.092 us (13.577–15.592) | 13.543 us (13.026–15.808) |
+| Overlap/out-of-order | 27.247 us (21.739–29.415) | 26.603 us (19.777–29.376) | 25.769 us (23.680–31.380) |
+| Limiter/clipping | 23.327 us (15.263–26.604) | 24.621 us (16.217–30.075) | 25.161 us (15.330–28.403) |
+
+The timings overlap and do not show a consistent storage-specific speedup.
+The process thread CPU-time readings were quantized too coarsely for reliable
+per-block comparison; the benchmark also reports thread cycles per block as a
+higher-resolution work indicator, not as CPU seconds. The extra copy is a
+fixed 3,840 bytes per output block. Copy-enabled versus copy-disabled medians
+varied from -1.274 us to +2.651 us across workload/storage combinations,
+including negative deltas, so the copy cost could not be isolated reliably
+from this short mixer timing. The copy is represented in the table but that
+delta is not a process-level recording measurement.
+
+The selected implementation is the caller-owned reusable vector: it removes
+one 3,840-byte allocation per emitted block (about 384 kB/s or 1.38 GB/hour of
+cumulative allocation traffic at 100 blocks/s) without the fixed inline
+storage's extra API/type. This is allocation-churn reduction, not a claim of
+lower peak RAM, CPU or energy use. CFR and adaptive loops now reuse one block;
+the MF sample copy, 48 kHz/480-frame format, sample values, PTS, durations,
+limiter, silence generation and queue behavior are unchanged. The offline
+equivalence tests cover six representative packet patterns. The complete local
+Debug and Release CTest suites each passed 462/462, and the desktop Release
+target built successfully. Builds emitted the existing `C4324` warnings for
+aligned `BoundedQueue` layouts. No hardware recording or power-state benchmark
+was run for this change.
+
+## M5.5.1 NV12 pool sizing audit (proposal only)
+
+The current pool capacity is 18 surfaces by construction:
+`FrameQueue::capacity()` (8 queued captures), one active frame, one retained
+duplicate, four prepared encoder inputs, and four async MFT in-flight inputs.
+The leases are RAII-managed and tracked across encoder retention, so reducing
+capacity below all simultaneous ownership paths risks conversion failure or
+backpressure. Historical long-session evidence observed a peak of 3 of 18
+leases, but that workload does not bound stalls or higher-resolution motion.
+
+Unpadded NV12 payload estimates use 1.5 bytes per pixel; these are not DXGI
+allocation sizes because row pitch, alignment, driver metadata and tiling are
+not included:
+
+| Output size | One payload | Eighteen payloads |
+| --- | ---: | ---: |
+| 1280x720 | 1.318 MiB | 23.730 MiB |
+| 1920x1080 | 2.966 MiB | 53.394 MiB |
+| 2560x1440 | 5.273 MiB | 94.922 MiB |
+| 3840x2160 | 11.865 MiB | 213.574 MiB |
+
+Do not change production capacity from the 3/18 ordinary-workload observation.
+The next isolated experiment should allow a test-only capacity override while
+preserving the 18-surface default, then exercise bounded queueing, retained
+duplicates, encoder queue and in-flight limits, async drain, forced encoder
+stall, and higher output sizes. Measure actual surface leases and D3D allocation
+or process GPU-memory telemetry where available before considering a smaller
+pool.
