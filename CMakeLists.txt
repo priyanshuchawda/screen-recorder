@@ -66,6 +66,8 @@ set(WIN_LIBS
     gdi32
     Propsys
     avrt
+    user32
+    PowrProf
 )
 
 # Collect all source files by module

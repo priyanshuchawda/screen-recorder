@@ -5,6 +5,7 @@
 #include <iterator>
 #include <string>
 
+#include "utils/logging.h"
 #include "utils/session_diagnostics.h"
 
 TEST(SessionDiagnosticsTest, PathForOutputReplacesMp4Suffix) {
@@ -122,6 +123,18 @@ TEST(SessionDiagnosticsTest, WritesStructuredRecordingTimingSidecarWithPauseInte
     ASSERT_TRUE(diagnostics.open_for_output(output));
     sr::SessionDiagnostics::StartInfo start;
     start.power_state = L"AC";
+    start.power_snapshot.source = sr::PowerSource::Ac;
+    start.power_snapshot.energy_saver = sr::EnergySaverState::Off;
+    start.power_snapshot.api_sample_valid = true;
+    start.power_snapshot.last_valid_observation_qpc = 900;
+    start.requested_width = 1920;
+    start.requested_height = 1080;
+    start.requested_fps = 60;
+    start.requested_bitrate_bps = 8'000'000;
+    start.width = 1280;
+    start.height = 720;
+    start.fps = 15;
+    start.bitrate_bps = 1'500'000;
     diagnostics.write_start(start);
     sr::SessionDiagnostics::RecordingTimingInfo timing;
     timing.clock_anchor_qpc = 1000;
@@ -134,12 +147,16 @@ TEST(SessionDiagnosticsTest, WritesStructuredRecordingTimingSidecarWithPauseInte
     timing.build_configuration = L"Release";
     timing.encoder_mode = L"fixed_fps";
     timing.power_state_at_end = L"AC";
+    timing.power_snapshot_at_end.source = sr::PowerSource::Ac;
+    timing.power_snapshot_at_end.energy_saver = sr::EnergySaverState::Off;
+    timing.power_snapshot_at_end.api_sample_valid = true;
     timing.width = 1280;
     timing.height = 720;
     timing.max_fps = 60;
     timing.bitrate_bps = 5'000'000;
     timing.loopback_enabled = true;
     ASSERT_TRUE(diagnostics.write_recording_timing_sidecar(timing));
+    ASSERT_TRUE(sr::flush_persistent_log(std::chrono::seconds(3)));
 
     std::filesystem::path sidecar(diagnostics.path());
     sidecar.replace_extension(L".timing.json");
@@ -153,7 +170,14 @@ TEST(SessionDiagnosticsTest, WritesStructuredRecordingTimingSidecarWithPauseInte
     EXPECT_NE(json.find("\"mode\": \"fixed_fps\""), std::string::npos);
     EXPECT_NE(json.find("\"working_tree\": \"clean\""), std::string::npos);
     EXPECT_NE(json.find("\"power_state_at_start\": \"AC\""), std::string::npos);
+    EXPECT_NE(json.find("\"source\": \"AC\""), std::string::npos);
+    EXPECT_NE(json.find("\"last_valid_observation_qpc\": 900"), std::string::npos);
     EXPECT_NE(json.find("\"loopback_enabled\": true"), std::string::npos);
+    std::filesystem::path diagnostic_path(diagnostics.path());
+    std::ifstream diagnostic_input(diagnostic_path, std::ios::binary);
+    ASSERT_TRUE(diagnostic_input.good());
+    const std::string diagnostic_text((std::istreambuf_iterator<char>(diagnostic_input)), {});
+    EXPECT_NE(diagnostic_text.find("requested=1920x1080@60fps/8000000bps effective=1280x720@15fps/1500000bps"), std::string::npos);
     std::filesystem::remove_all(root, ec);
 }
 

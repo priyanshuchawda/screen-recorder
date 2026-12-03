@@ -4,6 +4,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include "encoder/power_state_monitor.h"
 
 namespace sr {
 
@@ -16,7 +17,12 @@ public:
         std::wstring probed_encoder_name;
         std::wstring encoder_mode;
         std::wstring power_state;
+        PowerStateSnapshot power_snapshot;
         bool high_quality = false;
+        uint32_t requested_width = 0;
+        uint32_t requested_height = 0;
+        uint32_t requested_fps = 0;
+        uint32_t requested_bitrate_bps = 0;
         uint32_t width = 0;
         uint32_t height = 0;
         uint32_t fps = 0;
@@ -99,6 +105,7 @@ public:
         std::wstring build_configuration;
         std::wstring encoder_mode;
         std::wstring power_state_at_end;
+        PowerStateSnapshot power_snapshot_at_end;
         uint32_t width = 0;
         uint32_t height = 0;
         uint32_t max_fps = 0;
@@ -137,6 +144,7 @@ private:
     std::wstring path_;
     std::wstring session_id_;
     std::wstring power_state_at_start_;
+    PowerStateSnapshot power_snapshot_at_start_{};
     int64_t qpc_frequency_ = 0;
 };
 

@@ -425,8 +425,6 @@ void SessionController::encode_adaptive_loop() {
     uint64_t missed_refresh_deadlines = 0;
     const auto surface_pool_at_start = capture_->nv12_surface_pool_snapshot();
     const size_t surface_pool_capacity = surface_pool_at_start.capacity;
-    const ULONGLONG power_check_interval_ms = 10'000;
-    ULONGLONG last_power_check_ms = GetTickCount64();
     diagnostics_.write_event(L"event=adaptive_controller_started max_fps=" +
         std::to_wstring(encoder_->output_fps()) + L" heartbeat_100ns=" +
         std::to_wstring(kHeartbeat100ns) + L" encoder_mode=async_hardware_mft");
@@ -436,6 +434,7 @@ void SessionController::encode_adaptive_loop() {
         // adaptive state transitions are handled from SessionMachine below.
         (void)pacer_reset_requested_.exchange(false, std::memory_order_acq_rel);
         const uint64_t observed_generation = pipeline_wake_->generation();
+        apply_power_state_change();
         if (!drain_outputs()) break;
         drain_audio_packets();
         if (failure) break;
@@ -735,24 +734,6 @@ void SessionController::encode_adaptive_loop() {
             break;
         }
 
-        // Reconcile power changes before entering a deadline wait. Otherwise
-        // the active heartbeat path can return early on every iteration and
-        // skip the low-frequency AC recheck indefinitely.
-        const ULONGLONG now_ms = GetTickCount64();
-        if (now_ms - last_power_check_ms >= power_check_interval_ms) {
-            const bool on_ac = PowerModeDetector::is_on_ac_power();
-            if (on_ac != last_power_ac_.exchange(on_ac, std::memory_order_acq_rel)) {
-                const uint32_t target_fps = on_ac || active_high_quality_
-                    ? encoder_->output_fps()
-                    : (std::min)(encoder_->output_fps(), PowerModeDetector::kBatteryMaxFps);
-                capture_->set_target_fps(target_fps);
-                diagnostics_.write_event(L"event=adaptive_power_source_changed ac=" +
-                    std::to_wstring(on_ac ? 1 : 0) + L" capture_fps=" +
-                    std::to_wstring(target_fps));
-            }
-            last_power_check_ms = now_ms;
-        }
-
         const bool capacity_ready = check_encoder_capacity();
         int64_t deadline_pts = -1;
         if (!paused && origin_session_pts >= 0 && machine_.is_recording()) {
@@ -1008,7 +989,9 @@ void SessionController::encode_adaptive_loop() {
     timing_info.build_tree = SR_BUILD_TREE_STATE;
     timing_info.build_configuration = SR_BUILD_CONFIGURATION;
     timing_info.encoder_mode = L"adaptive_experimental";
-    timing_info.power_state_at_end = last_power_ac_.load(std::memory_order_acquire) ? L"AC" : L"Battery";
+    timing_info.power_snapshot_at_end = power_snapshot_at_stop_.version
+        ? power_snapshot_at_stop_ : power_state_monitor_.snapshot();
+    timing_info.power_state_at_end = power_source_name(timing_info.power_snapshot_at_end.source);
     timing_info.width = encoder_->output_width();
     timing_info.height = encoder_->output_height();
     timing_info.max_fps = encoder_->output_fps();

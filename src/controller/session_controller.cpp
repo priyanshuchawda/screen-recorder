@@ -128,6 +128,7 @@ SessionController::~SessionController() {
         MFShutdown();
         mf_initialized_ = false;
     }
+    power_state_monitor_.stop();
 }
 
 void SessionController::rollback_startup(const wchar_t* reason) {
@@ -202,6 +203,13 @@ bool SessionController::initialize(StorageManager* storage,
     on_stop_requested_ = std::move(on_stop_requested);
     on_warning_ = std::move(on_warning);
 
+    if (!power_state_monitor_.start([this]() {
+            pipeline_wake_->notify(PipelineWakeSource::Lifecycle);
+        })) {
+        SR_LOG_WARN(L"Power notification monitor unavailable; power state remains unknown until reconciliation");
+        (void)power_state_monitor_.reconcile_now(PowerObservationProvenance::Startup);
+    }
+
     // Initialize Media Foundation once per controller lifetime. Balance the
     // startup reference in the destructor, including probe-failure paths.
     if (!mf_initialized_) {
@@ -260,6 +268,13 @@ bool SessionController::start() {
         SR_LOG_WARN(L"Diagnostics log could not be opened for: %s", current_output_path_.c_str());
     }
 
+    const auto power_at_start = power_state_monitor_.reconcile_now(
+        PowerObservationProvenance::Startup);
+    applied_power_snapshot_version_.store(power_at_start.version, std::memory_order_release);
+    applied_power_snapshot_ = power_at_start;
+    power_snapshot_at_stop_ = {};
+    (void)power_state_monitor_.take_transition_snapshots();
+
     // ---------------------------------------------------------------
     // Anchor sync clock
     // ---------------------------------------------------------------
@@ -288,10 +303,11 @@ bool SessionController::start() {
         enc_prof.height      = kEfficiencyRecordingResolution.height;
     }
 
-    // T042: Apply base-mode power clamping before capture allocates output textures.
-    last_power_ac_.store(PowerModeDetector::is_on_ac_power(), std::memory_order_release);
-    enc_prof = PowerModeDetector::clamp_for_quality_and_power_state(
-        enc_prof, last_power_ac_.load(std::memory_order_acquire), high_quality_profile);
+    // Preserve the legacy battery clamp only for a confirmed battery state.
+    // Unknown observations are recorded as unknown and preserve user quality.
+    const EncoderProfile requested_profile = enc_prof;
+    enc_prof = RecordingPowerPolicy::apply_startup_profile(
+        enc_prof, power_at_start.source, high_quality_profile);
     active_high_quality_ = high_quality_profile;
 
     // ---------------------------------------------------------------
@@ -380,8 +396,13 @@ bool SessionController::start() {
     diagnostics_start.probed_encoder_name =
         probe_.hw_encoder_available ? probe_.encoder_name : L"not available";
     diagnostics_start.encoder_mode = encoder_mode_label(encoder_->mode());
-    diagnostics_start.power_state = last_power_ac_.load(std::memory_order_acquire) ? L"AC" : L"Battery";
+    diagnostics_start.power_state = power_source_name(power_at_start.source);
+    diagnostics_start.power_snapshot = power_at_start;
     diagnostics_start.high_quality = high_quality_profile;
+    diagnostics_start.requested_width = requested_profile.width;
+    diagnostics_start.requested_height = requested_profile.height;
+    diagnostics_start.requested_fps = requested_profile.fps;
+    diagnostics_start.requested_bitrate_bps = requested_profile.bitrate_bps;
     diagnostics_start.width = encoder_->output_width();
     diagnostics_start.height = encoder_->output_height();
     diagnostics_start.fps = encoder_->output_fps();
@@ -582,6 +603,7 @@ bool SessionController::stop() {
             // linearization point in both recording modes; teardown latency
             // cannot extend media or move the verification boundary.
             stop_cutoff_session_pts_.store(sync_.now_pts(), std::memory_order_release);
+            power_snapshot_at_stop_ = power_state_monitor_.snapshot();
             if (adaptive_recording_enabled_) {
                 adaptive_resume_requested_.store(false, std::memory_order_release);
             }
@@ -598,6 +620,12 @@ bool SessionController::stop() {
     }
     notify_status(L"Stopping...");
     diagnostics_.write_event(L"event=stop_requested");
+    diagnostics_.write_event(L"event=power_snapshot_stop " +
+        format_power_state_snapshot(power_snapshot_at_stop_));
+    for (const auto& transition : power_state_monitor_.take_transition_snapshots()) {
+        diagnostics_.write_event(L"event=power_state_transition " +
+            format_power_state_snapshot(transition));
+    }
 
     // T031: Stop disk space polling (handles re-entrant call from poll thread)
     diagnostics_stage_.store(DiagnosticsStage::StoppingDiskMonitor, std::memory_order_relaxed);
@@ -1164,7 +1192,8 @@ void SessionController::diagnostics_monitor_loop() {
         const size_t mic_queue_high = audio_queue_ ? audio_queue_->high_watermark() : 0;
         const size_t loopback_queue_size = loopback_queue_ ? loopback_queue_->size() : 0;
         const size_t loopback_queue_high = loopback_queue_ ? loopback_queue_->high_watermark() : 0;
-        const auto live_telemetry = telemetry_.snapshot(0, false);
+        const auto live_telemetry = telemetry_.snapshot(
+            0, power_state_monitor_.snapshot().source);
         const uint32_t capture_fps_milli = resource_interval_ms > 0
             ? static_cast<uint32_t>((static_cast<uint64_t>(captured_frames - last_captured_frames) * 1'000'000ull) / resource_interval_ms)
             : 0;
@@ -1540,13 +1569,42 @@ TelemetrySnapshot SessionController::telemetry_snapshot() const {
     // Update backlog counter from the live queue depth
     uint32_t backlog = frame_queue_ ? static_cast<uint32_t>(frame_queue_->size()) : 0;
     const_cast<TelemetryStore&>(telemetry_).set_backlog(backlog);
-    auto snapshot = telemetry_.snapshot(enc_mode, last_power_ac_.load(std::memory_order_acquire));
+    const auto power = power_state_monitor_.snapshot();
+    auto snapshot = telemetry_.snapshot(enc_mode, power.source);
     if (capture_) {
         snapshot.frames_captured = capture_->frames_captured();
         snapshot.frames_dropped += capture_->frames_dropped();
         snapshot.queue_drops = capture_->queue_drops();
     }
     return snapshot;
+}
+
+void SessionController::apply_power_state_change() {
+    for (const auto& transition : power_state_monitor_.take_transition_snapshots()) {
+        diagnostics_.write_event(L"event=power_state_transition " +
+            format_power_state_snapshot(transition));
+    }
+    const auto power = power_state_monitor_.snapshot();
+    if (power.version == applied_power_snapshot_version_.load(std::memory_order_acquire)) return;
+
+    const auto previous = applied_power_snapshot_;
+    applied_power_snapshot_ = power;
+    applied_power_snapshot_version_.store(power.version, std::memory_order_release);
+
+    const bool source_changed = previous.source != power.source;
+    uint32_t target_fps = encoder_ ? encoder_->output_fps() : 0;
+    if (source_changed && capture_ && encoder_) {
+        target_fps = RecordingPowerPolicy::capture_target_fps(
+            encoder_->output_fps(), power.source, active_high_quality_);
+        capture_->set_target_fps(target_fps);
+    }
+    if (source_changed || previous.energy_saver != power.energy_saver ||
+        previous.active_scheme_guid != power.active_scheme_guid ||
+        (!power.api_sample_valid && previous.api_error != power.api_error)) {
+        diagnostics_.write_event(L"event=power_state_transition " +
+            format_power_state_snapshot(power) + L" capture_target_fps=" +
+            std::to_wstring(target_fps));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1574,7 +1632,6 @@ void SessionController::encode_loop() {
     uint64_t coalesced_capture_frames = 0;
     uint64_t controller_wakeups = 0;
     uint64_t controller_video_deadline_wakeups = 0;
-    uint64_t controller_power_check_wakeups = 0;
     const bool high_resolution_timer_available_at_start =
         pipeline_wake_->high_resolution_probe_wait_available();
     const uint64_t notification_signal_failures_at_start =
@@ -1666,8 +1723,6 @@ void SessionController::encode_loop() {
     int64_t request_to_first_video_ready_100ns = -1;
     uint64_t audio_preroll_trimmed_frames = 0;
     uint64_t audio_preroll_discarded_frames = 0;
-    ULONGLONG   last_power_check_ms = 0;
-    constexpr ULONGLONG kPowerCheckIntervalMs = 10'000;
     constexpr uint32_t kAudioOutputRate = 48'000;
 
     AudioTimelineMixer audio_mixer;
@@ -1910,6 +1965,7 @@ void SessionController::encode_loop() {
 #else
         const uint64_t observed_wake_generation = pipeline_wake_->generation();
 #endif
+        apply_power_state_change();
         drain_async_outputs();
         if (output_failure_reported_.load(std::memory_order_acquire)) break;
         if (pacer_reset_requested_.exchange(false, std::memory_order_acq_rel)) {
@@ -2333,29 +2389,6 @@ void SessionController::encode_loop() {
             diagnostics_stage_.store(DiagnosticsStage::WaitingForFrame, std::memory_order_relaxed);
         }
 
-        const ULONGLONG now_ms = GetTickCount64();
-
-        // Dynamic power monitoring — check every 10 seconds.
-        // Keep this timestamp session-local so each recording starts fresh.
-        if (now_ms - last_power_check_ms >= kPowerCheckIntervalMs) {
-            bool on_ac = PowerModeDetector::is_on_ac_power();
-            if (on_ac != last_power_ac_.load(std::memory_order_acquire)) {
-                last_power_ac_.store(on_ac, std::memory_order_release);
-                SR_LOG_INFO(L"[Power] Switched to %s power", on_ac ? L"AC" : L"Battery");
-                // Keep capture work within the active power budget. The
-                // encoder's sample timestamps remain on the source clock.
-                const uint32_t new_fps = on_ac
-                    ? encoder_->output_fps()
-                    : (active_high_quality_
-                        ? encoder_->output_fps()
-                        : (std::min)(encoder_->output_fps(),
-                                     PowerModeDetector::kBatteryMaxFps));
-                capture_->set_target_fps(new_fps);
-                SR_LOG_INFO(L"[Power] Capture cadence changed to %u fps", new_fps);
-            }
-            last_power_check_ms = now_ms;
-        }
-
         // Do not sleep before draining any media already queued when this
         // iteration began. The generation was captured before queue inspection,
         // so arrivals during processing wake immediately without lost signals.
@@ -2394,15 +2427,6 @@ void SessionController::encode_loop() {
                         static_cast<int64_t>(static_cast<long double>(remaining_100ns) *
                                              static_cast<long double>(qpc_ticks_per_second) / 10'000'000.0L);
                 }
-            }
-            const ULONGLONG until_power_check_ms =
-                now_ms >= last_power_check_ms + kPowerCheckIntervalMs
-                    ? 0 : last_power_check_ms + kPowerCheckIntervalMs - now_ms;
-            const auto power_check_wait = std::chrono::milliseconds(until_power_check_ms);
-            const bool power_check_can_wake = power_check_wait <= sleep_for;
-            if (power_check_can_wake) {
-                if (power_check_wait < sleep_for) frame_deadline_can_wake = false;
-                sleep_for = power_check_wait;
             }
 #if defined(SR_LOCAL_RECORDING_PROBE)
             LARGE_INTEGER wait_plan_qpc{};
@@ -2526,7 +2550,6 @@ void SessionController::encode_loop() {
                 ++pipeline_wait_timeouts;
 #endif
                 if (frame_deadline_can_wake) ++controller_video_deadline_wakeups;
-                if (power_check_can_wake) ++controller_power_check_wakeups;
             }
 #if defined(SR_LOCAL_RECORDING_PROBE)
             if (frame_deadline_can_wake && requested_deadline_qpc > 0) {
@@ -2568,8 +2591,7 @@ void SessionController::encode_loop() {
         std::to_wstring(output_fps_milli) + L" stop_boundary_video_discards=" +
         std::to_wstring(stop_boundary_video_discards) + L" controller_wakeups=" +
         std::to_wstring(controller_wakeups) + L" controller_video_deadline_wakeups=" +
-        std::to_wstring(controller_video_deadline_wakeups) + L" controller_power_check_wakeups=" +
-        std::to_wstring(controller_power_check_wakeups) + L" high_resolution_timer_available_at_start=" +
+        std::to_wstring(controller_video_deadline_wakeups) + L" high_resolution_timer_available_at_start=" +
         (high_resolution_timer_available_at_start ? L"true" : L"false") +
         L" high_resolution_timer_available_at_end=" +
         (pipeline_wake_->high_resolution_probe_wait_available() ? L"true" : L"false") +
@@ -2693,8 +2715,9 @@ void SessionController::encode_loop() {
         timing_info.build_tree = SR_BUILD_TREE_STATE;
         timing_info.build_configuration = SR_BUILD_CONFIGURATION;
         timing_info.encoder_mode = L"fixed_fps";
-        timing_info.power_state_at_end = last_power_ac_.load(std::memory_order_acquire)
-            ? L"AC" : L"Battery";
+        timing_info.power_snapshot_at_end = power_snapshot_at_stop_.version
+            ? power_snapshot_at_stop_ : power_state_monitor_.snapshot();
+        timing_info.power_state_at_end = power_source_name(timing_info.power_snapshot_at_end.source);
         timing_info.width = encoder_->output_width();
         timing_info.height = encoder_->output_height();
         timing_info.max_fps = encoder_->output_fps();

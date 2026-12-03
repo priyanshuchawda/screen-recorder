@@ -97,6 +97,35 @@ std::wstring SessionDiagnostics::format_start_summary(const StartInfo& info) {
     return buf;
 }
 
+namespace {
+void append_power_json(std::ostringstream& json, const char* key,
+                       const PowerStateSnapshot& power, bool comma) {
+    json << "  \"" << key << "\": {\"source\": "
+         << json_string(power_source_name(power.source))
+         << ", \"energy_saver\": " << json_string(energy_saver_name(power.energy_saver))
+         << ", \"provenance\": " << json_string(power_provenance_name(power.provenance))
+         << ", \"reconciliation_provenance\": " << json_string(power_provenance_name(power.reconciliation_provenance))
+         << ", \"api_sample_valid\": " << (power.api_sample_valid ? "true" : "false")
+         << ", \"api_error\": " << power.api_error
+         << ", \"battery_available\": " << (power.battery_available ? "true" : "false")
+         << ", \"battery_percent_available\": " << (power.battery_percent_available ? "true" : "false")
+         << ", \"battery_percent\": " << static_cast<unsigned>(power.battery_percent)
+         << ", \"observed_qpc\": " << power.observed_qpc
+         << ", \"last_valid_observation_qpc\": " << power.last_valid_observation_qpc
+         << ", \"notification_to_observation_qpc\": " << power.notification_to_observation_qpc
+         << ", \"active_scheme_guid\": " << json_string(power.active_scheme_guid)
+         << ", \"scheme_error\": " << power.scheme_error
+         << ", \"source_notification_registered\": " << (power.source_notification_registered ? "true" : "false")
+         << ", \"saver_notification_registered\": " << (power.saver_notification_registered ? "true" : "false")
+         << ", \"scheme_notification_registered\": " << (power.scheme_notification_registered ? "true" : "false")
+         << ", \"notification_count\": " << power.notification_count
+         << ", \"duplicate_notification_count\": " << power.duplicate_notification_count
+         << ", \"notification_queue_dropped_count\": " << power.notification_queue_dropped_count
+         << ", \"transition_history_dropped_count\": " << power.transition_history_dropped_count << "}"
+         << (comma ? ",\n" : "\n");
+}
+}
+
 std::wstring SessionDiagnostics::format_stop_summary(const StopInfo& info) {
     wchar_t buf[2048]{};
     _snwprintf_s(buf, _countof(buf), _TRUNCATE,
@@ -224,7 +253,15 @@ bool SessionDiagnostics::open_for_output(const std::wstring& output_path) {
 
 void SessionDiagnostics::write_start(const StartInfo& info) {
     power_state_at_start_ = info.power_state;
+    power_snapshot_at_start_ = info.power_snapshot;
     append_line(format_start_summary(info));
+    append_line(L"event=power_snapshot_start " + format_power_state_snapshot(info.power_snapshot));
+    append_line(L"event=recording_configuration requested=" +
+        std::to_wstring(info.requested_width) + L"x" + std::to_wstring(info.requested_height) +
+        L"@" + std::to_wstring(info.requested_fps) + L"fps/" +
+        std::to_wstring(info.requested_bitrate_bps) + L"bps effective=" +
+        std::to_wstring(info.width) + L"x" + std::to_wstring(info.height) + L"@" +
+        std::to_wstring(info.fps) + L"fps/" + std::to_wstring(info.bitrate_bps) + L"bps");
 }
 
 void SessionDiagnostics::write_stop(const StopInfo& info) {
@@ -256,7 +293,10 @@ bool SessionDiagnostics::write_recording_timing_sidecar(const RecordingTimingInf
         json << "{\"start_qpc\": " << info.pause_intervals_qpc[i].first
              << ", \"end_qpc\": " << info.pause_intervals_qpc[i].second << "}";
     }
-    json << "]},\n  \"recording\": {\"mode\": " << json_string(info.encoder_mode)
+    json << "]},\n";
+    append_power_json(json, "power_state_at_start", power_snapshot_at_start_, true);
+    append_power_json(json, "power_state_at_end", info.power_snapshot_at_end, true);
+    json << "  \"recording\": {\"mode\": " << json_string(info.encoder_mode)
          << ", \"power_state_at_start\": " << json_string(power_state_at_start_)
          << ", \"power_state_at_end\": " << json_string(info.power_state_at_end)
          << ", \"width\": " << info.width << ", \"height\": " << info.height

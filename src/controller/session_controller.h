@@ -123,6 +123,7 @@ public:
 
     // T037: Rich telemetry snapshot for debug overlay
     TelemetrySnapshot telemetry_snapshot() const;
+    PowerStateSnapshot power_state_snapshot() const { return power_state_monitor_.snapshot(); }
 
     std::wstring output_path() const { return current_output_path_; }
 
@@ -192,6 +193,7 @@ private:
     void stop_diagnostics_monitor();
     void diagnostics_monitor_loop();
     void rollback_startup(const wchar_t* reason);
+    void apply_power_state_change();
 
     // Shared state
     SessionMachine  machine_;
@@ -199,7 +201,10 @@ private:
     ProbeResult     probe_;
     FixedFramePacer pacer_;      // M4: one authoritative fixed-FPS output clock
     TelemetryStore  telemetry_;  // T037: live counters
-    std::atomic<bool> last_power_ac_{ true }; // T042: published power source state
+    PowerStateMonitor power_state_monitor_;
+    std::atomic<uint64_t> applied_power_snapshot_version_{ 0 };
+    PowerStateSnapshot applied_power_snapshot_{};
+    PowerStateSnapshot power_snapshot_at_stop_{};
     bool            active_high_quality_ = false;
     bool            mf_initialized_ = false;
     bool            microphone_capture_enabled_ = true;

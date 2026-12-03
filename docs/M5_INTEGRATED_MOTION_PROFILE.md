@@ -265,3 +265,20 @@ savings, battery behavior, or thermal sustainability. The possible adaptive
 CPU overhead merits one bounded CPU/allocation attribution pass before any
 optimization is selected. Do not infer energy savings from CPU usage, file
 size, or frame-count changes.
+
+## M5.0 attribution conclusion and M5.1 handoff
+
+The bounded CPU/allocation attribution pass is complete. Application symbols
+resolved, but sampled stacks did not identify a dominant application
+bottleneck. The trace included startup, recording, Stop, and teardown;
+Windows/Intel driver symbols and per-core frequency/P/E-core placement were not
+sufficiently resolved for attribution. Allocation pooling was not implemented,
+and the same profiling pair should not be repeated without a new hypothesis.
+
+M5.1 adds a shared read-only power-state observer for AC/DC/UPS/unknown, Windows
+Energy Saver, battery availability and percentage, active power scheme, API
+failure, and last-valid observation time. Notifications are reconciled at
+startup, resume, on changes, and every 60 seconds as fallback. CFR and adaptive
+use the same policy while preserving current quality behavior. This is an
+architecture change, not a measured CPU or energy optimization. A short
+desktop transition check remains before cross-power benchmarking.

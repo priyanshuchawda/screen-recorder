@@ -1,21 +1,31 @@
 # M5 Power-Aware Recording Plan
 
-Status: M5.0 source audit and measurement design. No automatic Windows power
-policy, Energy Saver response, or battery-energy benefit has been implemented
-or measured. See [M5_SOURCE_PERFORMANCE_AUDIT.md](M5_SOURCE_PERFORMANCE_AUDIT.md)
-for exact source references, confidence labels, and the ranked backlog.
+Status: M5.1 shared power observation and policy foundation are implemented
+locally on `feat/m4.2-adaptive-capture`. State observation is read-only; no
+Windows power settings are changed and no Energy Saver quality policy or energy
+benefit is claimed. See [M5_SOURCE_PERFORMANCE_AUDIT.md](M5_SOURCE_PERFORMANCE_AUDIT.md)
+for source audit confidence and the ranked optimization backlog.
+
+Local validation: Debug and Release each pass 439/439 tests. A short desktop
+power-transition recording remains pending; the pure model and monitor
+start/reconcile/stop behavior are covered locally.
 
 ## Existing behavior found in source
 
-- `PowerModeDetector::is_on_ac_power()` reads `GetSystemPowerStatus`. API
-  failure and unknown AC status are treated as AC to avoid unexpected quality
-  reduction.
+- `PowerStateMonitor` samples `GetSystemPowerStatus` and `PowerGetActiveScheme`.
+  Unknown AC status and API failure stay explicit; a failed sample retains the
+  last valid state and its timestamp instead of relabeling the system as AC.
 - At session start, non-high-quality profiles are clamped on battery to at
   most 15 FPS, 1.5 Mbps, and 848x480. The explicit high-quality profile bypasses
   that clamp. The chosen stream profile is fixed for the file.
-- The controller checks AC state approximately every ten seconds. A transition
-  changes WGC capture cadence; it does not change the active encoder stream
-  format. The adaptive controller path currently follows the same rule.
+- A message-only observer registers for AC/DC, Energy Saver, and active scheme
+  notifications. It reconciles at startup, resume, notification, and every 60
+  seconds as a missed-event fallback. Window callbacks only copy bounded event
+  data; API sampling and policy wakeups happen after message dispatch.
+- CFR and adaptive use the shared `RecordingPowerPolicy`. Existing startup
+  battery clamping remains limited to confirmed battery and non-HQ profiles;
+  runtime transitions preserve the existing capture-cadence behavior. Encoder
+  stream configuration remains fixed for each file.
 - Audio capture threads register with MMCSS using the `Audio` task. The encode
   controller uses `THREAD_PRIORITY_ABOVE_NORMAL`. No process-wide or thread
   EcoQoS policy, processor affinity, or real-time priority is applied.
@@ -23,9 +33,8 @@ for exact source references, confidence labels, and the ranked backlog.
   capture FPS. Dirty-region conversion skipping remains an experimental,
   disabled path because the pilot observed no empty regions or conversion
   savings.
-- There is no `RegisterPowerSettingNotification` handling for AC/DC or
-  Battery Saver changes. Battery Saver/Energy Saver state is not currently
-  represented in the session policy.
+- Windows Energy Saver is observed and recorded, but does not alter recording
+  configuration in this phase. Power scheme and battery telemetry are read-only.
 
 ## Evidence to carry forward
 
@@ -219,3 +228,44 @@ common path before selecting it over the adaptive-path candidate.
 - A manual high-quality override is never silently reduced by Energy Saver.
 - Battery and Energy Saver profiles demonstrate repeatable reliability before
   any efficiency claim; energy savings require matched system-level measurement.
+
+## M5.1 implementation boundary and validation
+
+Implemented locally:
+
+- A thread-safe snapshot represents AC, battery, UPS/short-term power, or
+  unknown; Energy Saver on/off/unavailable; battery availability and charge;
+  API error and last-valid QPC; active scheme; notification/reconciliation
+  provenance; and registration/error counts.
+- The observer registers for AC/DC, Energy Saver, and active power scheme
+  notifications. Its window callback only copies bounded event data. The
+  observer reconciles outside the callback at startup, after resume or a power
+  event, and every 60 seconds. Notification handles are unregistered on stop.
+- Rapid notifications are held in a bounded queue and changed snapshots in a
+  bounded transition history. Overflow is counted. CFR and adaptive consumers
+  use the same recording policy and are woken by the shared pipeline signal.
+- Diagnostics write requested and effective profiles separately, plus power
+  snapshots at recording start, transitions, and Stop. The timing sidecar also
+  includes start and stop snapshots. Energy Saver is observed only; it does not
+  change FPS, resolution, bitrate, codec, or Windows settings.
+- The legacy non-HQ battery startup clamp is preserved for confirmed battery
+  only. An unknown observation preserves the requested profile and is labeled
+  `Unknown`; explicit HQ continues to bypass the legacy clamp.
+
+Deterministic tests cover AC/battery/UPS/unknown mapping, Energy Saver changes,
+duplicate and rapid events, missed-event reconciliation, API failure and stale
+last-valid values, resume provenance/latency, shared CFR/adaptive policy,
+explicit HQ override, and repeated observer start/reconcile/stop. A short
+desktop transition check remains the next validation step; no full power-state
+matrix is authorized by this implementation phase.
+
+After the asynchronous diagnostics writer is flushed before sidecar inspection,
+the full local Debug and Release suites each pass 439/439. This validates the
+software foundation, not live notification delivery during an active recording.
+
+The bounded CPU/allocation attribution pass is complete. Sampled project stacks
+covered controller, pacer, audio mixer, capture callback, encoder worker, and
+pipeline wait, but did not identify a dominant application bottleneck. Driver
+symbols and per-core frequency/P/E-core placement remained unresolved. Do not
+repeat the same pair or implement allocation pooling without a new measurement
+hypothesis.

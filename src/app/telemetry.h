@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <string>
 #include <atomic>
+#include "encoder/power_state_monitor.h"
 
 namespace sr {
 
@@ -22,7 +23,9 @@ struct TelemetrySnapshot {
     uint32_t audio_packets     = 0;  // audio packets muxed
     uint32_t dup_frames        = 0;  // synthetic duplicates inserted by FramePacer
     uint32_t encoder_mode      = 0;  // 0 = HW, 1 = SW, 2 = SW 720p
-    bool     is_on_ac          = true;
+    bool     is_on_ac          = false;
+    bool     power_state_known = false;
+    PowerSource power_source = PowerSource::Unknown;
 
     // Human-readable encoder mode label
     const wchar_t* encoder_mode_label() const {
@@ -33,6 +36,7 @@ struct TelemetrySnapshot {
             default: return L"?";
         }
     }
+    const wchar_t* power_source_label() const { return power_source_name(power_source); }
 };
 
 // -------------------------------------------------------------------
@@ -64,7 +68,7 @@ public:
         dup_frames_.store(0,        std::memory_order_relaxed);
     }
 
-    TelemetrySnapshot snapshot(uint32_t encoder_mode, bool on_ac) const {
+    TelemetrySnapshot snapshot(uint32_t encoder_mode, PowerSource source) const {
         TelemetrySnapshot s;
         s.frames_captured   = frames_captured_.load(std::memory_order_relaxed);
         s.frames_encoded    = frames_encoded_.load(std::memory_order_relaxed);
@@ -74,8 +78,16 @@ public:
         s.audio_packets     = audio_written_.load(std::memory_order_relaxed);
         s.dup_frames        = dup_frames_.load(std::memory_order_relaxed);
         s.encoder_mode      = encoder_mode;
-        s.is_on_ac          = on_ac;
+        s.power_source      = source;
+        s.power_state_known = source != PowerSource::Unknown;
+        s.is_on_ac          = source == PowerSource::Ac || source == PowerSource::UpsShortTerm;
         return s;
+    }
+
+    // Compatibility for existing telemetry-only tests and callers that already
+    // hold a definitive binary AC/battery observation.
+    TelemetrySnapshot snapshot(uint32_t encoder_mode, bool on_ac) const {
+        return snapshot(encoder_mode, on_ac ? PowerSource::Ac : PowerSource::Battery);
     }
 
 private:

@@ -208,18 +208,19 @@ static void UpdateProfileLabel()
         active_profile.height = resolution.height;
         active_profile.fps = g_settings.fps;
         active_profile.bitrate_bps = g_settings.bitrate_bps;
-        const bool on_ac_power = sr::PowerModeDetector::is_on_ac_power();
-        battery_limited = !on_ac_power && !g_settings.is_high_quality();
-        if (battery_limited) {
-            active_profile = sr::PowerModeDetector::clamp_for_battery(active_profile);
-        }
+        const auto power = g_controller.power_state_snapshot();
+        battery_limited = power.source == sr::PowerSource::Battery && !g_settings.is_high_quality();
+        active_profile = sr::RecordingPowerPolicy::apply_startup_profile(
+            active_profile, power.source, g_settings.is_high_quality());
     } else {
         active_profile = g_controller.active_encoder_profile();
     }
     wchar_t prof_buf[96];
     const auto bitrate_label = sr::format_bitrate_mbps(active_profile.bitrate_bps);
+    const auto power = idle ? g_controller.power_state_snapshot() : sr::PowerStateSnapshot{};
     const wchar_t* suffix = battery_limited ? L" | Battery limit" :
-        (idle && g_settings.is_high_quality() ? L" | HQ" : L"");
+        (idle && power.source == sr::PowerSource::Unknown ? L" | Power unknown" :
+        (idle && g_settings.is_high_quality() ? L" | HQ" : L""));
     _snwprintf_s(prof_buf, _countof(prof_buf), _TRUNCATE,
         L"%ufps | %ux%u | %s%s",
         active_profile.fps ? active_profile.fps : g_settings.fps,
@@ -352,7 +353,8 @@ void UpdateUI()
             ts.frames_captured, ts.frames_encoded, ts.frames_dropped,
             ts.queue_drops, ts.frames_backlogged,
             ts.encoder_mode_label(),
-            ts.is_on_ac ? L"" : L"  Battery");
+            ts.power_source == sr::PowerSource::Battery ? L"  Battery" :
+            (ts.power_source == sr::PowerSource::Unknown ? L"  Power unknown" : L""));
         SetWindowTextW(g_lbl_fps, fps_buf);
 
         wchar_t drp_buf[64];
