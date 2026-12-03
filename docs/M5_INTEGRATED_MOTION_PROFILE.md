@@ -1,8 +1,9 @@
 # M5 Integrated Continuous-Motion Profile
 
-Status: one clean matched desktop continuous-motion pair completed as
-exploratory evidence. No production optimization or power configuration
-change was made.
+Status: one clean matched desktop continuous-motion pair completed on AC and
+one on battery as exploratory evidence. The same executable hashes and
+profiling method were used for the AC/battery pair. No production optimization
+or power configuration change was made.
 
 ## Matched desktop setup
 
@@ -174,18 +175,88 @@ aligned; they do not establish a dominant application bottleneck. No evidence
 currently justifies allocation pooling or another production optimization.
 
 The earlier AC pair in this document used commit `75c271e` and a different
-executable checkpoint. Comparing it with this battery pair is preliminary:
-the observed process CPU times were higher on battery in both modes, but
-source/build, trace instrumentation and run conditions were not controlled
-across those two pairs. CPU time is not energy consumption, and no reliable
-system-energy or thermal measurement was collected. A same-build AC pair with
-the same profiling procedure is still required before attributing differences
-to power state.
+executable checkpoint; it is historical context and is not used for the
+matched power-state comparison below. CPU time is not energy consumption, and
+no reliable system-energy or thermal measurement was collected.
 
 The battery pair's local provenance records source commit, clean-tree state,
 configuration, power state, workload and runner/app/workload SHA-256 hashes in
 `pair-provenance.json`. The local reports and media are preserved beside it;
 the ETL and detailed traces remain outside Git.
+
+## Same-build AC CPU-attribution pair — 2026-12-03
+
+After the battery pair, the same runner, application and workload binaries
+were run on AC in adaptive-first order. Their SHA-256 hashes exactly match the
+battery pair. The binaries embed source commit
+`6ff1372e9e450e240743a5f87a7ee0723ddbd258`; the current branch had only a
+documentation change after that build. Settings matched the battery pair:
+Release, Balanced, Energy Saver off, 1280x720, maximum 60 FPS, 5 Mbps Quick
+Sync H.264, 60-second full-screen synthetic motion at 60 updates/s, continuous
+loopback PCM, camera off and dirty-region filtering disabled. AC was connected
+at both boundaries; the battery percentage increased from 64% to 66% across
+the pair. Both workload logs completed all 3,600 updates, screen coverage
+passed, the runner returned the recorder to idle, and both independent media
+verifiers passed full decoding and their mode-specific timing checks.
+
+| Measure | Normal / CFR | App Power Saver / adaptive | Difference |
+| --- | ---: | ---: | ---: |
+| Recorder process CPU time | 11.984 s | 12.266 s | +0.281 s (+2.35%) |
+| Process measurement wall interval | 61.188 s | 61.187 s | −0.001 s |
+| Normalized process CPU | 1.632% | 1.671% | +0.039 percentage points |
+| Peak private bytes | 191,619,072 B | 191,664,128 B | +0.02% |
+| Peak working set | 197,066,752 B | 196,493,312 B | −0.29% |
+| Video encoder outputs | 3,638 | 3,384 | 254 fewer (6.98%) |
+| Output file size | 38,721,851 B | 36,081,816 B | −6.82% |
+
+The adaptive file had 3,384 video and 2,841 audio packets, no packet gaps,
+overlaps or PTS/DTS ordering errors, a maximum 500.433 ms video sample, and a
+4.817 ms audio/video end delta. The CFR file passed strict 60 FPS cadence and
+audio continuity checks. Both final controller summaries reported complete
+encoder input/output and writer accounting with zero reported capture,
+encoder, audio or writer loss. Surface leases were zero after controller and
+encoder shutdown and again after writer finalization; high-water occupancy was
+2/18 for adaptive and 3/18 for CFR.
+
+### Cross-power comparison and attribution limits
+
+| Mode | AC CPU time | Battery CPU time | Battery versus AC |
+| --- | ---: | ---: | ---: |
+| Normal / CFR | 11.984 s | 18.578 s | +55.0% |
+| App Power Saver / adaptive | 12.266 s | 19.516 s | +59.1% |
+
+Within each single pair, adaptive CPU was 2.35% higher than CFR on AC and
+5.05% higher on battery. Adaptive output size was 6.82% lower on AC and 11.40%
+lower on battery. These are one-pair comparisons, not repeatability or energy
+results. The previous AC reference pair used different binaries and is not
+combined with these numbers.
+
+The same custom WPR profile was used for both power-state traces. The AC ETL
+was 154,009,600 bytes. Its xperf summary counted 3,070,006 events, including
+1,566,984 context switches and 135,186 sampled-profile events; the summary
+contained no lost-event record. The adaptive/CFR process IDs and thread IDs
+were captured, but context-switch output does not reliably map each thread ID
+to a recorder role. The trace includes process startup, recording, Stop and
+teardown, so sampled whole-process totals cannot isolate steady-state process
+CPU. Application symbols resolved; Windows and Intel driver/MFT function names
+remain mostly unresolved. The trace did not record usable per-core frequency
+or P/E-core placement, so those cannot explain the cross-power CPU difference.
+
+Sampled application frames included the adaptive controller, frame pacer,
+audio mixer, capture callback, encoder worker and pipeline wait. These are
+sampled stack weights, not exclusive CPU times. They do not establish that
+adaptive bookkeeping or allocation is the cause. WGC callback/conversion
+counts also varied between matched runs (AC: 3,482 CFR / 3,383 adaptive;
+battery: 3,103 CFR / 3,256 adaptive), despite identical workload update
+counts. Thus the observed higher battery process CPU is associated with the
+power condition in these runs, but its cause is unproven; lower CPU frequency,
+driver activity, scheduling and capture arrival differences were not
+separated. CPU-time differences are not energy measurements.
+
+Raw AC recordings and reports are preserved locally under
+`%LOCALAPPDATA%\Temp\ScreenRecorder-M5-CPU-Attribution-AC-20261203-020000`;
+the ETL is beside that directory with the `.etl` suffix. Neither the AC nor
+battery MP4s and ETLs are committed.
 
 ## Interpretation limits
 
