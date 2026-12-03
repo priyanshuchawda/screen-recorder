@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <atomic>
 #include <memory>
+#include <utility>
 #include <vector>
 #include <string>
 
@@ -58,6 +59,30 @@ struct TextureSurfaceLease {
     TextureSurfaceLease& operator=(const TextureSurfaceLease&) = delete;
     std::shared_ptr<TextureSurfaceSlot> slot;
 };
+
+// A surface is reserved before the D3D video-processor blit. If creating the
+// shared lease record then fails, release that reservation so the pool cannot
+// leak a slot permanently. Factory injection keeps the failure path testable.
+template <typename LeaseFactory>
+std::shared_ptr<TextureSurfaceLease> try_make_texture_surface_lease(
+    const std::shared_ptr<TextureSurfaceSlot>& slot, LeaseFactory&& factory) noexcept {
+    if (!slot) return {};
+    try {
+        auto lease = std::forward<LeaseFactory>(factory)(slot);
+        if (lease) return lease;
+    } catch (...) {
+    }
+    slot->release();
+    return {};
+}
+
+inline std::shared_ptr<TextureSurfaceLease> make_texture_surface_lease(
+    const std::shared_ptr<TextureSurfaceSlot>& slot) noexcept {
+    return try_make_texture_surface_lease(slot,
+        [](const std::shared_ptr<TextureSurfaceSlot>& owner) {
+            return std::make_shared<TextureSurfaceLease>(owner);
+        });
+}
 
 // Video frame from capture engine, GPU-backed
 struct RenderFrame {

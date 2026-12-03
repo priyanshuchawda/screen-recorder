@@ -155,6 +155,16 @@ target_include_directories(hardware_inventory_probe PRIVATE ${CMAKE_SOURCE_DIR}/
 target_compile_definitions(hardware_inventory_probe PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
 target_link_libraries(hardware_inventory_probe PRIVATE screen_recorder_core)
 
+# Local-only D3D11 NV12 surface allocation experiment. It measures texture and
+# video-processor output-view creation on the recorder-selected adapter without
+# starting capture, encoding or writing a recording. Excluded from normal builds.
+add_executable(nv12_surface_pool_probe EXCLUDE_FROM_ALL
+    tools/nv12_surface_pool_probe.cpp
+)
+add_dependencies(nv12_surface_pool_probe refresh_build_info)
+target_include_directories(nv12_surface_pool_probe PRIVATE ${CMAKE_SOURCE_DIR}/src ${SCREEN_RECORDER_GENERATED_DIR})
+target_link_libraries(nv12_surface_pool_probe PRIVATE screen_recorder_core psapi)
+
 # Local-only M4.2 feasibility experiment. This duplicates the core only for
 # probe diagnostics and the explicit-duration feasibility helper. The desktop
 # app now exposes adaptive submission behind a persisted opt-in; CFR remains

@@ -398,12 +398,8 @@ struct CaptureEngineImpl {
             nv12_slots[out_idx]->release();
             return false;
         }
-        try {
-            out_lease = std::make_shared<TextureSurfaceLease>(nv12_slots[out_idx]);
-        } catch (...) {
-            nv12_slots[out_idx]->release();
-            return false;
-        }
+        out_lease = make_texture_surface_lease(nv12_slots[out_idx]);
+        if (!out_lease) return false;
         return true;
     }
 

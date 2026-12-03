@@ -591,7 +591,7 @@ target built successfully. Builds emitted the existing `C4324` warnings for
 aligned `BoundedQueue` layouts. No hardware recording or power-state benchmark
 was run for this change.
 
-## M5.5.1 NV12 pool sizing audit (proposal only)
+## M5.5.1 NV12 pool sizing audit and isolated allocation experiment
 
 The current pool capacity is 18 surfaces by construction:
 `FrameQueue::capacity()` (8 queued captures), one active frame, one retained
@@ -612,10 +612,88 @@ not included:
 | 2560x1440 | 5.273 MiB | 94.922 MiB |
 | 3840x2160 | 11.865 MiB | 213.574 MiB |
 
-Do not change production capacity from the 3/18 ordinary-workload observation.
-The next isolated experiment should allow a test-only capacity override while
-preserving the 18-surface default, then exercise bounded queueing, retained
-duplicates, encoder queue and in-flight limits, async drain, forced encoder
-stall, and higher output sizes. Measure actual surface leases and D3D allocation
-or process GPU-memory telemetry where available before considering a smaller
-pool.
+The source ownership maximum remains 18. `CaptureEngineImpl::convert_bgra_to_nv12`
+only acquires an already-created free slot; it never creates textures in the WGC
+callback. On exhaustion it reports conversion failure to the capture path rather
+than recycling a leased resource. The lease is shared by `RenderFrame`, controller
+retention, prepared encoder samples, and `SurfaceLeaseState` in the tracked Media
+Foundation sample. Multiple `shared_ptr` references to one `TextureSurfaceLease`
+still represent one unique pool slot. The pool's 18 slots are therefore a real
+worst-case ownership bound, not an estimate from ordinary-session high-water data.
+
+An isolated Release probe, `nv12_surface_pool_probe`, uses the recorder's
+Intel-preferred D3D11 adapter, creates the same NV12 textures and video processor
+output views, runs each output through one D3D11 video-processor blit, and waits
+for GPU completion before reading process memory. Each capacity/resolution was
+run in a separate process to avoid cross-configuration allocator accumulation.
+The probe is excluded from normal builds and does not start WGC, the encoder, or
+the writer. It is invoked as, for example:
+
+```powershell
+.\build-m42-vfr-vs18\Release\nv12_surface_pool_probe.exe --width 1280 --height 720 --capacity 8
+.\build-m42-vfr-vs18\Release\nv12_surface_pool_probe.exe --width 1920 --height 1080 --capacity 18
+.\build-m42-vfr-vs18\Release\nv12_surface_pool_probe.exe --width 1280 --height 720 --capacity 18 --staged-growth
+```
+
+Single local Release observations on Intel Iris Xe; one run per configuration,
+not repeatable benchmark medians. DXGI local-segment usage is the adapter's
+process usage counter on this UMA device; it is not dedicated VRAM. Values below
+are the counter increase from the per-process baseline after the surfaces were
+GPU-touched. The test also allocates one BGRA source texture and incurs video
+processor runtime overhead in each process, so the 8-to-18 difference is the
+cleaner pool-size comparison.
+
+| Resolution | Pool | NV12 payload estimate | DXGI local usage increase after GPU touch | Private-bytes increase after GPU touch | Texture create total / max call | Output-view create total |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 720p | 8 | 10.55 MiB | 34.92 MiB | 33.48 MiB | 1.94 ms / 1.67 ms | 24 us |
+| 720p | 12 | 15.82 MiB | 42.17 MiB | 40.50 MiB | 2.06 ms / 1.60 ms | 30 us |
+| 720p | 18 | 23.73 MiB | 52.67 MiB | 51.02 MiB | 2.20 ms / 1.52 ms | 37 us |
+| 1080p | 8 | 23.73 MiB | 63.58 MiB | 62.29 MiB | 2.03 ms / 1.52 ms | 42 us |
+| 1080p | 12 | 35.60 MiB | 78.08 MiB | 76.56 MiB | 3.22 ms / 2.27 ms | 67 us |
+| 1080p | 18 | 53.39 MiB | 99.63 MiB | 97.87 MiB | 2.31 ms / 1.63 ms | 41 us |
+
+The 8-to-18 difference in DXGI local usage after GPU use was about 17.75 MiB at
+720p and 36.05 MiB at 1080p. The corresponding process-private-byte differences
+were 17.54 MiB and 35.58 MiB. These figures include driver alignment/tiling and
+fixed probe resources; they are not theoretical NV12 payload savings alone.
+The working set also increased after the GPU blits. After COM references were
+released, DXGI usage fell but did not return to baseline within two seconds.
+This is consistent with delayed residency reclamation or driver caching, but
+does not prove either cause; the telemetry is not a lease counter.
+
+Texture creation averaged roughly 0.12–0.27 ms per call in these short runs,
+with individual calls around 1.5–2.3 ms. Output-view creation averaged about
+2–6 us. These measurements are single-run, Release, and do not prove those
+latencies under a loaded capture session. They do show why texture creation
+must stay out of the capture callback.
+
+A staged 8-to-12-to-18 experiment reached approximately the same final local
+GPU usage as fixed 18, while saving memory only until growth occurred. It added
+similar per-texture creation work in batches and performed conversions between
+batches; it did not test automatic background growth concurrent with real
+capture. A growable production pool would need synchronized publication of new
+texture/view/slot triples and a pre-exhaustion provisioning policy. If growth
+lags lease demand, capture still exhausts; if all 18 ownership paths coincide,
+the steady-state memory saving is zero.
+
+`tests/unit/test_nv12_surface_pool_ownership.cpp` exercises synthetic 8/12/18
+slot pools. It verifies queue-held leases, duplicate references, delayed encoder
+completion, exhaustion without recycling, release after drain, and the
+allocation-failure rollback used by the capture path. It does not simulate a
+real GPU device removal or Media Foundation stall; existing tracked-sample
+tests cover MF-held lease release. The complete local Debug and Release CTest
+suites each passed 467/467. The existing incident-diagnostic corrections were
+also source-checked: diagnostic QPC capture is opt-in guarded, the disabled
+stage path uses an ordinary atomic store, incident export runs after writer
+finalization, and audio-history overwrites are included in export metadata.
+
+**Decision:** retain the production capacity of 18 and do not implement an
+automatic growable pool yet. The measured resident-memory difference is real
+for this isolated load, but the current ownership model permits all 18 surfaces
+to be outstanding. The short ordinary-workload peak of 3/18 does not bound
+worst-case stalls. The staged experiment also does not safely address that
+ownership risk. Revisit only after an integrated method can measure whether the
+maximum simultaneous lease count can be safely constrained or provisioned
+off-callback without capture misses. The local Release output is stored in
+`%TEMP%\nv12_surface_pool_release_touched.txt`; no raw GPU allocations or
+recordings are committed.
