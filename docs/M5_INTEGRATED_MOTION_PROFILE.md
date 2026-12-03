@@ -280,8 +280,9 @@ Energy Saver, battery availability and percentage, active power scheme, API
 failure, and last-valid observation time. Notifications are reconciled at
 startup, resume, on changes, and every 60 seconds as fallback. CFR and adaptive
 use the same policy while preserving current quality behavior. This is an
-architecture change, not a measured CPU or energy optimization. A short
-desktop transition check remains before cross-power benchmarking.
+architecture change, not a measured CPU or energy optimization. Initial AC-side
+recording checks and short transition smokes are now documented; broader
+cross-power benchmarking remains pending.
 
 ### M5.1 AC-side desktop recordings (2026-12-03)
 
@@ -301,8 +302,8 @@ message-only observer, a lock-free generation check on the unchanged controller
 loop path, ordered notification/API reconciliation, stale-event accounting,
 UPS-specific state retention, and a recording-loop polling fallback if the
 observer thread is unavailable. Local Debug and Release suites pass 442/442.
-Hardware transition validation remains pending. A later read-only preflight
-confirmed AC connected, Balanced plan, Windows Energy Saver off, and 13% battery.
-No recording or system power-setting change had been made at that check; an
-AC-side short desktop validation can proceed, while unplugged transition testing
-is deferred because charge is below the established 30% floor.
+The earlier 13%-battery preflight deferred unplugged testing. Subsequent short
+transition smokes observed AC-to-battery in Normal/CFR and battery-to-AC in
+adaptive mode. The Normal/CFR workload and media checks passed; the adaptive
+workload missed 199 updates and remains partial evidence. See
+`M5_POWER_AWARE_OPTIMIZATION_PLAN.md` for exact transition timing and limitations.

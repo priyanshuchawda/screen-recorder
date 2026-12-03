@@ -284,13 +284,11 @@ Debug and Release suites each pass 442/442. A short desktop transition check
 remains the next validation step; no full power-state matrix is authorized by
 this implementation phase.
 
-Hardware transition validation is pending. The initial preflight found AC
-disconnected, low battery, and Windows Energy Saver active; a later read-only
-check confirmed AC connected, Balanced plan, Energy Saver off, and 13% battery.
-No power setting or saved recording profile was changed. Short AC-side desktop
-checks can proceed with temporary test settings. Do not unplug for a transition
-trial at this charge level; any physical charger transition remains user-
-controlled.
+An early preflight found AC disconnected, low battery, and Windows Energy
+Saver active, so transition testing was deferred. A later read-only check
+confirmed AC connected, Balanced plan, Energy Saver off, and 13% battery. No
+power setting or saved recording profile was changed. Transition changes remain
+user-controlled.
 
 ## 2026-12-03 AC-side desktop validation
 
@@ -300,7 +298,7 @@ the recorder UI, webcam disabled, and a 14-second continuous-motion synthetic
 workload. The privacy guard verified the primary workload and secondary-screen
 cover throughout. Battery percentages in the sidecars were 57% for CFR and 48%
 for adaptive while charging; these are separate trial snapshots, not a
-comparison. No physical power transition was performed.
+comparison. Neither recording in this AC-side pair included a power transition.
 
 | Mode | Video/audio packets | Writer accounting | Decoded A/V marker result | Media result |
 | --- | ---: | --- | --- | --- |
@@ -339,15 +337,40 @@ because the manual runner was being updated. SHA-256:
 - `benchmark_workload.exe`: `FA9F1ACCFCCBC915C1D48C73B5477A5F050DB049BFE9EF9D2BB7ED8F8C044135`
 - `desktop_audio_trace_runner.exe`: `8FA4101E07C0D7416C798C8DC3B58596D149B6C4EBD521F951675E183DB9C1F4`
 
-The source hardening's full Debug and Release suites passed 442/442 before this
-runner-only update. The updated runner built in Debug and Release; the Release
-performance app, workload, and runner also built successfully. No full suite was
-rerun for the runner-only edits.
+The full local Debug and Release suites each passed 442/442 after the runner
+updates. The runner built in Debug and Release; the Release performance app,
+workload, and runner also built successfully.
 
-This closes the bounded AC-side recording check only. M5.1 remains open until a
-user-controlled AC/battery transition is observed during recording and the
-notification-to-policy path is verified. No power setting, installed app,
-shortcut, or main-branch file was changed.
+This closes the bounded AC-side recording check. The later transition trials
+are documented below; M5.1 remains open for the partial adaptive workload and
+any required follow-up. No power setting, installed app, shortcut, or
+main-branch file was changed.
+
+## 2026-12-03 power-source transition recordings
+
+Two 30-second performance-harness recordings exercised opposite transitions.
+The harness reports `performance_power_state_consistent=0` when a transition
+occurs; this is expected for a transition diagnostic, not a matched-performance
+result.
+
+| Mode and transition | Power snapshots | Notification evidence | Workload/media outcome |
+| --- | --- | --- | --- |
+| Power Saver/adaptive, Battery to AC | Battery 76% at start; AC 76% at end | Source notification registered; end provenance `Notification`; 1.2913 ms notification-to-observation interval; no queue/history drops | 1601/1800 visual updates; 199 missed. Coverage and teardown passed; media decoded with monotonic timestamps and no gaps/overlaps. Partial evidence only. |
+| Normal/CFR, AC to Battery | AC 78% at start; Battery 78% at end | Source notification registered; end provenance `Notification`; 0.4673 ms notification-to-observation interval; notification count rose 3 to 4; no queue/history drops | 1800/1800 workload updates; coverage, Stop, and teardown passed. 1824 video and 1425 audio packets decoded with no gaps/overlaps or timestamp-order errors. No marker workload was included. |
+
+The CFR transition recording passed independent packet/decode verification.
+Its 30.4-second stream end follows the 30.386-second stop cutoff on the 60 FPS
+frame grid; no video frame began after the cutoff. This verifies the AC-to-
+battery notification path for the tested run, not decoded-content A/V alignment.
+The adaptive Battery-to-AC run confirms that a source notification was
+observed, but its 199 missed workload updates prevent acceptance as a complete
+transition trial.
+
+Raw MP4s, sidecars, runner reports, and samples remain local under
+`%LOCALAPPDATA%\Temp\ScreenRecorder-M5.1-power-transition`; no raw media or ETW
+data is committed. Windows power settings, installed app, shortcut, and saved
+user profile were not changed. M5.1 remains open pending a valid adaptive
+Battery-to-AC workload run and final independent review.
 
 After the asynchronous diagnostics writer is flushed before sidecar inspection,
 the full local Debug and Release suites each pass 439/439. This validates the
