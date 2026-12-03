@@ -91,12 +91,12 @@ PowerSnapshot power_snapshot() {
     }
     return result;
 }
-bool click(HWND parent, int id) {
+bool click(HWND parent, int id, DWORD timeout_ms = 30000) {
     HWND b = GetDlgItem(parent, id);
     if (!b || !IsWindowEnabled(b)) return false;
     DWORD_PTR ignored = 0;
     return SendMessageTimeoutW(b, BM_CLICK, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK,
-        30000, &ignored) != 0;
+        timeout_ms, &ignored) != 0;
 }
 bool wait_caption(HWND parent, int id, const wchar_t* expected, DWORD ms) {
     const ULONGLONG end = GetTickCount64() + ms;
@@ -264,7 +264,7 @@ bool cover_window_is_at_point(HWND cover, int x, int y) {
 
 bool verify_workload_and_cover(HWND workload, HWND cover, CoverageResult& result,
                                bool motion_workload, bool avsync_workload,
-                               bool reassert_topmost) {
+                               bool reassert_topmost, bool flush_after_raise) {
     RECT wr{};
     if (!GetWindowRect(workload, &wr)) { result.ok = false; result.failure_code = 1; return false; }
     const int pw = GetSystemMetrics(SM_CXSCREEN), ph = GetSystemMetrics(SM_CYSCREEN);
@@ -272,15 +272,14 @@ bool verify_workload_and_cover(HWND workload, HWND cover, CoverageResult& result
         result.ok = false; result.failure_code = 2;
         return false;
     }
-    // Raise once after workload creation and once after the recorder UI is
-    // created. Reordering on every 250 ms guard tick can itself race DWM and
-    // briefly put the privacy cover above the synthetic primary image.
+    // Reassert the non-activating topmost position during the guard loop so
+    // foreground browser and shell windows cannot cover the synthetic image.
     const bool topmost_style =
         (GetWindowLongPtrW(workload, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
     const UINT flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
-    const bool raised = !reassert_topmost ||
-        (SetWindowPos(workload, HWND_TOPMOST, 0, 0, 0, 0, flags) != FALSE &&
-         SUCCEEDED(DwmFlush()));
+    bool raised = !reassert_topmost ||
+        SetWindowPos(workload, HWND_TOPMOST, 0, 0, 0, 0, flags) != FALSE;
+    if (raised && flush_after_raise) raised = SUCCEEDED(DwmFlush());
     if (!topmost_style || !raised) {
         result.ok = false; result.failure_code = 3;
         return false;
@@ -317,6 +316,25 @@ bool verify_workload_and_cover(HWND workload, HWND cover, CoverageResult& result
         return sampled.ok;
     };
     sample(result);
+    // A foreground window can cover a pixel even while the workload is in the
+    // topmost band. On a mismatch in the expected stable primary image, make
+    // one bounded non-activating repair and wait for DWM before sampling again.
+    // Persistent non-synthetic pixels still fail closed.
+    if (!result.ok && result.has_mismatch && result.expected == primary_color) {
+        result.z_order_recovery_attempted = true;
+        const UINT zorder_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
+        const bool workload_raised =
+            SetWindowPos(workload, HWND_TOPMOST, 0, 0, 0, 0, zorder_flags) != FALSE;
+        if (workload_raised && SUCCEEDED(DwmFlush())) {
+            CoverageResult retried;
+            retried.z_order_recovery_attempted = true;
+            sample(retried);
+            retried.z_order_recovery_succeeded = retried.ok;
+            result = retried;
+        } else {
+            result.z_order_recovery_succeeded = false;
+        }
+    }
     // The recorder window is created while both the synthetic workload and
     // privacy cover are topmost. Windows can temporarily put the cover above
     // the workload in that shared z-order band. Recover only when the first
@@ -343,9 +361,11 @@ bool verify_workload_and_cover(HWND workload, HWND cover, CoverageResult& result
 bool verify_workload_and_cover_tracked(HWND workload, HWND cover, CoverageResult& result,
                                       bool& recovery_attempted, bool& recovery_succeeded,
                                       bool motion_workload, bool avsync_workload,
-                                      bool reassert_topmost = false) {
+                                      bool reassert_topmost = false,
+                                      bool flush_after_raise = false) {
     const bool verified = verify_workload_and_cover(
-        workload, cover, result, motion_workload, avsync_workload, reassert_topmost);
+        workload, cover, result, motion_workload, avsync_workload,
+        reassert_topmost, flush_after_raise);
     if (result.z_order_recovery_attempted) {
         if (!recovery_attempted) recovery_succeeded = result.z_order_recovery_succeeded;
         else recovery_succeeded = recovery_succeeded && result.z_order_recovery_succeeded;
@@ -356,7 +376,11 @@ bool verify_workload_and_cover_tracked(HWND workload, HWND cover, CoverageResult
 void touch(const fs::path& p) { std::ofstream f(p, std::ios::binary | std::ios::trunc); f << "go"; }
 void best_effort_stop(HWND app) {
     if (app && IsWindow(app) && IsWindowEnabled(GetDlgItem(app, kStopId))) {
-        click(app, kStopId); wait_enabled(app, kStartId, true, 90000);
+        const bool clicked = click(app, kStopId, 5000);
+        const bool idle = wait_enabled(app, kStartId, true, 45000);
+        if (!clicked || !idle)
+            std::wcerr << L"runner_cleanup_stop_complete=0 click_sent=" << clicked
+                       << L" controller_idle=" << idle << L"\n";
     }
 }
 
@@ -653,7 +677,7 @@ int wmain(int argc, wchar_t** argv) {
     CoverageResult initial_workload_cover;
     if (!workload || !fs::exists(ready) || !verify_workload_and_cover_tracked(
             workload, cover, initial_workload_cover, coverage_z_order_recovery_attempted,
-            coverage_z_order_recovery_succeeded, performance_mode, avsync_workload, true)) {
+            coverage_z_order_recovery_succeeded, performance_mode, avsync_workload, true, true)) {
         report_coverage(L"workload preflight", initial_workload_cover);
         touch(stop); WaitForSingleObject(wp.hProcess, 5000);
         CloseHandle(wp.hThread); CloseHandle(wp.hProcess); DestroyWindow(cover); return 7;
@@ -684,7 +708,7 @@ int wmain(int argc, wchar_t** argv) {
     const bool controls_ready = recorder &&
         verify_workload_and_cover_tracked(workload, cover, before_start_cover,
             coverage_z_order_recovery_attempted, coverage_z_order_recovery_succeeded,
-            performance_mode, avsync_workload, true) &&
+            performance_mode, avsync_workload, true, true) &&
         wait_enabled(recorder, kStartId, true, 10000);
     if (!controls_ready) {
         report_coverage(L"before recording start", before_start_cover);
@@ -714,6 +738,7 @@ int wmain(int argc, wchar_t** argv) {
         perf_samples << "qpc_ticks,elapsed_seconds,cpu_seconds,private_bytes,working_set_bytes\n";
     }
     if (!click(recorder, kStartId) || !wait_enabled(recorder, kStopId, true, 30000)) {
+        std::wcerr << L"runner_action_failed=start_recording\n";
         best_effort_stop(recorder); touch(stop); WaitForSingleObject(wp.hProcess, 5000);
         PostMessageW(recorder, WM_CLOSE, 0, 0); WaitForSingleObject(ap.hProcess, 15000);
         if (perf_samples.is_open()) perf_samples.close();
@@ -726,6 +751,7 @@ int wmain(int argc, wchar_t** argv) {
     // remains enabled and is included in the diagnostic trace.
     if (mute_microphone &&
         (!click(recorder, kMuteId) || !wait_caption(recorder, kMuteId, L"Unmute", 5000))) {
+        std::wcerr << L"runner_action_failed=mute_microphone\n";
         best_effort_stop(recorder); touch(stop);
         WaitForSingleObject(wp.hProcess, 5000);
         if (IsWindow(recorder)) PostMessageW(recorder, WM_CLOSE, 0, 0);
@@ -812,7 +838,7 @@ int wmain(int argc, wchar_t** argv) {
         CoverageResult live_cover;
         if (!verify_workload_and_cover_tracked(workload, cover, live_cover,
                 coverage_z_order_recovery_attempted, coverage_z_order_recovery_succeeded,
-                performance_mode, avsync_workload)) {
+                performance_mode, avsync_workload, true)) {
             report_coverage(L"during recording", live_cover);
             coverage_during = false; coverage_failure = true;
             coverage_failure_samples = live_cover;
@@ -835,7 +861,7 @@ int wmain(int argc, wchar_t** argv) {
                 CoverageResult paused_cover;
                 if (workload_wait != WAIT_TIMEOUT || !verify_workload_and_cover_tracked(
                         workload, cover, paused_cover, coverage_z_order_recovery_attempted,
-                        coverage_z_order_recovery_succeeded, performance_mode, avsync_workload)) {
+                        coverage_z_order_recovery_succeeded, performance_mode, avsync_workload, true)) {
                     report_coverage(L"during pause", paused_cover);
                     coverage_during = false; coverage_failure = true;
                     coverage_failure_samples = paused_cover;

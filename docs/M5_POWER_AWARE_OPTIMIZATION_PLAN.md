@@ -292,6 +292,63 @@ checks can proceed with temporary test settings. Do not unplug for a transition
 trial at this charge level; any physical charger transition remains user-
 controlled.
 
+## 2026-12-03 AC-side desktop validation
+
+Two short desktop recordings passed on AC/Balanced with Windows Energy Saver
+off, 1280x720, maximum 60 FPS, 5 Mbps, loopback markers, microphone muted in
+the recorder UI, webcam disabled, and a 14-second continuous-motion synthetic
+workload. The privacy guard verified the primary workload and secondary-screen
+cover throughout. Battery percentages in the sidecars were 57% for CFR and 48%
+for adaptive while charging; these are separate trial snapshots, not a
+comparison. No physical power transition was performed.
+
+| Mode | Video/audio packets | Writer accounting | Decoded A/V marker result | Media result |
+| --- | ---: | --- | --- | --- |
+| Normal / CFR | 847 / 662 | 2258/2258 total; video 847/847; audio 1411/1411 | 7/7 pairs; maximum absolute offset 6.667 ms | Full decode; no packet gaps, overlaps, timestamp errors, or FFmpeg warnings |
+| Power Saver / adaptive | 804 / 658 | 2207/2207 total; video 804/804; audio 1403/1403 | 7/7 pairs; maximum absolute offset 33.667 ms (40 ms limit) | Full decode; no packet gaps, overlaps, timestamp errors, or FFmpeg warnings |
+
+Both runs completed Stop and teardown; writer losses, rejections, discards,
+drain timeouts, and sink failures were zero. The surface tracker ended at zero
+leases in both runs (CFR high-water 4/18; adaptive high-water 2/18). The
+synthetic workload accounted for all 840 expected 60 Hz updates with no missed
+updates. Start/end power snapshots
+remained AC, Energy Saver off, and the active scheme was Balanced. Source,
+saver, and scheme notification registrations were reported successful.
+
+The verifier still reports every audio marker outside the tighter renderer
+source-reference tolerance (about 33.7 ms for CFR and 33.7–37.0 ms for adaptive),
+while decoded-content A/V alignment passes. This does not establish physical
+speaker/display latency or resolve the earlier intermittent 320 ms report; no
+timestamp compensation was applied.
+
+Runner setup exposed a Brave window covering a sampled primary-display pixel.
+The privacy guard stopped the first attempts. One subsequent CFR attempt timed
+out before the workload start gate and left a `.partial.mp4`; it is preserved as
+failed evidence. The runner's best-effort stop budget was bounded, and a fresh
+run passed after the identified Brave window was temporarily minimized and then
+restored. Failed outputs, reports, and raw diagnostics remain local under
+`%LOCALAPPDATA%\Temp\ScreenRecorder-M5.1-AC-topmost-c4322b8`; no raw media or ETW
+data is committed. Temporary test INI files and the per-process environment
+override are separate from the user's saved settings.
+
+Build provenance for the accepted pair: source commit
+`20376a38e0d0a7269840e13020dab31af52d2ebe`, Release, working tree marked dirty
+because the manual runner was being updated. SHA-256:
+
+- `ScreenRecorderPerfTest.exe`: `88F985D4C04DF4130E2B9462130DC5D417B1EE7CE6A14E04C986613493A59DC0`
+- `benchmark_workload.exe`: `FA9F1ACCFCCBC915C1D48C73B5477A5F050DB049BFE9EF9D2BB7ED8F8C044135`
+- `desktop_audio_trace_runner.exe`: `8FA4101E07C0D7416C798C8DC3B58596D149B6C4EBD521F951675E183DB9C1F4`
+
+The source hardening's full Debug and Release suites passed 442/442 before this
+runner-only update. The updated runner built in Debug and Release; the Release
+performance app, workload, and runner also built successfully. No full suite was
+rerun for the runner-only edits.
+
+This closes the bounded AC-side recording check only. M5.1 remains open until a
+user-controlled AC/battery transition is observed during recording and the
+notification-to-policy path is verified. No power setting, installed app,
+shortcut, or main-branch file was changed.
+
 After the asynchronous diagnostics writer is flushed before sidecar inspection,
 the full local Debug and Release suites each pass 439/439. This validates the
 software foundation, not live notification delivery during an active recording.

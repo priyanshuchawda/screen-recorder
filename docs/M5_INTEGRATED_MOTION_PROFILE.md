@@ -283,6 +283,19 @@ use the same policy while preserving current quality behavior. This is an
 architecture change, not a measured CPU or energy optimization. A short
 desktop transition check remains before cross-power benchmarking.
 
+### M5.1 AC-side desktop recordings (2026-12-03)
+
+The later bounded AC/Balanced check passed for both Normal/CFR and opt-in
+Power Saver/adaptive using a 14-second, 60-update/s continuous-motion workload
+with seven audio/visual markers. Independent VFR/CFR verification passed for
+both files; decoded-content A/V maxima were 6.667 ms (CFR) and 33.667 ms
+(adaptive, within 40 ms). Writer accounting was complete with zero losses, and
+all 840 workload updates were accounted for. This is functional evidence, not
+an energy measurement or power-transition test. See
+`M5_POWER_AWARE_OPTIMIZATION_PLAN.md` for packet counts, build hashes,
+instrumentation results, runner failures, and the remaining user-controlled
+AC/battery transition requirement.
+
 The M5.1 hardening adds explicit suspend/resume registration for the
 message-only observer, a lock-free generation check on the unchanged controller
 loop path, ordered notification/API reconciliation, stale-event accounting,
