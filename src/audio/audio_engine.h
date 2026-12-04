@@ -17,6 +17,7 @@
 #include "utils/bounded_queue.h"
 #include "audio/audio_resampler.h"
 #include "audio/audio_path_trace.h"
+#include "audio/audio_source_health.h"
 #include "diagnostics/bounded_incident_history.h"
 #include "diagnostics/incident_trace.h"
 
@@ -25,6 +26,13 @@ namespace sr {
 class SyncManager;
 
 using Microsoft::WRL::ComPtr;
+
+inline bool is_terminal_audio_capture_hresult(HRESULT hr) noexcept {
+    return hr == AUDCLNT_E_DEVICE_INVALIDATED ||
+           hr == AUDCLNT_E_RESOURCES_INVALIDATED ||
+           hr == AUDCLNT_E_SERVICE_NOT_RUNNING ||
+           hr == AUDCLNT_E_OUT_OF_ORDER;
+}
 
 // Capture mode: microphone input or system/desktop loopback audio
 enum class AudioCaptureMode {
@@ -40,16 +48,16 @@ using AudioQueue = BoundedQueue<AudioPacket, 2048>;
 // or invalidated (e.g., USB mic unplugged). If set, engine signals the caller
 // so recording can gracefully stop or switch to the next default device.
 using AudioDeviceInvalidCallback = std::function<void()>;
+using AudioCaptureFailureCallback = std::function<void()>;
 
 // ─── IMMNotificationClient implementation ────────────────────────────────────
 // Monitors audio endpoint changes and fires the invalidation callback.
 // Ref-counted via atomic to satisfy COM requirements.
 class AudioDeviceNotifier : public IMMNotificationClient {
 public:
-    void setup(std::wstring endpoint_id, AudioDeviceInvalidCallback cb, EDataFlow flow = eCapture) {
+    void setup(std::wstring endpoint_id, AudioDeviceInvalidCallback cb) {
         endpoint_id_ = std::move(endpoint_id);
         callback_    = std::move(cb);
-        flow_        = flow;
         fired_.store(false, std::memory_order_relaxed);
     }
 
@@ -75,8 +83,10 @@ public:
     HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR id) override {
         if (endpoint_id_ == id) fire(); return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow, ERole role, LPCWSTR) override {
-        if ((flow == flow_ || flow_ == eAll) && role == eConsole) fire(); return S_OK;
+    HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow, ERole, LPCWSTR) override {
+        // This client remains bound to the endpoint selected at initialization;
+        // a default-device preference change alone does not invalidate it.
+        return S_OK;
     }
     HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) override { return S_OK; }
     HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) override { return S_OK; }
@@ -88,7 +98,6 @@ private:
     }
     std::wstring               endpoint_id_;
     AudioDeviceInvalidCallback callback_;
-    EDataFlow                  flow_ = eCapture;
     std::atomic<ULONG>         ref_  { 1 };
     std::atomic<bool>          fired_{ false };
 };
@@ -103,6 +112,8 @@ public:
         bool engine_period_range_available = false;
         bool current_engine_period_available = false;
         bool started = false;
+        AudioCaptureWorkerState worker_state = AudioCaptureWorkerState::Stopped;
+        int32_t terminal_error = 0;
         uint32_t native_rate_hz = 0;
         uint32_t channels = 0;
         uint32_t bits_per_sample = 0;
@@ -154,6 +165,9 @@ public:
     void set_device_invalid_callback(AudioDeviceInvalidCallback cb) {
         device_invalid_cb_ = std::move(cb);
     }
+    void set_capture_failure_callback(AudioCaptureFailureCallback cb) {
+        capture_failure_cb_ = std::move(cb);
+    }
 
     // Audio format — always returns 48 kHz (resampled if device differs)
     uint32_t sample_rate()     const {
@@ -177,6 +191,8 @@ public:
         RuntimeInfo info = runtime_info_;
         info.initialization_succeeded = initialized_;
         info.started = started_.load(std::memory_order_acquire);
+        info.worker_state = worker_state_.load(std::memory_order_acquire);
+        info.terminal_error = terminal_error_.load(std::memory_order_relaxed);
         info.packets_observed = packets_observed_.load(std::memory_order_relaxed);
         info.capture_packets = capture_packets_.load(std::memory_order_relaxed);
         info.event_wait_timeouts = event_wait_timeouts_.load(std::memory_order_relaxed);
@@ -196,7 +212,7 @@ public:
     std::vector<AudioPathPacketTrace> audio_path_trace_snapshot() const;
     bool audio_path_trace_enabled() const { return audio_path_trace_enabled_; }
     uint64_t audio_path_trace_dropped() const {
-        return audio_path_trace_dropped_.load(std::memory_order_relaxed);
+        return audio_path_trace_.overwritten();
     }
     using IncidentTraceSnapshot = BoundedIncidentHistory<AudioDiscontinuityEvent, 64>::Snapshot;
     IncidentTraceSnapshot incident_trace_snapshot() const noexcept {
@@ -230,6 +246,7 @@ private:
 
     // T032: device-invalidation notification
     AudioDeviceInvalidCallback device_invalid_cb_;
+    AudioCaptureFailureCallback capture_failure_cb_;
     AudioDeviceNotifier        notifier_;
     bool                       notifier_registered_ = false;
 
@@ -238,6 +255,9 @@ private:
     bool              initialized_ = false;
     RuntimeInfo       runtime_info_{};
     std::atomic<bool> started_{ false };
+    std::atomic<AudioCaptureWorkerState> worker_state_{ AudioCaptureWorkerState::Stopped };
+    std::atomic<int32_t> terminal_error_{ 0 };
+    std::atomic<bool> device_invalidated_{ false };
     std::atomic<uint64_t> packets_observed_{ 0 };
     std::atomic<uint64_t> capture_packets_{ 0 };
     std::atomic<uint64_t> event_wait_timeouts_{ 0 };
@@ -256,9 +276,9 @@ private:
     std::atomic<uint64_t> discontinuities_{ 0 };
     std::atomic<uint64_t> estimated_missing_duration_100ns_{ 0 };
     bool audio_path_trace_enabled_ = false;
-    std::vector<AudioPathPacketTrace> audio_path_trace_;
-    std::atomic<uint64_t> audio_path_trace_count_{ 0 };
-    std::atomic<uint64_t> audio_path_trace_dropped_{ 0 };
+    static constexpr size_t kAudioPathStartupTraceCapacity = 128;
+    static constexpr size_t kAudioPathRollingTraceCapacity = 2048;
+    AudioPathTraceBuffer audio_path_trace_;
     BoundedIncidentHistory<AudioDiscontinuityEvent, 64> incident_trace_;
     int64_t incident_qpc_frequency_ = 0;
     std::thread       thread_;

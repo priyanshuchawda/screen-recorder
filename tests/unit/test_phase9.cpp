@@ -849,20 +849,41 @@ TEST(AudioMixerLossPolicyTest, ExactFiveSecondBoundaryExpiresEarlierLoss) {
 }
 
 TEST(AudioSourceHealthTest, DetectsMissingMicrophonePacketAfterStartupGrace) {
-    EXPECT_FALSE(sr::AudioSourceHealth::is_starved(true, true, true, 0, 100, 0, 2'099));
-    EXPECT_TRUE(sr::AudioSourceHealth::is_starved(true, true, true, 0, 100, 0, 2'100));
+    EXPECT_FALSE(sr::AudioSourceHealth::is_starved(true, true, true, 100, 0, 2'099));
+    EXPECT_TRUE(sr::AudioSourceHealth::is_starved(true, true, true, 100, 0, 2'100));
 }
 
 TEST(AudioSourceHealthTest, LoopbackWithoutPlaybackIsNotMisclassifiedAsStarved) {
-    EXPECT_FALSE(sr::AudioSourceHealth::is_starved(true, true, false, 0, 100, 0, 60'000));
-    EXPECT_FALSE(sr::AudioSourceHealth::is_starved(false, true, true, 0, 100, 0, 60'000));
+    EXPECT_FALSE(sr::AudioSourceHealth::is_starved(true, true, false, 100, 0, 60'000));
+    EXPECT_FALSE(sr::AudioSourceHealth::is_starved(true, true, false, 100, 2'000, 60'000));
+    EXPECT_FALSE(sr::AudioSourceHealth::is_starved(false, true, true, 100, 0, 60'000));
+}
+
+TEST(AudioSourceHealthTest, WorkerFailureIsDetectedEvenBeforeFirstLoopbackPacket) {
+    EXPECT_TRUE(sr::AudioSourceHealth::worker_failed(
+        true, sr::AudioCaptureWorkerState::Failed));
+    EXPECT_FALSE(sr::AudioSourceHealth::worker_failed(
+        false, sr::AudioCaptureWorkerState::Failed));
+    EXPECT_FALSE(sr::AudioSourceHealth::worker_failed(
+        true, sr::AudioCaptureWorkerState::Running));
+    EXPECT_FALSE(sr::AudioSourceHealth::worker_failed(
+        true, sr::AudioCaptureWorkerState::RecoverableError));
+}
+
+TEST(AudioSourceHealthTest, SeparatesTerminalWasapiErrorsFromRecoverableBufferErrors) {
+    EXPECT_TRUE(sr::is_terminal_audio_capture_hresult(AUDCLNT_E_DEVICE_INVALIDATED));
+    EXPECT_TRUE(sr::is_terminal_audio_capture_hresult(AUDCLNT_E_RESOURCES_INVALIDATED));
+    EXPECT_TRUE(sr::is_terminal_audio_capture_hresult(AUDCLNT_E_SERVICE_NOT_RUNNING));
+    EXPECT_TRUE(sr::is_terminal_audio_capture_hresult(AUDCLNT_E_OUT_OF_ORDER));
+    EXPECT_FALSE(sr::is_terminal_audio_capture_hresult(AUDCLNT_E_BUFFER_ERROR));
+    EXPECT_FALSE(sr::is_terminal_audio_capture_hresult(AUDCLNT_E_BUFFER_OPERATION_PENDING));
 }
 
 TEST(AudioSourceHealthTest, PacketActivityRestartsStarvationDeadline) {
-    EXPECT_FALSE(sr::AudioSourceHealth::is_starved(true, true, true, 50, 100, 2'000, 3'999));
-    EXPECT_TRUE(sr::AudioSourceHealth::is_starved(true, true, true, 50, 100, 2'000, 4'000));
+    EXPECT_FALSE(sr::AudioSourceHealth::is_starved(true, true, true, 100, 2'000, 3'999));
+    EXPECT_TRUE(sr::AudioSourceHealth::is_starved(true, true, true, 100, 2'000, 4'000));
     EXPECT_EQ(sr::AudioSourceHealth::milliseconds_until_starvation(
-        true, true, true, 50, 100, 2'000, 3'500), 500u);
+        true, true, true, 100, 2'000, 3'500), 500u);
 }
 
 TEST(AudioMixerLossAccountingTest, PartiallyLateFramesAreNotCountedAgainOnEviction) {
@@ -881,6 +902,24 @@ TEST(AudioMixerLossAccountingTest, PartiallyLateFramesAreNotCountedAgainOnEvicti
     EXPECT_EQ(timestamp_outlier.first_evicted_packet_pts_100ns, 50'000);
     EXPECT_EQ(timestamp_outlier.first_evicted_packet_frames, 480u);
     EXPECT_EQ(timestamp_outlier.lost_frames, 240u);
+}
+
+TEST(AudioMixerLossAccountingTest, EvictionExcludesPartiallyLateAndAlreadyMixedFrames) {
+    sr::AudioTimelineMixer mixer;
+    mixer.begin_timeline(0);
+    ASSERT_TRUE(mixer.take_until(100'000).has_value()); // 0-10 ms emitted.
+
+    const auto first = mixer.push(make_mixer_test_packet(50'000, 1'440), true);
+    ASSERT_TRUE(first.accepted);
+    EXPECT_EQ(first.late_frames, 240u);
+
+    ASSERT_TRUE(mixer.take_until(200'000).has_value()); // Mixes 10-20 ms.
+    const auto outlier = mixer.push(make_mixer_test_packet(20'500'000), true);
+    ASSERT_TRUE(outlier.queue_limit_eviction);
+    EXPECT_EQ(outlier.first_evicted_packet_frames, 1'440u);
+    // 5 ms were already late and another 10 ms were emitted. Only the 15 ms
+    // suffix that never reached a mixer block is newly lost.
+    EXPECT_EQ(outlier.lost_frames, 720u);
 }
 
 TEST(AudioMixerBoundsTest, RejectsSingleOversizedPacket) {

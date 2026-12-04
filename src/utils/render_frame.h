@@ -113,6 +113,9 @@ struct AudioPacket {
     // Frames already reported late by AudioTimelineMixer. This prevents a
     // later queue eviction from counting the same leading frames twice.
     uint64_t             mixer_late_frames_accounted = 0;
+    // Source frames already represented in emitted mixer blocks. Used to avoid
+    // counting an evicted packet's consumed prefix as additional loss.
+    uint64_t             mixer_consumed_frames_accounted = 0;
     int64_t              capture_arrival_qpc_ticks = 0;
     int64_t              wasapi_qpc_position_100ns = 0;
     uint64_t             wasapi_device_position = 0;

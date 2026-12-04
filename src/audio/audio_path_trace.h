@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <cstring>
 #include <algorithm>
+#include <limits>
+#include <vector>
 
 namespace sr {
 
@@ -54,6 +56,7 @@ inline AudioToneMetrics measure_audio_tones_impl(size_t count, uint32_t sample_r
 }
 
 struct AudioPathPacketTrace {
+    uint64_t sequence = 0;
     int64_t arrival_qpc_ticks = 0;
     int64_t device_qpc_100ns = 0;
     uint64_t device_position = 0;
@@ -70,6 +73,76 @@ struct AudioPathPacketTrace {
     uint32_t output_tone_offset_frames = UINT32_MAX;
     AudioToneMetrics input_tone{};
     AudioToneMetrics output_tone{};
+};
+
+// Opt-in per-source packet history. The first startup records are retained
+// separately while a fixed rolling window keeps the events nearest Stop or an
+// incident. Allocate/configure before capture starts; append never allocates.
+class AudioPathTraceBuffer {
+public:
+    bool configure(size_t startup_capacity, size_t rolling_capacity) {
+        if (rolling_capacity == 0 ||
+            startup_capacity > (std::numeric_limits<size_t>::max)() - rolling_capacity) {
+            return false;
+        }
+        startup_capacity_ = startup_capacity;
+        rolling_capacity_ = rolling_capacity;
+        try {
+            records_.assign(startup_capacity_ + rolling_capacity_, {});
+        } catch (...) {
+            records_.clear();
+            startup_capacity_ = rolling_capacity_ = 0;
+            return false;
+        }
+        count_ = 0;
+        return true;
+    }
+
+    void reset() noexcept {
+        std::vector<AudioPathPacketTrace>().swap(records_);
+        startup_capacity_ = rolling_capacity_ = count_ = 0;
+    }
+
+    void append(AudioPathPacketTrace record) noexcept {
+        if (records_.empty()) return;
+        record.sequence = count_;
+        if (count_ < startup_capacity_)
+            records_[static_cast<size_t>(count_)] = record;
+        const size_t rolling_slot = startup_capacity_ +
+            static_cast<size_t>(count_ % rolling_capacity_);
+        records_[rolling_slot] = record;
+        ++count_;
+    }
+
+    std::vector<AudioPathPacketTrace> snapshot() const {
+        const size_t startup_count = static_cast<size_t>((std::min<uint64_t>(
+            count_, startup_capacity_)));
+        const uint64_t rolling_start = (std::max<uint64_t>(startup_capacity_,
+            count_ > rolling_capacity_ ? count_ - rolling_capacity_ : 0));
+        std::vector<AudioPathPacketTrace> result;
+        result.reserve(startup_count + static_cast<size_t>(count_ - rolling_start));
+        result.insert(result.end(), records_.begin(), records_.begin() +
+            static_cast<std::ptrdiff_t>(startup_count));
+        for (uint64_t sequence = rolling_start; sequence < count_; ++sequence) {
+            const size_t slot = startup_capacity_ +
+                static_cast<size_t>(sequence % rolling_capacity_);
+            result.push_back(records_[slot]);
+        }
+        return result;
+    }
+
+    uint64_t overwritten() const noexcept {
+        const uint64_t retained_capacity = startup_capacity_ + rolling_capacity_;
+        return count_ > retained_capacity ? count_ - retained_capacity : 0;
+    }
+    uint64_t total() const noexcept { return count_; }
+    size_t storage_capacity() const noexcept { return records_.size(); }
+
+private:
+    size_t startup_capacity_ = 0;
+    size_t rolling_capacity_ = 0;
+    uint64_t count_ = 0;
+    std::vector<AudioPathPacketTrace> records_;
 };
 
 struct AudioPathMixedTrace {

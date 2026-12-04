@@ -65,3 +65,44 @@ TEST(AudioPathTraceTest, FindsMarkerOffsetWithinLargerCapturePacket) {
     EXPECT_EQ(found.offset_frames, silence_frames);
     EXPECT_TRUE(sr::is_dominant_1khz_marker(found.metrics));
 }
+
+TEST(AudioPathTraceBufferTest, KeepsStartupAndNewestRollingWindowInSequence) {
+    sr::AudioPathTraceBuffer trace;
+    ASSERT_TRUE(trace.configure(2, 3));
+    for (uint64_t sequence = 0; sequence < 7; ++sequence) {
+        sr::AudioPathPacketTrace record;
+        record.arrival_qpc_ticks = static_cast<int64_t>(100 + sequence);
+        trace.append(record);
+    }
+
+    const auto snapshot = trace.snapshot();
+    ASSERT_EQ(snapshot.size(), 5u);
+    EXPECT_EQ(snapshot[0].sequence, 0u);
+    EXPECT_EQ(snapshot[1].sequence, 1u);
+    EXPECT_EQ(snapshot[2].sequence, 4u);
+    EXPECT_EQ(snapshot[3].sequence, 5u);
+    EXPECT_EQ(snapshot[4].sequence, 6u);
+    EXPECT_EQ(trace.overwritten(), 2u);
+    EXPECT_EQ(trace.storage_capacity(), 5u);
+}
+
+TEST(AudioPathTraceBufferTest, DoesNotCountEventsAsOverwrittenUntilStorageIsExceeded) {
+    sr::AudioPathTraceBuffer trace;
+    ASSERT_TRUE(trace.configure(2, 3));
+    for (uint64_t sequence = 0; sequence < 5; ++sequence) {
+        sr::AudioPathPacketTrace record;
+        record.sequence = 999; // append assigns the authoritative sequence.
+        trace.append(record);
+    }
+    const auto snapshot = trace.snapshot();
+    ASSERT_EQ(snapshot.size(), 5u);
+    for (size_t i = 0; i < snapshot.size(); ++i)
+        EXPECT_EQ(snapshot[i].sequence, i);
+    EXPECT_EQ(trace.overwritten(), 0u);
+}
+
+TEST(AudioPathTraceBufferTest, RejectsUnboundedOrZeroRollingConfiguration) {
+    sr::AudioPathTraceBuffer trace;
+    EXPECT_FALSE(trace.configure(2, 0));
+    EXPECT_EQ(trace.storage_capacity(), 0u);
+}

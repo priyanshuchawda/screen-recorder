@@ -265,9 +265,10 @@ public:
             result.queue_limit_eviction = true;
             ++result.queue_evicted_packets;
             const uint64_t packet_frames = static_cast<uint64_t>(duration_frames(evicted));
-            const uint64_t prior_late_frames = (std::min)(
-                packet_frames, evicted.mixer_late_frames_accounted);
-            result.lost_frames += packet_frames - prior_late_frames;
+            const uint64_t already_accounted = (std::min)(packet_frames,
+                (std::max)(evicted.mixer_late_frames_accounted,
+                           evicted.mixer_consumed_frames_accounted));
+            result.lost_frames += packet_frames - already_accounted;
             queue.bytes -= queue.packets.front().buffer.size();
             queue.packets.pop_front();
             ++stats_.dropped_packets;
@@ -558,6 +559,13 @@ private:
         }
     }
     static void discard_consumed(PacketQueue& queue, int64_t frame) {
+        for (auto& packet : queue.packets) {
+            const int64_t packet_start = to_frame(packet.pts);
+            const int64_t consumed = (std::clamp)(frame - packet_start,
+                int64_t{0}, duration_frames(packet));
+            packet.mixer_consumed_frames_accounted = (std::max)(
+                packet.mixer_consumed_frames_accounted, static_cast<uint64_t>(consumed));
+        }
         while (!queue.packets.empty() && to_frame(queue.packets.front().pts) +
                duration_frames(queue.packets.front()) <= frame) {
             queue.bytes -= queue.packets.front().buffer.size();

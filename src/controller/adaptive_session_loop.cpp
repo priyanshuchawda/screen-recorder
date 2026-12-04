@@ -140,11 +140,22 @@ void SessionController::encode_adaptive_loop() {
                                              &loopback_starvation_reported]() {
         const uint64_t now_ms = GetTickCount64();
         const auto check_source = [this, &fail, now_ms](AudioEngine& engine, bool enabled,
-            bool require_first_packet, bool& reported, const wchar_t* source) {
+            bool monitor_packet_progress, bool& reported, const wchar_t* source) {
             if (reported || !enabled) return true;
             const auto health = engine.runtime_info();
-            if (!AudioSourceHealth::is_starved(enabled, health.started, require_first_packet,
-                    health.capture_packets, health.started_at_tick_ms,
+            if (AudioSourceHealth::worker_failed(enabled, health.worker_state)) {
+                diagnostics_.write_event(L"event=adaptive_audio_capture_worker_failed source=" +
+                    std::wstring(source) + L" worker_state=failed terminal_error=" +
+                    std::to_wstring(health.terminal_error) + L" event_wait_errors=" +
+                    std::to_wstring(health.event_wait_errors) + L" get_buffer_errors=" +
+                    std::to_wstring(health.get_buffer_errors) + L" capture_packets=" +
+                    std::to_wstring(health.capture_packets));
+                reported = true;
+                fail(L"adaptive_audio_capture_worker");
+                return false;
+            }
+            if (!AudioSourceHealth::is_starved(enabled, health.started, monitor_packet_progress,
+                    health.started_at_tick_ms,
                     health.last_packet_activity_tick_ms, now_ms)) return true;
             diagnostics_.write_event(L"event=audio_source_starvation source=" +
                 std::wstring(source) + L" timeout_ms=" +
@@ -156,7 +167,9 @@ void SessionController::encode_adaptive_loop() {
                 L" event_wait_errors=" + std::to_wstring(health.event_wait_errors) +
                 L" last_event_wait_error=" + std::to_wstring(health.last_event_wait_error) +
                 L" get_buffer_errors=" + std::to_wstring(health.get_buffer_errors) +
-                L" last_get_buffer_hresult=" + std::to_wstring(health.last_get_buffer_hresult));
+                L" last_get_buffer_hresult=" + std::to_wstring(health.last_get_buffer_hresult) +
+                L" worker_state=" + std::to_wstring(static_cast<unsigned>(health.worker_state)) +
+                L" terminal_error=" + std::to_wstring(health.terminal_error));
             reported = true;
             fail(L"adaptive_audio_source_starvation");
             return false;
@@ -945,15 +958,19 @@ void SessionController::encode_adaptive_loop() {
         const uint64_t watchdog_now = GetTickCount64();
         const auto microphone_health = audio_->runtime_info();
         const auto loopback_health = loopback_audio_->runtime_info();
-        const uint64_t health_wait_ms = (std::min)(
+        uint64_t health_wait_ms = (std::min)(
             AudioSourceHealth::milliseconds_until_starvation(
                 microphone_capture_enabled_, microphone_health.started, true,
-                microphone_health.capture_packets, microphone_health.started_at_tick_ms,
+                microphone_health.started_at_tick_ms,
                 microphone_health.last_packet_activity_tick_ms, watchdog_now),
             AudioSourceHealth::milliseconds_until_starvation(
                 loopback_capture_enabled_, loopback_health.started, false,
-                loopback_health.capture_packets, loopback_health.started_at_tick_ms,
+                loopback_health.started_at_tick_ms,
                 loopback_health.last_packet_activity_tick_ms, watchdog_now));
+        if (AudioSourceHealth::worker_failed(microphone_capture_enabled_, microphone_health.worker_state) ||
+            AudioSourceHealth::worker_failed(loopback_capture_enabled_, loopback_health.worker_state)) {
+            health_wait_ms = 0;
+        }
         auto wait_for = std::chrono::milliseconds(10'000);
         if (deadline_pts >= 0 && origin_session_pts >= 0) {
             const int64_t remaining = deadline_pts -
@@ -1082,6 +1099,9 @@ void SessionController::encode_adaptive_loop() {
                         records.push_back("{\"type\":\"packet\",\"source\":\"" + source_name +
                             "\",\"index\":" + std::to_string(i) +
                             ",\"arrival_qpc\":" + std::to_string(r.arrival_qpc_ticks) +
+                            ",\"sequence\":" + std::to_string(r.sequence) +
+                            ",\"retention\":\"" +
+                                (r.sequence < 128 ? std::string("startup") : std::string("rolling")) + "\"" +
                             ",\"device_qpc_100ns\":" + std::to_string(r.device_qpc_100ns) +
                             ",\"device_position\":" + std::to_string(r.device_position) +
                             ",\"flags\":" + std::to_string(r.flags) +

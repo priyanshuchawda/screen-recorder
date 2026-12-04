@@ -25,10 +25,7 @@ namespace sr {
 
 std::vector<AudioPathPacketTrace> AudioEngine::audio_path_trace_snapshot() const {
     if (!audio_path_trace_enabled_) return {};
-    const size_t count = (std::min)(audio_path_trace_.size(), static_cast<size_t>(
-        audio_path_trace_count_.load(std::memory_order_acquire)));
-    return {audio_path_trace_.begin(), audio_path_trace_.begin() +
-        static_cast<std::ptrdiff_t>(count)};
+    return audio_path_trace_.snapshot();
 }
 
 bool AudioEngine::initialize(AudioQueue* queue, AudioCaptureMode mode) {
@@ -52,6 +49,9 @@ bool AudioEngine::initialize(AudioQueue* queue, AudioCaptureMode mode) {
     last_device_qpc_position_100ns_.store(0, std::memory_order_relaxed);
     last_device_position_.store(0, std::memory_order_relaxed);
     started_.store(false, std::memory_order_release);
+    worker_state_.store(AudioCaptureWorkerState::Stopped, std::memory_order_release);
+    terminal_error_.store(0, std::memory_order_relaxed);
+    device_invalidated_.store(false, std::memory_order_relaxed);
     queue_ = queue;
     mode_  = mode;
     bool initialized = false;
@@ -239,7 +239,10 @@ bool AudioEngine::initialize_impl() {
     {
         LPWSTR dev_id = nullptr;
         if (SUCCEEDED(device_->GetId(&dev_id)) && dev_id) {
-            notifier_.setup(dev_id, device_invalid_cb_, flow);
+            notifier_.setup(dev_id, [this] {
+                device_invalidated_.store(true, std::memory_order_release);
+                if (device_invalid_cb_) device_invalid_cb_();
+            });
             CoTaskMemFree(dev_id);
         }
     hr = enumerator_->RegisterEndpointNotificationCallback(&notifier_);
@@ -286,24 +289,24 @@ bool AudioEngine::start() {
     if (incident_trace_.enabled() && QueryPerformanceFrequency(&incident_frequency))
         incident_qpc_frequency_ = incident_frequency.QuadPart;
     audio_path_trace_enabled_ = false;
-    audio_path_trace_count_.store(0, std::memory_order_relaxed);
-    audio_path_trace_dropped_.store(0, std::memory_order_relaxed);
+    audio_path_trace_.reset();
     wchar_t trace_setting[8]{};
     const DWORD trace_setting_length = GetEnvironmentVariableW(
         L"SR_AUDIO_PATH_TRACE", trace_setting, static_cast<DWORD>(std::size(trace_setting)));
     const bool trace_requested = trace_setting_length == 1 && trace_setting[0] == L'1';
     if (trace_requested) {
         try {
-            audio_path_trace_.resize(2048);
-            audio_path_trace_enabled_ = true;
+            audio_path_trace_enabled_ = audio_path_trace_.configure(
+                kAudioPathStartupTraceCapacity, kAudioPathRollingTraceCapacity);
+            if (!audio_path_trace_enabled_) throw std::bad_alloc();
         } catch (...) {
-            std::vector<AudioPathPacketTrace>().swap(audio_path_trace_);
+            audio_path_trace_.reset();
             SR_LOG_WARN(L"Audio path trace disabled: bounded trace buffer allocation failed");
         }
     } else {
         // A previous opt-in diagnostic session must not leave trace capacity
         // resident during later ordinary recordings on this controller.
-        std::vector<AudioPathPacketTrace>().swap(audio_path_trace_);
+        audio_path_trace_.reset();
     }
     packets_observed_.store(0, std::memory_order_relaxed);
     started_.store(false, std::memory_order_release);
@@ -321,11 +324,14 @@ bool AudioEngine::start() {
         start_pts_100ns_ = (std::max)(int64_t{0}, absolute_100ns - pts_anchor_100ns_);
     }
     running_.store(true, std::memory_order_release);
+    worker_state_.store(AudioCaptureWorkerState::Starting, std::memory_order_release);
 
     HRESULT hr = audio_client_->Start();
     if (FAILED(hr)) {
         SR_LOG_ERROR(L"IAudioClient::Start failed: 0x%08X", hr);
         running_.store(false, std::memory_order_release);
+        terminal_error_.store(static_cast<int32_t>(hr), std::memory_order_relaxed);
+        worker_state_.store(AudioCaptureWorkerState::Failed, std::memory_order_release);
         return false;
     }
     started_.store(true, std::memory_order_release);
@@ -357,6 +363,8 @@ bool AudioEngine::start() {
     } catch (const std::system_error& e) {
         running_.store(false, std::memory_order_release);
         started_.store(false, std::memory_order_release);
+        terminal_error_.store(static_cast<int32_t>(E_OUTOFMEMORY), std::memory_order_relaxed);
+        worker_state_.store(AudioCaptureWorkerState::Failed, std::memory_order_release);
         audio_client_->Stop();
         SR_LOG_ERROR(L"Audio capture thread creation failed: %S", e.what());
         return false;
@@ -365,6 +373,12 @@ bool AudioEngine::start() {
 }
 
 void AudioEngine::stop() {
+    AudioCaptureWorkerState current = worker_state_.load(std::memory_order_acquire);
+    while (current != AudioCaptureWorkerState::Failed &&
+           current != AudioCaptureWorkerState::Stopped &&
+           current != AudioCaptureWorkerState::Stopping &&
+           !worker_state_.compare_exchange_weak(current, AudioCaptureWorkerState::Stopping,
+               std::memory_order_acq_rel, std::memory_order_acquire)) {}
     running_.store(false, std::memory_order_release);
     started_.store(false, std::memory_order_release);
     if (event_handle_) {
@@ -373,6 +387,9 @@ void AudioEngine::stop() {
     if (thread_.joinable()) {
         thread_.join();
     }
+    current = AudioCaptureWorkerState::Stopping;
+    worker_state_.compare_exchange_strong(current, AudioCaptureWorkerState::Stopped,
+        std::memory_order_release, std::memory_order_relaxed);
     if (audio_client_) audio_client_->Stop();
     if (event_handle_) {
         CloseHandle(event_handle_);
@@ -436,6 +453,9 @@ void AudioEngine::shutdown() {
 }
 
 void AudioEngine::capture_loop() {
+    AudioCaptureWorkerState starting = AudioCaptureWorkerState::Starting;
+    worker_state_.compare_exchange_strong(starting, AudioCaptureWorkerState::Running,
+        std::memory_order_release, std::memory_order_relaxed);
     // Register with MMCSS for audio-class priority
     DWORD task_idx = 0;
     HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Audio", &task_idx);
@@ -455,21 +475,22 @@ void AudioEngine::capture_loop() {
 
     std::vector<uint8_t> resampled_buf;
     bool logged_timestamp_error = false;
+    bool terminal_worker_failure = false;
+    int32_t terminal_worker_error = 0;
     int64_t last_packet_end_pts = -1;
     const auto save_audio_trace = [this](const AudioPathPacketTrace& record) {
         if (!audio_path_trace_enabled_) return;
-        const uint64_t index = audio_path_trace_count_.load(std::memory_order_relaxed);
-        if (index >= audio_path_trace_.size()) {
-            audio_path_trace_dropped_.fetch_add(1, std::memory_order_relaxed);
-            return;
-        }
-        audio_path_trace_[static_cast<size_t>(index)] = record;
-        audio_path_trace_count_.store(index + 1, std::memory_order_release);
+        audio_path_trace_.append(record);
     };
     while (running_.load(std::memory_order_acquire)) {
         const DWORD wait_result = WaitForSingleObject(event_handle_, 200 /*ms timeout*/);
         if (wait_result == WAIT_TIMEOUT) {
             event_wait_timeouts_.fetch_add(1, std::memory_order_relaxed);
+            if (device_invalidated_.load(std::memory_order_acquire)) {
+                terminal_worker_failure = true;
+                terminal_worker_error = static_cast<int32_t>(AUDCLNT_E_DEVICE_INVALIDATED);
+                break;
+            }
             continue;
         }
         if (wait_result != WAIT_OBJECT_0) {
@@ -477,11 +498,18 @@ void AudioEngine::capture_loop() {
             last_event_wait_error_.store(error, std::memory_order_relaxed);
             event_wait_errors_.fetch_add(1, std::memory_order_relaxed);
             // A failed event wait cannot produce capture progress. Avoid a
-            // tight retry loop; the controller's source-health watchdog will
-            // perform a controlled Stop and diagnostics retain this error.
+            // tight retry loop; the controller observes the explicit worker
+            // failure independently of packet starvation (including loopback).
+            terminal_worker_failure = true;
+            terminal_worker_error = static_cast<int32_t>(error);
             break;
         }
         if (!running_.load(std::memory_order_acquire)) break;
+        if (device_invalidated_.load(std::memory_order_acquire)) {
+            terminal_worker_failure = true;
+            terminal_worker_error = static_cast<int32_t>(AUDCLNT_E_DEVICE_INVALIDATED);
+            break;
+        }
 
         // Drain all available packets
         UINT32 frames_available = 0;
@@ -497,8 +525,20 @@ void AudioEngine::capture_loop() {
                 last_get_buffer_hresult_.store(static_cast<int32_t>(get_buffer_hr),
                                                std::memory_order_relaxed);
                 get_buffer_errors_.fetch_add(1, std::memory_order_relaxed);
+                if (is_terminal_audio_capture_hresult(get_buffer_hr)) {
+                    terminal_worker_failure = true;
+                    terminal_worker_error = static_cast<int32_t>(get_buffer_hr);
+                } else {
+                    AudioCaptureWorkerState active = AudioCaptureWorkerState::Running;
+                    worker_state_.compare_exchange_strong(active,
+                        AudioCaptureWorkerState::RecoverableError,
+                        std::memory_order_release, std::memory_order_relaxed);
+                }
                 break;
             }
+            AudioCaptureWorkerState recoverable = AudioCaptureWorkerState::RecoverableError;
+            worker_state_.compare_exchange_strong(recoverable, AudioCaptureWorkerState::Running,
+                std::memory_order_release, std::memory_order_relaxed);
             if (frames_available == 0) break;
 
             capture_packets_.fetch_add(1, std::memory_order_relaxed);
@@ -769,7 +809,18 @@ void AudioEngine::capture_loop() {
                     packets_observed_.fetch_add(1, std::memory_order_relaxed);
                 }
             }
+            if (terminal_worker_failure) break;
         }
+    }
+
+    if (terminal_worker_failure && running_.load(std::memory_order_acquire)) {
+        terminal_error_.store(terminal_worker_error, std::memory_order_relaxed);
+        worker_state_.store(AudioCaptureWorkerState::Failed, std::memory_order_release);
+        if (capture_failure_cb_) capture_failure_cb_();
+    } else {
+        AudioCaptureWorkerState stopping = AudioCaptureWorkerState::Stopping;
+        worker_state_.compare_exchange_strong(stopping, AudioCaptureWorkerState::Stopped,
+            std::memory_order_release, std::memory_order_relaxed);
     }
 
     if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
