@@ -185,6 +185,15 @@ target_include_directories(screen_recorder_vfr_probe_core PUBLIC ${CMAKE_SOURCE_
 target_compile_definitions(screen_recorder_vfr_probe_core PUBLIC SR_LOCAL_VFR_PROBE)
 target_link_libraries(screen_recorder_vfr_probe_core PUBLIC ${WIN_LIBS} oleaut32)
 
+# Local-only Quick Sync comparison target. It links the excluded VFR probe
+# core so the low-latency override and CodecAPI trace cannot enter production.
+add_executable(ScreenRecorderEncoderPerfTest WIN32 EXCLUDE_FROM_ALL
+    ${APP_SRC}
+)
+target_include_directories(ScreenRecorderEncoderPerfTest PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_definitions(ScreenRecorderEncoderPerfTest PRIVATE SR_LOCAL_DESKTOP_PERF_TEST)
+target_link_libraries(ScreenRecorderEncoderPerfTest PRIVATE screen_recorder_vfr_probe_core)
+
 add_executable(vfr_feasibility_probe EXCLUDE_FROM_ALL
     tools/experimental/vfr_feasibility_probe.cpp
 )

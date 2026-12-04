@@ -21,6 +21,8 @@
 #include <atomic>
 #ifdef SR_LOCAL_VFR_PROBE
 #include <cstdio>
+#include <string>
+#include <vector>
 #endif
 
 #pragma comment(lib, "mfplat.lib")
@@ -162,7 +164,8 @@ static std::wstring CodecVariantText(const VARIANT& value) {
 }
 
 static void LogCodecProperty(ICodecAPI* codec_api, REFGUID key,
-                             const wchar_t* name, const VARIANT* requested) {
+                             const wchar_t* name, const VARIANT* requested,
+                             bool is_hw) {
     if (!codec_api) return;
     const HRESULT supported_hr = codec_api->IsSupported(&key);
     const HRESULT modifiable_hr = codec_api->IsModifiable(&key);
@@ -189,6 +192,35 @@ static void LogCodecProperty(ICodecAPI* codec_api, REFGUID key,
     if (requested) {
         set_hr = codec_api->SetValue(&key, const_cast<VARIANT*>(requested));
         after_hr = codec_api->GetValue(&key, &after);
+    }
+
+    if (wcscmp(name, L"low_latency") == 0) {
+        wchar_t path[32768]{};
+        const DWORD path_length = GetEnvironmentVariableW(
+            L"SR_LOCAL_CODEC_TRACE_PATH", path, static_cast<DWORD>(std::size(path)));
+        if (path_length > 0 && path_length < std::size(path)) {
+            wchar_t record[512]{};
+            swprintf_s(record,
+                L"event=encoder_low_latency is_hw=%u requested=%ls set_hr=0x%08X readback_hr=0x%08X readback_vt=%u readback=%ls\r\n",
+                is_hw ? 1u : 0u, requested ? CodecVariantText(*requested).c_str() : L"none",
+                static_cast<unsigned>(set_hr), static_cast<unsigned>(after_hr), after.vt,
+                SUCCEEDED(after_hr) ? CodecVariantText(after).c_str() : L"unavailable");
+            const int wide_length = static_cast<int>(wcslen(record));
+            const int byte_length = WideCharToMultiByte(CP_UTF8, 0, record, wide_length,
+                nullptr, 0, nullptr, nullptr);
+            if (byte_length > 0) {
+                std::vector<char> utf8(static_cast<size_t>(byte_length));
+                WideCharToMultiByte(CP_UTF8, 0, record, wide_length,
+                    utf8.data(), byte_length, nullptr, nullptr);
+                HANDLE trace = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ,
+                    nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (trace != INVALID_HANDLE_VALUE) {
+                    DWORD written = 0;
+                    WriteFile(trace, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr);
+                    CloseHandle(trace);
+                }
+            }
+        }
     }
 
     std::wprintf(L"event=codecapi_property name=%s supported_hr=0x%08X modifiable_hr=0x%08X before_hr=0x%08X before_vt=%u before=%s range_hr=0x%08X min_vt=%u min=%s max_vt=%u max=%s step_vt=%u step=%s values_hr=0x%08X values=%s requested_vt=%u requested=%s set_hr=0x%08X readback_hr=0x%08X readback_vt=%u readback=%s\n",
@@ -263,7 +295,7 @@ static void ApplyEncoderAttributes(IMFTransform* mft, uint32_t fps,
 #ifdef SR_LOCAL_VFR_PROBE
     const auto experiment = LocalCodecExperiment();
     auto set_value = [&](REFGUID key, const wchar_t* name, VARIANT& value) {
-        LogCodecProperty(codec_api.Get(), key, name, &value);
+        LogCodecProperty(codec_api.Get(), key, name, &value, is_hw);
     };
 #else
     auto set_value = [&](REFGUID key, const wchar_t*, VARIANT& value) {
@@ -313,16 +345,16 @@ static void ApplyEncoderAttributes(IMFTransform* mft, uint32_t fps,
         set_value(CODECAPI_AVEncCommonQualityVsSpeed, L"quality_vs_speed", v);
     } else {
         LogCodecProperty(codec_api.Get(), CODECAPI_AVEncCommonQualityVsSpeed,
-                         L"quality_vs_speed", nullptr);
+                         L"quality_vs_speed", nullptr, is_hw);
     }
     LogCodecProperty(codec_api.Get(), CODECAPI_AVEncCommonMaxBitRate,
-                     L"maximum_bitrate", nullptr);
+                     L"maximum_bitrate", nullptr, is_hw);
     LogCodecProperty(codec_api.Get(), CODECAPI_AVEncCommonBufferSize,
-                     L"rate_control_buffer_size", nullptr);
+                     L"rate_control_buffer_size", nullptr, is_hw);
     LogCodecProperty(codec_api.Get(), CODECAPI_AVEncVideoMaxNumRefFrame,
-                     L"maximum_reference_frames", nullptr);
+                     L"maximum_reference_frames", nullptr, is_hw);
     LogCodecProperty(codec_api.Get(), CODECAPI_AVEncNumWorkerThreads,
-                     L"encoder_worker_threads", nullptr);
+                     L"encoder_worker_threads", nullptr, is_hw);
     std::wprintf(L"event=codecapi_experiment name=%s is_hw=%u gop_frames_requested=%u\n",
         experiment.c_str(), is_hw ? 1u : 0u, fps);
 #endif
