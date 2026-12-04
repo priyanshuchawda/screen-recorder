@@ -92,6 +92,7 @@ static HFONT  g_font_title  = nullptr;
 static HFONT  g_font_metric = nullptr;
 static HWND   g_hot_button  = nullptr;
 static bool   g_motion_enabled = true;
+static bool   g_camera_shutdown_pending = false;
 static sr::SessionState g_last_ui_state = sr::SessionState::Idle;
 static bool g_saved_with_warnings = false;
 static std::wstring g_saved_warning_message;
@@ -317,8 +318,10 @@ void UpdateUI()
         case sr::SessionState::Paused:    SetWindowTextW(g_lbl_status, L"Paused");    break;
         case sr::SessionState::Stopping:  SetWindowTextW(g_lbl_status, L"Stopping");  break;
     }
+    if (g_camera_shutdown_pending) SetWindowTextW(g_lbl_status, L"Closing camera…");
 
-    bool can_start = (state == sr::SessionState::Idle) && !stop_in_progress;
+    bool can_start = (state == sr::SessionState::Idle) && !stop_in_progress &&
+                     !g_camera_shutdown_pending;
     bool can_stop  = (state == sr::SessionState::Recording || state == sr::SessionState::Paused) &&
                      !stop_in_progress;
 
@@ -326,7 +329,8 @@ void UpdateUI()
     EnableWindow(g_btn_stop,  can_stop  ? TRUE : FALSE);
     EnableWindow(g_btn_pause, can_stop  ? TRUE : FALSE);
     EnableWindow(g_btn_mute,  can_stop  ? TRUE : FALSE);
-    EnableWindow(g_btn_camera, TRUE);
+    EnableWindow(g_btn_camera, g_camera_shutdown_pending ? FALSE : TRUE);
+    if (g_btn_settings) EnableWindow(g_btn_settings, g_camera_shutdown_pending ? FALSE : TRUE);
     SetWindowTextW(g_btn_camera,
         g_camera_overlay.is_visible() && g_camera_overlay.capture_failed()
             ? L"Retry Cam"
@@ -844,10 +848,21 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         }
         UpdateUI();
         if (exit_after_stop) {
-            DestroyWindow(hwnd);
+            if (g_camera_overlay.begin_shutdown()) {
+                DestroyWindow(hwnd);
+            } else {
+                g_camera_shutdown_pending = true;
+                UpdateUI();
+            }
         }
         return 0;
     }
+    case sr::kCameraShutdownCompleteMessage:
+        if (g_controller.state_is_idle() && !g_stop_flow.stop_in_progress() &&
+            g_camera_overlay.capture_stopping() == false) {
+            DestroyWindow(hwnd);
+        }
+        return 0;
     case WM_SR_STOP_REQUEST:
         BeginStopAsync(hwnd, false);
         return 0;
@@ -993,7 +1008,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             BeginStopAsync(hwnd, true);
             return 0;
         }
-        DestroyWindow(hwnd);
+        if (g_camera_overlay.begin_shutdown()) {
+            DestroyWindow(hwnd);
+        } else {
+            g_camera_shutdown_pending = true;
+            UpdateUI();
+        }
         return 0;
 
     case WM_DESTROY:

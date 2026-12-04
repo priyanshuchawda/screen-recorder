@@ -759,6 +759,60 @@ TEST(CameraOverlayLifecycle, ShutdownRejectsRestartAndFailurePublication) {
     EXPECT_TRUE(lifecycle.worker_finished() == false);
 }
 
+TEST(CameraOverlayLifecycle, OffRemainsStoppingUntilWorkerReleasesDevice) {
+    sr::CameraCaptureLifecycle lifecycle;
+    ASSERT_TRUE(lifecycle.request_start());
+    lifecycle.set_device_open(true);
+    lifecycle.request_stop();
+
+    auto state = lifecycle.snapshot();
+    EXPECT_FALSE(state.requested);
+    EXPECT_TRUE(state.worker_active);
+    EXPECT_TRUE(state.device_open);
+
+    lifecycle.set_device_open(false);
+    EXPECT_FALSE(lifecycle.worker_finished());
+    state = lifecycle.snapshot();
+    EXPECT_FALSE(state.worker_active);
+    EXPECT_FALSE(state.device_open);
+}
+
+TEST(CameraOverlayLifecycle, ShutdownCompletesOnlyAfterWorkerAndDeviceRelease) {
+    sr::CameraCaptureLifecycle lifecycle;
+    ASSERT_TRUE(lifecycle.request_start());
+    lifecycle.set_device_open(true);
+    lifecycle.shutdown();
+    EXPECT_FALSE(lifecycle.shutdown_complete());
+    EXPECT_FALSE(lifecycle.request_start());
+
+    lifecycle.set_device_open(false);
+    EXPECT_FALSE(lifecycle.shutdown_complete());
+    EXPECT_FALSE(lifecycle.worker_finished());
+    EXPECT_TRUE(lifecycle.shutdown_complete());
+}
+
+TEST(CameraCaptureWaitEvents, StopSignalWakesTheWorkerWithoutAComCall) {
+    sr::CameraCaptureWaitEvents events;
+    ASSERT_TRUE(events.valid());
+    events.signal_stop();
+    EXPECT_EQ(events.wait_for_completion_or_stop(100),
+              sr::CameraCaptureWaitEvents::Result::StopRequested);
+}
+
+TEST(CameraCaptureWaitEvents, DelayedOrMissingOnFlushDoesNotReportCompletion) {
+    sr::CameraCaptureWaitEvents events;
+    ASSERT_TRUE(events.valid());
+    events.signal_stop();
+    ASSERT_EQ(events.wait_for_completion_or_stop(100),
+              sr::CameraCaptureWaitEvents::Result::StopRequested);
+
+    // A timeout represents a driver that has not delivered OnFlush yet. The
+    // caller must keep COM ownership and remain in Stopping.
+    EXPECT_EQ(events.wait_for_completion(10), sr::CameraCaptureWaitEvents::Result::Timeout);
+    events.signal_completion(); // Deterministic delayed OnFlush injection.
+    EXPECT_EQ(events.wait_for_completion(100), sr::CameraCaptureWaitEvents::Result::Complete);
+}
+
 TEST(CameraOverlayUiState, MinimizeRestorePreservesCameraPreference) {
     sr::CameraOverlayUiState state;
     state.shown();

@@ -12,6 +12,8 @@ struct IMFSample;
 
 namespace sr {
 
+inline constexpr UINT kCameraShutdownCompleteMessage = WM_APP + 19;
+
 // UI intent is separate from the worker's actual capture lifecycle. This small
 // state machine is also exercised by tests so restoring a minimized overlay
 // cannot accidentally turn the camera on.
@@ -38,6 +40,7 @@ public:
         bool worker_active = false;
         bool failed = false;
         bool shutting_down = false;
+        bool device_open = false;
         uint64_t generation = 0;
     };
 
@@ -85,16 +88,61 @@ public:
         state_.worker_active = false;
         return state_.requested && !state_.failed && !state_.shutting_down;
     }
+    void set_device_open(bool open) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        state_.device_open = open;
+    }
     void shutdown() {
         std::lock_guard<std::mutex> lock(mutex_);
         state_.shutting_down = true;
         state_.requested = false;
         ++state_.generation;
     }
+    bool shutdown_complete() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return state_.shutting_down && !state_.worker_active && !state_.device_open;
+    }
 
 private:
     mutable std::mutex mutex_;
     Snapshot state_;
+};
+
+class CameraCaptureWaitEvents {
+public:
+    enum class Result { Complete, StopRequested, Timeout, Failed };
+
+    CameraCaptureWaitEvents()
+        : completion_(CreateEventW(nullptr, TRUE, FALSE, nullptr)),
+          stop_(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
+    ~CameraCaptureWaitEvents() {
+        if (completion_) CloseHandle(completion_);
+        if (stop_) CloseHandle(stop_);
+    }
+    CameraCaptureWaitEvents(const CameraCaptureWaitEvents&) = delete;
+    CameraCaptureWaitEvents& operator=(const CameraCaptureWaitEvents&) = delete;
+
+    bool valid() const noexcept { return completion_ && stop_; }
+    void signal_completion() const noexcept { if (completion_) SetEvent(completion_); }
+    void signal_stop() const noexcept { if (stop_) SetEvent(stop_); }
+    Result wait_for_completion_or_stop(DWORD timeout_ms) const noexcept {
+        if (!valid()) return Result::Failed;
+        HANDLE events[] = { completion_, stop_ };
+        const DWORD result = WaitForMultipleObjects(2, events, FALSE, timeout_ms);
+        if (result == WAIT_OBJECT_0) return Result::Complete;
+        if (result == WAIT_OBJECT_0 + 1) return Result::StopRequested;
+        return result == WAIT_TIMEOUT ? Result::Timeout : Result::Failed;
+    }
+    Result wait_for_completion(DWORD timeout_ms) const noexcept {
+        if (!completion_) return Result::Failed;
+        const DWORD result = WaitForSingleObject(completion_, timeout_ms);
+        return result == WAIT_OBJECT_0 ? Result::Complete :
+               result == WAIT_TIMEOUT ? Result::Timeout : Result::Failed;
+    }
+
+private:
+    HANDLE completion_ = nullptr;
+    HANDLE stop_ = nullptr;
 };
 
 class CameraOverlay {
@@ -109,6 +157,7 @@ public:
     void minimize_overlay();
     void close_overlay();
     void stop();
+    bool begin_shutdown();
     void refresh_power_profile();
     void set_high_quality(bool enabled);
 
@@ -116,6 +165,10 @@ public:
     bool is_visible() const { return ui_state_.visible; }
     bool camera_enabled() const { return ui_state_.camera_enabled; }
     bool capture_failed() const { return capture_lifecycle_.snapshot().failed; }
+    bool capture_stopping() const {
+        const auto state = capture_lifecycle_.snapshot();
+        return !state.requested && (state.worker_active || state.device_open);
+    }
     static constexpr bool should_capture(bool overlay_visible, bool camera_enabled) noexcept {
         return overlay_visible && camera_enabled;
     }
@@ -236,6 +289,7 @@ private:
     std::thread capture_thread_;
     CameraCaptureLifecycle capture_lifecycle_;
     std::atomic<bool> repaint_pending_{ false };
+    std::atomic<bool> shutdown_deferred_{ false };
     std::atomic<int>  capture_interval_ms_{ 16 };
     std::atomic<bool> high_quality_{ false };
 

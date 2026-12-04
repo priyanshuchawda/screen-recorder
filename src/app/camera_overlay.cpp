@@ -209,12 +209,7 @@ public:
                        UINT32 height,
                        LONG default_stride)
         : owner_(owner), generation_(generation), width_(width), height_(height),
-          default_stride_(default_stride),
-          completion_event_(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
-
-    ~CameraReadCallback() {
-        if (completion_event_) CloseHandle(completion_event_);
-    }
+          default_stride_(default_stride) {}
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** object) override {
         if (!object) return E_POINTER;
@@ -249,8 +244,31 @@ public:
                 if (owner_->host_hwnd_) PostMessageW(owner_->host_hwnd_, WM_APP + 17, 0, 0);
             }
             terminal_status_.store(status, std::memory_order_release);
-            SetEvent(completion_event_);
+            signals_.signal_completion();
             return S_OK;
+        }
+
+        if ((flags & MF_SOURCE_READERF_ENDOFSTREAM) != 0) {
+            terminal_status_.store(MF_E_END_OF_STREAM, std::memory_order_release);
+            if (owner_ && owner_->publish_capture_failure(generation_)) {
+                owner_->clear_latest_frame();
+                if (owner_->host_hwnd_) PostMessageW(owner_->host_hwnd_, WM_APP + 17, 0, 0);
+            }
+            signals_.signal_completion();
+            return S_OK;
+        }
+
+        if ((flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) != 0) {
+            const HRESULT format_hr = refresh_current_format();
+            if (FAILED(format_hr)) {
+                terminal_status_.store(format_hr, std::memory_order_release);
+                if (owner_ && owner_->publish_capture_failure(generation_)) {
+                    owner_->clear_latest_frame();
+                    if (owner_->host_hwnd_) PostMessageW(owner_->host_hwnd_, WM_APP + 17, 0, 0);
+                }
+                signals_.signal_completion();
+                return S_OK;
+            }
         }
 
         if (owner_ && sample && owner_->capture_is_current(generation_)) {
@@ -270,12 +288,12 @@ public:
                 owner_->clear_latest_frame();
                 if (owner_->host_hwnd_) PostMessageW(owner_->host_hwnd_, WM_APP + 17, 0, 0);
             }
-            SetEvent(completion_event_);
+            signals_.signal_completion();
             return S_OK;
         }
 
         std::lock_guard<std::mutex> lock(request_mutex_);
-        if (stopping_ || !reader_ || !owner_ ||
+        if (stopping_.load(std::memory_order_acquire) || !reader_ || !owner_ ||
             !owner_->capture_is_current(generation_)) {
             return S_OK;
         }
@@ -289,7 +307,7 @@ public:
                 owner_->clear_latest_frame();
                 if (owner_->host_hwnd_) PostMessageW(owner_->host_hwnd_, WM_APP + 17, 0, 0);
             }
-            SetEvent(completion_event_);
+            signals_.signal_completion();
         }
         return S_OK;
     }
@@ -297,7 +315,7 @@ public:
     HRESULT STDMETHODCALLTYPE OnEvent(DWORD, IMFMediaEvent*) override { return S_OK; }
 
     HRESULT STDMETHODCALLTYPE OnFlush(DWORD) override {
-        SetEvent(completion_event_);
+        signals_.signal_completion();
         return S_OK;
     }
 
@@ -320,34 +338,96 @@ public:
 
     HRESULT begin_read() {
         std::lock_guard<std::mutex> lock(request_mutex_);
-        if (!reader_ || stopping_) return MF_E_NOT_INITIALIZED;
+        if (!reader_ || stopping_.load(std::memory_order_acquire)) return MF_E_NOT_INITIALIZED;
         return reader_->ReadSample(
             static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), 0,
             nullptr, nullptr, nullptr, nullptr);
     }
 
     HRESULT request_stop() {
+        const bool was_stopping = stopping_.exchange(true, std::memory_order_acq_rel);
+        if (was_stopping) return S_FALSE;
+        signals_.signal_stop();
+        return S_OK;
+    }
+
+    HRESULT flush_pending_read() {
+        if (signals_.wait_for_completion(0) == CameraCaptureWaitEvents::Result::Complete)
+            return S_FALSE;
         ComPtr<IMFSourceReader> reader;
         {
             std::lock_guard<std::mutex> lock(request_mutex_);
-            if (stopping_) return S_FALSE;
-            stopping_ = true;
+            if (flush_started_) return S_FALSE;
+            flush_started_ = true;
             reader = reader_;
         }
         if (!reader) {
-            SetEvent(completion_event_);
+            signals_.signal_completion();
             return S_OK;
         }
         const HRESULT hr = reader->Flush(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS));
         if (FAILED(hr)) {
             terminal_status_.store(hr, std::memory_order_release);
-            SetEvent(completion_event_);
+            signals_.signal_completion();
         }
         return hr;
     }
 
-    HANDLE completion_event() const noexcept { return completion_event_; }
+    void wait_for_shutdown() {
+        const auto first = signals_.wait_for_completion_or_stop(INFINITE);
+        if (first == CameraCaptureWaitEvents::Result::StopRequested) {
+            const HRESULT hr = flush_pending_read();
+            if (FAILED(hr)) SR_LOG_WARN(L"CameraOverlay: worker-side Source Reader flush failed: 0x%08X", hr);
+            const auto completed = signals_.wait_for_completion(INFINITE);
+            if (completed == CameraCaptureWaitEvents::Result::Complete) return;
+        } else if (first == CameraCaptureWaitEvents::Result::Complete) {
+            return;
+        }
+
+        // Unexpected wait failure is fail-closed: keep the worker's COM
+        // ownership until the callback confirms completion rather than tearing
+        // down a live reader. This is not a normal shutdown path.
+        SR_LOG_ERROR(L"CameraOverlay: multi-event wait failed; waiting for callback completion");
+        if (signals_.wait_for_completion(INFINITE) != CameraCaptureWaitEvents::Result::Complete)
+            Sleep(INFINITE);
+    }
+
+    void complete_initial_read_failure(HRESULT error) {
+        terminal_status_.store(error, std::memory_order_release);
+        signals_.signal_completion();
+    }
+
+    HRESULT refresh_current_format() {
+        ComPtr<IMFSourceReader> reader;
+        {
+            std::lock_guard<std::mutex> lock(request_mutex_);
+            reader = reader_;
+        }
+        if (!reader) return MF_E_NOT_INITIALIZED;
+        ComPtr<IMFMediaType> type;
+        HRESULT hr = reader->GetCurrentMediaType(
+            static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), &type);
+        if (FAILED(hr) || !type) return FAILED(hr) ? hr : E_UNEXPECTED;
+        GUID subtype{};
+        hr = type->GetGUID(MF_MT_SUBTYPE, &subtype);
+        if (FAILED(hr) || subtype != MFVideoFormat_RGB32)
+            return FAILED(hr) ? hr : MF_E_INVALIDMEDIATYPE;
+        UINT32 width = 0, height = 0;
+        hr = MFGetAttributeSize(type.Get(), MF_MT_FRAME_SIZE, &width, &height);
+        if (FAILED(hr) || width == 0 || height == 0 || width > 4096 || height > 2160)
+            return FAILED(hr) ? hr : MF_E_INVALIDMEDIATYPE;
+        LONG stride = static_cast<LONG>(width * 4u);
+        UINT32 actual_stride = 0;
+        if (SUCCEEDED(type->GetUINT32(MF_MT_DEFAULT_STRIDE, &actual_stride)) && actual_stride != 0)
+            stride = static_cast<LONG>(actual_stride);
+        width_ = width;
+        height_ = height;
+        default_stride_ = stride;
+        return S_OK;
+    }
+
     HRESULT terminal_status() const noexcept { return terminal_status_.load(std::memory_order_acquire); }
+    bool events_valid() const noexcept { return signals_.valid(); }
 
 private:
     std::atomic<ULONG> refs_{ 1 };
@@ -359,8 +439,9 @@ private:
     std::mutex request_mutex_;
     std::mutex owner_mutex_;
     ComPtr<IMFSourceReader> reader_; // Temporary cycle is explicitly broken after OnFlush.
-    bool stopping_ = false;
-    HANDLE completion_event_ = nullptr;
+    std::atomic<bool> stopping_{ false };
+    bool flush_started_ = false;
+    CameraCaptureWaitEvents signals_;
     std::atomic<HRESULT> terminal_status_{ S_OK };
     ULONGLONG last_processed_ms_ = 0;
     std::vector<uint8_t> reusable_frame_;
@@ -613,7 +694,8 @@ void CameraOverlay::draw_latest_frame(HDC hdc, const RECT& rc) {
         RECT txt = content_rc;
         const RECT action_rc = ui::overlay_camera_action_rect(content_rc);
         txt.bottom = content_rc.bottom;
-        const wchar_t* message = !ui_state_.camera_enabled ? L"Camera is off" :
+        const wchar_t* message = !ui_state_.camera_enabled
+            ? (capture_stopping() ? L"Camera stopping…" : L"Camera is off") :
             (capture_lifecycle_.snapshot().failed
                 ? L"Camera unavailable" : L"Starting camera…");
         if (txt.bottom > txt.top) {
@@ -737,6 +819,18 @@ void CameraOverlay::capture_loop() {
         }
 
         ComPtr<IMFMediaSource> source;
+        struct SourceRelease {
+            ComPtr<IMFMediaSource>& source;
+            CameraCaptureLifecycle& lifecycle;
+            ~SourceRelease() {
+                if (source) {
+                    const HRESULT hr = source->Shutdown();
+                    if (FAILED(hr)) SR_LOG_WARN(L"CameraOverlay: media source shutdown failed: 0x%08X", hr);
+                    source.Reset();
+                }
+                lifecycle.set_device_open(false);
+            }
+        } source_release{ source, capture_lifecycle_ };
         hr = devices[0]->ActivateObject(IID_PPV_ARGS(&source));
         WCHAR device_name[256]{};
         devices[0]->GetString(MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
@@ -747,9 +841,9 @@ void CameraOverlay::capture_loop() {
         }
         CoTaskMemFree(devices);
         if (FAILED(hr) || !source) return FAILED(hr) ? hr : MF_E_NOT_FOUND;
+        capture_lifecycle_.set_device_open(true);
 
         if (!capture_is_current(generation)) {
-            source->Shutdown();
             return S_FALSE;
         }
 
@@ -762,29 +856,25 @@ void CameraOverlay::capture_loop() {
 
         ComPtr<CameraReadCallback> callback;
         callback.Attach(new (std::nothrow) CameraReadCallback(this, generation, 0, 0, 0));
-        if (!callback || !callback->completion_event()) {
-            source->Shutdown();
+        if (!callback || !callback->events_valid()) {
             return E_OUTOFMEMORY;
         }
 
         ComPtr<IMFAttributes> reader_attrs;
         hr = MFCreateAttributes(&reader_attrs, 3);
         if (FAILED(hr) || !reader_attrs) {
-            source->Shutdown();
             return FAILED(hr) ? hr : E_OUTOFMEMORY;
         }
         hr = reader_attrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
         if (SUCCEEDED(hr)) hr = reader_attrs->SetUINT32(MF_LOW_LATENCY, TRUE);
         if (SUCCEEDED(hr)) hr = reader_attrs->SetUnknown(MF_SOURCE_READER_ASYNC_CALLBACK, callback.Get());
         if (FAILED(hr)) {
-            source->Shutdown();
             return hr;
         }
 
         ComPtr<IMFSourceReader> reader;
         hr = MFCreateSourceReaderFromMediaSource(source.Get(), reader_attrs.Get(), &reader);
         if (FAILED(hr) || !reader) {
-            source->Shutdown();
             return FAILED(hr) ? hr : E_UNEXPECTED;
         }
 
@@ -792,7 +882,6 @@ void CameraOverlay::capture_loop() {
                                   width, height, fps_num, fps_den) ||
             width == 0 || height == 0) {
             reader.Reset();
-            source->Shutdown();
             return MF_E_INVALIDMEDIATYPE;
         }
 
@@ -820,7 +909,6 @@ void CameraOverlay::capture_loop() {
         if (!capture_is_current(generation)) {
             callback->set_reader(nullptr);
             reader.Reset();
-            source->Shutdown();
             return S_FALSE;
         }
 
@@ -831,9 +919,9 @@ void CameraOverlay::capture_loop() {
         }
         hr = callback->begin_read();
         if (FAILED(hr)) {
-            if (!capture_is_current(generation)) {
-                WaitForSingleObject(callback->completion_event(), INFINITE);
-            }
+            // In async mode ReadSample can fail synchronously. No callback is
+            // owed for a request that was not accepted, so never wait for one.
+            callback->complete_initial_read_failure(hr);
             callback->detach_owner();
             std::lock_guard<std::mutex> lock(reader_mutex_);
             if (active_callback_ == callback.Get()) {
@@ -842,7 +930,6 @@ void CameraOverlay::capture_loop() {
             }
             callback->set_reader(nullptr);
             reader.Reset();
-            source->Shutdown();
             return hr;
         }
 
@@ -851,7 +938,7 @@ void CameraOverlay::capture_loop() {
         if (!capture_is_current(generation)) {
             callback->request_stop();
         }
-        WaitForSingleObject(callback->completion_event(), INFINITE);
+        callback->wait_for_shutdown();
         const HRESULT terminal = callback->terminal_status();
         callback->detach_owner();
 
@@ -864,7 +951,6 @@ void CameraOverlay::capture_loop() {
         }
         callback->set_reader(nullptr); // Break the temporary reader/callback reference cycle.
         reader.Reset();
-        source->Shutdown();
         return terminal;
     };
 
@@ -888,6 +974,10 @@ void CameraOverlay::capture_loop() {
     // The UI thread reconciles a start request that raced with worker exit.
     if (host_hwnd_) PostMessageW(host_hwnd_, WM_APP + 17,
                                  reconcile_requested_start ? 1 : 0, 0);
+    if (shutdown_deferred_.load(std::memory_order_acquire) &&
+        capture_lifecycle_.shutdown_complete() && owner_) {
+        PostMessageW(owner_, kCameraShutdownCompleteMessage, 0, 0);
+    }
 }
 
 void CameraOverlay::process_camera_sample(IMFSample* sample,
@@ -1282,10 +1372,25 @@ void CameraOverlay::refresh_power_profile() {
     apply_preview_tuning();
 }
 
-void CameraOverlay::stop() {
+bool CameraOverlay::begin_shutdown() {
     capture_lifecycle_.shutdown();
+    // Publish deferral before requesting cancellation: the worker may finish
+    // immediately and must not miss the one completion notification.
+    shutdown_deferred_.store(true, std::memory_order_release);
     ui_state_.close();
     request_capture_stop(true);
+    if (host_hwnd_) ShowWindow(host_hwnd_, SW_HIDE);
+    release_paint_buffer();
+    const auto state = capture_lifecycle_.snapshot();
+    if (state.worker_active || state.device_open) {
+        return false;
+    }
+    shutdown_deferred_.store(false, std::memory_order_release);
+    return true;
+}
+
+void CameraOverlay::stop() {
+    begin_shutdown();
     if (capture_thread_.joinable()) capture_thread_.join();
     {
         std::lock_guard<std::mutex> lock(reader_mutex_);
