@@ -1021,12 +1021,15 @@ covered by a foreground `Chrome_WidgetWin_1` window. The runner stopped
 recording and preserved the attempt. Its partial media/workload data is not a
 baseline result. The guard remains enabled and was not weakened.
 
-**Status:** no eligible matched pair yet; retain the production low-latency
-setting. Once the foreground Chrome window no longer covers the synthetic
-workload, run only the baseline leg using the preserved candidate executable
-and identical profile. Keep the one missed candidate workload update visible
-in any comparison interpretation. No production encoder setting, installed
-application, shortcut or Windows power configuration was changed.
+**Status:** the bounded comparison is closed. Retain the production
+low-latency setting. The earlier passing low-latency-off attempt and the later
+14/15 marker result have different build provenance; the later candidate is a
+preserved A/V acceptance failure and does not establish a causal encoder
+defect. No additional baseline recording is planned. The integrated results
+and reason for retaining low latency are summarized in
+`docs/M5_INTEGRATED_MOTION_PROFILE.md` under “M5.4.2 integrated Quick Sync
+low-latency comparison.” No production encoder setting, installed application,
+shortcut, or Windows power configuration was changed.
 
 ## M5.7.1 writer and storage efficiency audit
 
@@ -1035,8 +1038,12 @@ queues, default Sink Writer throttling, complete accounting, low observed
 `WriteSample` call latency, and no writer loss in the documented sustained
 recording. No application-level writer bottleneck is demonstrated, so the
 production writer, queue limits, throttling, and disk-space policy remain
-unchanged. See [M5_STORAGE_EFFICIENCY_AUDIT.md](M5_STORAGE_EFFICIENCY_AUDIT.md)
-for source references, metric interpretation, and limitations. In particular,
+unchanged. The monitor's 500 ms Stop polling was replaced with an interruptible
+deadline wait while preserving the configured disk-check interval; Debug and
+Release suites pass 469/469 each. This removes periodic wakeups by construction,
+without a measured CPU or energy claim. See
+[M5_STORAGE_EFFICIENCY_AUDIT.md](M5_STORAGE_EFFICIENCY_AUDIT.md) for source
+references, metric interpretation, and limitations. In particular,
 the 15-second queue-drain timeout does not bound a stuck synchronous sink call
 or `Finalize` teardown; crash recovery and durable partial-file handling remain
 M6 work. Physical disk I/O and energy attribution were not measured.

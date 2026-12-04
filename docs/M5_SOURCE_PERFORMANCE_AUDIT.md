@@ -1,8 +1,11 @@
 # M5.0 Source Performance Audit
 
-Status: source review and measurement plan only. No production implementation,
-hardware run, or energy claim was made for this audit. Reference checkpoint:
-`706819d` on `feat/m4.2-adaptive-capture`.
+Status: historical M5.0 source review and measurement plan at reference
+checkpoint `706819d` on `feat/m4.2-adaptive-capture`. Subsequent implementation
+and investigation decisions supersede its “current path” descriptions; see
+`M5_POWER_AWARE_OPTIMIZATION_PLAN.md` and `M5_OPTIMIZATION_CLOSURE.md` for the
+consolidated current status. This initial audit itself made no production
+implementation, hardware run, or energy claim.
 
 ## Scope and confidence labels
 

@@ -310,6 +310,14 @@ workload missed 199 updates and remains partial evidence. See
 
 ## M5.4.2 integrated Quick Sync low-latency comparison (2026-12-04)
 
+**Decision: closed; retain low-latency mode enabled.** The earlier status in
+`M5_POWER_AWARE_OPTIMIZATION_PLAN.md` that requested another baseline leg is
+superseded. The two final captures below have different build provenance, so
+their CPU/file-size differences are descriptive only; the low-latency-off
+candidate failed one of 15 decoded A/V marker pairs, which is sufficient to
+withhold adoption but does not establish causation. No further comparison is
+planned.
+
 The bounded 720p60 CFR comparison used the same H.264 Quick Sync profile
 (5 Mbps, loopback-only scheduled markers), continuous-motion workload, AC /
 Balanced, and Windows Energy Saver off. The user minimized other apps before

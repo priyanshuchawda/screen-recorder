@@ -11,6 +11,8 @@
 #include <thread>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <memory>
 #include "utils/logging.h"
 
 namespace sr {
@@ -147,45 +149,61 @@ public:
                                uint64_t threshold_bytes = 500ULL * 1024 * 1024)
     {
         stopDiskSpacePolling(); // stop any existing poll thread
-        low_disk_cb_  = std::move(callback);
-        poll_running_.store(true, std::memory_order_release);
-        poll_thread_  = std::thread([this, interval, threshold_bytes]() {
-            while (poll_running_.load(std::memory_order_acquire)) {
-                if (isDiskSpaceLow(threshold_bytes) && low_disk_cb_) {
+        auto state = std::make_shared<DiskPollState>();
+        state->callback = std::move(callback);
+        poll_state_ = state;
+        poll_thread_ = std::thread([this, state, interval, threshold_bytes]() {
+            while (state->running.load(std::memory_order_acquire)) {
+                if (state->callback && isDiskSpaceLow(threshold_bytes)) {
                     SR_LOG_WARN(L"Disk space low! Free: %llu MB",
                                 getFreeDiskSpace() / (1024 * 1024));
-                    low_disk_cb_();
+                    state->callback();
+                    // A low-disk callback may stop polling re-entrantly. The
+                    // shared state remains alive if this worker was detached.
+                    // Return before touching this again after that callback.
+                    if (!state->running.load(std::memory_order_acquire)) return;
                 }
-                // Sleep in 500ms increments so stop is responsive
-                auto deadline = std::chrono::steady_clock::now() + interval;
-                while (poll_running_.load(std::memory_order_acquire) &&
-                       std::chrono::steady_clock::now() < deadline) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(500));
-                }
+
+                const auto deadline = std::chrono::steady_clock::now() + interval;
+                std::unique_lock wait_lock(state->wait_mutex);
+                state->wait_cv.wait_until(wait_lock, deadline, [&state] {
+                    return !state->running.load(std::memory_order_acquire);
+                });
             }
         });
     }
 
     void stopDiskSpacePolling() {
-        poll_running_.store(false, std::memory_order_release);
+        const auto state = poll_state_;
+        if (state) {
+            state->running.store(false, std::memory_order_release);
+            state->wait_cv.notify_all();
+        }
         if (poll_thread_.joinable()) {
             if (poll_thread_.get_id() == std::this_thread::get_id()) {
                 // Called re-entrantly from the poll thread (e.g. low-disk callback -> stop())
-                // Detach to avoid deadlock — the thread will exit naturally
+                // Detach to avoid deadlock. The worker owns its shared poll state.
                 poll_thread_.detach();
             } else {
                 poll_thread_.join();
             }
         }
+        if (poll_state_ == state) poll_state_.reset();
     }
 
 private:
+    struct DiskPollState {
+        std::atomic<bool> running{true};
+        std::mutex wait_mutex;
+        std::condition_variable wait_cv;
+        DiskSpaceLowCallback callback;
+    };
+
     std::wstring output_dir_;
 
     // T028 — polling state
     std::thread              poll_thread_;
-    std::atomic<bool>        poll_running_{ false };
-    DiskSpaceLowCallback     low_disk_cb_;
+    std::shared_ptr<DiskPollState> poll_state_;
 };
 
 } // namespace sr
