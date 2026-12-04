@@ -28,22 +28,30 @@ not an audio quality target.
   capture arrival QPC, WASAPI device QPC/position, buffer flags, queue state,
   eviction details, and lost frames.
 - Partial late-frame loss is carried with its packet. If that packet is later
-  evicted, already-accounted late frames are excluded so the same samples are
-  not counted twice.
+  evicted, already-accounted late frames and frames already emitted in mixer
+  blocks are excluded so the same samples are not counted twice.
 - The five-second loss policy now uses fixed 1 ms buckets (5,001 counters),
   aggregating multiple events in a millisecond. Event rate can no longer evict
   earlier loss records from a fixed event-count ring. Its boundary is exact to
   the `GetTickCount64` millisecond resolution.
-- CFR and adaptive controllers check enabled audio sources for absent capture
-  packet progress. A microphone source that produces no packet within two
-  seconds of start or its last packet triggers a controlled Stop. Loopback
-  starvation is monitored only after it has produced a packet, because a
-  session with no system playback can legitimately have no loopback samples.
-  The two-second interval is a diagnostic/safety threshold, not a measured
-  WASAPI failure boundary.
-- A failed WASAPI event wait is retained in diagnostics and ends that capture
-  worker rather than retrying in a tight loop. The controller detects the
-  resulting lack of source progress and stops in a controlled manner.
+- CFR and adaptive controllers apply the two-second packet-progress watchdog to
+  the microphone only. Loopback packet inactivity is allowed before and after
+  playback because an idle render endpoint can legitimately have no packets.
+  This does not disable loopback worker health checks.
+- `AudioEngine` publishes explicit Starting, Running, RecoverableError,
+  Stopping, Stopped and Failed states. Documented terminal WASAPI errors,
+  endpoint invalidation and failed event waits publish Failed independently of
+  packet counts, including when loopback has never captured a packet.
+  Recoverable `GetBuffer` errors remain visible in counters and state; a later
+  successful call restores Running. Worker failure wakes the relevant
+  controller, which enters the existing controlled Stop path.
+  A change to the Windows default endpoint alone does not invalidate the
+  already-bound capture endpoint and therefore does not trigger this failure
+  policy.
+- Stop ordering was reviewed: capture producers stop and join first; then the
+  encode loop drains queued samples, flushes the encoder and lets the writer
+  finalize. This preserves already accepted downstream work subject to the
+  existing encoder/writer failure limits.
 
 ## What this does not establish
 
@@ -54,19 +62,36 @@ there is not yet a synchronized capture-arrival-to-mixer analysis showing that
 it should be widened. No arbitrary buffer increase, timestamp correction,
 resampling change, or audio compensation was made.
 
-The per-discontinuity capture trace remains opt-in and bounded. Ordinary
-recording diagnostics report counters and latest packet positions, not a full
-per-packet history. The next short hardware validation should enable
-`SR_AUDIO_PATH_TRACE=1` for one recording if investigating timing; the trace is
-bounded to 2,048 packets per source and reports dropped trace records.
+The audio packet trace remains opt-in. When enabled it now retains the first
+128 packets as startup evidence and a rolling window of the latest 2,048
+packets per source. If the session is long enough to create a gap between
+those windows, the export preserves packet sequence numbers and reports the
+overwritten-record count. No PCM payload is stored. The enabled trace adds
+per-packet bounded-memory writes and existing tone analysis; its runtime cost
+has not been measured, so it should remain off for ordinary performance runs.
 
 ## Focused validation
 
-Deterministic tests cover more than 512 small loss events, the exact five-second
-expiration boundary, source startup/packet starvation timing, loopback with no
-observed playback, and partial-late loss followed by queue eviction. Full local
-CTest passed **490/490 in Debug and 490/490 in Release** for this checkpoint.
-The Release desktop executable also built successfully.
+Deterministic tests cover more than 512 small loss events, the five-second
+expiration boundary, microphone starvation, loopback inactivity after packet
+activity, explicit worker failure before any packet, partial-late and already
+mixed-frame accounting through eviction, and startup-plus-rolling trace
+retention. `GetTickCount64` provides integer millisecond values but Windows
+clock resolution/coalescing can be coarser; that is adequate for the
+five-second loss policy and is not a 1 ms precision claim.
+
+The focused source corrections are covered by local Debug and Release CTest
+runs (**496/496 each**), and the Release desktop executable builds. The live
+playback-to-idle-to-playback loopback behavior remains a targeted hardware
+validation item; no ordinary or long recording is required.
+
+An isolated Release microbenchmark measured the bounded trace-ring `append`
+operation at a **19.47 ns median** over seven 1,000,000-event batches, versus
+0.47 ns for an empty disabled-branch control. This measures the record copy and
+ring indexing only; it excludes QPC sampling, tone analysis, scheduling and
+full-session instrumentation cost. Compiler: MSVC 19.52.37029, `/O2`; probe
+SHA-256: `7778393377E416FD5EE5070BA8F2F35D296AA7C0F97C527AE0392BCDF59A2026`.
+This is a component microbenchmark, not a whole-recorder overhead estimate.
 
 ### Short Normal/CFR desktop recording
 
@@ -105,7 +130,7 @@ packet root causes remain unresolved; this successful run shows they did not
 recur in this session, not that their causes have been fixed.
 
 No further routine hardware recording is needed after this pass. If a mixer
-loss or source stall recurs, preserve the diagnostics and collect one short
-Normal/CFR run with `SR_AUDIO_PATH_TRACE=1` in the recorder process so bounded
-packet-arrival QPC and WASAPI device-timestamp records are available for
-correlation. Inspect that evidence before any extended campaign.
+loss or source stall recurs, preserve diagnostics and enable
+`SR_AUDIO_PATH_TRACE=1` for one short Normal/CFR run so startup and recent
+packet-arrival QPC and WASAPI device-timestamp records are available. Inspect
+that evidence before any extended campaign.
