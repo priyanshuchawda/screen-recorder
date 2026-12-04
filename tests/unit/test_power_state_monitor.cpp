@@ -163,6 +163,7 @@ TEST(M5PowerSnapshot, TransitionHistoryUsesItsOwnNotificationAndCurrentObservati
     sr::PowerStateSnapshot first_transition{};
     first_transition.notification_qpc = 100;
     first_transition.notification_to_observation_qpc = 7; // stale prior value
+    first_transition.battery_percent = 41;
 
     sr::PowerStateSnapshot observation{};
     observation.observed_qpc = 160;
@@ -170,6 +171,9 @@ TEST(M5PowerSnapshot, TransitionHistoryUsesItsOwnNotificationAndCurrentObservati
     observation.last_reconciliation_qpc = 160;
     observation.reconciliation_provenance = sr::PowerObservationProvenance::Notification;
     observation.api_sample_valid = true;
+    observation.battery_available = true;
+    observation.battery_percent_available = true;
+    observation.battery_percent = 36;
 
     sr::PowerStateModel::apply_observation_timing(first_transition, observation);
     EXPECT_EQ(first_transition.notification_to_observation_qpc, 60);
@@ -178,6 +182,7 @@ TEST(M5PowerSnapshot, TransitionHistoryUsesItsOwnNotificationAndCurrentObservati
     EXPECT_EQ(first_transition.reconciliation_provenance,
         sr::PowerObservationProvenance::Notification);
     EXPECT_TRUE(first_transition.api_sample_valid);
+    EXPECT_EQ(first_transition.battery_percent, 36);
 }
 
 TEST(M5PowerPolicy, CfrAndAdaptiveSharePreserveAndClampSemantics) {

@@ -152,6 +152,9 @@ void PowerStateModel::apply_observation_timing(PowerStateSnapshot& transition,
     transition.reconciliation_provenance = observation.reconciliation_provenance;
     transition.api_sample_valid = observation.api_sample_valid;
     transition.api_error = observation.api_error;
+    transition.battery_available = observation.battery_available;
+    transition.battery_percent_available = observation.battery_percent_available;
+    transition.battery_percent = observation.battery_percent;
     transition.scheme_available = observation.scheme_available;
     transition.scheme_error = observation.scheme_error;
     transition.active_scheme_guid = observation.active_scheme_guid;

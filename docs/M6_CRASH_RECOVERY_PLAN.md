@@ -239,20 +239,32 @@ experiment crashed in the isolated child, and attempts to remove the sink's
 initial stream either stalled or returned `MF_E_INVALIDSTREAMNUMBER`; these
 failed artifacts are preserved locally. Do not use either route for production.
 
-The orderly proof is at
-`C:\Users\Admin\Videos\Recordings\_diagnostics\M6-fragmented-feasibility-20261204\production-encoded-video-only.mp4`;
-the encoder metadata trace and failed attempts are in the same directory. No
-process-kill recovery test was run on this candidate because track wiring and
-pre-finalize persistence have not passed.
+The initial orderly proof is at
+`C:\Users\Admin\Videos\Recordings\_diagnostics\M6-fragmented-feasibility-20261204\production-encoded-video-only.mp4`.
+A follow-up isolated probe resolved the extra-track issue: the fragmented media
+sink already owns its initialized track, so the experimental adapter uses that
+stream index rather than calling `AddStream` again. A separate Win32 read handle
+confirmed the file becomes nonempty before `Finalize` (around the 360th output
+frame in the tested 17 ms capture schedule).
 
-**Next implementation experiment:** resolve the Sink Writer/media-sink stream
-mapping so exactly one populated video track is authored, then determine why
-the byte stream reports length zero before Finalize. Verify initialization
-metadata and fragment bytes from a separate read-only handle while the writer
-is held at a controlled pre-finalize checkpoint. Only after a clean video-only
-file is independently decodable should AAC negotiation, A/V timing, and a
-controlled process-kill test begin. Do not change production muxing until those
-steps succeed and recovery is demonstrated on a copy.
+The follow-up then produced orderly single-track H.264 and H.264/AAC fragmented
+MP4 files from Quick Sync output and terminated the synthetic child at a
+pre-`Finalize` checkpoint. The A/V crash copy contained 21 complete fragment
+pairs plus `moov`, had 399 H.264 packets and 317 AAC packets, and fully decoded
+from a separate copy. The submitted checkpoint was 420 video samples and 711
+PCM blocks, so about 0.34 seconds of the submitted tail was not recovered in
+this sample. This is a successful feasibility proof, not a bound or a
+production-path guarantee. The FFmpeg null-output DTS warning remains open
+despite strictly increasing demuxed packet and decoded-frame timestamps. Full
+measurements and limitations are in
+[`M6_FRAGMENTED_VIDEO_CRASH_PROOF_2026-12-04.md`](M6_FRAGMENTED_VIDEO_CRASH_PROOF_2026-12-04.md).
+
+**Next implementation experiment:** repeat the process-kill test at more than
+one pre-finalize checkpoint, verify A/V continuity and seekability at fragment
+boundaries, resolve the null-output timestamp warning, and compare conventional
+and fragmented writer cost. Do not change production muxing until recovery
+behavior, tail-loss distribution, Windows-player compatibility, and production
+ownership integration are established.
 
 ## M6.1 implementation status
 

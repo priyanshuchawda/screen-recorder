@@ -16,7 +16,7 @@ committed.
 
 | Item | Observation |
 | --- | --- |
-| Build | Release from `a60dce5`, working tree was dirty |
+| Build | Release from `a60dce5`; working tree was dirty, and the executable was not rebuilt from the later `a70070d` observer correction |
 | Mode and stream | Normal/CFR, H.264 Main, 1920x1080, 30 FPS, configured 8 Mbps |
 | Duration and file | 2,894.300 s; 2,962,864,925 bytes |
 | Start | Battery, 38%, Windows Energy Saver off |
@@ -74,29 +74,63 @@ The observed event-to-controller-log intervals were approximately:
 
 These are QPC differences between notification arrival and controller-side
 diagnostic logging. They are not physical-transition-to-policy-application
-latency. Source inspection found that transition-history snapshots copied the
-previous batch's `notification_to_observation_qpc` before the current API
-reconciliation updated the live snapshot. Therefore, the transition latency
-field in this recording is stale and must not be used as the observer's
-per-transition latency result. A focused fix now stamps each retained
-notification transition with the current reconciliation QPC and computes its
-own delta from that transition's notification QPC. A deterministic regression
-test covers the stale-value case.
+latency. The log's own transition snapshots instead contained these stale
+latencies: 0.148 ms for Energy Saver on, 281.31 ms for AC connected, and
+281.31 ms for Energy Saver off. The stale values were copied from the preceding
+reconciliation. The pushed fix computes each transition's own delta from its
+notification QPC and stamps it with the current reconciliation QPC.
+
+Transition snapshots intentionally combine two timescales: `source`,
+`energy_saver`, `last_notification`, and `notification_qpc` preserve the
+notification event; API validity/error, battery percentage, scheme, and their
+observation timestamps come from the subsequent API reconciliation. They are
+not one simultaneous hardware snapshot. The fix copies battery fields from the
+same API observation as `last_valid_observation_qpc`, while preserving the
+notification-derived source and saver state. The recording's build was dirty
+and predates this correction; the correction is software-tested but was not
+validated by another power-transition recording.
+
+| Event | Stale value in recording | Notification-to-controller-log interval |
+| --- | ---: | ---: |
+| Energy Saver enabled | 0.148 ms | 281.36 ms |
+| AC connected | 281.31 ms | 4.38 ms |
+| Energy Saver disabled | 281.31 ms | 2.63 ms |
 
 ## Resource and audio observations
 
 Across 577 resource samples at roughly five-second intervals, normalized
-process CPU averaged 4.36% (range 2.65–6.21%). Private memory averaged 241.3
-MiB and peaked at 251 MiB; working set averaged 246.4 MiB and peaked at 255
-MiB. Process DXGI local memory averaged 121.8 MB and peaked at 129.2 MB. These
-DXGI values are memory usage, not GPU utilization. No validated energy or GPU
-engine measurement was collected.
+process CPU averaged 4.36% (P95 4.99%, maximum 6.21%). Private memory averaged
+241.3 MiB (P95 248 MiB, maximum 251 MiB); working set averaged 246.4 MiB (P95
+252 MiB, maximum 255 MiB). Process DXGI local memory averaged 116.2 MiB (P95
+and maximum 123.2 MiB). These DXGI values are memory usage, not GPU utilization,
+and overlap shared system memory rather than adding to process-memory totals.
+No validated energy or GPU-engine measurement was collected.
 
-One microphone discontinuity was reported with an estimated missing duration
-of zero. Loopback packet notifications remained zero even though loopback was
-enabled in the configuration, so this recording does not validate loopback
-capture. It also lacks discrete A/V markers; the 40 ms decoded-content marker
-criterion is untested here.
+Resource samples grouped by recorded power-transition QPCs:
+
+| Period | Approx. duration | Average CPU | Average private memory | Average working set | Average capture FPS | Output FPS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Battery, Energy Saver off | 21m19s | 4.35% | 237.5 MiB | 242.4 MiB | 21.71 | 30 |
+| Battery, Energy Saver on | 17m59s | 4.47% | 243.5 MiB | 248.7 MiB | 20.82 | 30 |
+| AC, Energy Saver on then off | 8m56s | 4.15% | 246.2 MiB | 251.5 MiB | 21.30 | 30 |
+
+These periods were not independently controlled. CPU and memory differences
+cannot be attributed to power state because content and system load varied.
+Energy Saver did not show lower average CPU in this session; that is not an
+energy comparison. Battery fell from 38% to about 6% over approximately 39
+minutes unplugged and ended at 14% after AC was connected. This is whole-laptop
+battery change, not recorder-attributed consumption.
+
+Encoder output latency P95 was 8.192 ms, writer latency P95 upper bound was
+512 microseconds, encoder drain was 1 ms, Sink Writer finalization 31 ms, and
+overall Stop completion about 135 ms. Microphone packets observed: 289,438;
+loopback packets observed: zero. One microphone discontinuity was reported with
+an estimated missing duration of zero. Loopback packet notifications remained
+zero even though loopback was enabled in the configuration, so this recording
+does not validate loopback capture. If active system playback is confirmed
+during a future focused trial, investigate that path. The recording also lacks
+discrete A/V markers; the 40 ms decoded-content marker criterion is untested
+here.
 
 ## M5.9 interpretation
 
