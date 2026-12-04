@@ -1,11 +1,13 @@
 # M6 Crash Recovery and Recording Durability Plan
 
-Status: M6.1 orphan handling is implemented and locally validated. An excluded
-M6.2 conventional MP4 probe and supervisor are implemented and exercised. They
-show that the tested direct Sink Writer output is not recoverable by renaming
-after abrupt termination before finalization. Production-path crash behavior,
-media repair, fragmented MP4, and crash survival remain unproven. Normal/CFR
-remains the default and adaptive recording remains opt-in.
+Status: M6.1 orphan handling is implemented and locally validated. M6.2 direct
+Sink Writer and production Quick Sync plus MuxWriter conventional MP4 baselines
+are exercised. Both tested abrupt pre-finalization partials lack required MP4
+initialization metadata and are not playable by FFmpeg. The native fragmented
+sink emitted moof/mdat boxes but Finalize failed because H.264 sequence headers
+were unavailable through the tested Sink Writer transform path. Production
+recovery, a usable fragmented file, repair, and power-loss durability remain
+unproven. Normal/CFR remains the default and adaptive recording remains opt-in.
 
 ## Goal
 
@@ -97,15 +99,16 @@ journal writes and avoid storing private screen/audio content.
    process-killed `.partial.mp4`, truncated/corrupt MP4, and zero-byte output.
    Verify discovery never modifies input and the UI distinguishes validated
    playability from a plain rename.
-3. **Production-path process-termination probe:** extend the current isolated
-   baseline to exercise the production encoder and `MuxWriter`, then terminate
-   at controlled points including a positively synchronized Finalize call.
-   Keep each original file and logs. Do not use the installed application or a
-   real user recording.
-4. **Fragmented MP4 probe:** test whether completed fragments survive those
-   same process-termination points, and verify full decode, stream timing,
-   audio/video continuity up to the last complete fragment, seeking, and
-   playback in the intended players.
+3. **Production-path process-termination probe:** completed for an orderly
+   synthetic control and one supervised steady-state process kill using the
+   existing Intel Quick Sync `VideoEncoder` and `MuxWriter`. The partial file
+   was not playable before `Finalize`; details are below. A synchronized kill
+   inside `Finalize` remains pending.
+4. **Fragmented MP4 probe:** initial native sink experiment completed. It wrote
+   complete `moof`/`mdat` box pairs, but did not produce an initialization
+   `moov`; Finalize failed with missing H.264 sequence headers. Next, feed the
+   production encoder encoded H.264 and SPS/PPS metadata through the writer
+   adapter, then repeat orderly and controlled pre-finalization checks.
 5. **Compare costs and limits:** measure startup, steady-state CPU, memory,
    output size, fragment duration, recovery time, and maximum media lost at
    termination. Distinguish process-kill evidence from power-loss durability.
@@ -153,6 +156,66 @@ Next probe refinement should feed encoded H.264/AAC through the production
 inside a Finalize call before supervisor termination, and record the encoder's
 actual hardware/software selection. Keep it excluded and isolated.
 
+### M6.3 feasibility results — 2026-12-04
+
+**Production encoder and writer baseline.** The excluded `vfr_feasibility_probe`
+uses the project `EncoderProbe`, `VideoEncoder`, and `MuxWriter` with deterministic
+synthetic content; it does not capture the desktop or launch the installed app.
+Release selected `Intel® Quick Sync Video H.264 Encoder MFT` on `Intel(R) Iris(R)
+Xe Graphics` (CLSID `{4BE8D3C0-0515-4A37-AD55-E4BAE19AF471}`). At 1280x720, 5 Mbps,
+17 ms synthetic refresh, its orderly 12-second run encoded/wrote 708/708 video
+samples and enqueued/wrote 1,200 PCM blocks with zero writer losses. FFprobe
+reported H.264 video 12.000 s and AAC audio 12.010646 s; full FFmpeg decode exited
+0. Packet PTS/DTS were monotonic in the read-only audit (708 video packets and
+563 AAC packets). The AAC packet count differs from PCM block count because the
+Sink Writer encodes/groups samples.
+
+A separate supervisor terminated the whole probe process after the production
+writer reported 129 video and 218 audio `WriteSample` completions, with zero
+reported writer failures. The `.partial.mp4` was 608,127 bytes. `bytes_written`
+in the in-process writer snapshot was 1,137,117 at the checkpoint. This
+counts input sample payload bytes after successful `WriteSample` calls, including
+uncompressed PCM; it is neither MP4 file size nor a physical-disk write count. The partial contained top-level `ftyp` and `mdat` but no `moov`; FFprobe
+and full decode rejected it. This confirms the conventional-MP4 pre-finalization
+limitation in the production encoder/writer composition for this one synthetic
+process-kill trial. It does not test power loss or active Finalize interruption.
+
+The build was Release from source checkpoint `a60dce5` with local experimental
+tool changes, probe SHA-256
+`f165defeae5628c1390a3d30a639ae8368bc97407531659e04a59f74b31105ae`. Raw files
+and JSON reports remain outside Git under
+`C:\Users\Admin\Videos\Recordings\_diagnostics\M6-production-path-20261204`.
+The orderly MP4 and the killed partial are both preserved.
+
+**Native fragmented sink attempt.** A separate branch in
+`crash_recovery_baseline_probe` created a seekable read/write byte stream, called
+`MFCreateFMPEG4MediaSink`, attached a Sink Writer with
+`MFCreateSinkWriterFromMediaSink`, and submitted synthetic RGB32 video/PCM audio.
+The sink wrote three complete top-level `moof`/`mdat` pairs, but the file had no
+initialization `moov`; FFprobe reported an unknown track ID and full decode
+failed. Finalize returned `0xC00D4A45` (`MF_E_SINK_HEADERS_NOT_FOUND`). The
+fragment box inventory is complete at the byte-boundary level only; it does not
+mean the fragments are independently playable. A follow-up query through
+`IMFSinkWriter::GetServiceForStream` found no `MF_MT_MPEG_SEQUENCE_HEADER` on the
+exposed output media type (`0xC00D36E6`, attribute not found). This narrows the
+problem to missing H.264 SPS/PPS in this Sink Writer configuration, rather than
+showing that the Windows fragmented sink cannot work with the recorder's
+encoded stream.
+
+The read-only bounded box tool is `tools/experimental/inspect_mp4_boxes.py`.
+It reports complete/incomplete top-level and nested boxes with byte offsets and
+limits on depth and count. Raw direct-sink experiments are preserved under
+`C:\Users\Admin\Videos\Recordings\_diagnostics\M6-fragmented-feasibility-20261204`.
+
+**Next implementation experiment:** obtain the H.264 output media type and
+Annex-B SPS/PPS from the production `VideoEncoder`; feed those already-encoded
+samples to the existing `MuxWriter` adapted only inside the excluded probe to
+use an explicitly created fragmented media sink. Keep PCM-to-AAC encoding in
+the Sink Writer. Verify exact stream type and sample ownership, sink-writer
+release before media-sink `Shutdown`, initialization `moov`, multiple fragments,
+packet timing and full decode. Do not change production muxing until this probe
+succeeds and recovery is demonstrated on a copy.
+
 ## M6.1 implementation status
 
 - The misleading Recover/rename UI action is disabled. Keep is the safe default;
@@ -171,9 +234,9 @@ actual hardware/software selection. Keep it excluded and isolated.
   Both CTest suites passed 479/479. Existing MSVC C4324 alignment-padding
   warnings appeared; no recovery-specific compiler warning was observed.
 
-This makes orphan handling safe, not crash recovery complete. The initial
-isolated M6.2 probe has been built and run; production-path and fragmented MP4
-recovery remain future work.
+This makes orphan handling safe, not crash recovery complete. Both conventional
+MP4 baselines are now documented; native fragmented MP4 output still lacks the
+required initialization metadata in the tested configuration.
 
 ## Acceptance requirements
 
@@ -203,6 +266,8 @@ been established by the M5.9 AC pair.
 
 ## Microsoft references
 
+- [`MPEG-4 File Sink`](https://learn.microsoft.com/windows/win32/medfound/mpeg-4-file-sink): H.264 SPS/PPS sequence-header and Annex-B requirements; the sink does not encode.
+- [`MFCreateSinkWriterFromMediaSink`](https://learn.microsoft.com/windows/win32/api/mfreadwrite/nf-mfreadwrite-mfcreatesinkwriterfrommediasink): release the Sink Writer before calling media-sink `Shutdown`.
 - [`MFCreateFMPEG4MediaSink`](https://learn.microsoft.com/en-us/windows/win32/api/mfidl/nf-mfidl-mfcreatefmpeg4mediasink): creates a fragmented MP4 media sink; the provided byte stream must support writing and seeking.
 - [`IMFSinkWriter::Finalize`](https://learn.microsoft.com/en-us/windows/win32/api/mfreadwrite/nf-mfreadwrite-imfsinkwriter-finalize): completes Sink Writer operations; without finalization, required file headers may be missing.
 - [`MFCreateSinkWriterFromURL`](https://learn.microsoft.com/en-us/windows/win32/api/mfreadwrite/nf-mfreadwrite-mfcreatesinkwriterfromurl): documents file URL and byte-stream creation behavior for the existing writer family.

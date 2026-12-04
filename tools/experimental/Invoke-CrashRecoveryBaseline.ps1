@@ -9,6 +9,9 @@ param(
     [ValidateSet('none', 'before-first', 'after-initial', 'steady-state', 'finalize')]
     [string] $Stage = 'none',
 
+    [ValidateSet('conventional', 'fragmented')]
+    [string] $Container = 'conventional',
+
     [ValidateRange(1, 100000)]
     [int] $Frames = 300,
 
@@ -25,7 +28,7 @@ $outDir = [IO.Path]::GetFullPath($OutputDirectory)
 [IO.Directory]::CreateDirectory($outDir) | Out-Null
 
 $id = [Guid]::NewGuid().ToString('N')
-$stem = "crash-$Stage-$id"
+$stem = "crash-$Container-$Stage-$id"
 $partial = Join-Path $outDir "$stem.partial.mp4"
 $marker = Join-Path $outDir "$stem.checkpoint"
 $status = Join-Path $outDir "$stem.child-status.json"
@@ -74,6 +77,7 @@ function Invoke-CapturedProcess {
 $arguments = @(
     '--output', $partial,
     '--stage', $Stage,
+    '--container', $Container,
     '--frames', [string]$Frames
 )
 if ($Stage -ne 'none') { $arguments += @('--marker', $marker, '--status', $status) }
@@ -174,6 +178,7 @@ $report = [ordered]@{
     probe = $probe
     probe_sha256 = $probeHash
     stage = $Stage
+    container = $Container
     frames_requested = $Frames
     checkpoint_observed = $markerObserved
     checkpoint_timeout = $checkpointTimeout

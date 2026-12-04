@@ -212,7 +212,7 @@ target_compile_definitions(crash_recovery_baseline_probe PRIVATE
     WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE
 )
 target_link_libraries(crash_recovery_baseline_probe PRIVATE
-    mfplat mfreadwrite mfuuid ole32
+    mf mfplat mfreadwrite mfuuid ole32
 )
 
 add_executable(vfr_live_interleave_probe EXCLUDE_FROM_ALL

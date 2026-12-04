@@ -32,6 +32,7 @@ struct Options {
     std::wstring marker;
     std::wstring status;
     std::wstring stage;
+    std::wstring container = L"conventional";
     uint32_t frames = 300;
 };
 
@@ -67,6 +68,7 @@ bool parse_options(int argc, wchar_t** argv, Options& options) {
         else if (key == L"--marker" && i + 1 < argc) options.marker = argv[++i];
         else if (key == L"--status" && i + 1 < argc) options.status = argv[++i];
         else if (key == L"--stage" && i + 1 < argc) options.stage = argv[++i];
+        else if (key == L"--container" && i + 1 < argc) options.container = argv[++i];
         else if (key == L"--frames" && i + 1 < argc) {
             if (!parse_u32(argv[++i], options.frames)) return false;
         } else return false;
@@ -76,6 +78,7 @@ bool parse_options(int argc, wchar_t** argv, Options& options) {
         options.stage == L"before-first" || options.stage == L"after-initial" ||
         options.stage == L"steady-state" || options.stage == L"finalize";
     return !options.output.empty() && !options.stage.empty() && valid_stage &&
+        (options.container == L"conventional" || options.container == L"fragmented") &&
         (options.stage == L"none" || (!options.marker.empty() && !options.status.empty()));
 }
 
@@ -236,6 +239,64 @@ bool configure_types(IMFSinkWriter* writer, DWORD& video_stream,
     return SUCCEEDED(hr);
 }
 
+HRESULT create_fragmented_mp4_sink(const std::wstring& path,
+                                   ComPtr<IMFByteStream>& byte_stream,
+                                   ComPtr<IMFMediaSink>& media_sink) {
+    HRESULT hr = MFCreateFile(MF_ACCESSMODE_READWRITE, MF_OPENMODE_FAIL_IF_EXIST,
+                              MF_FILEFLAGS_NONE, path.c_str(), &byte_stream);
+    if (FAILED(hr)) return hr;
+
+    ComPtr<IMFMediaType> video;
+    hr = MFCreateMediaType(&video);
+    if (SUCCEEDED(hr)) hr = video->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+    if (SUCCEEDED(hr)) hr = video->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+    if (SUCCEEDED(hr)) hr = video->SetUINT32(MF_MT_AVG_BITRATE, kVideoBitrate);
+    if (SUCCEEDED(hr)) hr = video->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+    if (SUCCEEDED(hr)) hr = MFSetAttributeSize(video.Get(), MF_MT_FRAME_SIZE, kWidth, kHeight);
+    if (SUCCEEDED(hr)) hr = MFSetAttributeRatio(video.Get(), MF_MT_FRAME_RATE, kFps, 1);
+    if (SUCCEEDED(hr)) hr = MFSetAttributeRatio(video.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+    if (SUCCEEDED(hr)) hr = video->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main);
+    // The sink documentation permits the sequence header to be supplied later
+    // or extracted from the in-band Annex B SPS/PPS data.
+
+    ComPtr<IMFMediaType> audio;
+    if (SUCCEEDED(hr)) hr = MFCreateMediaType(&audio);
+    if (SUCCEEDED(hr)) hr = audio->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+    if (SUCCEEDED(hr)) hr = audio->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_AAC);
+    if (SUCCEEDED(hr)) hr = audio->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, kAudioRate);
+    if (SUCCEEDED(hr)) hr = audio->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, 2);
+    if (SUCCEEDED(hr)) hr = audio->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 192'000 / 8);
+    if (SUCCEEDED(hr)) hr = audio->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+    if (SUCCEEDED(hr)) hr = audio->SetUINT32(MF_MT_AAC_PAYLOAD_TYPE, 0);
+    if (SUCCEEDED(hr)) hr = MFCreateFMPEG4MediaSink(byte_stream.Get(), video.Get(),
+                                                     audio.Get(), &media_sink);
+    return hr;
+}
+
+HRESULT update_fragmented_video_sequence_header(IMFSinkWriter* writer,
+                                                 IMFMediaSink* media_sink,
+                                                 DWORD stream_index) {
+    if (!writer || !media_sink) return E_POINTER;
+    ComPtr<IMFTransform> encoder;
+    HRESULT hr = writer->GetServiceForStream(stream_index, GUID_NULL,
+                                              IID_PPV_ARGS(&encoder));
+    if (FAILED(hr)) return hr;
+    ComPtr<IMFMediaType> encoded_type;
+    hr = encoder->GetOutputCurrentType(0, &encoded_type);
+    if (FAILED(hr)) return hr;
+    UINT32 header_bytes = 0;
+    hr = encoded_type->GetBlobSize(MF_MT_MPEG_SEQUENCE_HEADER, &header_bytes);
+    if (FAILED(hr) || header_bytes == 0) return FAILED(hr) ? hr : E_FAIL;
+
+    ComPtr<IMFStreamSink> stream_sink;
+    hr = media_sink->GetStreamSinkByIndex(stream_index, &stream_sink);
+    if (FAILED(hr)) return hr;
+    ComPtr<IMFMediaTypeHandler> type_handler;
+    hr = stream_sink->GetMediaTypeHandler(&type_handler);
+    if (FAILED(hr)) return hr;
+    return type_handler->SetCurrentMediaType(encoded_type.Get());
+}
+
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -243,7 +304,8 @@ int wmain(int argc, wchar_t** argv) {
     if (!parse_options(argc, argv, options)) {
         std::wcerr << L"Usage: crash_recovery_baseline_probe.exe --output <file.partial.mp4> "
                       L"--stage none|before-first|after-initial|steady-state|finalize "
-                      L"[--marker <path>] [--status <path>] [--frames N]\n";
+                      L"[--container conventional|fragmented] [--marker <path>] "
+                      L"[--status <path>] [--frames N]\n";
         return 2;
     }
     if (std::filesystem::exists(options.output)) {
@@ -278,10 +340,24 @@ int wmain(int argc, wchar_t** argv) {
     if (SUCCEEDED(hr)) hr = attributes->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
     if (FAILED(hr)) return 5;
 
+    ComPtr<IMFByteStream> fragmented_byte_stream;
+    ComPtr<IMFMediaSink> fragmented_media_sink;
     ComPtr<IMFSinkWriter> writer;
-    hr = MFCreateSinkWriterFromURL(options.output.c_str(), nullptr, attributes.Get(), &writer);
+    if (options.container == L"fragmented") {
+        hr = create_fragmented_mp4_sink(options.output, fragmented_byte_stream,
+                                        fragmented_media_sink);
+        if (SUCCEEDED(hr)) {
+            hr = MFCreateSinkWriterFromMediaSink(fragmented_media_sink.Get(),
+                                                  attributes.Get(), &writer);
+        }
+    } else {
+        hr = MFCreateSinkWriterFromURL(options.output.c_str(), nullptr,
+                                       attributes.Get(), &writer);
+    }
     if (FAILED(hr)) {
-        std::wcerr << L"MFCreateSinkWriterFromURL failed: 0x" << std::hex << hr << L"\n";
+        std::wcerr << (options.container == L"fragmented"
+            ? L"Fragmented media sink/Sink Writer creation failed: 0x"
+            : L"MFCreateSinkWriterFromURL failed: 0x") << std::hex << hr << L"\n";
         return 5;
     }
     DWORD video_stream = 0;
@@ -329,6 +405,17 @@ int wmain(int argc, wchar_t** argv) {
             next_audio_pts += kAudioDuration;
         }
 
+        if (options.container == L"fragmented" && frame_index == 0) {
+            hr = update_fragmented_video_sequence_header(writer.Get(),
+                                                          fragmented_media_sink.Get(),
+                                                          video_stream);
+            if (FAILED(hr)) {
+                std::wcerr << L"Could not publish encoded H.264 sequence header to fragmented sink: 0x"
+                           << std::hex << hr << L"\n";
+                return 10;
+            }
+        }
+
         if (options.stage == L"after-initial" &&
             counts.video_submitted == initial_checkpoint &&
             !signal_checkpoint(options, L"after-initial", counts, true)) return 10;
@@ -345,8 +432,22 @@ int wmain(int argc, wchar_t** argv) {
         std::wcerr << L"Sink Writer Finalize failed: 0x" << std::hex << hr << L"\n";
         return 12;
     }
+    if (fragmented_media_sink) {
+        // Microsoft requires releasing the Sink Writer before shutting down
+        // the application-created media sink.
+        writer.Reset();
+        hr = fragmented_media_sink->Shutdown();
+        if (FAILED(hr)) {
+            std::wcerr << L"Fragmented media sink Shutdown failed: 0x"
+                       << std::hex << hr << L"\n";
+            return 13;
+        }
+        fragmented_media_sink.Reset();
+        fragmented_byte_stream.Reset();
+    }
     std::wcout << L"orderly_finalize=1 video_submitted=" << counts.video_submitted
                << L" audio_submitted=" << counts.audio_submitted
+               << L" container=" << options.container
                << L" output=" << options.output << L"\n";
     return 0;
 }

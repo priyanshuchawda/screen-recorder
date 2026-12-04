@@ -202,10 +202,31 @@ struct RuntimeGuard {
 }
 
 int wmain(int argc, wchar_t** argv) {
-    if (argc != 4 || wcscmp(argv[1], L"--refresh-ms") != 0) {
-        std::wcerr << L"Usage: vfr_feasibility_probe.exe --refresh-ms 17|250|500|1000|2000 <output.mp4>\n";
+    uint32_t checkpoint_after_video_written = 0;
+    std::wstring checkpoint_marker;
+    std::wstring checkpoint_status;
+    if (argc < 4 || wcscmp(argv[1], L"--refresh-ms") != 0) {
+        std::wcerr << L"Usage: vfr_feasibility_probe.exe --refresh-ms 17|250|500|1000|2000 <output.mp4> "
+                      L"[--checkpoint-after-video-written N --checkpoint-marker PATH --checkpoint-status PATH]\n";
         return 2;
     }
+    for (int arg = 4; arg < argc;) {
+        if (wcscmp(argv[arg], L"--checkpoint-after-video-written") == 0 && arg + 1 < argc) {
+            wchar_t* end = nullptr;
+            const auto parsed = wcstoul(argv[arg + 1], &end, 10);
+            if (!end || *end || parsed == 0 || parsed > 100000) return 2;
+            checkpoint_after_video_written = static_cast<uint32_t>(parsed);
+            arg += 2;
+        } else if (wcscmp(argv[arg], L"--checkpoint-marker") == 0 && arg + 1 < argc) {
+            checkpoint_marker = argv[arg + 1];
+            arg += 2;
+        } else if (wcscmp(argv[arg], L"--checkpoint-status") == 0 && arg + 1 < argc) {
+            checkpoint_status = argv[arg + 1];
+            arg += 2;
+        } else return 2;
+    }
+    const bool has_checkpoint = checkpoint_after_video_written != 0;
+    if (has_checkpoint != (!checkpoint_marker.empty() && !checkpoint_status.empty())) return 2;
     uint32_t refresh_ms = 0;
     if (!parse_refresh_ms(argv[2], refresh_ms)) {
         std::wcerr << L"Refresh interval must be 17, 250, 500, 1000, or 2000 ms.\n";
@@ -381,6 +402,7 @@ int wmain(int argc, wchar_t** argv) {
         return 15;
     }
     bool enqueue_ok = true;
+    uint64_t video_samples_enqueued = 0;
     for (const auto& event : events) {
         const ULONGLONG queue_wait_started = GetTickCount64();
         for (;;) {
@@ -399,6 +421,42 @@ int wmain(int argc, wchar_t** argv) {
         enqueue_ok = event.video ? muxer.write_video(event.sample.Get())
                                  : muxer.write_audio(event.sample.Get());
         if (!enqueue_ok) break;
+        if (event.video) ++video_samples_enqueued;
+        if (has_checkpoint) {
+            const auto snapshot = muxer.snapshot();
+            if (snapshot.video_samples_written >= checkpoint_after_video_written) {
+                std::ofstream status(checkpoint_status, std::ios::binary | std::ios::trunc);
+                status << "{\"video_enqueued\":" << video_samples_enqueued
+                       << ",\"video_written\":" << snapshot.video_samples_written
+                       << ",\"audio_enqueued\":" << snapshot.audio_samples_enqueued
+                       << ",\"audio_written\":" << snapshot.audio_samples_written
+                       << ",\"writer_failures\":" << snapshot.write_failures
+                       << ",\"bytes_written\":" << snapshot.bytes_written << "}\n";
+                status.flush();
+                if (!status) {
+                    std::wcerr << L"Could not persist production-writer checkpoint status.\n";
+                    enqueue_ok = false;
+                    break;
+                }
+                HANDLE marker = CreateFileW(checkpoint_marker.c_str(), GENERIC_WRITE, 0,
+                    nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (marker == INVALID_HANDLE_VALUE) {
+                    std::wcerr << L"Could not create production-writer checkpoint marker.\n";
+                    enqueue_ok = false;
+                    break;
+                }
+                const char text[] = "mux-writer-active\n";
+                DWORD written = 0;
+                const BOOL marker_ok = WriteFile(marker, text, sizeof(text) - 1, &written, nullptr);
+                FlushFileBuffers(marker);
+                CloseHandle(marker);
+                if (!marker_ok || written != sizeof(text) - 1) {
+                    enqueue_ok = false;
+                    break;
+                }
+                Sleep(INFINITE); // Supervisor terminates this isolated process, never its COM worker.
+            }
+        }
     }
     const bool finalized = muxer.finalize();
     const auto writer_stats = muxer.snapshot();
