@@ -435,3 +435,23 @@ recovery-copy output, seek/decode at several points, and bounded writer queues.
 Keep the test synthetic and opt-in; do not alter production GOP behavior unless
 the probe demonstrates that the encoder honors the policy and the recovered
 prefix improves materially. Conventional MP4 remains the product default.
+
+### M6.4.2 sparse media-time keyframe experiment — 2026-12-04
+
+An excluded Release probe compared the existing nominal 60-frame GOP with forced keyframes requested against the next scheduled input at 2-second and 1-second media-time deadlines. All configurations used the same 141-frame, 12-second sparse synthetic schedule, Quick Sync H.264 at 720p60/5 Mbps, generated 48 kHz stereo audio, and bounded live fragmented writer. The first high-volume per-frame trace run filled the bounded queue (writer rejected one item) and is retained as invalid instrumentation-overhead evidence; accepted runs used keyframe-only event logging. No production encoder or muxer policy changed.
+
+Direct Annex-B inspection confirmed actual IDR NAL type 5 and `MFSampleExtension_CleanPoint=TRUE` for every observed random-access sample. For media-time requests, `ICodecAPI` QueryInterface and SetValue both returned `S_OK`, and each request was correlated to the intended frame ID and its emitted IDR. The requests use the existing scheduled sample; they do not synthesize additional frames. A one-second pause at media PTS 4 seconds did not advance media time; the 4-second keyframe request was issued on the first resumed scheduled sample.
+
+| Policy | Requests / observed IDRs | Maximum observed IDR gap | Orderly file | Video / audio packets | Full decode and 5 marker pairs | Seek checks |
+| --- | ---: | ---: | ---: | ---: | --- | --- |
+| Existing frame-count GOP | 0 / 3 | 4.867 s | 2,301,574 B | 141 / 563 | Pass | 8/8 |
+| 2-second media-time | 5 / 8 | 2.006 s | 2,324,389 B (+0.99%) | 141 / 563 | Pass | 8/8 |
+| 1-second media-time | 11 / 12 | 1.003 s | 2,315,965 B (+0.63%) | 141 / 563 | Pass | 8/8 |
+
+These are single Release runs. Process CPU time was noisy/non-monotonic (1391 ms, 1266 ms, and 875 ms respectively), so it does not establish an efficiency improvement. File size differences are small in this synthetic sample and do not measure quality or energy. FFmpeg 9.1 full decode succeeded. The existing dense-VFR visual verifier was unsuitable for this sparse schedule's different luma pattern and 5 ms onset tolerance; it was not weakened. Sparse-specific decoded ROI luma checks and 1 kHz audio-tone detection found the five intended marker pairs at 2, 4, 6, 8, and 10 seconds in each orderly file. All eight tested seek points decoded successfully.
+
+Four whole-process checkpoint kills used the same probe binary (SHA-256 `4d86c86e76483213d6395c8b6a9b9dfc6bc584a85786a8c49e8ae1fee3083bed`). At 1 written video sample / 83 bytes, initialization metadata and any recoverable fragment were absent. With the 2-second policy, a kill after 5 written video samples preserved a valid prefix with 5 video packets, 60 AAC packets, and 4 complete fragments; a kill after 8 samples between requested IDRs preserved 8 video packets, 105 AAC packets, and 7 complete fragments. With the 1-second policy, an 8-sample kill preserved the same packet counts and 7 complete fragments, with additional IDRs in the prefix. Each recovered copy fully decoded and passed the bounded fragment parser; originals were preserved and source SHA-256 recorded. These checkpoints show recoverable media after fragments exist, not a worst-case lost-tail guarantee. The 8-frame checkpoints are short synthetic schedule positions, not representative production-duration crash statistics.
+
+The tests ran on the Intel Iris Xe Quick Sync MFT. Probe startup showed adapter-specific hardware encoding enabled. Sample metadata, actual H.264 NALs, container packet flags and fragment byte ranges were separately inspected. No production default changed. The result supports media-time forcing as an experimental seek/recovery policy, but a production setting remains gated on adaptive-controller integration, device behavior across supported systems, and fragment persistence/compatibility validation. It does not establish process-crash recovery at arbitrary times or power-loss durability.
+
+Raw media, supervisor JSON, logs, and recovery copies remain outside Git under `C:\Users\Admin\Videos\Recordings\_diagnostics\M6.4.2-keyframe-20261204`. One earlier invalid high-volume trace is retained there, as is the sparse verifier mismatch report; neither is counted as a passing comparison.

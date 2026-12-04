@@ -106,6 +106,74 @@ bool extract_h264_sequence_header(IMFSample* sample, std::vector<BYTE>& header) 
     return found_sps && found_pps;
 }
 
+struct H264AccessUnitInspection {
+    bool parsed = false;
+    bool annex_b = false;
+    bool idr = false;
+    DWORD bytes = 0;
+};
+
+H264AccessUnitInspection inspect_h264_access_unit(IMFSample* sample) {
+    H264AccessUnitInspection result{};
+    if (!sample) return result;
+    ComPtr<IMFMediaBuffer> buffer;
+    if (FAILED(sample->ConvertToContiguousBuffer(&buffer)) || !buffer) return result;
+    BYTE* data = nullptr;
+    DWORD maximum = 0, current = 0;
+    if (FAILED(buffer->Lock(&data, &maximum, &current)) || !data) return result;
+    result.bytes = current;
+    auto nal_type = [](BYTE value) { return static_cast<BYTE>(value & 0x1f); };
+
+    size_t first_start_length = 0;
+    if (current >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 1 &&
+        current > 4 && nal_type(data[4]) > 0 && nal_type(data[4]) < 24) {
+        first_start_length = 4;
+    } else if (current >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 1 &&
+               nal_type(data[3]) > 0 && nal_type(data[3]) < 24) {
+        first_start_length = 3;
+    }
+    if (first_start_length != 0) {
+        result.parsed = true;
+        result.annex_b = true;
+        size_t offset = first_start_length;
+        if (nal_type(data[offset]) == 5) result.idr = true;
+        while (offset + 3 < current) {
+            size_t code_length = 0;
+            if (data[offset] == 0 && data[offset + 1] == 0 && data[offset + 2] == 1) {
+                code_length = 3;
+            } else if (offset + 4 < current && data[offset] == 0 && data[offset + 1] == 0 &&
+                       data[offset + 2] == 0 && data[offset + 3] == 1) {
+                code_length = 4;
+            }
+            if (code_length != 0) {
+                const size_t nal = offset + code_length;
+                if (nal < current && nal_type(data[nal]) == 5) result.idr = true;
+                offset = nal;
+            } else {
+                ++offset;
+            }
+        }
+    } else {
+        // Media Foundation H.264 samples are commonly length-prefixed. This
+        // probe's negotiated sequence header specifies a four-byte NAL length.
+        size_t offset = 0;
+        bool valid = current >= 4;
+        while (valid && offset + 4 <= current) {
+            const uint32_t length = (static_cast<uint32_t>(data[offset]) << 24) |
+                (static_cast<uint32_t>(data[offset + 1]) << 16) |
+                (static_cast<uint32_t>(data[offset + 2]) << 8) |
+                static_cast<uint32_t>(data[offset + 3]);
+            offset += 4;
+            if (length == 0 || length > current - offset) { valid = false; break; }
+            if (nal_type(data[offset]) == 5) result.idr = true;
+            offset += length;
+        }
+        result.parsed = valid && offset == current;
+    }
+    buffer->Unlock();
+    return result;
+}
+
 HRESULT write_fragmented_media(const std::wstring& path,
                                     IMFMediaType* encoder_output_type,
                                     const std::vector<BYTE>& sequence_header,
@@ -725,7 +793,8 @@ bool run_live_fragmented_probe(const std::wstring& output_path,
                                const std::wstring& checkpoint_marker,
                                const std::wstring& checkpoint_status,
                                bool float_audio, int64_t pause_at_pts,
-                               uint32_t pause_duration_ms) {
+                               uint32_t pause_duration_ms,
+                               uint32_t keyframe_interval_ms) {
     ComPtr<IMFMediaType> output_type;
     HRESULT type_hr = encoder.output_media_type_for_probe(&output_type);
     if (FAILED(type_hr) || !output_type) {
@@ -748,6 +817,10 @@ bool run_live_fragmented_probe(const std::wstring& output_path,
     int64_t next_audio_pts = 0;
     uint32_t video_outputs = 0, audio_inputs = 0, input_frames = 0;
     uint64_t texture_time_us = 0, encoder_submit_time_us = 0, capacity_wait_time_us = 0;
+    uint64_t keyframe_requests = 0, requested_keyframes_with_api_success = 0;
+    uint64_t requested_keyframes_with_idr = 0, observed_idr_count = 0;
+    uint64_t cleanpoint_true_count = 0, cleanpoint_missing_count = 0;
+    std::vector<int64_t> idr_pts;
     auto fail_probe = [&](const wchar_t* message) {
         std::wcerr << message << L"\n";
         encoder.shutdown();
@@ -828,6 +901,36 @@ bool run_live_fragmented_probe(const std::wstring& output_path,
     };
     auto accept_output = [&](sr::VideoEncoder::AsyncEncodedOutput output) {
         if (!output.sample || output.pts <= last_video_output_pts) return false;
+        const auto access_unit = inspect_h264_access_unit(output.sample.Get());
+        UINT32 clean_point = 0;
+        const HRESULT clean_point_hr = output.sample->GetUINT32(
+            MFSampleExtension_CleanPoint, &clean_point);
+        if (SUCCEEDED(clean_point_hr) && clean_point != 0) ++cleanpoint_true_count;
+        if (FAILED(clean_point_hr)) ++cleanpoint_missing_count;
+        if (access_unit.idr) {
+            idr_pts.push_back(output.pts);
+            ++observed_idr_count;
+            if (output.force_keyframe_requested) ++requested_keyframes_with_idr;
+        }
+        if (output.force_keyframe_requested && SUCCEEDED(output.force_keyframe_query_hr) &&
+            SUCCEEDED(output.force_keyframe_set_hr)) ++requested_keyframes_with_api_success;
+        if (output.force_keyframe_requested || access_unit.idr ||
+            (SUCCEEDED(clean_point_hr) && clean_point != 0)) {
+        std::wcout << L"event=keyframe_observation frame_id=" << output.frame_id
+                   << L" pts_100ns=" << output.pts
+                   << L" request=" << (output.force_keyframe_requested ? 1 : 0)
+                   << L" codecapi_attempts=" << output.force_keyframe_attempts
+                   << L" codecapi_query_hr=0x" << std::hex
+                   << static_cast<unsigned>(output.force_keyframe_query_hr)
+                   << L" codecapi_set_hr=0x" << static_cast<unsigned>(output.force_keyframe_set_hr)
+                   << std::dec << L" h264_parsed=" << (access_unit.parsed ? 1 : 0)
+                   << L" annex_b=" << (access_unit.annex_b ? 1 : 0)
+                   << L" idr_nal=" << (access_unit.idr ? 1 : 0)
+                   << L" cleanpoint_hr=0x" << std::hex
+                   << static_cast<unsigned>(clean_point_hr) << std::dec
+                   << L" cleanpoint=" << (SUCCEEDED(clean_point_hr) ? clean_point : 0)
+                   << L" sample_bytes=" << access_unit.bytes << std::endl;
+        }
         int64_t output_duration = 0;
         if (FAILED(output.sample->GetSampleDuration(&output_duration)) || output_duration <= 0 ||
             !queue_reorder({output.pts, output_duration, true, std::move(output.sample)})) return false;
@@ -846,6 +949,8 @@ bool run_live_fragmented_probe(const std::wstring& output_path,
     const auto media_clock_start = std::chrono::steady_clock::now();
     std::chrono::steady_clock::duration paused_wall_time{};
     bool pause_inserted = false;
+    int64_t next_keyframe_request_pts = keyframe_interval_ms > 0
+        ? static_cast<int64_t>(keyframe_interval_ms) * 10'000 : (std::numeric_limits<int64_t>::max)();
     for (const auto& frame : schedule) {
         if (!pause_inserted && pause_at_pts >= 0 && frame.pts >= pause_at_pts && pause_duration_ms > 0) {
             std::this_thread::sleep_for(std::chrono::milliseconds(pause_duration_ms));
@@ -875,6 +980,17 @@ bool run_live_fragmented_probe(const std::wstring& output_path,
         auto slot = std::make_shared<sr::TextureSurfaceSlot>();
         auto lease = std::make_shared<sr::TextureSurfaceLease>(slot);
         ComPtr<IMFSample> synchronous_output;
+        if (keyframe_interval_ms > 0 && frame.pts >= next_keyframe_request_pts) {
+            const uint64_t expected_frame_id = static_cast<uint64_t>(input_frames) + 1;
+            ++keyframe_requests;
+            std::wcout << L"event=keyframe_request expected_frame_id=" << expected_frame_id
+                       << L" requested_pts_100ns=" << frame.pts
+                       << L" interval_ms=" << keyframe_interval_ms << std::endl;
+            encoder.request_keyframe();
+            do {
+                next_keyframe_request_pts += static_cast<int64_t>(keyframe_interval_ms) * 10'000;
+            } while (next_keyframe_request_pts <= frame.pts);
+        }
         const auto submit_begin = std::chrono::steady_clock::now();
         if (!encoder.encode_frame_vfr_probe(texture.Get(), frame.pts, frame.duration,
                                              synchronous_output, std::move(lease))) {
@@ -909,6 +1025,9 @@ bool run_live_fragmented_probe(const std::wstring& output_path,
         return fail_probe(L"Live probe failed to submit the final ordered media tail.");
     encoder.shutdown();
     const auto writer_ok = writer.finish();
+    int64_t max_idr_gap_100ns = 0;
+    for (size_t i = 1; i < idr_pts.size(); ++i)
+        max_idr_gap_100ns = (std::max)(max_idr_gap_100ns, idr_pts[i] - idr_pts[i - 1]);
     std::wcout << L"event=live_fragmented_probe_summary input_frames=" << input_frames
                << L" video_outputs=" << video_outputs << L" pcm_blocks=" << audio_inputs
                << L" reorder_high_packets=" << reorder_high_packets
@@ -918,6 +1037,14 @@ bool run_live_fragmented_probe(const std::wstring& output_path,
                << L" texture_create_update_total_us=" << texture_time_us
                << L" encoder_submit_total_us=" << encoder_submit_time_us
                << L" encoder_capacity_wait_total_us=" << capacity_wait_time_us
+               << L" keyframe_interval_ms=" << keyframe_interval_ms
+               << L" keyframe_requests=" << keyframe_requests
+               << L" keyframe_api_success=" << requested_keyframes_with_api_success
+               << L" requested_keyframes_with_idr=" << requested_keyframes_with_idr
+               << L" observed_idr_count=" << observed_idr_count
+               << L" max_idr_gap_100ns=" << max_idr_gap_100ns
+               << L" cleanpoint_true=" << cleanpoint_true_count
+               << L" cleanpoint_missing=" << cleanpoint_missing_count
                << L" writer_success=" << (writer_ok ? 1 : 0) << L"\n";
     return writer_ok;
 }
@@ -969,6 +1096,7 @@ int wmain(int argc, wchar_t** argv) {
     bool fragmented_live = false;
     bool fragmented_live_sparse = false;
     bool fragmented_live_float_audio = false;
+    uint32_t keyframe_interval_ms = 0;
     int64_t pause_at_pts = -1;
     uint32_t pause_duration_ms = 0;
     bool use_existing_sink_stream = false;
@@ -978,6 +1106,7 @@ int wmain(int argc, wchar_t** argv) {
                       L"[--fragmented-video-only] [--fragmented-existing-track] "
                       L"[--fragmented-with-audio] [--fragmented-av-markers] [--fragmented-live] "
                       L"[--fragmented-live-sparse] [--fragmented-live-float32] "
+                      L"[--keyframe-interval-ms 1000|2000] "
                       L"[--pause-at-ms N --pause-duration-ms N]\n";
         return 2;
     }
@@ -1032,6 +1161,12 @@ int wmain(int argc, wchar_t** argv) {
             fragmented_av_markers = true;
             use_existing_sink_stream = true;
             ++arg;
+        } else if (wcscmp(argv[arg], L"--keyframe-interval-ms") == 0 && arg + 1 < argc) {
+            wchar_t* end = nullptr;
+            const auto parsed = wcstoul(argv[arg + 1], &end, 10);
+            if (!end || *end || (parsed != 1000 && parsed != 2000)) return 2;
+            keyframe_interval_ms = static_cast<uint32_t>(parsed);
+            arg += 2;
         } else if ((wcscmp(argv[arg], L"--pause-at-ms") == 0 ||
                     wcscmp(argv[arg], L"--pause-duration-ms") == 0) && arg + 1 < argc) {
             const bool is_at = wcscmp(argv[arg], L"--pause-at-ms") == 0;
@@ -1046,6 +1181,7 @@ int wmain(int argc, wchar_t** argv) {
     const bool has_checkpoint = checkpoint_after_video_written != 0;
     if (has_checkpoint != (!checkpoint_marker.empty() && !checkpoint_status.empty())) return 2;
     if (use_existing_sink_stream && !fragmented_video_only) return 2;
+    if (keyframe_interval_ms > 0 && (!fragmented_live || !fragmented_live_sparse)) return 2;
     uint32_t refresh_ms = 0;
     if (!parse_refresh_ms(argv[2], refresh_ms)) {
         std::wcerr << L"Refresh interval must be 17, 250, 500, 1000, or 2000 ms.\n";
@@ -1108,11 +1244,13 @@ int wmain(int argc, wchar_t** argv) {
                    << (fragmented_live_sparse ? L"sparse" : L"dense")
                    << L" audio_format=" << (fragmented_live_float_audio ? L"float32" : L"int16")
                    << L" input_frames=" << schedule.size() << L" pause_at_pts_100ns="
-                   << pause_at_pts << L" pause_duration_ms=" << pause_duration_ms << L"\n";
+                   << pause_at_pts << L" pause_duration_ms=" << pause_duration_ms
+                   << L" keyframe_interval_ms=" << keyframe_interval_ms << L"\n";
         const bool ok = run_live_fragmented_probe(output_path, schedule, encoder,
             hardware.d3d_device.Get(), hardware.d3d_context.Get(),
             checkpoint_after_video_written, checkpoint_marker, checkpoint_status,
-            fragmented_live_float_audio, pause_at_pts, pause_duration_ms);
+            fragmented_live_float_audio, pause_at_pts, pause_duration_ms,
+            keyframe_interval_ms);
         if (!ok) {
             std::wcerr << L"Live incremental fragmented MP4 probe failed.\n";
             return 18;

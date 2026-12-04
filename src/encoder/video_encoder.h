@@ -168,6 +168,10 @@ public:
         int64_t pts = 0;
         bool synthetic = false;
 #ifdef SR_LOCAL_VFR_PROBE
+        bool force_keyframe_requested = false;
+        HRESULT force_keyframe_query_hr = E_NOTIMPL;
+        HRESULT force_keyframe_set_hr = E_NOTIMPL;
+        uint32_t force_keyframe_attempts = 0;
         int64_t mft_pts_before_normalization = -1;
         int64_t mft_duration_before_normalization = -1;
         HRESULT mft_pts_hr = E_PENDING;
@@ -200,6 +204,11 @@ private:
         bool synthetic = false;
         bool require_output_identity = false;
         bool force_keyframe = false;
+#ifdef SR_LOCAL_VFR_PROBE
+        HRESULT force_keyframe_query_hr = E_NOTIMPL;
+        HRESULT force_keyframe_set_hr = E_NOTIMPL;
+        uint32_t force_keyframe_attempts = 0;
+#endif
         bool was_deferred = false;
         std::chrono::steady_clock::time_point queued_at{};
     };
@@ -273,6 +282,12 @@ private:
         bool synthetic = false;
         bool require_output_identity = false;
         std::chrono::steady_clock::time_point accepted_at{};
+#ifdef SR_LOCAL_VFR_PROBE
+        bool force_keyframe_requested = false;
+        HRESULT force_keyframe_query_hr = E_NOTIMPL;
+        HRESULT force_keyframe_set_hr = E_NOTIMPL;
+        uint32_t force_keyframe_attempts = 0;
+#endif
     };
     std::deque<AcceptedFrameMetadata> async_pending_frames_;
     std::atomic<ULONGLONG> last_output_tick_ms_{ 0 };

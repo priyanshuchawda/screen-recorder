@@ -760,6 +760,12 @@ void VideoEncoder::async_worker_loop() {
                 encoded.frame_id = metadata.frame_id;
                 encoded.pts = metadata.pts;
                 encoded.synthetic = metadata.synthetic;
+#ifdef SR_LOCAL_VFR_PROBE
+                encoded.force_keyframe_requested = metadata.force_keyframe_requested;
+                encoded.force_keyframe_query_hr = metadata.force_keyframe_query_hr;
+                encoded.force_keyframe_set_hr = metadata.force_keyframe_set_hr;
+                encoded.force_keyframe_attempts = metadata.force_keyframe_attempts;
+#endif
                 const auto latency_us = std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now() - metadata.accepted_at).count();
                 async_accept_to_output_us_.record(static_cast<uint64_t>((std::max)(0LL, latency_us)));
@@ -790,11 +796,19 @@ void VideoEncoder::async_worker_loop() {
                 if (input.force_keyframe) {
                     ComPtr<ICodecAPI> codec_api;
                     const HRESULT query_hr = mft_->QueryInterface(IID_PPV_ARGS(&codec_api));
+#ifdef SR_LOCAL_VFR_PROBE
+                    ++input.force_keyframe_attempts;
+                    input.force_keyframe_query_hr = query_hr;
+                    input.force_keyframe_set_hr = FAILED(query_hr) ? query_hr : E_PENDING;
+#endif
                     if (SUCCEEDED(query_hr)) {
                         VARIANT value{};
                         value.vt = VT_UI4;
                         value.ulVal = 1;
                         const HRESULT keyframe_hr = codec_api->SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &value);
+#ifdef SR_LOCAL_VFR_PROBE
+                        input.force_keyframe_set_hr = keyframe_hr;
+#endif
                         if (FAILED(keyframe_hr)) SR_LOG_WARN(L"Forcing encoder keyframe failed: 0x%08X", keyframe_hr);
                     }
                 }
@@ -816,10 +830,20 @@ void VideoEncoder::async_worker_loop() {
                         notify_pipeline(PipelineWakeSource::EncoderInputCapacity);
                     }
                     try {
-                        async_pending_frames_.push_back({ input.frame_id, input.pts,
-                                                          input.duration_100ns, input.synthetic,
-                                                          input.require_output_identity,
-                                                          std::chrono::steady_clock::now() });
+                        AcceptedFrameMetadata metadata{};
+                        metadata.frame_id = input.frame_id;
+                        metadata.pts = input.pts;
+                        metadata.duration_100ns = input.duration_100ns;
+                        metadata.synthetic = input.synthetic;
+                        metadata.require_output_identity = input.require_output_identity;
+                        metadata.accepted_at = std::chrono::steady_clock::now();
+#ifdef SR_LOCAL_VFR_PROBE
+                        metadata.force_keyframe_requested = input.force_keyframe;
+                        metadata.force_keyframe_query_hr = input.force_keyframe_query_hr;
+                        metadata.force_keyframe_set_hr = input.force_keyframe_set_hr;
+                        metadata.force_keyframe_attempts = input.force_keyframe_attempts;
+#endif
+                        async_pending_frames_.push_back(std::move(metadata));
                     } catch (...) {
                         // ProcessInput accepted the sample. Preserve truthful
                         // accounting even if the metadata ledger cannot grow.

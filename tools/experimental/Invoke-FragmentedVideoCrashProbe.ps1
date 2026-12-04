@@ -8,6 +8,7 @@ param(
     [switch] $LiveIncremental,
     [switch] $SparseAdaptive,
     [switch] $FloatAudio32,
+    [ValidateSet(0, 1000, 2000)] [int] $KeyframeIntervalMilliseconds = 0,
     [ValidateRange(0, 1000000)] [int] $PauseAtMilliseconds = 0,
     [ValidateRange(0, 1000000)] [int] $PauseDurationMilliseconds = 0,
     [switch] $ExpectNaturalExit,
@@ -15,6 +16,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if ($KeyframeIntervalMilliseconds -gt 0 -and (-not $LiveIncremental -or -not $SparseAdaptive)) {
+    throw 'Keyframe interval comparison is only valid for the live sparse probe.'
+}
 $probe = (Resolve-Path -LiteralPath $ProbePath).Path
 $outDir = [IO.Path]::GetFullPath($OutputDirectory)
 [IO.Directory]::CreateDirectory($outDir) | Out-Null
@@ -45,6 +49,9 @@ if ($LiveIncremental) {
     $probeArguments = @('--refresh-ms', '17', $partial, '--fragmented-live')
     if ($SparseAdaptive) { $probeArguments += '--fragmented-live-sparse' }
     if ($FloatAudio32) { $probeArguments += '--fragmented-live-float32' }
+    if ($KeyframeIntervalMilliseconds -gt 0) {
+        $probeArguments += @('--keyframe-interval-ms', [string]$KeyframeIntervalMilliseconds)
+    }
     if ($PauseDurationMilliseconds -gt 0) {
         if ($PauseAtMilliseconds -le 0) { throw 'PauseDurationMilliseconds requires PauseAtMilliseconds.' }
         $probeArguments += @('--pause-at-ms', [string]$PauseAtMilliseconds,
@@ -127,6 +134,9 @@ if (Test-Path -LiteralPath $statusPath) {
 
 $ffprobeResult = $null
 $decodeExitCode = $null
+$fragmentRecovery = $null
+$fragmentRecoveryExitCode = $null
+$fragmentRecoveryError = $null
 if ($size -gt 0) {
     Copy-Item -LiteralPath $partial -Destination $verificationCopy
     $ffprobe = Get-Command ffprobe.exe -ErrorAction Stop
@@ -142,7 +152,7 @@ if ($size -gt 0) {
     if ($ffprobeExit -eq 0) {
         $parsedStreams = $ffprobeResult | ConvertFrom-Json
         $packetOutput = & $ffprobe.Source -v error -show_packets -show_entries `
-            'packet=stream_index,pts,dts,duration' -of json $verificationCopy 2>&1
+            'packet=stream_index,pts,dts,duration,flags,pos,size' -of json $verificationCopy 2>&1
         $packetProbeExit = $LASTEXITCODE
         if ($packetProbeExit -eq 0) {
             $packetsJson = ($packetOutput | Out-String) | ConvertFrom-Json
@@ -168,6 +178,9 @@ if ($size -gt 0) {
                     last_pts = if ($packets.Count) { $packets[-1].pts } else { $null }
                     first_dts = if ($packets.Count) { $packets[0].dts } else { $null }
                     last_dts = if ($packets.Count) { $packets[-1].dts } else { $null }
+                    key_packet_count = @($packets | Where-Object { $_.flags -match 'K' }).Count
+                    key_packet_pts = @($packets | Where-Object { $_.flags -match 'K' } |
+                        ForEach-Object { $_.pts })
                 }
             }
         } else { $packetsJson = $null }
@@ -204,7 +217,60 @@ if ($size -gt 0) {
     }
     [IO.File]::WriteAllText((Join-Path $copyDir "$stem.ffmpeg.txt"),
         ($decodeOutput | Out-String), [Text.UTF8Encoding]::new($false))
+    $python = Get-Command python.exe -ErrorAction Stop
+    $recoveryScript = Join-Path $PSScriptRoot 'recover_fragmented_mp4_copy.py'
+    $recoveredCopy = Join-Path $copyDir "$stem.recovered.mp4"
+    $recoveryReportPath = Join-Path $copyDir "$stem.recovery.json"
+    $recoveryOutput = & $python.Source $recoveryScript $verificationCopy $recoveredCopy `
+        --report $recoveryReportPath --ffprobe $ffprobe.Source --ffmpeg $ffmpeg.Source 2>&1
+    $fragmentRecoveryExitCode = $LASTEXITCODE
+    if (Test-Path -LiteralPath $recoveryReportPath) {
+        $fragmentRecovery = Get-Content -LiteralPath $recoveryReportPath -Raw | ConvertFrom-Json
+    } elseif ($fragmentRecoveryExitCode -ne 0) {
+        $fragmentRecoveryError = ($recoveryOutput | Out-String).Trim()
+    }
+    if ($fragmentRecoveryExitCode -eq 0 -and $null -ne $fragmentRecovery -and $null -ne $packetsJson) {
+        $videoStream = $parsedStreams.streams | Where-Object codec_type -eq 'video' | Select-Object -First 1
+        $fragmentCorrelation = @()
+        foreach ($fragment in $fragmentRecovery.fragments) {
+            $payloadBegin = [int64]$fragment.end_offset - [int64]$fragment.mdat_payload_bytes
+            $fragmentPackets = @($packetsJson.packets | Where-Object {
+                [int]$_.stream_index -eq [int]$videoStream.index -and
+                $_.pos -ne $null -and [int64]$_.pos -ge $payloadBegin -and
+                [int64]$_.pos -lt [int64]$fragment.end_offset
+            })
+            $fragmentCorrelation += [pscustomobject]@{
+                moof_offset = [int64]$fragment.moof_offset
+                mdat_offset = [int64]$fragment.mdat_offset
+                payload_begin = $payloadBegin
+                end_offset = [int64]$fragment.end_offset
+                video_packet_count = $fragmentPackets.Count
+                ffprobe_key_packet_pts = @($fragmentPackets | Where-Object { $_.flags -match 'K' } |
+                    ForEach-Object { $_.pts })
+            }
+        }
+        $fragmentRecovery | Add-Member -NotePropertyName video_fragment_packet_correlation `
+            -NotePropertyValue $fragmentCorrelation -Force
+        $fragmentRecovery | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $recoveryReportPath -Encoding utf8
+    }
 } else { $ffprobeExit = $null }
+
+$keyframeRequests = @()
+$keyframeObservations = @()
+foreach ($line in ($stdout -split "`r?`n")) {
+    if ($line -notmatch '^event=keyframe_(request|observation)\s+') { continue }
+    $eventType = $Matches[1]
+    $record = [ordered]@{ event = "keyframe_$eventType" }
+    foreach ($match in [regex]::Matches($line, '(?<name>[A-Za-z0-9_]+)=(?<value>\S+)')) {
+        $name = $match.Groups['name'].Value
+        if ($record.Contains($name)) { continue }
+        $value = $match.Groups['value'].Value
+        if ($value -match '^\d+$') { $record[$name] = [int64]$value }
+        else { $record[$name] = $value }
+    }
+    if ($eventType -eq 'request') { $keyframeRequests += [pscustomobject]$record }
+    else { $keyframeObservations += [pscustomobject]$record }
+}
 
 $report = [ordered]@{
     recorded_at = [DateTime]::Now.ToString('o')
@@ -215,6 +281,9 @@ $report = [ordered]@{
     marker_mode = [bool]($WithMarkers -or $LiveIncremental)
     live_incremental = [bool]$LiveIncremental
     sparse_adaptive = [bool]$SparseAdaptive
+    keyframe_interval_milliseconds = $KeyframeIntervalMilliseconds
+    keyframe_requests = $keyframeRequests
+    keyframe_observations = $keyframeObservations
     float_audio_32 = [bool]$FloatAudio32
     pause_at_milliseconds = $PauseAtMilliseconds
     pause_duration_milliseconds = $PauseDurationMilliseconds
@@ -240,6 +309,9 @@ $report = [ordered]@{
     ffprobe_version = $ffprobeVersion
     packet_probe_exit_code = $packetProbeExit
     stream_packet_summary = $streamSummary
+    fragment_recovery_exit_code = $fragmentRecoveryExitCode
+    fragment_recovery = $fragmentRecovery
+    fragment_recovery_error = $fragmentRecoveryError
     ffprobe_json = $ffprobeResult
     frame_probe_exit_code = $frameProbeExit
     decoded_frame_summary = $frameSummary
