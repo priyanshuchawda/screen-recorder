@@ -307,3 +307,40 @@ transition smokes observed AC-to-battery in Normal/CFR and battery-to-AC in
 adaptive mode. The Normal/CFR workload and media checks passed; the adaptive
 workload missed 199 updates and remains partial evidence. See
 `M5_POWER_AWARE_OPTIMIZATION_PLAN.md` for exact transition timing and limitations.
+
+## M5.4.2 integrated Quick Sync low-latency comparison (2026-12-04)
+
+The bounded 720p60 CFR comparison used the same H.264 Quick Sync profile
+(5 Mbps, loopback-only scheduled markers), continuous-motion workload, AC /
+Balanced, and Windows Energy Saver off. The user minimized other apps before
+the final captures. The low-latency-on run completed all 1,800 workload updates,
+passed packet, boundary and full-decode verification, and matched 15/15 decoded
+marker pairs with a 13.333 ms maximum decoded-content A/V offset. It used
+AVLowLatencyMode=true, successfully set and read back from the Intel Quick Sync
+MFT. Its 30.672 s process interval used 11.984 s CPU; the encoder accepted-to-
+output P95 was 8.192 ms. The file was 18,983,826 bytes.
+
+The low-latency-off run also completed all 1,800 workload updates, had no
+scheduled deadline misses, passed independent packet/boundary checks and full
+decode, and set/read back AVLowLatencyMode=false. However, its decoded marker
+pair 5 was 70 ms audio-after-video, exceeding the unchanged 40 ms limit; the
+other 14 pairs were within the limit. Its accepted-to-output P95 was 32.768 ms.
+The file was 18,876,129 bytes, and process CPU was 11.563 s over 30.641 s.
+This is a valid preserved failure, not an accepted comparison result.
+
+During verification, the low-latency-on file exposed one decoded visual marker
+flash with a single below-threshold frame followed by a one-frame rebound,
+which the previous transition detector counted twice. The verifier now bridges
+only an isolated one-frame gap; a focused regression fixture passes, the
+recording then verifies 15/15 visual and audio markers, and the 40 ms A/V
+criterion is unchanged. Python verifier self-tests pass 28/28.
+
+The two recordings have different embedded source-commit provenance and
+executable hashes because the verifier/runner correction was committed between
+them. Therefore the small apparent CPU and file-size differences are
+descriptive only and do not establish a matched performance gain. The single
+70 ms outlier also does not prove that disabling low latency caused the offset.
+Given the candidate's A/V acceptance failure and its higher output latency, the
+production Quick Sync low-latency setting remains enabled. No energy benefit is
+established. Raw MP4s, sidecars and runner reports remain outside Git under
+`%LOCALAPPDATA%\Temp\ScreenRecorder-M5-QSV-Integrated-20261204-103530`.
