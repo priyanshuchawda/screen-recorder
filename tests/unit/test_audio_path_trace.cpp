@@ -106,3 +106,35 @@ TEST(AudioPathTraceBufferTest, RejectsUnboundedOrZeroRollingConfiguration) {
     EXPECT_FALSE(trace.configure(2, 0));
     EXPECT_EQ(trace.storage_capacity(), 0u);
 }
+
+TEST(AudioPathTraceBufferTest, SnapshotHandlesEmptyAndStartupOnlyRanges) {
+    sr::AudioPathTraceBuffer trace;
+    ASSERT_TRUE(trace.configure(128, 16));
+    EXPECT_TRUE(trace.snapshot().empty());
+    for (uint64_t i = 0; i < 127; ++i) trace.append({});
+    EXPECT_EQ(trace.snapshot().size(), 127u);
+    trace.append({});
+    const auto exact_startup = trace.snapshot();
+    ASSERT_EQ(exact_startup.size(), 128u);
+    EXPECT_EQ(exact_startup.front().sequence, 0u);
+    EXPECT_EQ(exact_startup.back().sequence, 127u);
+    trace.append({});
+    const auto first_rolling = trace.snapshot();
+    ASSERT_EQ(first_rolling.size(), 129u);
+    EXPECT_EQ(first_rolling.back().sequence, 128u);
+}
+
+TEST(AudioPathTraceBufferTest, FirstIncidentFreezesRecentHistoryAndCountsLaterRecords) {
+    sr::AudioPathTraceBuffer trace;
+    ASSERT_TRUE(trace.configure(2, 3));
+    for (int i = 0; i < 7; ++i) trace.append({});
+    ASSERT_TRUE(trace.freeze_first_incident());
+    EXPECT_FALSE(trace.freeze_first_incident());
+    for (int i = 0; i < 5; ++i) trace.append({});
+    const auto snapshot = trace.snapshot();
+    ASSERT_EQ(snapshot.size(), 5u);
+    EXPECT_EQ(snapshot[0].sequence, 0u);
+    EXPECT_EQ(snapshot[2].sequence, 4u);
+    EXPECT_EQ(snapshot.back().sequence, 6u);
+    EXPECT_EQ(trace.discarded_after_incident(), 5u);
+}

@@ -19,6 +19,7 @@
 #include "controller/session_machine.h"
 #include "controller/adaptive_encoder_drain_state.h"
 #include "controller/recording_outcome.h"
+#include "controller/recording_drain_policy.h"
 #include "controller/encoder_backpressure_metrics.h"
 #include "encoder/encoder_probe.h"
 #include "encoder/power_mode.h"      // T042
@@ -257,7 +258,7 @@ private:
     std::atomic<uint32_t> audio_write_failures_{ 0 };
     std::atomic<uint32_t> audio_source_start_failures_{ 0 };
     AudioMixerStats audio_mixer_stats_{}; // written by encode worker; read after join
-    std::atomic<bool> output_failure_reported_{ false };
+    RecordingDrainPolicy recording_drain_policy_;
     std::atomic<bool> stopping_from_pause_{ false };
     std::atomic<uint32_t> pipeline_stall_events_{ 0 };
     std::atomic<RecordingOutcome> last_recording_outcome_{ RecordingOutcome::NotRun };

@@ -2,6 +2,7 @@
 // T016: Start -> init engines -> run capture->encode->mux loop -> Stop -> finalize
 
 #include "controller/session_controller.h"
+#include "controller/recording_drain_policy.h"
 #include "controller/audio_write_schedule.h"
 #include "controller/recording_outcome.h"
 #include "capture/capture_engine.h"
@@ -484,7 +485,7 @@ bool SessionController::start() {
     audio_write_failures_.store(0, std::memory_order_relaxed);
     audio_source_start_failures_.store(0, std::memory_order_relaxed);
     audio_mixer_stats_ = {};
-    output_failure_reported_.store(false, std::memory_order_relaxed);
+    recording_drain_policy_.reset();
     stopping_from_pause_.store(false, std::memory_order_relaxed);
     audio_written_.store(0,  std::memory_order_relaxed);
     gpu_memory_sample_available_.store(false, std::memory_order_relaxed);
@@ -671,7 +672,9 @@ bool SessionController::stop() {
             std::to_wstring(health.event_wait_errors) + L" last_event_wait_error=" +
             std::to_wstring(health.last_event_wait_error) + L" get_buffer_errors=" +
             std::to_wstring(health.get_buffer_errors) + L" last_get_buffer_hresult=" +
-            std::to_wstring(health.last_get_buffer_hresult) + L" started_at_tick_ms=" +
+            std::to_wstring(health.last_get_buffer_hresult) + L" release_buffer_errors=" +
+            std::to_wstring(health.release_buffer_errors) + L" last_release_buffer_hresult=" +
+            std::to_wstring(health.last_release_buffer_hresult) + L" started_at_tick_ms=" +
             std::to_wstring(health.started_at_tick_ms) + L" last_packet_activity_tick_ms=" +
             std::to_wstring(health.last_packet_activity_tick_ms) + L" last_packet_arrival_qpc_ticks=" +
             std::to_wstring(health.last_packet_arrival_qpc_ticks) + L" last_device_qpc_position_100ns=" +
@@ -874,7 +877,7 @@ bool SessionController::stop() {
                 report_recording_loss(L"adaptive_output_bypassed_coordinator");
                 continue;
             }
-            if (output_failure_reported_.load(std::memory_order_acquire)) {
+            if (!recording_drain_policy_.can_drain_accepted_output()) {
                 video_unsubmitted_frames_.fetch_add(1, std::memory_order_relaxed);
                 continue;
             }
@@ -1077,7 +1080,7 @@ bool SessionController::stop() {
     diagnostics_stop.writer_invalid_sample_rejections = writer_final.invalid_sample_rejections;
     diagnostics_stop.writer_drain_timed_out = writer_final.writer_drain_timed_out;
     diagnostics_stop.terminal_pipeline_failures =
-        output_failure_reported_.load(std::memory_order_acquire) ? 1u : 0u;
+        recording_drain_policy_.incomplete() ? 1u : 0u;
     diagnostics_stop.audio_source_start_failures = audio_source_start_failures_.load();
     diagnostics_stop.audio_mixer_dropped_packets = audio_mixer_stats_.dropped_packets;
     diagnostics_stop.audio_mixer_rejected_packets = audio_mixer_stats_.rejected_packets;
@@ -1982,7 +1985,9 @@ void SessionController::encode_loop() {
                     std::wstring(source) + L" worker_state=failed terminal_error=" +
                     std::to_wstring(health.terminal_error) + L" event_wait_errors=" +
                     std::to_wstring(health.event_wait_errors) + L" get_buffer_errors=" +
-                    std::to_wstring(health.get_buffer_errors) + L" capture_packets=" +
+                    std::to_wstring(health.get_buffer_errors) + L" release_buffer_errors=" +
+                    std::to_wstring(health.release_buffer_errors) + L" last_release_buffer_hresult=" +
+                    std::to_wstring(health.last_release_buffer_hresult) + L" capture_packets=" +
                     std::to_wstring(health.capture_packets));
                 reported = true;
                 report_recording_loss(L"audio_capture_worker", source);
@@ -2067,7 +2072,7 @@ void SessionController::encode_loop() {
     };
     auto account_video_write = [this, &write_video_timed](IMFSample* sample, bool synthetic,
                                                            uint64_t frame_id = 0) {
-        if (output_failure_reported_.load(std::memory_order_acquire)) return false;
+        if (!recording_drain_policy_.can_drain_accepted_output()) return false;
         if (!sample) return false;
         if (write_video_timed(sample)) {
             frames_encoded_.fetch_add(1, std::memory_order_relaxed);
@@ -2093,7 +2098,7 @@ void SessionController::encode_loop() {
                                &async_writer_failure_reported]() {
         VideoEncoder::AsyncEncodedOutput output;
         while (encoder_->try_pop_async_output(output)) {
-            if (output_failure_reported_.load(std::memory_order_acquire)) {
+            if (!recording_drain_policy_.can_drain_accepted_output()) {
                 video_unsubmitted_frames_.fetch_add(1, std::memory_order_relaxed);
                 continue;
             }
@@ -2174,7 +2179,7 @@ void SessionController::encode_loop() {
     auto write_mixed_audio = [this, &acquire_audio_sample, &write_audio_timed,
                               &set_encode_diagnostics_stage](
                                  const MixedAudioBlock& mixed) {
-        if (output_failure_reported_.load(std::memory_order_acquire)) return false;
+        if (!recording_drain_policy_.can_drain_accepted_output()) return false;
         const auto preparation_failed = [this] {
             audio_write_failures_.fetch_add(1, std::memory_order_relaxed);
             report_recording_loss(L"audio_sample_preparation");
@@ -2255,7 +2260,7 @@ void SessionController::encode_loop() {
 
     // Interleave video and audio. Captures only update the pending image;
     // FixedFramePacer is the sole authority for video sample cadence.
-    while (!output_failure_reported_.load(std::memory_order_acquire) &&
+    while (!recording_drain_policy_.incomplete() &&
            (encode_running_.load(std::memory_order_acquire) ||
            !frame_queue_->empty() || !audio_queue_->empty() || !loopback_queue_->empty() ||
            pending_video_frame.has_value()))
@@ -2303,7 +2308,7 @@ void SessionController::encode_loop() {
 #endif
         apply_power_state_change();
         drain_async_outputs();
-        if (output_failure_reported_.load(std::memory_order_acquire)) break;
+        if (recording_drain_policy_.incomplete()) break;
         if (pacer_reset_requested_.exchange(false, std::memory_order_acq_rel)) {
             if (encoder_backpressure_metrics_.waiting()) {
                 encoder_backpressure_metrics_.resolve(
@@ -3141,7 +3146,7 @@ void SessionController::encode_loop() {
     // Capture is stopped before this thread is joined. Close the audio stream
     // at the same output boundary as video, padding a final partial interval
     // with bounded silence rather than ending at the last WASAPI packet.
-    if (!output_failure_reported_.load(std::memory_order_acquire)) {
+    if (recording_drain_policy_.can_drain_accepted_output()) {
         if (first_scheduled_pts >= 0) {
             const int64_t stop_session_pts = stop_cutoff_session_pts_.load(std::memory_order_acquire);
             const int64_t stop_media_pts = media_origin_session_pts >= 0 &&
@@ -3206,7 +3211,7 @@ void SessionController::notify_warning(const std::wstring& msg) {
 }
 
 void SessionController::report_recording_loss(const wchar_t* stage, const std::wstring& detail) {
-    if (output_failure_reported_.exchange(true, std::memory_order_acq_rel)) return;
+    if (!recording_drain_policy_.report_failure(stage)) return;
     diagnostics_.write_event(L"event=recording_loss stage=" + std::wstring(stage) +
                              (detail.empty() ? L"" : L" detail=" + detail));
     // Do not show a modal dialog while the recoverable queue is being drained.

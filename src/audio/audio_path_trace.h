@@ -95,16 +95,24 @@ public:
             return false;
         }
         count_ = 0;
+        discarded_after_incident_ = 0;
+        first_incident_frozen_ = false;
         return true;
     }
 
     void reset() noexcept {
         std::vector<AudioPathPacketTrace>().swap(records_);
         startup_capacity_ = rolling_capacity_ = count_ = 0;
+        discarded_after_incident_ = 0;
+        first_incident_frozen_ = false;
     }
 
     void append(AudioPathPacketTrace record) noexcept {
         if (records_.empty()) return;
+        if (first_incident_frozen_) {
+            ++discarded_after_incident_;
+            return;
+        }
         record.sequence = count_;
         if (count_ < startup_capacity_)
             records_[static_cast<size_t>(count_)] = record;
@@ -117,8 +125,9 @@ public:
     std::vector<AudioPathPacketTrace> snapshot() const {
         const size_t startup_count = static_cast<size_t>((std::min<uint64_t>(
             count_, startup_capacity_)));
-        const uint64_t rolling_start = (std::max<uint64_t>(startup_capacity_,
+        const uint64_t retained_rolling_start = (std::max<uint64_t>(startup_capacity_,
             count_ > rolling_capacity_ ? count_ - rolling_capacity_ : 0));
+        const uint64_t rolling_start = (std::min<uint64_t>(count_, retained_rolling_start));
         std::vector<AudioPathPacketTrace> result;
         result.reserve(startup_count + static_cast<size_t>(count_ - rolling_start));
         result.insert(result.end(), records_.begin(), records_.begin() +
@@ -135,6 +144,12 @@ public:
         const uint64_t retained_capacity = startup_capacity_ + rolling_capacity_;
         return count_ > retained_capacity ? count_ - retained_capacity : 0;
     }
+    bool freeze_first_incident() noexcept {
+        if (records_.empty() || first_incident_frozen_) return false;
+        first_incident_frozen_ = true;
+        return true;
+    }
+    uint64_t discarded_after_incident() const noexcept { return discarded_after_incident_; }
     uint64_t total() const noexcept { return count_; }
     size_t storage_capacity() const noexcept { return records_.size(); }
 
@@ -142,6 +157,8 @@ private:
     size_t startup_capacity_ = 0;
     size_t rolling_capacity_ = 0;
     uint64_t count_ = 0;
+    uint64_t discarded_after_incident_ = 0;
+    bool first_incident_frozen_ = false;
     std::vector<AudioPathPacketTrace> records_;
 };
 

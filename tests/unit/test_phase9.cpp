@@ -26,6 +26,7 @@
 #include "capture/capture_engine.h"   // T039 / T043
 #include "capture/capture_cadence.h"
 #include "controller/audio_write_schedule.h"
+#include "controller/recording_drain_policy.h"
 #include "audio/audio_engine.h"
 #include "storage/mux_writer.h"
 
@@ -877,6 +878,51 @@ TEST(AudioSourceHealthTest, SeparatesTerminalWasapiErrorsFromRecoverableBufferEr
     EXPECT_TRUE(sr::is_terminal_audio_capture_hresult(AUDCLNT_E_OUT_OF_ORDER));
     EXPECT_FALSE(sr::is_terminal_audio_capture_hresult(AUDCLNT_E_BUFFER_ERROR));
     EXPECT_FALSE(sr::is_terminal_audio_capture_hresult(AUDCLNT_E_BUFFER_OPERATION_PENDING));
+}
+
+TEST(AudioCaptureWorkerTerminationTest, TerminalGetBufferErrorLeavesOuterEventLoop) {
+    sr::AudioCaptureWorkerTermination termination;
+    unsigned outer_events = 0;
+    bool published = false;
+    while (outer_events < 3) {
+        ++outer_events;
+        // Model the worker's inner packet drain: a terminal GetBuffer result
+        // breaks this loop, then the shared decision controls the outer loop.
+        for (;;) {
+            termination.fail(static_cast<int32_t>(AUDCLNT_E_DEVICE_INVALIDATED));
+            break;
+        }
+        if (termination.should_exit_event_loop()) break;
+    }
+    if (termination.should_publish_failure(true)) published = true;
+    EXPECT_EQ(outer_events, 1u);
+    EXPECT_TRUE(published);
+    EXPECT_EQ(termination.error(), static_cast<int32_t>(AUDCLNT_E_DEVICE_INVALIDATED));
+    EXPECT_FALSE(termination.should_publish_failure(false));
+}
+
+TEST(AudioCaptureWorkerTerminationTest, RepeatedRecoverableErrorsEscalateButSingleErrorDoesNot) {
+    EXPECT_FALSE(sr::AudioSourceHealth::should_fail_capture_worker(false, 1));
+    EXPECT_FALSE(sr::AudioSourceHealth::should_fail_capture_worker(
+        false, sr::AudioSourceHealth::kMaxConsecutiveCaptureErrors - 1));
+    EXPECT_TRUE(sr::AudioSourceHealth::should_fail_capture_worker(
+        false, sr::AudioSourceHealth::kMaxConsecutiveCaptureErrors));
+    EXPECT_TRUE(sr::AudioSourceHealth::should_fail_capture_worker(true, 1));
+}
+
+TEST(RecordingDrainPolicyTest, UpstreamStopKeepsAcceptedOutputDrainEligible) {
+    sr::RecordingDrainPolicy policy;
+    EXPECT_TRUE(policy.should_admit_new_work());
+    EXPECT_TRUE(policy.can_drain_accepted_output());
+    EXPECT_TRUE(policy.report_failure(L"audio_capture_worker"));
+    EXPECT_TRUE(policy.incomplete());
+    EXPECT_FALSE(policy.should_admit_new_work());
+    EXPECT_TRUE(policy.can_drain_accepted_output());
+    EXPECT_FALSE(policy.report_failure(L"media_writer_worker"));
+    EXPECT_FALSE(policy.can_drain_accepted_output());
+    policy.reset();
+    EXPECT_FALSE(policy.incomplete());
+    EXPECT_TRUE(policy.can_drain_accepted_output());
 }
 
 TEST(AudioSourceHealthTest, PacketActivityRestartsStarvationDeadline) {

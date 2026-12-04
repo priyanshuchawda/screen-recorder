@@ -131,8 +131,10 @@ public:
         uint64_t event_wait_timeouts = 0;
         uint64_t event_wait_errors = 0;
         uint64_t get_buffer_errors = 0;
+        uint64_t release_buffer_errors = 0;
         uint32_t last_event_wait_error = 0;
         int32_t last_get_buffer_hresult = 0;
+        int32_t last_release_buffer_hresult = 0;
         uint64_t started_at_tick_ms = 0;
         uint64_t last_packet_activity_tick_ms = 0;
         int64_t last_packet_arrival_qpc_ticks = 0;
@@ -198,8 +200,10 @@ public:
         info.event_wait_timeouts = event_wait_timeouts_.load(std::memory_order_relaxed);
         info.event_wait_errors = event_wait_errors_.load(std::memory_order_relaxed);
         info.get_buffer_errors = get_buffer_errors_.load(std::memory_order_relaxed);
+        info.release_buffer_errors = release_buffer_errors_.load(std::memory_order_relaxed);
         info.last_event_wait_error = last_event_wait_error_.load(std::memory_order_relaxed);
         info.last_get_buffer_hresult = last_get_buffer_hresult_.load(std::memory_order_relaxed);
+        info.last_release_buffer_hresult = last_release_buffer_hresult_.load(std::memory_order_relaxed);
         info.started_at_tick_ms = started_at_tick_ms_.load(std::memory_order_relaxed);
         info.last_packet_activity_tick_ms = last_packet_activity_tick_ms_.load(std::memory_order_relaxed);
         info.last_packet_arrival_qpc_ticks = last_packet_arrival_qpc_ticks_.load(std::memory_order_relaxed);
@@ -213,6 +217,9 @@ public:
     bool audio_path_trace_enabled() const { return audio_path_trace_enabled_; }
     uint64_t audio_path_trace_dropped() const {
         return audio_path_trace_.overwritten();
+    }
+    uint64_t audio_path_trace_discarded_after_incident() const {
+        return audio_path_trace_.discarded_after_incident();
     }
     using IncidentTraceSnapshot = BoundedIncidentHistory<AudioDiscontinuityEvent, 64>::Snapshot;
     IncidentTraceSnapshot incident_trace_snapshot() const noexcept {
@@ -263,8 +270,10 @@ private:
     std::atomic<uint64_t> event_wait_timeouts_{ 0 };
     std::atomic<uint64_t> event_wait_errors_{ 0 };
     std::atomic<uint64_t> get_buffer_errors_{ 0 };
+    std::atomic<uint64_t> release_buffer_errors_{ 0 };
     std::atomic<uint32_t> last_event_wait_error_{ 0 };
     std::atomic<int32_t> last_get_buffer_hresult_{ 0 };
+    std::atomic<int32_t> last_release_buffer_hresult_{ 0 };
     std::atomic<uint64_t> started_at_tick_ms_{ 0 };
     std::atomic<uint64_t> last_packet_activity_tick_ms_{ 0 };
     std::atomic<int64_t> last_packet_arrival_qpc_ticks_{ 0 };

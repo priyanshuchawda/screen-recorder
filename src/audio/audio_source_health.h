@@ -4,6 +4,22 @@
 
 namespace sr {
 
+// Shared by the WASAPI worker and deterministic control-flow tests. A terminal
+// error is acted on immediately after the current GetBuffer/ReleaseBuffer pair.
+class AudioCaptureWorkerTermination {
+public:
+    void fail(int32_t error) noexcept {
+        failed_ = true;
+        error_ = error;
+    }
+    bool should_exit_event_loop() const noexcept { return failed_; }
+    bool should_publish_failure(bool running) const noexcept { return failed_ && running; }
+    int32_t error() const noexcept { return error_; }
+private:
+    bool failed_ = false;
+    int32_t error_ = 0;
+};
+
 enum class AudioCaptureWorkerState : uint8_t {
     Stopped,
     Starting,
@@ -19,6 +35,12 @@ enum class AudioCaptureWorkerState : uint8_t {
 class AudioSourceHealth {
 public:
     static constexpr uint64_t kStarvationTimeoutMs = 2'000;
+    static constexpr uint32_t kMaxConsecutiveCaptureErrors = 8;
+
+    static bool should_fail_capture_worker(bool terminal_hresult,
+                                           uint32_t consecutive_errors) noexcept {
+        return terminal_hresult || consecutive_errors >= kMaxConsecutiveCaptureErrors;
+    }
 
     static bool worker_failed(bool enabled, AudioCaptureWorkerState state) noexcept {
         return enabled && state == AudioCaptureWorkerState::Failed;

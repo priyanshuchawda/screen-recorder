@@ -135,11 +135,11 @@ void SessionController::encode_adaptive_loop() {
     };
     bool microphone_starvation_reported = false;
     bool loopback_starvation_reported = false;
-    const auto check_audio_source_health = [this, &failure, &fail,
+    const auto check_audio_source_health = [this,
                                              &microphone_starvation_reported,
                                              &loopback_starvation_reported]() {
         const uint64_t now_ms = GetTickCount64();
-        const auto check_source = [this, &fail, now_ms](AudioEngine& engine, bool enabled,
+        const auto check_source = [this, now_ms](AudioEngine& engine, bool enabled,
             bool monitor_packet_progress, bool& reported, const wchar_t* source) {
             if (reported || !enabled) return true;
             const auto health = engine.runtime_info();
@@ -148,10 +148,12 @@ void SessionController::encode_adaptive_loop() {
                     std::wstring(source) + L" worker_state=failed terminal_error=" +
                     std::to_wstring(health.terminal_error) + L" event_wait_errors=" +
                     std::to_wstring(health.event_wait_errors) + L" get_buffer_errors=" +
-                    std::to_wstring(health.get_buffer_errors) + L" capture_packets=" +
+                    std::to_wstring(health.get_buffer_errors) + L" release_buffer_errors=" +
+                    std::to_wstring(health.release_buffer_errors) + L" last_release_buffer_hresult=" +
+                    std::to_wstring(health.last_release_buffer_hresult) + L" capture_packets=" +
                     std::to_wstring(health.capture_packets));
                 reported = true;
-                fail(L"adaptive_audio_capture_worker");
+                report_recording_loss(L"adaptive_audio_capture_worker", source);
                 return false;
             }
             if (!AudioSourceHealth::is_starved(enabled, health.started, monitor_packet_progress,
@@ -171,14 +173,14 @@ void SessionController::encode_adaptive_loop() {
                 L" worker_state=" + std::to_wstring(static_cast<unsigned>(health.worker_state)) +
                 L" terminal_error=" + std::to_wstring(health.terminal_error));
             reported = true;
-            fail(L"adaptive_audio_source_starvation");
+            report_recording_loss(L"audio_source_starvation", source);
             return false;
         };
         const bool microphone_ok = check_source(*audio_, microphone_capture_enabled_, true,
             microphone_starvation_reported, L"microphone");
         const bool loopback_ok = check_source(*loopback_audio_, loopback_capture_enabled_, false,
             loopback_starvation_reported, L"loopback");
-        return microphone_ok && loopback_ok && !failure;
+        return microphone_ok && loopback_ok;
     };
     const auto check_encoder_capacity = [this] {
         const bool available = encoder_->register_input_capacity_waiter();
@@ -195,6 +197,7 @@ void SessionController::encode_adaptive_loop() {
     const auto write_ready = [this, &coordinator, &timing_by_id, &video_written,
                               &last_video_end_pts_100ns,
                               &fail]() -> bool {
+        if (!recording_drain_policy_.can_drain_accepted_output()) return false;
         while (auto ready = coordinator.take_ready()) {
             if (!ready->payload || !ready->payload->sample ||
                 !ready->timing.duration_100ns ||
@@ -366,6 +369,7 @@ void SessionController::encode_adaptive_loop() {
                               audio_path_trace_enabled, &mixed_audio_trace,
                               &mixed_audio_trace_count, &mixed_audio_trace_dropped,
                               &fail](const MixedAudioBlock& block) {
+        if (!recording_drain_policy_.can_drain_accepted_output()) return false;
         if (audio_path_trace_enabled) {
             if (mixed_audio_trace_count < mixed_audio_trace.size()) {
                 auto& trace = mixed_audio_trace[mixed_audio_trace_count++];
@@ -482,7 +486,7 @@ void SessionController::encode_adaptive_loop() {
                 audio_loss_status_reported = true;
             }
             if (persistent_loss) {
-                fail(L"adaptive_audio_mixer_loss_persistent");
+                report_recording_loss(L"adaptive_audio_mixer_loss_persistent");
                 return false;
             }
         }
@@ -597,7 +601,7 @@ void SessionController::encode_adaptive_loop() {
         std::to_wstring(encoder_->output_fps()) + L" heartbeat_100ns=" +
         std::to_wstring(kHeartbeat100ns) + L" encoder_mode=async_hardware_mft");
 
-    while (!failure && !output_failure_reported_.load(std::memory_order_acquire)) {
+    while (!failure && !recording_drain_policy_.incomplete()) {
         if (!check_audio_source_health()) break;
         int64_t incident_iteration_start_qpc = 0;
         if (incident_history_.enabled()) {
@@ -933,7 +937,7 @@ void SessionController::encode_adaptive_loop() {
         if (coordinator.has_expired(sync_.now_pts())) {
             fail(L"adaptive_unresolved_sample_timeout"); break;
         }
-        if (output_failure_reported_.load(std::memory_order_acquire)) break;
+        if (recording_drain_policy_.incomplete()) break;
 
         if (!encode_running_.load(std::memory_order_acquire) &&
             frame_queue_->empty() && audio_queue_->empty() && loopback_queue_->empty()) {
@@ -1085,6 +1089,10 @@ void SessionController::encode_adaptive_loop() {
                 const auto loopback = loopback_audio_->audio_path_trace_snapshot();
                 const uint64_t microphone_dropped = audio_->audio_path_trace_dropped();
                 const uint64_t loopback_dropped = loopback_audio_->audio_path_trace_dropped();
+                const uint64_t microphone_after_incident =
+                    audio_->audio_path_trace_discarded_after_incident();
+                const uint64_t loopback_after_incident =
+                    loopback_audio_->audio_path_trace_discarded_after_incident();
                 std::vector<std::string> records;
                 const size_t expected_capacity = microphone.size() + loopback.size() +
                     mixed_audio_trace_count + audio_rebase_trace_count;
@@ -1092,7 +1100,8 @@ void SessionController::encode_adaptive_loop() {
                 std::vector<SessionDiagnostics::TraceCategoryCount> counts;
                 counts.reserve(4);
                 const auto add_packets = [&records, &counts](const char* source,
-                    const std::vector<AudioPathPacketTrace>& packets, uint64_t dropped) {
+                    const std::vector<AudioPathPacketTrace>& packets, uint64_t dropped,
+                    uint64_t discarded_after_incident) {
                     const std::string source_name(source);
                     for (size_t i = 0; i < packets.size(); ++i) {
                         const auto& r = packets[i];
@@ -1118,11 +1127,18 @@ void SessionController::encode_adaptive_loop() {
                             ",\"output_tone_offset_frames\":" + std::to_string(r.output_tone_offset_frames) +
                             ",\"output_tone\":" + tone_metrics_json(r.output_tone) + "}");
                     }
-                    counts.push_back({source_name + "_packets", packets.size() + dropped,
-                                      packets.size(), dropped});
+                    const uint64_t total_dropped = dropped + discarded_after_incident;
+                    counts.push_back({source_name + "_packets",
+                                      packets.size() + total_dropped,
+                                      packets.size(), total_dropped});
                 };
-                add_packets("microphone", microphone, microphone_dropped);
-                add_packets("loopback", loopback, loopback_dropped);
+                add_packets("microphone", microphone, microphone_dropped, microphone_after_incident);
+                add_packets("loopback", loopback, loopback_dropped, loopback_after_incident);
+                diagnostics_.write_event(L"event=audio_packet_trace_retention microphone_overwritten=" +
+                    std::to_wstring(microphone_dropped) + L" microphone_discarded_after_incident=" +
+                    std::to_wstring(microphone_after_incident) + L" loopback_overwritten=" +
+                    std::to_wstring(loopback_dropped) + L" loopback_discarded_after_incident=" +
+                    std::to_wstring(loopback_after_incident));
                 for (size_t i = 0; i < mixed_audio_trace_count; ++i) {
                     const auto& r = mixed_audio_trace[i];
                     records.push_back("{\"type\":\"mixer_block\",\"index\":" +
