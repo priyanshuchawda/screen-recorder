@@ -891,10 +891,10 @@ faster than real time.
 
 | Variant | Process CPU / wall time | Decoded video comparison | Keyframes |
 | --- | ---: | --- | --- |
-| Existing baseline | 2.281 s / 3.278 s | Reference | 12 I, 696 P, 0 B |
-| Quality/speed = 0 | 1.984 s / 3.497 s | PSNR 68.94 dB vs baseline | Same positions/count |
-| Low latency = false | 2.031 s / 2.300 s | Decoded frame hashes identical to baseline | Same positions/count |
-| B-picture count = 2 | 1.750 s / 3.468 s | Decoded frame hashes identical to baseline | Still 0 B frames |
+| Existing baseline | 2.172 s / 3.647 s | Reference | 12 I, 696 P, 0 B |
+| Quality/speed = 0 | 2.125 s / 3.333 s | PSNR 68.94 dB vs baseline | Same positions/count |
+| Low latency = false | 1.734 s / 2.470 s | Decoded frame hashes identical to baseline | Same positions/count |
+| B-picture count = 2 | 2.000 s / 3.089 s | Decoded frame hashes identical to baseline | Still 0 B frames |
 
 The process timing differences are single-run noise-sensitive totals, not
 encoder-only CPU time. No speed improvement is established. The QvS candidate
@@ -907,11 +907,11 @@ that a requested feature changed encoder behavior.
 
 FFprobe found 708 packets per file with strictly increasing video PTS and DTS.
 The actual keyframe intervals were about 1.008–1.020 s, with a final unkeyed
-tail of 0.807 s. The default FFmpeg decode-to-null command printed two
-non-monotonic decoded-frame output timestamp warnings, but packet timestamp
-inspection showed no packet-order issue and full decode exited successfully.
-Using passthrough output frame timing avoided those null-mux warnings. Keep
-those decoder-output warnings distinct from encoded packet DTS validation.
+tail of 0.807 s. FFmpeg decode-to-null emitted two non-monotonic timestamp
+warnings in its null output path, including with passthrough frame timing.
+Packet timestamp inspection found no packet-order issue, and error-level full
+decode succeeded. The precise decoded-frame/null-mux warning cause remains
+unresolved; keep it distinct from the verified encoded packet PTS/DTS order.
 
 `EncoderProfile::gop_seconds` is present in the profile type, but the current
 attribute path sets `CODECAPI_AVEncMPVGOPSize` from nominal FPS instead. That
@@ -937,18 +937,38 @@ in the current MFT.
 No production encoder settings, backend selection, recording behavior, user
 power settings, installed app, shortcut, or `main` branch changed. Probe raw
 media and logs remain local outside Git under
-`%LOCALAPPDATA%\\Temp\\ScreenRecorder-M5-QuickSync-20261204`. A post-change
-probe rerun was deferred after the local read-only inventory reported battery
-at 23%, below the project's 30% battery testing floor; the existing four
-probe outputs predate the final timing-field addition. Debug and Release
-regression suites were rebuilt and passed 467/467 each. Retain the existing
-Quick Sync configuration and move to another measured optimization; revisit
-encoder tuning only with repeatable, encoder-attributed measurements or a
-quality/compatibility defect.
+`%LOCALAPPDATA%\\Temp\\ScreenRecorder-M5-QuickSync-final-20261204`. The final
+Release probe was built from clean commit `5e2bf9e`; its SHA-256 is
+`58FC850D712E40E32D3E909A2F2F0248897274AD100BE8EF62AF417BE00D2FED`. The
+machine reported AC connected during these runs.
 
-The MP4 sidecars identify source commit `c3b45ed` and a dirty local tree; an
-executable hash was not captured for the four runs. The final excluded probe
-build adds initialization, texture-preparation, capacity-wait, input-call,
-drain, and encoder histogram fields for the next eligible run, but those new
-fields have not yet been collected. Re-run only when the machine is on AC or
-above the existing battery floor, and record the executable hash then.
+After the first set, two further baseline/low-latency-off pairs were run in
+alternating order with that same executable. Across all three runs per mode:
+
+| Metric (median, synthetic tight-loop probe) | Baseline | Low latency off | Difference |
+| --- | ---: | ---: | ---: |
+| Process wall time | 3.647 s | 2.472 s | -32.2% |
+| Process CPU time | 2.438 s | 2.531 s | +3.8% |
+| Encoder-capacity wait total | 1.518 s | 0.587 s | -61.3% |
+| Encoder accept-to-output P95 | 4.096 ms | 16.384 ms | 4x |
+| Pending encoder input peak | 1 | 4 | +3 |
+
+All six files were 12.000 s and 7,038,586 bytes, with 708/708 video inputs,
+encoder outputs, writer samples, and decoded frames, plus 1,200 PCM blocks;
+each had zero writer losses and strictly monotonic video packet PTS/DTS. The
+three low-latency-off decoded frame hashes matched baseline. Its repeatable
+wall-time and capacity-wait
+reductions are evidence of more asynchronous throughput in this probe, while
+the higher output latency and pending depth are real costs. Process CPU did
+not improve consistently, and the accelerated tight-loop result does not
+establish lower CPU, energy, or missed deadlines in the paced desktop
+controller.
+
+**Recommendation:** keep the production low-latency setting unchanged for now.
+The low-latency-off result merits one focused integrated desktop comparison
+with a paced 60 FPS workload, complete queue/lifecycle accounting, A/V
+alignment and output-latency checks before considering a product change. It
+does not justify changing the global MFT configuration based on this synthetic
+probe alone. Debug and Release regression suites passed 467/467 each. AC was
+connected during the run (battery level was 13%); no battery-only test or
+Windows power-setting change was made.
