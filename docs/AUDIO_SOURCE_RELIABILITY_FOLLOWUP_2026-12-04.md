@@ -68,9 +68,44 @@ observed playback, and partial-late loss followed by queue eviction. Full local
 CTest passed **490/490 in Debug and 490/490 in Release** for this checkpoint.
 The Release desktop executable also built successfully.
 
-Recommended next hardware check: one 2–5 minute Normal/CFR recording on AC with
-the microphone enabled. Confirm full decode, scheduled video accounting,
-microphone packet/discontinuity counters, source-health status, writer drain,
-and finalization. If loss recurs, preserve its diagnostics and the bounded
-audio-path trace; do not begin a long recording campaign until the new
-instrumentation has been inspected.
+### Short Normal/CFR desktop recording
+
+The clean Release build from commit `757b1caf012d94bdc8b968f62d78895566e28789`
+was exercised in a Normal/CFR desktop recording on 2026-12-04. The session
+started on AC and recorded a transition to battery at 19:58:29 with Windows
+Energy Saver off. The media timeline was 521.536 seconds (about 8m42s).
+
+- 1920x1080 H.264 at 30 FPS, configured 8 Mbps; 15,646 video frames, with zero
+  missed scheduled slots and zero unsubmitted video samples.
+- Microphone and loopback capture were enabled. The microphone produced 52,159
+  captured/enqueued packets and 52,152 mixed PCM blocks were submitted to the
+  writer. FFprobe found 24,447 encoded AAC packets. These are distinct stages
+  and counts.
+- Zero mixer drops/rejections/late frames, source-starvation events, audio
+  capture-queue drops, writer losses, terminal pipeline failures, or generated
+  silence. One startup WASAPI discontinuity was logged with a zero estimated
+  gap. The 2,400 pre-origin discarded frames (50 ms) and 43 trimmed frames
+  belong to the intentional alignment of startup audio before the first video
+  origin; they are not reported as in-session mixer loss.
+- Full FFmpeg software decode passed. Video duration was 521.533300 seconds and
+  audio duration 521.535979 seconds, a 2.679 ms stream-end difference. There
+  were no decoded-content markers in this recording, so this does not establish
+  marker-based A/V synchronization.
+- 104 resource samples measured average/peak normalized recorder CPU of
+  3.063%/3.958%, private memory of 236.3/244 MiB, and working set of
+  241.5/250 MiB. Minimum sampled available system RAM was 2,302 MiB.
+- No loopback packets were observed. This is consistent with no system
+  playback during the session; if system audio was expected, loopback capture
+  needs a separate check.
+
+This is a successful short functional recording across an observed AC-to-battery
+transition. Audio-path QPC tracing was not enabled, so packet arrival-to-mixer
+latency was not measured. The earlier startup mixer drop and late microphone
+packet root causes remain unresolved; this successful run shows they did not
+recur in this session, not that their causes have been fixed.
+
+No further routine hardware recording is needed after this pass. If a mixer
+loss or source stall recurs, preserve the diagnostics and collect one short
+Normal/CFR run with `SR_AUDIO_PATH_TRACE=1` in the recorder process so bounded
+packet-arrival QPC and WASAPI device-timestamp records are available for
+correlation. Inspect that evidence before any extended campaign.
