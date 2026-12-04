@@ -19,14 +19,17 @@
 
 namespace {
 enum class Scenario { Static, FineText, Cursor, Scrolling, Coding, Motion, AvSync };
+constexpr COLORREF kMotionWorkloadColor = RGB(24, 27, 33);
 Scenario g_scenario = Scenario::Static;
 uint32_t g_fps = 0;
 uint64_t g_update_index = 0;
 uint64_t g_paint_count = 0;
 LARGE_INTEGER g_frequency{};
 std::wstring g_event_path;
+std::wstring g_done_path;
 std::mutex g_event_mutex;
 bool g_avsync_flash_active = false;
+bool g_continuous_motion = false;
 uint64_t g_avsync_marker_id = 0;
 uint64_t g_avsync_painted_marker_id = 0;
 int64_t g_avsync_flash_end_qpc = 0;
@@ -306,18 +309,21 @@ private:
                             if (reported_marker_index_ != marker_index) {
                                 reported_marker_index_ = marker_index;
                                 ++rendered_markers_;
+                                LARGE_INTEGER marker_fill_qpc{};
+                                QueryPerformanceCounter(&marker_fill_qpc);
                                 const int64_t target_qpc = origin_qpc +
                                     static_cast<int64_t>(g_frequency.QuadPart) +
                                     static_cast<int64_t>(marker_index) * 2 * g_frequency.QuadPart;
                                 wchar_t marker_event[512]{};
                                 swprintf_s(marker_event,
-                                    L"event=avsync_audio_marker marker_id=%llu target_qpc=%lld target_qpc_100ns=%lld device_position=%llu clock_frequency=%llu clock_qpc_100ns=%llu estimated_output_qpc_100ns=%lld first_tone_sample_offset_us=%lld padding_frames=%u clock_read=%ls",
+                                    L"event=avsync_audio_marker marker_id=%llu target_qpc=%lld target_qpc_100ns=%lld device_position=%llu clock_frequency=%llu clock_qpc_100ns=%llu estimated_output_qpc_100ns=%lld marker_buffer_fill_qpc=%lld first_tone_sample_offset_us=%lld padding_frames=%u clock_read=%ls",
                                     static_cast<unsigned long long>(marker_index + 1), target_qpc,
                                     marker_start,
                                     static_cast<unsigned long long>(device_position),
                                     static_cast<unsigned long long>(clock_frequency_),
                                     static_cast<unsigned long long>(qpc_100ns),
                                     buffer_start_100ns + static_cast<int64_t>(first * 10'000'000ULL / sample_rate_),
+                                    static_cast<long long>(marker_fill_qpc.QuadPart),
                                     (buffer_start_100ns + static_cast<int64_t>(first * 10'000'000ULL / sample_rate_) - marker_start) / 10,
                                     padding,
                                     clock_result == S_OK ? L"accurate" : L"inaccurate");
@@ -344,7 +350,7 @@ private:
         result_.store(hr);
         if (client && client_started) client->Stop();
         wchar_t end_event[192]{};
-        swprintf_s(end_event, L"event=avsync_audio_renderer_end status=%ls hresult=%u mode=%ls tones_queued=%llu rendered_frames=%llu",
+        swprintf_s(end_event, L"event=avsync_audio_renderer_end status=%ls hresult=%u mode=%ls tones_queued=%llu continuous_pcm_frames=%llu",
             SUCCEEDED(hr) ? L"stopped" : L"failed", static_cast<uint32_t>(hr),
             continuous_pcm_ ? L"continuous_low_level_pcm" : L"scheduled_markers",
             static_cast<unsigned long long>(rendered_markers_.load()),
@@ -392,6 +398,18 @@ void draw_avsync_marker(HDC dc) {
     }
 }
 
+void draw_motion_shape(HDC dc, const RECT& rect) {
+    const int width = (std::max)(1L, rect.right - rect.left);
+    const int height = (std::max)(1L, rect.bottom - rect.top);
+    const int x = static_cast<int>((g_update_index * 13) % static_cast<uint64_t>(width + 180)) - 90;
+    const int y = height / 2 + static_cast<int>(80 * std::sin(static_cast<double>(g_update_index) / 19.0));
+    HBRUSH marker = CreateSolidBrush(RGB(40, 160, 245));
+    HBRUSH old = static_cast<HBRUSH>(SelectObject(dc, marker));
+    Ellipse(dc, x, y - 70, x + 140, y + 70);
+    SelectObject(dc, old);
+    DeleteObject(marker);
+}
+
 LRESULT CALLBACK workload_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
     switch (message) {
     case WM_PAINT: {
@@ -400,19 +418,12 @@ LRESULT CALLBACK workload_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lp
         RECT rect{};
         GetClientRect(hwnd, &rect);
         if (g_scenario == Scenario::AvSync) {
-            fill_background(dc, rect, RGB(16, 16, 16));
+            fill_background(dc, rect, g_continuous_motion ? kMotionWorkloadColor : RGB(16, 16, 16));
+            if (g_continuous_motion) draw_motion_shape(dc, rect);
             draw_avsync_marker(dc);
         } else if (g_scenario == Scenario::Motion) {
             fill_background(dc, rect, RGB(24, 27, 33));
-            const int width = (std::max)(1L, rect.right - rect.left);
-            const int height = (std::max)(1L, rect.bottom - rect.top);
-            const int x = static_cast<int>((g_update_index * 13) % static_cast<uint64_t>(width + 180)) - 90;
-            const int y = height / 2 + static_cast<int>(80 * std::sin(static_cast<double>(g_update_index) / 19.0));
-            HBRUSH marker = CreateSolidBrush(RGB(40, 160, 245));
-            HBRUSH old = static_cast<HBRUSH>(SelectObject(dc, marker));
-            Ellipse(dc, x, y - 70, x + 140, y + 70);
-            SelectObject(dc, old);
-            DeleteObject(marker);
+            draw_motion_shape(dc, rect);
         } else {
             draw_document(dc, rect, g_scenario == Scenario::Coding);
         }
@@ -460,6 +471,7 @@ int wmain(int argc, wchar_t** argv) {
         !parse_arg(argc, argv, L"--start-file", &start_path) ||
         !parse_arg(argc, argv, L"--stop-file", &stop_path) ||
         !parse_arg(argc, argv, L"--events-file", &g_event_path)) return 2;
+    parse_arg(argc, argv, L"--done-file", &g_done_path);
     const int fps = _wtoi(fps_text.c_str());
     const int duration_seconds = _wtoi(duration_text.c_str());
     if (fps < 0 || fps > 120 || duration_seconds < 2 || duration_seconds > 7200) return 2;
@@ -467,12 +479,20 @@ int wmain(int argc, wchar_t** argv) {
         ((g_scenario != Scenario::Static && g_scenario != Scenario::FineText) && fps < 1)) return 2;
     g_fps = static_cast<uint32_t>(fps);
 
+    bool continuous_pcm_arg = false;
+    bool continuous_pcm_override = false;
+    for (int index = 1; index < argc; ++index) {
+        if (wcscmp(argv[index], L"--continuous-pcm") == 0) { continuous_pcm_arg = true; continuous_pcm_override = true; }
+        else if (wcscmp(argv[index], L"--no-continuous-pcm") == 0) { continuous_pcm_arg = false; continuous_pcm_override = true; }
+        else if (wcscmp(argv[index], L"--continuous-motion") == 0) g_continuous_motion = true;
+    }
+
     wchar_t continuous_pcm_value[16]{};
     const DWORD continuous_pcm_length = GetEnvironmentVariableW(
         L"SR_BENCHMARK_CONTINUOUS_PCM", continuous_pcm_value,
         static_cast<DWORD>(std::size(continuous_pcm_value)));
-    const bool continuous_pcm = continuous_pcm_length > 0 &&
-        (wcscmp(continuous_pcm_value, L"1") == 0 || _wcsicmp(continuous_pcm_value, L"true") == 0);
+    const bool continuous_pcm = continuous_pcm_override ? continuous_pcm_arg : (continuous_pcm_length > 0 &&
+        (wcscmp(continuous_pcm_value, L"1") == 0 || _wcsicmp(continuous_pcm_value, L"true") == 0));
 
     QueryPerformanceFrequency(&g_frequency);
     if (g_frequency.QuadPart <= 0) return 3;
@@ -615,13 +635,36 @@ int wmain(int argc, wchar_t** argv) {
     CloseHandle(timer);
     QueryPerformanceCounter(&now);
     const double elapsed = static_cast<double>(now.QuadPart - start_ticks) / g_frequency.QuadPart;
-    swprintf_s(event, L"event=workload_summary pid=%lu scenario=%s workload_fps=%u requested_updates=%llu generated_updates=%llu paint_completions=%llu missed_updates=%llu elapsed_seconds=%.6f qpc_frequency=%lld timing=absolute_qpc_deadlines",
-        GetCurrentProcessId(), scenario_name().c_str(), g_fps,
+    swprintf_s(event, L"event=workload_summary pid=%lu scenario=%s workload_fps=%u continuous_pcm=%u continuous_motion=%u requested_updates=%llu generated_updates=%llu paint_completions=%llu missed_updates=%llu elapsed_seconds=%.6f qpc_frequency=%lld timing=absolute_qpc_deadlines",
+        GetCurrentProcessId(), scenario_name().c_str(), g_fps, continuous_pcm ? 1U : 0U,
+        g_continuous_motion ? 1U : 0U,
         static_cast<unsigned long long>(g_fps ? requested : nominal_updates),
         static_cast<unsigned long long>(generated), static_cast<unsigned long long>(g_paint_count),
         static_cast<unsigned long long>(missed), elapsed, g_frequency.QuadPart);
     append_event(event);
     if (continuous_pcm) {
+        if (!g_done_path.empty()) {
+            if (!touch(g_done_path)) {
+                append_event(L"event=workload_error stage=completion_handshake");
+                avsync_audio.stop();
+                DestroyWindow(hwnd);
+                UnregisterClassW(cls.lpszClassName, cls.hInstance);
+                return 10;
+            }
+            // Keep the final synthetic image visible while the recorder
+            // closes at the workload boundary. The runner acknowledges by
+            // creating stop_path after its Stop action completes.
+            const ULONGLONG handshake_deadline = GetTickCount64() + 100000;
+            while (!exists(stop_path) && GetTickCount64() < handshake_deadline) {
+                MSG msg{};
+                while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                    if (msg.message == WM_QUIT) break;
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                Sleep(5);
+            }
+        }
         avsync_audio.stop();
         swprintf_s(event, L"event=benchmark_audio_summary mode=continuous_low_level_pcm sample_rate_hz=%u channels=%u format=%ls frequency_hz=440 amplitude=0.005 rendered_frames=%llu",
             avsync_audio.sample_rate(), avsync_audio.channels(), avsync_audio.format_name(),

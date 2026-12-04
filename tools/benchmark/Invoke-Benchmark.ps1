@@ -23,6 +23,8 @@ param(
     [string] $FfprobePath,
     [string] $FfmpegPath,
     [switch] $ExpectedCfr,
+    [switch] $ContinuousPcm,
+    [switch] $RequireAcBalanced,
     [switch] $AllowDirtySource,
     [switch] $SmokeTest
 )
@@ -30,6 +32,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $accountingModule = Join-Path $PSScriptRoot 'WriterAccounting.psm1'
 Import-Module $accountingModule -Force
+Import-Module (Join-Path $PSScriptRoot 'BenchmarkMetrics.psm1') -Force
 $script:benchmarkChildProcesses = [System.Collections.Generic.List[Diagnostics.Process]]::new()
 function Register-BenchmarkChild([Diagnostics.Process] $child) { $script:benchmarkChildProcesses.Add($child) }
 function Unregister-BenchmarkChild([Diagnostics.Process] $child) { [void]$script:benchmarkChildProcesses.Remove($child) }
@@ -120,6 +123,28 @@ $os = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
 $powerPlanLines = @(& powercfg.exe /getactivescheme 2>&1)
 $powerPlanExit = $LASTEXITCODE
 $powerPlan = if ($powerPlanExit -eq 0) { $powerPlanLines -join ' ' } else { $null }
+if ($RequireAcBalanced) {
+    if (-not ('CfrBenchmarkPowerStatus' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System.Runtime.InteropServices;
+public static class CfrBenchmarkPowerStatus {
+  [StructLayout(LayoutKind.Sequential)] public struct Status {
+    public byte ACLineStatus, BatteryFlag, BatteryLifePercent, SystemStatusFlag;
+    public int BatteryLifeTime, BatteryFullLifeTime;
+  }
+  [DllImport("kernel32.dll")] public static extern bool GetSystemPowerStatus(out Status status);
+}
+'@
+    }
+    $powerStatus = [CfrBenchmarkPowerStatus+Status]::new()
+    if (-not [CfrBenchmarkPowerStatus]::GetSystemPowerStatus([ref]$powerStatus) -or $powerStatus.ACLineStatus -ne 1) {
+        throw 'AC is not connected; no CFR benchmark was started.'
+    }
+    if (($powerStatus.SystemStatusFlag -band 1) -ne 0) { throw 'Battery Saver is active; no CFR benchmark was started.' }
+    if ($powerPlanExit -ne 0 -or $powerPlan -notmatch '381b4222-f694-41f0-9685-ff5bb260df2e') {
+        throw "Balanced power plan is not active; no CFR benchmark was started. Current plan: $powerPlan"
+    }
+}
 $volumeFreeBytes = $null
 try {
     $root = [IO.Path]::GetPathRoot($outRoot)
@@ -197,8 +222,10 @@ for ($runIndex = 1; $runIndex -le $Repetitions; $runIndex++) {
     $workloadPsi = [Diagnostics.ProcessStartInfo]::new()
     $workloadPsi.FileName = $workloadPath; $workloadPsi.UseShellExecute = $false; $workloadPsi.CreateNoWindow = $true
     $workloadPsi.RedirectStandardOutput = $true; $workloadPsi.RedirectStandardError = $true
-    foreach ($arg in @('--scenario',$Scenario,'--fps',[string]$WorkloadFps,'--duration',[string]$DurationSeconds,
-            '--ready-file',$workloadReadyPath,'--start-file',$workloadStartPath,'--stop-file',$workloadStopPath,'--events-file',$workloadEventsPath)) {
+    $workloadArgs = @('--scenario',$Scenario,'--fps',[string]$WorkloadFps,'--duration',[string]$DurationSeconds,
+            '--ready-file',$workloadReadyPath,'--start-file',$workloadStartPath,'--stop-file',$workloadStopPath,'--events-file',$workloadEventsPath)
+    if ($ContinuousPcm) { $workloadArgs += '--continuous-pcm' } else { $workloadArgs += '--no-continuous-pcm' }
+    foreach ($arg in $workloadArgs) {
         $workloadPsi.ArgumentList.Add([string]$arg)
     }
     $workloadProc = [Diagnostics.Process]::new(); $workloadProc.StartInfo = $workloadPsi
@@ -250,6 +277,7 @@ for ($runIndex = 1; $runIndex -le $Repetitions; $runIndex++) {
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $timedOut = $false
     $samples = [System.Collections.Generic.List[object]]::new()
+    $nextSampleElapsed = 0.0
     $procCpuStart = 0.0; $procCpuEnd = 0.0; $privatePeak = 0L; $workingPeak = 0L
     while (-not $process.HasExited) {
         if ($watch.Elapsed.TotalSeconds -ge $TimeoutSeconds) {
@@ -276,7 +304,10 @@ for ($runIndex = 1; $runIndex -le $Repetitions; $runIndex++) {
                 threads = $process.Threads.Count
             })
         } catch [System.ArgumentException] { break }
-        Start-Sleep -Milliseconds 1000
+        $nextSampleElapsed += 1.0
+        $sampleSchedule = Get-BenchmarkSampleSchedule -NextDeadlineSeconds $nextSampleElapsed -CurrentElapsedSeconds $watch.Elapsed.TotalSeconds
+        $nextSampleElapsed = $sampleSchedule.next_deadline_seconds
+        if ($sampleSchedule.sleep_milliseconds -gt 0) { Start-Sleep -Milliseconds $sampleSchedule.sleep_milliseconds }
     }
     if (-not $process.HasExited) { [void]$process.WaitForExit(10000) }
     if (-not $process.HasExited) { try { $process.Kill($true); [void]$process.WaitForExit(5000) } catch { } }
@@ -388,7 +419,7 @@ for ($runIndex = 1; $runIndex -le $Repetitions; $runIndex++) {
     } else { $verifyExit = -1 }
 
     $elapsed = $watch.Elapsed.TotalSeconds
-    $normalizedCpu = if ($elapsed -gt 0) { 100.0 * $procCpuEnd / ($elapsed * $logicalProcessors) } else { $null }
+    $normalizedCpu = Get-NormalizedProcessCpuPercent -CpuSeconds $procCpuEnd -WallSeconds $elapsed -LogicalProcessors $logicalProcessors
     $diag = if ($media) { Join-Path (Join-Path $runDir '_diagnostics') ($media.BaseName + '.diagnostics.txt') } else { $null }
     $hardwareBuild = $null
     if ($diag -and (Test-Path -LiteralPath $diag)) {
@@ -481,6 +512,7 @@ for ($runIndex = 1; $runIndex -le $Repetitions; $runIndex++) {
     $workloadElapsedValid = $null -ne $workloadElapsedValue -and [double]::TryParse([string]$workloadElapsedValue,[Globalization.NumberStyles]::Float,[Globalization.CultureInfo]::InvariantCulture,[ref]$workloadElapsed)
     $workloadSummaryValid = ($workloadExit -eq 0 -and -not $workloadTimedOut -and $workloadSummaryValues.scenario -eq $Scenario -and
         $workloadSummaryValues.workload_fps -eq [string]$WorkloadFps -and $null -ne $workloadSummaryValues.requested_updates -and
+        $workloadSummaryValues.continuous_pcm -eq $(if ($ContinuousPcm) { '1' } else { '0' }) -and
         $null -ne $workloadSummaryValues.generated_updates -and $null -ne $workloadSummaryValues.paint_completions -and
         $null -ne $workloadSummaryValues.missed_updates -and
         (Get-EventInteger $workloadSummaryValues 'requested_updates') -eq ((Get-EventInteger $workloadSummaryValues 'generated_updates') + (Get-EventInteger $workloadSummaryValues 'missed_updates')) -and
@@ -511,11 +543,18 @@ for ($runIndex = 1; $runIndex -le $Repetitions; $runIndex++) {
     } else { $null }
     $powerPlanGuidStart = if ($powerPlan -match '(?i)GUID:\s*([0-9a-f-]{36})') { $Matches[1].ToLowerInvariant() } else { $null }
     $powerPlanGuidEnd = if ($powerPlanEnd -match '(?i)GUID:\s*([0-9a-f-]{36})') { $Matches[1].ToLowerInvariant() } else { $null }
+    $powerConditionsMatched = $true
+    if ($RequireAcBalanced) {
+        $powerConditionsMatched = Test-BenchmarkPowerBoundary -AcStart ($powerSourceObserved -eq 'AC') -AcEnd ($powerSourceEnd -eq 'AC') `
+            -BatterySaverStart ($batterySaverObserved -ne 'off') -BatterySaverEnd ($batterySaverEnd -ne 'off') `
+            -PlanGuidStart $powerPlanGuidStart -PlanGuidEnd $powerPlanGuidEnd -RequireAcBalanced
+    }
     $workloadRequested = Get-EventInteger $workloadSummaryValues 'requested_updates'
     $workloadGenerated = Get-EventInteger $workloadSummaryValues 'generated_updates'
     $workloadPresented = Get-EventInteger $workloadSummaryValues 'paint_completions'
     $workloadMissed = Get-EventInteger $workloadSummaryValues 'missed_updates'
     $workloadNormalizedCpu = if ($workloadElapsedValid -and $workloadElapsed -gt 0) { 100.0 * $workloadCpuEnd / ($workloadElapsed * $logicalProcessors) } else { $null }
+    $resourceSamplesComplete = $samples.Count -ge [math]::Floor($DurationSeconds * 0.8)
     $workloadProcessId = Get-EventInteger $workloadSummaryValues 'pid'
     $result = [ordered]@{
         campaign_id = $CampaignId; run_class = $RunClass; schema_version = 1; run_id = $runId; scenario = $Scenario
@@ -557,11 +596,13 @@ for ($runIndex = 1; $runIndex -le $Repetitions; $runIndex++) {
             battery_and_display_snapshot = if ($inventoryExit -eq 0) { $inventoryPath } else { 'unavailable' } }
         process = [ordered]@{ exit_code = $procExit; timed_out = $timedOut; timeout_seconds = $TimeoutSeconds; cpu_seconds = [math]::Round($procCpuEnd, 6); resource_sample_interval_ms = 1000
             elapsed_seconds = [math]::Round($elapsed,3)
+            resource_sample_count = $samples.Count; wakeup_accounting = 'not equivalent to adaptive probe; do not compare'; wakeups_comparable = $false
             pid = $process.Id; process_cpu_includes_workload = $false
             normalized_cpu_percent = if ($null -ne $normalizedCpu) { [math]::Round($normalizedCpu, 3) } else { $null }
             private_bytes_sampled_peak = $privatePeak; working_set_bytes_sampled_peak = $workingPeak }
         workload = [ordered]@{ revision = (Get-FileHash -LiteralPath $scenarioPath -Algorithm SHA256).Hash.ToLowerInvariant()
-            scenario = $Scenario; requested_fps = $WorkloadFps; executable_sha256 = $workloadHash; process_id = $workloadProcessId
+            scenario = $Scenario; requested_fps = $WorkloadFps; continuous_pcm = ($workloadSummaryValues.continuous_pcm -eq '1')
+            executable_sha256 = $workloadHash; process_id = $workloadProcessId
             exit_code = $workloadExit; timed_out = $workloadTimedOut; summary_present = ($null -ne $workloadSummaryLine)
             requested_updates = $workloadRequested; generated_updates = $workloadGenerated; paint_completions = $workloadPresented
             presentation_evidence = 'gdi_paint_completion_only'
@@ -608,12 +649,14 @@ for ($runIndex = 1; $runIndex -le $Repetitions; $runIndex++) {
             workload_updates_reconcile = ($null -ne $workloadRequested -and $null -ne $workloadGenerated -and $null -ne $workloadMissed -and $workloadRequested -eq ($workloadGenerated + $workloadMissed))
             workload_missed_updates_zero = ($null -ne $workloadMissed -and $workloadMissed -eq 0)
             avsync_markers_valid = $avsyncMarkersValid
+            required_power_conditions_matched = $powerConditionsMatched
             inventory_probe_succeeded = ($inventoryExit -eq 0 -and $inventoryEndExit -eq 0)
+            resource_samples_complete = $resourceSamplesComplete
             media_verification_passed = ($verifyExit -eq 0); process_not_timed_out = (-not $timedOut) }
         run_success = ($procExit -eq 0 -and -not $timedOut -and $null -ne $media -and $verifyExit -eq 0 -and
             $outcomeComplete -and $mandatoryCountersPresent -and $writerAccountingValid -and $streamAccountingValid -and
             $writerLossFree -and $sessionLossFree -and $provenanceMatches -and $workloadSummaryValid -and $avsyncMarkersValid -and
-            ($inventoryExit -eq 0) -and ($inventoryEndExit -eq 0))
+            ($inventoryExit -eq 0) -and ($inventoryEndExit -eq 0) -and $powerConditionsMatched -and $resourceSamplesComplete)
     }
     $resultJson = $result | ConvertTo-Json -Depth 12
     if (-not (Test-Json -Json $resultJson -SchemaFile (Join-Path $PSScriptRoot 'schemas\benchmark-result.schema.json'))) {

@@ -6,6 +6,7 @@
 #include <functional>
 #include <mutex>
 #include <string>
+#include <utility>
 
 namespace sr {
 
@@ -65,8 +66,37 @@ public:
         return state_ == SessionState::Recording;
     }
 
+    // Run a short, policy-only scheduling decision while Stop/Pause/Resume
+    // cannot cross its admission point. The callback must not block or call
+    // encoder, GPU, writer, or other potentially slow pipeline operations.
+    template <typename ScheduleWork>
+    bool with_regular_video_admission(ScheduleWork&& schedule_work) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (state_ != SessionState::Recording) return false;
+        std::forward<ScheduleWork>(schedule_work)();
+        return true;
+    }
+
+    // Execute a short lifecycle request only while the expected state is
+    // current. This lets asynchronous operations (such as waiting for encoder
+    // capacity before Resume) be queued without racing Stop.
+    template <typename StateAction>
+    bool with_state_action(SessionState expected, StateAction&& action) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (state_ != expected) return false;
+        return std::forward<StateAction>(action)();
+    }
+
     // Attempt a state transition. Returns true if valid, false if rejected
     bool transition(SessionEvent event) {
+        return transition_with_action(event, [] { return true; });
+    }
+
+    // Keep a media-clock boundary consistent with the state transition. The
+    // short action runs under the state lock and must not call back into this
+    // machine. State readers cannot observe the new state until it completes.
+    template <typename BoundaryAction>
+    bool transition_with_action(SessionEvent event, BoundaryAction&& boundary_action) {
         SessionState old_state = SessionState::Idle;
         SessionState new_state = SessionState::Idle;
         StateChangeCallback callback;
@@ -116,6 +146,10 @@ public:
 
             old_state = state_;
             state_ = new_state;
+            if (!std::forward<BoundaryAction>(boundary_action)()) {
+                state_ = old_state;
+                return false;
+            }
             callback = on_state_change_;
         }
 

@@ -30,6 +30,7 @@ constexpr int IDC_LBL_FPS    = 2007;
 constexpr int IDC_LBL_DIR    = 2008;
 constexpr int IDC_CHK_CAMERA = 2009;
 constexpr int IDC_COMBO_RES  = 2010;
+constexpr int IDC_CHK_ADAPTIVE = 2011;
 
 // ============================================================================
 // Dialog internal state (per-instance, allocated on the stack of the caller)
@@ -185,6 +186,12 @@ static LRESULT CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
             WS_CHILD | WS_VISIBLE | SS_LEFT,
             390, y + 88, 300, 24, hwnd, nullptr, nullptr, nullptr);
 
+        CreateWindowW(L"BUTTON", L"Experimental adaptive cadence (500 ms static refresh; requires Quick Sync)",
+            WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+            28, y + 120, 650, 22, hwnd, ControlId(IDC_CHK_ADAPTIVE), nullptr, nullptr);
+        CheckDlgButton(hwnd, IDC_CHK_ADAPTIVE,
+            state->settings->adaptive_recording_enabled ? BST_CHECKED : BST_UNCHECKED);
+
         // ---------- Output directory group ----------
         y += 162;
         CreateWindowW(L"BUTTON", L"Output Directory",
@@ -298,6 +305,8 @@ static LRESULT CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
 
                 state->settings->camera_overlay_enabled =
                     (IsDlgButtonChecked(hwnd, IDC_CHK_CAMERA) == BST_CHECKED);
+                state->settings->adaptive_recording_enabled =
+                    (IsDlgButtonChecked(hwnd, IDC_CHK_ADAPTIVE) == BST_CHECKED);
 
                 state->ok = true;
             }

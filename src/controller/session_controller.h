@@ -17,17 +17,25 @@
 #include <memory>
 #include <string>
 #include "controller/session_machine.h"
+#include "controller/adaptive_encoder_drain_state.h"
 #include "controller/recording_outcome.h"
+#include "controller/recording_drain_policy.h"
 #include "controller/encoder_backpressure_metrics.h"
 #include "encoder/encoder_probe.h"
 #include "encoder/power_mode.h"      // T042
 #include "sync/sync_manager.h"
 #include "sync/frame_pacer.h"        // T038
+#include "sync/adaptive_frame_pacer.h"
+#include "sync/adaptive_sample_coordinator.h"
+#include "sync/adaptive_source_retention.h"
+#include "audio/adaptive_audio_progression.h"
 #include "app/telemetry.h"           // T037
 #include "utils/render_frame.h"
 #include "utils/bounded_queue.h"
 #include "utils/session_diagnostics.h"
 #include "utils/latency_histogram.h"
+#include "diagnostics/bounded_incident_history.h"
+#include "diagnostics/incident_trace.h"
 #include "capture/capture_engine.h"  // for FrameQueue typedef
 #include "audio/audio_engine.h"     // for AudioQueue typedef
 #include "audio/audio_mixer.h"
@@ -91,6 +99,13 @@ public:
         return true;
     }
 
+    // Experimental adaptive cadence is opt-in and can only change between sessions.
+    bool set_adaptive_recording_enabled(bool enabled) {
+        if (!machine_.is_idle()) return false;
+        adaptive_recording_enabled_ = enabled;
+        return true;
+    }
+
     // Mute/Unmute audio
     void set_muted(bool muted);
     bool is_muted() const;
@@ -111,6 +126,7 @@ public:
 
     // T037: Rich telemetry snapshot for debug overlay
     TelemetrySnapshot telemetry_snapshot() const;
+    PowerStateSnapshot power_state_snapshot() const { return power_state_monitor_.snapshot(); }
 
     std::wstring output_path() const { return current_output_path_; }
 
@@ -174,11 +190,13 @@ private:
 
     // Encode/mux pipeline — runs on encode_thread_
     void encode_loop();
+    void encode_adaptive_loop();
     static const wchar_t* diagnostics_stage_label(DiagnosticsStage stage);
     void start_diagnostics_monitor();
     void stop_diagnostics_monitor();
     void diagnostics_monitor_loop();
     void rollback_startup(const wchar_t* reason);
+    void apply_power_state_change();
 
     // Shared state
     SessionMachine  machine_;
@@ -186,11 +204,18 @@ private:
     ProbeResult     probe_;
     FixedFramePacer pacer_;      // M4: one authoritative fixed-FPS output clock
     TelemetryStore  telemetry_;  // T037: live counters
-    std::atomic<bool> last_power_ac_{ true }; // T042: published power source state
+    PowerStateMonitor power_state_monitor_;
+    std::atomic<uint64_t> applied_power_snapshot_version_{ 0 };
+    PowerStateSnapshot applied_power_snapshot_{};
+    PowerStateSnapshot power_snapshot_at_stop_{};
     bool            active_high_quality_ = false;
     bool            mf_initialized_ = false;
     bool            microphone_capture_enabled_ = true;
     bool            loopback_capture_enabled_ = true;
+    bool            adaptive_recording_enabled_ = false;
+    std::atomic<bool> adaptive_resume_requested_{ false };
+    AdaptiveEncoderDrainState adaptive_encoder_drain_state_;
+    RecordingStopBoundary recording_stop_boundary_;
 
     // Engines
     std::unique_ptr<CaptureEngine> capture_;
@@ -233,7 +258,7 @@ private:
     std::atomic<uint32_t> audio_write_failures_{ 0 };
     std::atomic<uint32_t> audio_source_start_failures_{ 0 };
     AudioMixerStats audio_mixer_stats_{}; // written by encode worker; read after join
-    std::atomic<bool> output_failure_reported_{ false };
+    RecordingDrainPolicy recording_drain_policy_;
     std::atomic<bool> stopping_from_pause_{ false };
     std::atomic<uint32_t> pipeline_stall_events_{ 0 };
     std::atomic<RecordingOutcome> last_recording_outcome_{ RecordingOutcome::NotRun };
@@ -256,6 +281,7 @@ private:
     std::wstring current_output_path_;
     std::wstring current_partial_path_;
     SessionDiagnostics diagnostics_;
+    BoundedIncidentHistory<ControllerIncidentEvent, 256> incident_history_;
 
     // Optional encoder profile override (set via set_encoder_profile before start)
     EncoderProfile pending_profile_;

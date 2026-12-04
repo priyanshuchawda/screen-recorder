@@ -2,11 +2,14 @@
 // T016: Start -> init engines -> run capture->encode->mux loop -> Stop -> finalize
 
 #include "controller/session_controller.h"
+#include "controller/recording_drain_policy.h"
 #include "controller/audio_write_schedule.h"
 #include "controller/recording_outcome.h"
 #include "capture/capture_engine.h"
 #include "audio/audio_engine.h"
 #include "audio/audio_mixer.h"
+#include "audio/audio_mixer_loss_policy.h"
+#include "audio/audio_source_health.h"
 #include "encoder/video_encoder.h"
 #include "storage/mux_writer.h"
 #include "storage/storage_manager.h"
@@ -97,6 +100,12 @@ SessionController::SessionController()
     audio_queue_->set_wake_signal(pipeline_wake_, PipelineWakeSource::MicrophoneAudio);
     loopback_queue_->set_wake_signal(pipeline_wake_, PipelineWakeSource::LoopbackAudio);
     encoder_->set_pipeline_wake_signal(pipeline_wake_);
+    const auto wake = pipeline_wake_;
+    const auto wake_audio_policy = [wake] { wake->notify(PipelineWakeSource::Lifecycle); };
+    audio_->set_device_invalid_callback(wake_audio_policy);
+    audio_->set_capture_failure_callback(wake_audio_policy);
+    loopback_audio_->set_device_invalid_callback(wake_audio_policy);
+    loopback_audio_->set_capture_failure_callback(wake_audio_policy);
 }
 
 SessionController::~SessionController() {
@@ -117,11 +126,18 @@ SessionController::~SessionController() {
         encoder_->shutdown();
         muxer_->abort();
     }
+    const auto surface_pool_after_encoder_shutdown = capture_->nv12_surface_pool_snapshot();
+    diagnostics_.write_event(L"event=surface_pool_after_controller_loop_and_encoder_shutdown leased=" +
+        std::to_wstring(surface_pool_after_encoder_shutdown.leased) +
+        L" high_water=" + std::to_wstring(surface_pool_after_encoder_shutdown.leased_high_water) +
+        L" capacity=" + std::to_wstring(surface_pool_after_encoder_shutdown.capacity) +
+        L" active=" + std::to_wstring(surface_pool_after_encoder_shutdown.active ? 1 : 0));
     if (mf_initialized_) {
         probe_.dxgi_device_manager.Reset();
         MFShutdown();
         mf_initialized_ = false;
     }
+    power_state_monitor_.stop();
 }
 
 void SessionController::rollback_startup(const wchar_t* reason) {
@@ -196,6 +212,13 @@ bool SessionController::initialize(StorageManager* storage,
     on_stop_requested_ = std::move(on_stop_requested);
     on_warning_ = std::move(on_warning);
 
+    if (!power_state_monitor_.start([this]() {
+            pipeline_wake_->notify(PipelineWakeSource::Lifecycle);
+        })) {
+        SR_LOG_WARN(L"Power notification monitor unavailable; power state remains unknown until reconciliation");
+        (void)power_state_monitor_.reconcile_now(PowerObservationProvenance::Startup);
+    }
+
     // Initialize Media Foundation once per controller lifetime. Balance the
     // startup reference in the destructor, including probe-failure paths.
     if (!mf_initialized_) {
@@ -233,6 +256,9 @@ bool SessionController::start() {
     last_recording_outcome_.store(RecordingOutcome::NotRun, std::memory_order_release);
     pipeline_stall_events_.store(0, std::memory_order_relaxed);
     media_timeline_started_.store(false, std::memory_order_release);
+    adaptive_resume_requested_.store(false, std::memory_order_release);
+    adaptive_encoder_drain_state_.reset();
+    recording_stop_boundary_.reset();
 
     diagnostics_stage_.store(DiagnosticsStage::Starting, std::memory_order_relaxed);
 
@@ -245,11 +271,26 @@ bool SessionController::start() {
     current_partial_path_ = storage_ ? storage_->generateFilename() : L"ScreenRec.partial.mp4";
     current_output_path_  = StorageManager::partialToFinal(current_partial_path_);
     diagnostic_log_dropped_at_start_ = persistent_log_dropped_count();
+    incident_history_.clear();
+    wchar_t incident_trace_setting[8]{};
+    const DWORD incident_trace_setting_length = GetEnvironmentVariableW(
+        L"SR_RECORDING_INCIDENT_TRACE", incident_trace_setting,
+        static_cast<DWORD>(std::size(incident_trace_setting)));
+    const bool incident_trace_enabled = incident_trace_setting_length == 1 &&
+                                        incident_trace_setting[0] == L'1';
+    incident_history_.set_enabled(incident_trace_enabled);
     if (diagnostics_.open_for_output(current_output_path_)) {
         SR_LOG_INFO(L"Diagnostics log -> %s", diagnostics_.path().c_str());
     } else {
         SR_LOG_WARN(L"Diagnostics log could not be opened for: %s", current_output_path_.c_str());
     }
+
+    const auto power_at_start = power_state_monitor_.reconcile_now(
+        PowerObservationProvenance::Startup);
+    applied_power_snapshot_version_.store(power_at_start.version, std::memory_order_release);
+    applied_power_snapshot_ = power_at_start;
+    power_snapshot_at_stop_ = {};
+    (void)power_state_monitor_.take_transition_snapshots();
 
     // ---------------------------------------------------------------
     // Anchor sync clock
@@ -279,10 +320,11 @@ bool SessionController::start() {
         enc_prof.height      = kEfficiencyRecordingResolution.height;
     }
 
-    // T042: Apply base-mode power clamping before capture allocates output textures.
-    last_power_ac_.store(PowerModeDetector::is_on_ac_power(), std::memory_order_release);
-    enc_prof = PowerModeDetector::clamp_for_quality_and_power_state(
-        enc_prof, last_power_ac_.load(std::memory_order_acquire), high_quality_profile);
+    // Preserve the legacy battery clamp only for a confirmed battery state.
+    // Unknown observations are recorded as unknown and preserve user quality.
+    const EncoderProfile requested_profile = enc_prof;
+    enc_prof = RecordingPowerPolicy::apply_startup_profile(
+        enc_prof, power_at_start.source, high_quality_profile);
     active_high_quality_ = high_quality_profile;
 
     // ---------------------------------------------------------------
@@ -339,6 +381,11 @@ bool SessionController::start() {
         rollback_startup(L"video_encoder_initialization_failed");
         return false;
     }
+    if (adaptive_recording_enabled_ && !encoder_->supports_adaptive_submission()) {
+        notify_error(L"Adaptive recording requires the asynchronous hardware encoder; no recording was started.");
+        rollback_startup(L"adaptive_encoder_identity_unavailable");
+        return false;
+    }
 
     // ---------------------------------------------------------------
     // Initialize MuxWriter
@@ -366,13 +413,22 @@ bool SessionController::start() {
     diagnostics_start.probed_encoder_name =
         probe_.hw_encoder_available ? probe_.encoder_name : L"not available";
     diagnostics_start.encoder_mode = encoder_mode_label(encoder_->mode());
-    diagnostics_start.power_state = last_power_ac_.load(std::memory_order_acquire) ? L"AC" : L"Battery";
+    diagnostics_start.power_state = power_source_name(power_at_start.source);
+    diagnostics_start.power_snapshot = power_at_start;
     diagnostics_start.high_quality = high_quality_profile;
+    diagnostics_start.requested_width = requested_profile.width;
+    diagnostics_start.requested_height = requested_profile.height;
+    diagnostics_start.requested_fps = requested_profile.fps;
+    diagnostics_start.requested_bitrate_bps = requested_profile.bitrate_bps;
     diagnostics_start.width = encoder_->output_width();
     diagnostics_start.height = encoder_->output_height();
     diagnostics_start.fps = encoder_->output_fps();
     diagnostics_start.bitrate_bps = encoder_->output_bitrate();
     diagnostics_.write_start(diagnostics_start);
+    diagnostics_.write_event(L"event=recording_mode cadence=" +
+        std::wstring(adaptive_recording_enabled_ ? L"adaptive_experimental" : L"fixed_fps") +
+        L" adaptive_heartbeat_ms=" +
+        std::to_wstring(adaptive_recording_enabled_ ? 500 : 0));
 
     wchar_t build_line[1536]{};
     swprintf_s(build_line,
@@ -429,7 +485,7 @@ bool SessionController::start() {
     audio_write_failures_.store(0, std::memory_order_relaxed);
     audio_source_start_failures_.store(0, std::memory_order_relaxed);
     audio_mixer_stats_ = {};
-    output_failure_reported_.store(false, std::memory_order_relaxed);
+    recording_drain_policy_.reset();
     stopping_from_pause_.store(false, std::memory_order_relaxed);
     audio_written_.store(0,  std::memory_order_relaxed);
     gpu_memory_sample_available_.store(false, std::memory_order_relaxed);
@@ -476,13 +532,13 @@ bool SessionController::start() {
         return false;
     }
 
-    if (!capture_->start()) {
-        diagnostics_.write_event(L"event=start_stage stage=capture state=failed");
-        notify_error(L"Capture start failed");
-        rollback_startup(L"capture_start_failed");
-        return false;
-    }
-    diagnostics_.write_event(L"event=start_stage stage=capture state=complete");
+    // Start audio producers before WGC. The first WGC frame establishes the
+    // shared media origin and can reach the CFR pacer almost immediately. If
+    // capture starts first, its callbacks may advance the audio watermark and
+    // commit leading silence before WASAPI has delivered its first packet.
+    // Starting audio first lets the bounded source queues retain packets until
+    // the first video frame establishes the origin; pre-origin samples are
+    // still trimmed by the normal rebasing policy.
     const bool microphone_started = microphone_capture_enabled_ ? audio_->start() : true;
     const bool loopback_started = loopback_capture_enabled_ ? loopback_audio_->start() : true;
     diagnostics_.write_event(!microphone_capture_enabled_
@@ -525,6 +581,14 @@ bool SessionController::start() {
             ? L"event=start_stage stage=loopback state=complete"
             : L"event=start_stage stage=loopback state=unavailable"));
 
+    if (!capture_->start()) {
+        diagnostics_.write_event(L"event=start_stage stage=capture state=failed");
+        notify_error(L"Capture start failed");
+        rollback_startup(L"capture_start_failed");
+        return false;
+    }
+    diagnostics_.write_event(L"event=start_stage stage=capture state=complete");
+
     try {
         // T031: Start async disk space polling — auto-stop on < 500 MB free
         if (storage_) {
@@ -542,6 +606,8 @@ bool SessionController::start() {
         return false;
     }
     diagnostics_.write_event(L"event=recording_started");
+    if (incident_trace_enabled)
+        diagnostics_.write_event(L"event=incident_trace mode=enabled opt_in=SR_RECORDING_INCIDENT_TRACE");
     SR_LOG_INFO(L"Recording started -> %s", current_output_path_.c_str());
     return true;
 }
@@ -551,7 +617,17 @@ bool SessionController::stop() {
     if (was_paused) stopping_from_pause_.store(true, std::memory_order_release);
     bool was_recording = machine_.is_recording() || machine_.is_paused();
 
-    if (!machine_.transition(SessionEvent::Stop)) {
+    if (!machine_.transition_with_action(SessionEvent::Stop, [this] {
+            // The stop cutoff and Stopping state share the admission
+            // linearization point in both recording modes; teardown latency
+            // cannot extend media or move the verification boundary.
+            recording_stop_boundary_.publish_cutoff_if_unset(sync_.now_pts());
+            power_snapshot_at_stop_ = power_state_monitor_.snapshot();
+            if (adaptive_recording_enabled_) {
+                adaptive_resume_requested_.store(false, std::memory_order_release);
+            }
+            return true;
+        })) {
         stopping_from_pause_.store(false, std::memory_order_release);
         return false;
     }
@@ -563,6 +639,12 @@ bool SessionController::stop() {
     }
     notify_status(L"Stopping...");
     diagnostics_.write_event(L"event=stop_requested");
+    diagnostics_.write_event(L"event=power_snapshot_stop " +
+        format_power_state_snapshot(power_snapshot_at_stop_));
+    for (const auto& transition : power_state_monitor_.take_transition_snapshots()) {
+        diagnostics_.write_event(L"event=power_state_transition " +
+            format_power_state_snapshot(transition));
+    }
 
     // T031: Stop disk space polling (handles re-entrant call from poll thread)
     diagnostics_stage_.store(DiagnosticsStage::StoppingDiskMonitor, std::memory_order_relaxed);
@@ -578,15 +660,41 @@ bool SessionController::stop() {
     diagnostics_stage_.store(DiagnosticsStage::StoppingMicrophone, std::memory_order_relaxed);
     diagnostics_.write_event(L"event=stop_stage stage=stop_microphone state=begin");
     if (microphone_capture_enabled_) audio_->stop();
-    diagnostics_.write_event(L"event=hardware_audio_source_stop source=microphone packets_observed=" +
-        std::to_wstring(audio_->runtime_info().packets_observed));
+    const auto write_audio_capture_health = [this](const wchar_t* source, AudioEngine& engine) {
+        const auto health = engine.runtime_info();
+        diagnostics_.write_event(L"event=hardware_audio_source_stop source=" +
+            std::wstring(source) + L" packets_observed=" +
+            std::to_wstring(health.packets_observed) + L" capture_packets=" +
+            std::to_wstring(health.capture_packets) + L" worker_state=" +
+            std::to_wstring(static_cast<unsigned>(health.worker_state)) + L" terminal_error=" +
+            std::to_wstring(health.terminal_error) + L" event_wait_timeouts=" +
+            std::to_wstring(health.event_wait_timeouts) + L" event_wait_errors=" +
+            std::to_wstring(health.event_wait_errors) + L" last_event_wait_error=" +
+            std::to_wstring(health.last_event_wait_error) + L" get_buffer_errors=" +
+            std::to_wstring(health.get_buffer_errors) + L" last_get_buffer_hresult=" +
+            std::to_wstring(health.last_get_buffer_hresult) + L" release_buffer_errors=" +
+            std::to_wstring(health.release_buffer_errors) + L" last_release_buffer_hresult=" +
+            std::to_wstring(health.last_release_buffer_hresult) + L" started_at_tick_ms=" +
+            std::to_wstring(health.started_at_tick_ms) + L" last_packet_activity_tick_ms=" +
+            std::to_wstring(health.last_packet_activity_tick_ms) + L" last_packet_arrival_qpc_ticks=" +
+            std::to_wstring(health.last_packet_arrival_qpc_ticks) + L" last_device_qpc_position_100ns=" +
+            std::to_wstring(health.last_device_qpc_position_100ns) + L" last_device_position=" +
+            std::to_wstring(health.last_device_position));
+    };
+    write_audio_capture_health(L"microphone", *audio_);
     diagnostics_.write_event(L"event=stop_stage stage=stop_microphone state=complete");
     diagnostics_stage_.store(DiagnosticsStage::StoppingLoopback, std::memory_order_relaxed);
     diagnostics_.write_event(L"event=stop_stage stage=stop_loopback state=begin");
     if (loopback_capture_enabled_) loopback_audio_->stop();
-    diagnostics_.write_event(L"event=hardware_audio_source_stop source=loopback packets_observed=" +
-        std::to_wstring(loopback_audio_->runtime_info().packets_observed));
+    write_audio_capture_health(L"loopback", *loopback_audio_);
     diagnostics_.write_event(L"event=stop_stage stage=stop_loopback state=complete");
+
+    // Failure paths can stop controller admission before this asynchronous
+    // Stop thread runs. Wake the controller only after every producer has
+    // stopped so its final audio watermark and adaptive coordinator snapshot
+    // cannot race live queue writes.
+    recording_stop_boundary_.mark_producers_stopped();
+    pipeline_wake_->notify(PipelineWakeSource::Lifecycle);
 
     // Stop encode loop (it drains remaining frames)
     diagnostics_stage_.store(DiagnosticsStage::JoiningEncodeThread, std::memory_order_relaxed);
@@ -595,6 +703,118 @@ bool SessionController::stop() {
     pipeline_wake_->notify(PipelineWakeSource::Lifecycle);
     if (encode_thread_.joinable()) encode_thread_.join();
     diagnostics_.write_event(L"event=stop_stage stage=join_encode_thread state=complete");
+
+    // Capture/export runs after the media writer has finalized, so diagnostic
+    // serialization cannot delay securing the recording file.
+    const auto export_incident_trace = [this]() noexcept {
+      try {
+        if (!incident_history_.enabled()) return;
+        const auto controller_recent = incident_history_.snapshot();
+        const auto first_incident = incident_history_.first_incident();
+        const auto microphone_incidents = audio_->incident_trace_snapshot();
+        const auto loopback_incidents = loopback_audio_->incident_trace_snapshot();
+        std::vector<std::string> records;
+        records.reserve((first_incident.captured ? first_incident.preceding.count + 1
+                                                 : controller_recent.count) +
+                        microphone_incidents.count + loopback_incidents.count);
+        const auto append_controller = [&records](const ControllerIncidentEvent& event) {
+            const char* kind = event.kind == ControllerIncidentEventKind::Iteration ? "iteration" :
+                event.kind == ControllerIncidentEventKind::Wait ? "wait" :
+                event.kind == ControllerIncidentEventKind::MissedDeadline ? "missed_deadline" :
+            event.kind == ControllerIncidentEventKind::PowerApplied ? "power_applied" :
+            "stage_boundary";
+            records.push_back(std::string("{\"type\":\"controller\",\"kind\":\"") + kind +
+                "\",\"qpc_ticks\":" + std::to_string(event.qpc_ticks) +
+                ",\"qpc_frequency\":" + std::to_string(event.qpc_frequency) +
+                ",\"requested_deadline_qpc\":" + std::to_string(event.requested_deadline_qpc) +
+                ",\"iteration_start_qpc\":" + std::to_string(event.iteration_start_qpc) +
+                ",\"wait_entry_qpc\":" + std::to_string(event.wait_entry_qpc) +
+                ",\"wait_return_qpc\":" + std::to_string(event.wait_return_qpc) +
+                ",\"missed_slots\":" + std::to_string(event.missed_slots) +
+                ",\"lateness_qpc_ticks\":" + std::to_string(event.lateness_qpc_ticks) +
+                ",\"encoder_pending_inputs\":" + std::to_string(event.encoder_pending_inputs) +
+                ",\"capture_frames_captured\":" + std::to_string(event.capture_frames_captured) +
+                ",\"microphone_packets_observed\":" + std::to_string(event.microphone_packets_observed) +
+                ",\"loopback_packets_observed\":" + std::to_string(event.loopback_packets_observed) +
+                ",\"capture_notifications\":" + std::to_string(event.capture_notifications) +
+                ",\"microphone_audio_notifications\":" + std::to_string(event.microphone_audio_notifications) +
+                ",\"loopback_audio_notifications\":" + std::to_string(event.loopback_audio_notifications) +
+                ",\"encoder_output_notifications\":" + std::to_string(event.encoder_output_notifications) +
+                ",\"encoder_capacity_notifications\":" + std::to_string(event.encoder_capacity_notifications) +
+                ",\"encoder_capacity_available\":" + std::to_string(event.encoder_capacity_available) +
+                ",\"capture_queue_depth\":" + std::to_string(event.capture_queue_depth) +
+                ",\"microphone_queue_depth\":" + std::to_string(event.microphone_queue_depth) +
+                ",\"loopback_queue_depth\":" + std::to_string(event.loopback_queue_depth) +
+                ",\"power_snapshot_version\":" + std::to_string(event.power_snapshot_version) +
+                ",\"thread_id\":" + std::to_string(event.controller_thread_id) +
+                ",\"wait_result\":" + std::to_string(event.wait_result) +
+                ",\"wait_error\":" + std::to_string(event.wait_error) +
+                ",\"wait_flags\":" + std::to_string(event.wait_flags) +
+                ",\"timer_create_error\":" + std::to_string(event.timer_create_error) +
+                ",\"notification_event_create_error\":" + std::to_string(event.notification_event_create_error) +
+                ",\"fallback_error\":" + std::to_string(event.fallback_error) +
+                ",\"notification_signal_error\":" + std::to_string(event.notification_signal_error) +
+                ",\"timer_cancel_error\":" + std::to_string(event.timer_cancel_error) +
+                ",\"stage\":" + std::to_string(event.stage) + "}");
+        };
+        if (first_incident.captured) {
+            for (size_t i = 0; i < first_incident.preceding.count; ++i)
+                append_controller(first_incident.preceding.entries[i]);
+            append_controller(first_incident.event);
+        } else {
+            for (size_t i = 0; i < controller_recent.count; ++i)
+                append_controller(controller_recent.entries[i]);
+        }
+        const auto append_audio = [&records](const AudioDiscontinuityEvent& event) {
+            records.push_back(std::string("{\"type\":\"audio_discontinuity\",\"source\":\"") +
+                (event.source == static_cast<uint32_t>(AudioIncidentSource::Loopback)
+                    ? "loopback" : "microphone") +
+                "\",\"arrival_qpc_ticks\":" + std::to_string(event.arrival_qpc_ticks) +
+                ",\"qpc_frequency\":" + std::to_string(event.qpc_frequency) +
+                ",\"device_qpc_100ns\":" + std::to_string(event.device_qpc_100ns) +
+                ",\"device_position\":" + std::to_string(event.device_position) +
+                ",\"mapped_session_pts_100ns\":" + std::to_string(event.mapped_session_pts_100ns) +
+                ",\"estimated_gap_100ns\":" + std::to_string(event.estimated_gap_100ns) +
+                ",\"flags\":" + std::to_string(event.flags) +
+                ",\"packet_frames\":" + std::to_string(event.packet_frames) +
+                ",\"sample_rate\":" + std::to_string(event.sample_rate) +
+                ",\"timestamp_valid\":" + std::to_string(event.timestamp_valid) +
+                ",\"timestamp_mapped\":" + std::to_string(event.timestamp_mapped) +
+                ",\"thread_id\":" + std::to_string(event.thread_id) + "}");
+        };
+        for (size_t i = 0; i < microphone_incidents.count; ++i)
+            append_audio(microphone_incidents.entries[i]);
+        for (size_t i = 0; i < loopback_incidents.count; ++i)
+            append_audio(loopback_incidents.entries[i]);
+
+        const uint64_t exported_history_overwrites = first_incident.captured
+            ? first_incident.preceding.overwritten
+            : controller_recent.overwritten;
+        const uint64_t overwritten = exported_history_overwrites +
+            microphone_incidents.overwritten + loopback_incidents.overwritten;
+        const uint64_t discarded = controller_recent.discarded_after_incident +
+            first_incident.preceding.discarded_after_incident +
+            microphone_incidents.discarded_after_incident +
+            loopback_incidents.discarded_after_incident;
+        const uint64_t expected = records.size() + overwritten + discarded;
+        uint32_t export_error = ERROR_SUCCESS;
+        const bool exported = diagnostics_.write_incident_trace_artifact(
+            records, expected, overwritten, discarded, microphone_incidents.overwritten,
+            loopback_incidents.overwritten, first_incident.captured, &export_error);
+        diagnostics_.write_event(L"event=incident_trace_export enabled=1 first_incident=" +
+            std::to_wstring(first_incident.captured ? 1 : 0) +
+            L" exported_records=" + std::to_wstring(records.size()) +
+            L" overwritten_records=" + std::to_wstring(overwritten) +
+            L" discarded_records=" + std::to_wstring(discarded) +
+            L" complete=" + std::to_wstring(exported ? 1 : 0) +
+            L" error=" + std::to_wstring(export_error));
+      } catch (...) {
+        // Trace export is best-effort and happens only after finalization.
+        try {
+            diagnostics_.write_event(L"event=incident_trace_export enabled=1 complete=0 error=exception");
+        } catch (...) {}
+      }
+    };
 
     // Flush encoder and write remaining samples
     bool encoder_drain_ok = true;
@@ -607,7 +827,22 @@ bool SessionController::stop() {
         diagnostics_.write_event(L"event=stop_stage stage=encoder_flush state=begin");
         std::vector<VideoEncoder::AsyncEncodedOutput> leftover;
         const auto drain_started = std::chrono::steady_clock::now();
-        encoder_drain_ok = encoder_->flush(leftover);
+        if (adaptive_recording_enabled_) {
+            const auto drain_status = adaptive_encoder_drain_state_.status();
+            encoder_drain_ok = drain_status == AdaptiveEncoderDrainStatus::Complete;
+            if (!encoder_drain_ok) {
+                const bool attempted = drain_status != AdaptiveEncoderDrainStatus::NotAttempted;
+                diagnostics_.write_event(L"event=adaptive_encoder_drain state=" +
+                    std::wstring(drain_status == AdaptiveEncoderDrainStatus::NotAttempted
+                        ? L"not_attempted" : drain_status == AdaptiveEncoderDrainStatus::Failed
+                        ? L"failed" : L"incomplete") +
+                    L" attempted=" + std::to_wstring(attempted ? 1 : 0) +
+                    L" completed=0");
+                report_recording_loss(L"adaptive_encoder_drain_not_coordinated");
+            }
+        } else {
+            encoder_drain_ok = encoder_->flush(leftover);
+        }
         encoder_drain_ms = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - drain_started).count());
         encoder_final_state = encoder_->diagnostics_snapshot();
@@ -643,7 +878,13 @@ bool SessionController::stop() {
                                  L" elapsed_ms=" + std::to_wstring(encoder_drain_ms));
         SR_LOG_INFO(L"Encoder flush produced %zu samples", leftover.size());
         for (auto& output : leftover) {
-            if (output_failure_reported_.load(std::memory_order_acquire)) {
+            if (adaptive_recording_enabled_) {
+                // Adaptive output identity and duration must be finalized by
+                // encode_adaptive_loop; the CFR fallback cannot route it safely.
+                report_recording_loss(L"adaptive_output_bypassed_coordinator");
+                continue;
+            }
+            if (!recording_drain_policy_.can_drain_accepted_output()) {
                 video_unsubmitted_frames_.fetch_add(1, std::memory_order_relaxed);
                 continue;
             }
@@ -671,6 +912,12 @@ bool SessionController::stop() {
         encoder_->shutdown();
         encoder_final_state = encoder_->diagnostics_snapshot();
         encoder_pending_inputs = encoder_final_state.pending_inputs;
+        const auto surface_pool_after_encoder_shutdown = capture_->nv12_surface_pool_snapshot();
+        diagnostics_.write_event(L"event=surface_pool_after_controller_loop_and_encoder_shutdown leased=" +
+            std::to_wstring(surface_pool_after_encoder_shutdown.leased) +
+            L" high_water=" + std::to_wstring(surface_pool_after_encoder_shutdown.leased_high_water) +
+            L" capacity=" + std::to_wstring(surface_pool_after_encoder_shutdown.capacity) +
+            L" active=" + std::to_wstring(surface_pool_after_encoder_shutdown.active ? 1 : 0));
         const auto drain_mux_timing = video_mux_timing_.snapshot();
         diagnostics_.write_event(L"event=encoder_drain_enqueue_timing samples=" +
             std::to_wstring(drain_mux_timing.samples) + L" total_us=" +
@@ -685,23 +932,34 @@ bool SessionController::stop() {
     const bool finalized = muxer_->finalize();
     const uint64_t finalize_ms = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - finalize_started).count());
+    const auto surface_pool_after_writer_finalize = capture_->nv12_surface_pool_snapshot();
+    diagnostics_.write_event(L"event=surface_pool_after_writer_finalize leased=" +
+        std::to_wstring(surface_pool_after_writer_finalize.leased) +
+        L" high_water=" + std::to_wstring(surface_pool_after_writer_finalize.leased_high_water) +
+        L" capacity=" + std::to_wstring(surface_pool_after_writer_finalize.capacity) +
+        L" active=" + std::to_wstring(surface_pool_after_writer_finalize.active ? 1 : 0));
     diagnostics_.write_event(finalized
         ? L"event=stop_stage stage=finalize_mp4 state=complete"
         : L"event=stop_stage stage=finalize_mp4 state=failed");
     const auto writer_final = muxer_->snapshot();
-    const int64_t first_video_pts = first_scheduled_video_pts_.load(std::memory_order_relaxed);
-    const int64_t last_video_pts = last_scheduled_video_pts_.load(std::memory_order_relaxed);
-    const uint64_t scheduled_duration_100ns = first_video_pts >= 0 && last_video_pts >= first_video_pts
-        ? static_cast<uint64_t>(last_video_pts - first_video_pts +
-            10'000'000LL / (std::max)(1u, encoder_->output_fps())) : 0;
-    const uint64_t written_output_fps_milli = scheduled_duration_100ns > 0
-        ? writer_final.video_samples_written * 10'000'000'000ULL / scheduled_duration_100ns : 0;
-    diagnostics_.write_event(
-        L"event=fixed_fps_final requested_fps=" + std::to_wstring(encoder_->output_fps()) +
-        L" scheduled_frames=" + std::to_wstring(scheduled_video_frames_.load(std::memory_order_relaxed)) +
-        L" written_frames=" + std::to_wstring(writer_final.video_samples_written) +
-        L" video_duration_100ns=" + std::to_wstring(scheduled_duration_100ns) +
-        L" actual_written_fps_milli=" + std::to_wstring(written_output_fps_milli));
+    export_incident_trace();
+    if (!adaptive_recording_enabled_) {
+        const int64_t first_video_pts = first_scheduled_video_pts_.load(std::memory_order_relaxed);
+        const int64_t last_video_pts = last_scheduled_video_pts_.load(std::memory_order_relaxed);
+        const uint64_t scheduled_duration_100ns =
+            first_video_pts >= 0 && last_video_pts >= first_video_pts
+                ? static_cast<uint64_t>(last_video_pts - first_video_pts +
+                    10'000'000LL / (std::max)(1u, encoder_->output_fps())) : 0;
+        const uint64_t written_output_fps_milli = scheduled_duration_100ns > 0
+            ? writer_final.video_samples_written * 10'000'000'000ULL / scheduled_duration_100ns : 0;
+        diagnostics_.write_event(
+            L"event=fixed_fps_final requested_fps=" + std::to_wstring(encoder_->output_fps()) +
+            L" scheduled_frames=" +
+                std::to_wstring(scheduled_video_frames_.load(std::memory_order_relaxed)) +
+            L" written_frames=" + std::to_wstring(writer_final.video_samples_written) +
+            L" video_duration_100ns=" + std::to_wstring(scheduled_duration_100ns) +
+            L" actual_written_fps_milli=" + std::to_wstring(written_output_fps_milli));
+    }
     diagnostics_.write_event(
         L"event=writer_final accepted=" + std::to_wstring(writer_final.samples_enqueued) +
         L" written=" + std::to_wstring(writer_final.samples_written) +
@@ -829,10 +1087,11 @@ bool SessionController::stop() {
     diagnostics_stop.writer_invalid_sample_rejections = writer_final.invalid_sample_rejections;
     diagnostics_stop.writer_drain_timed_out = writer_final.writer_drain_timed_out;
     diagnostics_stop.terminal_pipeline_failures =
-        output_failure_reported_.load(std::memory_order_acquire) ? 1u : 0u;
+        recording_drain_policy_.incomplete() ? 1u : 0u;
     diagnostics_stop.audio_source_start_failures = audio_source_start_failures_.load();
     diagnostics_stop.audio_mixer_dropped_packets = audio_mixer_stats_.dropped_packets;
     diagnostics_stop.audio_mixer_rejected_packets = audio_mixer_stats_.rejected_packets;
+    diagnostics_stop.audio_mixer_late_packet_frames = audio_mixer_stats_.late_packet_frames;
     diagnostics_stop.audio_mixer_high_water_packets = (std::max)(
         audio_mixer_stats_.microphone_high_water_packets,
         audio_mixer_stats_.loopback_high_water_packets);
@@ -907,6 +1166,7 @@ bool SessionController::stop() {
     outcome_input.audio_source_start_failures = diagnostics_stop.audio_source_start_failures;
     outcome_input.audio_mixer_dropped_packets = diagnostics_stop.audio_mixer_dropped_packets;
     outcome_input.audio_mixer_rejected_packets = diagnostics_stop.audio_mixer_rejected_packets;
+    outcome_input.audio_mixer_late_packet_frames = diagnostics_stop.audio_mixer_late_packet_frames;
     outcome_input.encoder_inputs_not_accepted = diagnostics_stop.encoder_inputs_not_accepted;
     outcome_input.encoder_input_errors = diagnostics_stop.encoder_input_errors;
     outcome_input.encoder_inputs_deferred = diagnostics_stop.encoder_inputs_deferred;
@@ -930,12 +1190,18 @@ bool SessionController::stop() {
                              : L" scheduled video frame deadlines were missed. ") +
                 L"File: " + current_output_path_ + L" Diagnostics: " + diagnostics_.path());
         }
+        else if (finalized && (diagnostics_stop.audio_mixer_dropped_packets != 0 ||
+                               diagnostics_stop.audio_mixer_rejected_packets != 0 ||
+                               diagnostics_stop.audio_mixer_late_packet_frames != 0)) {
+            notify_warning(L"Recording saved with audio packet loss; video recording continued. File: " +
+                current_output_path_ + L" Diagnostics: " + diagnostics_.path());
+        }
         else if (finalized) {
             notify_warning(L"Recording saved with media loss; review before relying on it. File: " +
                 current_output_path_ + L" Diagnostics: " + diagnostics_.path());
         }
     } else if (outcome == RecordingOutcome::FailedPartialKept) {
-        notify_error(L"Recording could not be fully finalized. Recoverable partial file: " +
+        notify_error(L"Recording could not be fully finalized. Partial file retained for inspection; it may be empty or unplayable: " +
             current_partial_path_ + L" Diagnostics: " + diagnostics_.path());
     }
 
@@ -1092,7 +1358,8 @@ void SessionController::diagnostics_monitor_loop() {
         const size_t mic_queue_high = audio_queue_ ? audio_queue_->high_watermark() : 0;
         const size_t loopback_queue_size = loopback_queue_ ? loopback_queue_->size() : 0;
         const size_t loopback_queue_high = loopback_queue_ ? loopback_queue_->high_watermark() : 0;
-        const auto live_telemetry = telemetry_.snapshot(0, false);
+        const auto live_telemetry = telemetry_.snapshot(
+            0, power_state_monitor_.snapshot().source);
         const uint32_t capture_fps_milli = resource_interval_ms > 0
             ? static_cast<uint32_t>((static_cast<uint64_t>(captured_frames - last_captured_frames) * 1'000'000ull) / resource_interval_ms)
             : 0;
@@ -1386,8 +1653,13 @@ void SessionController::diagnostics_monitor_loop() {
 }
 
 bool SessionController::pause() {
-    if (!machine_.transition(SessionEvent::Pause)) return false;
-    sync_.pause();
+    if (!machine_.transition_with_action(SessionEvent::Pause, [this] {
+            // The state is not visible as Paused until the shared clock has
+            // frozen at this operation's QPC boundary.
+            sync_.pause();
+            adaptive_resume_requested_.store(false, std::memory_order_release);
+            return true;
+        })) return false;
     pacer_reset_requested_.store(true, std::memory_order_release);
     pipeline_wake_->notify(PipelineWakeSource::Lifecycle);
     notify_status(L"Paused");
@@ -1395,8 +1667,23 @@ bool SessionController::pause() {
 }
 
 bool SessionController::resume() {
-    if (!machine_.transition(SessionEvent::Resume)) return false;
-    sync_.resume();
+    if (adaptive_recording_enabled_) {
+        const bool queued = machine_.with_state_action(SessionState::Paused, [this] {
+            bool expected = false;
+            return adaptive_resume_requested_.compare_exchange_strong(
+                expected, true, std::memory_order_acq_rel);
+        });
+        if (!queued) return false;
+        // The adaptive encode thread resumes the shared clock and scheduler
+        // together after encoder capacity is available.
+        pipeline_wake_->notify(PipelineWakeSource::Lifecycle);
+        notify_status(L"Resuming...");
+        return true;
+    }
+    if (!machine_.transition_with_action(SessionEvent::Resume, [this] {
+            sync_.resume();
+            return true;
+        })) return false;
     pacer_reset_requested_.store(true, std::memory_order_release);
     pipeline_wake_->notify(PipelineWakeSource::Lifecycle);
     // Force an IDR keyframe on the next encoded frame so the resumed segment
@@ -1448,7 +1735,8 @@ TelemetrySnapshot SessionController::telemetry_snapshot() const {
     // Update backlog counter from the live queue depth
     uint32_t backlog = frame_queue_ ? static_cast<uint32_t>(frame_queue_->size()) : 0;
     const_cast<TelemetryStore&>(telemetry_).set_backlog(backlog);
-    auto snapshot = telemetry_.snapshot(enc_mode, last_power_ac_.load(std::memory_order_acquire));
+    const auto power = power_state_monitor_.snapshot();
+    auto snapshot = telemetry_.snapshot(enc_mode, power.source);
     if (capture_) {
         snapshot.frames_captured = capture_->frames_captured();
         snapshot.frames_dropped += capture_->frames_dropped();
@@ -1457,12 +1745,68 @@ TelemetrySnapshot SessionController::telemetry_snapshot() const {
     return snapshot;
 }
 
+void SessionController::apply_power_state_change() {
+    // Normal recording iterations only read the published generation. Snapshot
+    // copies, mutexes, and transition-history work run solely after a change.
+    (void)power_state_monitor_.poll_fallback_if_due();
+    if (power_state_monitor_.generation() ==
+        applied_power_snapshot_version_.load(std::memory_order_acquire)) return;
+
+    auto changes = power_state_monitor_.take_changes();
+    for (const auto& transition : changes.transitions) {
+        diagnostics_.write_event(L"event=power_state_transition " +
+            format_power_state_snapshot(transition));
+    }
+    const auto& power = changes.current;
+
+    const auto previous = applied_power_snapshot_;
+    applied_power_snapshot_ = power;
+    applied_power_snapshot_version_.store(power.version, std::memory_order_release);
+
+    const bool source_changed = previous.source != power.source;
+    uint32_t target_fps = encoder_ ? encoder_->output_fps() : 0;
+    if (source_changed && capture_ && encoder_) {
+        target_fps = RecordingPowerPolicy::capture_target_fps(
+            encoder_->output_fps(), power.source, active_high_quality_);
+        capture_->set_target_fps(target_fps);
+    }
+    const bool current_already_logged = !changes.transitions.empty() &&
+        changes.transitions.back().source == power.source &&
+        changes.transitions.back().energy_saver == power.energy_saver &&
+        changes.transitions.back().active_scheme_guid == power.active_scheme_guid &&
+        changes.transitions.back().api_sample_valid == power.api_sample_valid &&
+        changes.transitions.back().api_error == power.api_error;
+    if (!current_already_logged && (source_changed || previous.energy_saver != power.energy_saver ||
+        previous.active_scheme_guid != power.active_scheme_guid ||
+        (!power.api_sample_valid && previous.api_error != power.api_error))) {
+        diagnostics_.write_event(L"event=power_state_observation " +
+            format_power_state_snapshot(power) + L" capture_target_fps=" +
+            std::to_wstring(target_fps));
+    }
+    if (incident_history_.enabled()) {
+        LARGE_INTEGER qpc{};
+        QueryPerformanceCounter(&qpc);
+        ControllerIncidentEvent event{};
+        event.kind = ControllerIncidentEventKind::PowerApplied;
+        event.qpc_ticks = qpc.QuadPart;
+        event.qpc_frequency = QPCClock::instance().frequency();
+        event.power_snapshot_version = power.version;
+        event.controller_thread_id = GetCurrentThreadId();
+        event.stage = static_cast<uint32_t>(diagnostics_stage_.load(std::memory_order_relaxed));
+        incident_history_.record(event);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Encode loop — runs on encode_thread_
 // Drains both frame_queue_ and audio_queue_, feeds encoder + muxer
 // T038: FramePacer normalises jittery WGC timestamps
 // ---------------------------------------------------------------------------
 void SessionController::encode_loop() {
+    if (adaptive_recording_enabled_) {
+        encode_adaptive_loop();
+        return;
+    }
     // Register this thread with MMCSS for higher priority
     // (same priority class as capture)
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
@@ -1474,10 +1818,10 @@ void SessionController::encode_loop() {
     bool        have_last_frame  = false;
     int64_t     last_paced_pts   = 0;
     std::optional<RenderFrame> pending_video_frame;
+    uint64_t stop_boundary_video_discards = 0;
     uint64_t coalesced_capture_frames = 0;
     uint64_t controller_wakeups = 0;
     uint64_t controller_video_deadline_wakeups = 0;
-    uint64_t controller_power_check_wakeups = 0;
     const bool high_resolution_timer_available_at_start =
         pipeline_wake_->high_resolution_probe_wait_available();
     const uint64_t notification_signal_failures_at_start =
@@ -1569,12 +1913,124 @@ void SessionController::encode_loop() {
     int64_t request_to_first_video_ready_100ns = -1;
     uint64_t audio_preroll_trimmed_frames = 0;
     uint64_t audio_preroll_discarded_frames = 0;
-    ULONGLONG   last_power_check_ms = 0;
-    constexpr ULONGLONG kPowerCheckIntervalMs = 10'000;
     constexpr uint32_t kAudioOutputRate = 48'000;
 
     AudioTimelineMixer audio_mixer;
+    AudioMixerLossPolicy microphone_mixer_loss_policy;
+    AudioMixerLossPolicy loopback_mixer_loss_policy;
+    bool audio_loss_status_reported = false;
+    bool microphone_mixer_event_reported = false;
+    bool loopback_mixer_event_reported = false;
+    // write_mixed_audio synchronously copies PCM into its own MF buffer.
+    MixedAudioBlock mixed_audio_storage;
     audio_mixer.begin_timeline(0);
+    const auto handle_mixer_packet_result = [this, &audio_loss_status_reported](
+        const wchar_t* source, int64_t packet_pts, uint32_t packet_frames,
+        const AudioMixerPushResult& result, AudioMixerLossPolicy& policy,
+        bool& first_event_reported) {
+        if (result.accepted && result.dropped_packets == 0 && result.late_frames == 0 &&
+            !result.rejected) return true;
+
+        // Preserve recent WASAPI packet history from both sources when the
+        // downstream mixer identifies the first actual loss.
+        audio_->freeze_audio_path_trace_on_incident();
+        loopback_audio_->freeze_audio_path_trace_on_incident();
+
+        const uint64_t lost_frames = result.lost_frames != 0 ? result.lost_frames
+            : (packet_frames != 0 ? packet_frames : 1u);
+        const bool persistent_loss = policy.record(GetTickCount64(), lost_frames);
+        if (!first_event_reported || persistent_loss) {
+            LARGE_INTEGER loss_qpc{};
+            QueryPerformanceCounter(&loss_qpc);
+            diagnostics_.write_event(L"event=audio_mixer_degraded source=" + std::wstring(source) +
+                L" loss_qpc_ticks=" + std::to_wstring(loss_qpc.QuadPart) +
+                L" loss_qpc_frequency=" +
+                    std::to_wstring(QPCClock::instance().frequency()) +
+                L" packet_pts_100ns=" + std::to_wstring(packet_pts) +
+                L" packet_frames=" + std::to_wstring(packet_frames) +
+                L" accepted=" + std::to_wstring(result.accepted ? 1 : 0) +
+                L" dropped_packets=" + std::to_wstring(result.dropped_packets) +
+                L" rejected=" + std::to_wstring(result.rejected ? 1 : 0) +
+                L" fully_late_packet=" + std::to_wstring(result.fully_late_packet ? 1 : 0) +
+                L" queue_limit_eviction=" + std::to_wstring(result.queue_limit_eviction ? 1 : 0) +
+                L" queue_evicted_packets=" + std::to_wstring(result.queue_evicted_packets) +
+                L" first_evicted_pts_100ns=" + std::to_wstring(result.first_evicted_packet_pts_100ns) +
+                L" first_evicted_frames=" + std::to_wstring(result.first_evicted_packet_frames) +
+                L" late_frames=" + std::to_wstring(result.late_frames) +
+                L" lost_frames=" + std::to_wstring(lost_frames) +
+                L" recent_lost_frames_5s=" + std::to_wstring(policy.recent_lost_frames()) +
+                L" queue_before_packets=" + std::to_wstring(result.queue_packets_before) +
+                L" queue_before_bytes=" + std::to_wstring(result.queue_bytes_before) +
+                L" queue_before_span_100ns=" + std::to_wstring(result.queue_duration_before_100ns) +
+                L" queue_after_packets=" + std::to_wstring(result.queue_packets_after) +
+                L" queue_after_bytes=" + std::to_wstring(result.queue_bytes_after) +
+                L" queue_after_span_100ns=" + std::to_wstring(result.queue_duration_after_100ns) +
+                L" capture_arrival_qpc_ticks=" + std::to_wstring(result.capture_arrival_qpc_ticks) +
+                L" wasapi_qpc_position_100ns=" + std::to_wstring(result.wasapi_qpc_position_100ns) +
+                L" wasapi_device_position=" + std::to_wstring(result.wasapi_device_position) +
+                L" wasapi_buffer_flags=" + std::to_wstring(result.wasapi_buffer_flags));
+            first_event_reported = true;
+        }
+        if (!audio_loss_status_reported) {
+            notify_status(L"Audio packet loss detected; recording continues with degraded audio.");
+            audio_loss_status_reported = true;
+        }
+        if (persistent_loss) {
+            report_recording_loss(L"audio_mixer_queue",
+                L"persistent_lost_frames_5s=" + std::to_wstring(policy.recent_lost_frames()));
+            return false;
+        }
+        return true;
+    };
+
+    bool microphone_starvation_reported = false;
+    bool loopback_starvation_reported = false;
+    const auto check_audio_source_health = [this, &microphone_starvation_reported,
+                                             &loopback_starvation_reported]() {
+        const uint64_t now_ms = GetTickCount64();
+        const auto check_source = [this, now_ms](AudioEngine& engine, bool enabled,
+            bool monitor_packet_progress, bool& reported, const wchar_t* source) {
+            if (reported || !enabled) return true;
+            const auto health = engine.runtime_info();
+            if (AudioSourceHealth::worker_failed(enabled, health.worker_state)) {
+                diagnostics_.write_event(L"event=audio_capture_worker_failed source=" +
+                    std::wstring(source) + L" worker_state=failed terminal_error=" +
+                    std::to_wstring(health.terminal_error) + L" event_wait_errors=" +
+                    std::to_wstring(health.event_wait_errors) + L" get_buffer_errors=" +
+                    std::to_wstring(health.get_buffer_errors) + L" release_buffer_errors=" +
+                    std::to_wstring(health.release_buffer_errors) + L" last_release_buffer_hresult=" +
+                    std::to_wstring(health.last_release_buffer_hresult) + L" capture_packets=" +
+                    std::to_wstring(health.capture_packets));
+                reported = true;
+                report_recording_loss(L"audio_capture_worker", source);
+                return false;
+            }
+            if (!AudioSourceHealth::is_starved(enabled, health.started, monitor_packet_progress,
+                    health.started_at_tick_ms,
+                    health.last_packet_activity_tick_ms, now_ms)) return true;
+            diagnostics_.write_event(L"event=audio_source_starvation source=" +
+                std::wstring(source) + L" timeout_ms=" +
+                std::to_wstring(AudioSourceHealth::kStarvationTimeoutMs) +
+                L" capture_packets=" + std::to_wstring(health.capture_packets) +
+                L" packets_enqueued=" + std::to_wstring(health.packets_observed) +
+                L" last_activity_tick_ms=" + std::to_wstring(health.last_packet_activity_tick_ms) +
+                L" event_wait_timeouts=" + std::to_wstring(health.event_wait_timeouts) +
+                L" event_wait_errors=" + std::to_wstring(health.event_wait_errors) +
+                L" last_event_wait_error=" + std::to_wstring(health.last_event_wait_error) +
+                L" get_buffer_errors=" + std::to_wstring(health.get_buffer_errors) +
+                L" last_get_buffer_hresult=" + std::to_wstring(health.last_get_buffer_hresult) +
+                L" worker_state=" + std::to_wstring(static_cast<unsigned>(health.worker_state)) +
+                L" terminal_error=" + std::to_wstring(health.terminal_error));
+            reported = true;
+            report_recording_loss(L"audio_source_starvation", source);
+            return false;
+        };
+        const bool microphone_ok = check_source(*audio_, microphone_capture_enabled_, true,
+            microphone_starvation_reported, L"microphone");
+        const bool loopback_ok = check_source(*loopback_audio_, loopback_capture_enabled_, false,
+            loopback_starvation_reported, L"loopback");
+        return microphone_ok && loopback_ok;
+    };
 
     auto encode_frame_timed = [this
 #if defined(SR_LOCAL_RECORDING_PROBE)
@@ -1628,7 +2084,7 @@ void SessionController::encode_loop() {
     };
     auto account_video_write = [this, &write_video_timed](IMFSample* sample, bool synthetic,
                                                            uint64_t frame_id = 0) {
-        if (output_failure_reported_.load(std::memory_order_acquire)) return false;
+        if (!recording_drain_policy_.can_drain_accepted_output()) return false;
         if (!sample) return false;
         if (write_video_timed(sample)) {
             frames_encoded_.fetch_add(1, std::memory_order_relaxed);
@@ -1654,7 +2110,7 @@ void SessionController::encode_loop() {
                                &async_writer_failure_reported]() {
         VideoEncoder::AsyncEncodedOutput output;
         while (encoder_->try_pop_async_output(output)) {
-            if (output_failure_reported_.load(std::memory_order_acquire)) {
+            if (!recording_drain_policy_.can_drain_accepted_output()) {
                 video_unsubmitted_frames_.fetch_add(1, std::memory_order_relaxed);
                 continue;
             }
@@ -1699,6 +2155,27 @@ void SessionController::encode_loop() {
         return written;
     };
 
+    const auto set_encode_diagnostics_stage = [this](DiagnosticsStage stage) {
+        diagnostics_stage_.store(stage, std::memory_order_relaxed);
+        if (!incident_history_.enabled()) return;
+        LARGE_INTEGER qpc{};
+        QueryPerformanceCounter(&qpc);
+        ControllerIncidentEvent event{};
+        event.kind = ControllerIncidentEventKind::StageBoundary;
+        event.qpc_ticks = qpc.QuadPart;
+        event.qpc_frequency = QPCClock::instance().frequency();
+        event.controller_thread_id = GetCurrentThreadId();
+        event.power_snapshot_version = applied_power_snapshot_version_.load(std::memory_order_acquire);
+        event.capture_queue_depth = static_cast<uint32_t>(frame_queue_->size());
+        event.microphone_queue_depth = static_cast<uint32_t>(audio_queue_->size());
+        event.loopback_queue_depth = static_cast<uint32_t>(loopback_queue_->size());
+        event.capture_frames_captured = capture_->frames_captured();
+        event.microphone_packets_observed = audio_->runtime_info().packets_observed;
+        event.loopback_packets_observed = loopback_audio_->runtime_info().packets_observed;
+        event.stage = static_cast<uint32_t>(stage);
+        incident_history_.record(event);
+    };
+
     auto acquire_audio_sample = [](DWORD required_bytes,
                                    ComPtr<IMFSample>& out_sample,
                                    ComPtr<IMFMediaBuffer>& out_buffer) {
@@ -1711,9 +2188,10 @@ void SessionController::encode_loop() {
         return true;
     };
 
-    auto write_mixed_audio = [this, &acquire_audio_sample, &write_audio_timed](
+    auto write_mixed_audio = [this, &acquire_audio_sample, &write_audio_timed,
+                              &set_encode_diagnostics_stage](
                                  const MixedAudioBlock& mixed) {
-        if (output_failure_reported_.load(std::memory_order_acquire)) return false;
+        if (!recording_drain_policy_.can_drain_accepted_output()) return false;
         const auto preparation_failed = [this] {
             audio_write_failures_.fetch_add(1, std::memory_order_relaxed);
             report_recording_loss(L"audio_sample_preparation");
@@ -1758,7 +2236,7 @@ void SessionController::encode_loop() {
             return preparation_failed();
         }
 
-        diagnostics_stage_.store(DiagnosticsStage::MuxingAudio, std::memory_order_relaxed);
+        set_encode_diagnostics_stage(DiagnosticsStage::MuxingAudio);
         if (write_audio_timed(sample.Get())) {
             audio_written_.fetch_add(1, std::memory_order_relaxed);
             telemetry_.on_audio_written();
@@ -1794,11 +2272,38 @@ void SessionController::encode_loop() {
 
     // Interleave video and audio. Captures only update the pending image;
     // FixedFramePacer is the sole authority for video sample cadence.
-    while (!output_failure_reported_.load(std::memory_order_acquire) &&
+    while (!recording_drain_policy_.incomplete() &&
            (encode_running_.load(std::memory_order_acquire) ||
            !frame_queue_->empty() || !audio_queue_->empty() || !loopback_queue_->empty() ||
            pending_video_frame.has_value()))
     {
+        int64_t incident_iteration_start_qpc = 0;
+        if (incident_history_.enabled()) {
+            LARGE_INTEGER qpc{};
+            QueryPerformanceCounter(&qpc);
+            incident_iteration_start_qpc = qpc.QuadPart;
+            ControllerIncidentEvent event{};
+            event.kind = ControllerIncidentEventKind::Iteration;
+            event.qpc_ticks = qpc.QuadPart;
+            event.qpc_frequency = QPCClock::instance().frequency();
+            event.iteration_start_qpc = qpc.QuadPart;
+            event.controller_thread_id = GetCurrentThreadId();
+            event.capture_queue_depth = static_cast<uint32_t>(frame_queue_->size());
+            event.microphone_queue_depth = static_cast<uint32_t>(audio_queue_->size());
+            event.loopback_queue_depth = static_cast<uint32_t>(loopback_queue_->size());
+            event.capture_frames_captured = capture_->frames_captured();
+            event.microphone_packets_observed = audio_->runtime_info().packets_observed;
+            event.loopback_packets_observed = loopback_audio_->runtime_info().packets_observed;
+            event.capture_notifications = pipeline_wake_->notification_count(PipelineWakeSource::CaptureFrame);
+            event.microphone_audio_notifications = pipeline_wake_->notification_count(PipelineWakeSource::MicrophoneAudio);
+            event.loopback_audio_notifications = pipeline_wake_->notification_count(PipelineWakeSource::LoopbackAudio);
+            event.encoder_output_notifications = pipeline_wake_->notification_count(PipelineWakeSource::EncoderOutput);
+            event.encoder_capacity_notifications = pipeline_wake_->notification_count(PipelineWakeSource::EncoderInputCapacity);
+            event.power_snapshot_version = applied_power_snapshot_version_.load(std::memory_order_acquire);
+            event.stage = static_cast<uint32_t>(diagnostics_stage_.load(std::memory_order_relaxed));
+            incident_history_.record(event);
+        }
+        if (!check_audio_source_health()) break;
 #if defined(SR_LOCAL_RECORDING_PROBE)
         LARGE_INTEGER controller_iteration_start_qpc{};
         QueryPerformanceCounter(&controller_iteration_start_qpc);
@@ -1813,8 +2318,9 @@ void SessionController::encode_loop() {
 #else
         const uint64_t observed_wake_generation = pipeline_wake_->generation();
 #endif
+        apply_power_state_change();
         drain_async_outputs();
-        if (output_failure_reported_.load(std::memory_order_acquire)) break;
+        if (recording_drain_policy_.incomplete()) break;
         if (pacer_reset_requested_.exchange(false, std::memory_order_acq_rel)) {
             if (encoder_backpressure_metrics_.waiting()) {
                 encoder_backpressure_metrics_.resolve(
@@ -1832,7 +2338,7 @@ void SessionController::encode_loop() {
                 pacer_.begin(resumed_pts);
             }
         }
-        diagnostics_stage_.store(DiagnosticsStage::WaitingForFrame, std::memory_order_relaxed);
+        set_encode_diagnostics_stage(DiagnosticsStage::WaitingForFrame);
         // Coalesce queued captures to the newest image. Replacing a pending
         // image is intentional cadence coalescing, not a media-loss drop.
 #if defined(SR_LOCAL_RECORDING_PROBE)
@@ -1967,7 +2473,23 @@ void SessionController::encode_loop() {
                 (std::max)(int64_t{0}, now_pts - pacer_.next_deadline()) / 10));
         }
 #endif
-        const bool final_pending_frame = !encode_active &&
+        const bool stopping_for_cfr = machine_.is_stopping();
+        const int64_t stop_session_pts = stopping_for_cfr
+            ? recording_stop_boundary_.cutoff_pts() : -1;
+        const int64_t stop_media_pts = stopping_for_cfr && media_origin_session_pts >= 0 &&
+                    stop_session_pts >= media_origin_session_pts
+                ? stop_session_pts - media_origin_session_pts : -1;
+        if (stopping_for_cfr && pending_video_frame.has_value()) {
+            const int64_t pending_slot_pts = pacer_.next_deadline();
+            if (!cfr_slot_within_stop_cutoff(pending_slot_pts, stop_media_pts)) {
+                diagnostics_.write_event(L"event=cfr_pending_capture_discarded reason=after_stop_cutoff slot_pts=" +
+                    std::to_wstring(pending_slot_pts) + L" stop_cutoff_pts=" +
+                    std::to_wstring(stop_media_pts));
+                ++stop_boundary_video_discards;
+                pending_video_frame.reset();
+            }
+        }
+        const bool final_pending_frame = stopping_for_cfr && !encode_active &&
                                          pending_video_frame.has_value();
         const bool video_due = session_accepts_video &&
                                (scheduled_deadline_candidate_due || final_pending_frame);
@@ -2000,7 +2522,9 @@ void SessionController::encode_loop() {
         // pre-stop PTS and may finish without holding lifecycle locks.
         const bool deadline_due = scheduled_deadline_candidate_due && encoder_has_capacity &&
                                   machine_.try_begin_regular_video_submission();
-        const bool final_frame_can_submit = final_pending_frame && encoder_has_capacity;
+        const bool final_frame_can_submit = final_pending_frame &&
+            cfr_final_pending_can_submit(stopping_for_cfr, encoder_has_capacity,
+                                         pacer_.next_deadline(), stop_media_pts);
         if (session_accepts_video && (deadline_due || final_frame_can_submit)) {
             const bool has_new_frame = pending_video_frame.has_value();
             const bool startup_bootstrap_was_active = pacer_.startup_bootstrap_active();
@@ -2028,6 +2552,48 @@ void SessionController::encode_loop() {
                 const auto encoder_state = encoder_->diagnostics_snapshot();
                 const auto conversion = capture_->conversion_submission_latency();
                 const auto backpressure = encoder_backpressure_metrics_.snapshot();
+                if (incident_history_.enabled()) {
+                    LARGE_INTEGER incident_qpc{};
+                    QueryPerformanceCounter(&incident_qpc);
+                    ControllerIncidentEvent incident{};
+                    incident.kind = ControllerIncidentEventKind::MissedDeadline;
+                    incident.qpc_ticks = incident_qpc.QuadPart;
+                    incident.qpc_frequency = QPCClock::instance().frequency();
+                    incident.iteration_start_qpc = incident_iteration_start_qpc;
+                    incident.missed_slots = skipped_slots.count;
+                    const int64_t incident_now_pts = media_origin_session_pts >= 0
+                        ? (std::max)(int64_t{0},
+                            sync_.to_pts(incident_qpc.QuadPart) - media_origin_session_pts)
+                        : now_pts;
+                    const int64_t lateness_100ns = (std::max)(int64_t{0},
+                        incident_now_pts - skipped_slots.last_deadline_pts);
+                    const int64_t qpc_frequency = QPCClock::instance().frequency();
+                    incident.lateness_qpc_ticks = qpc_frequency > 0
+                        ? static_cast<uint64_t>(static_cast<long double>(lateness_100ns) *
+                            static_cast<long double>(qpc_frequency) / 10'000'000.0L) : 0;
+                    incident.requested_deadline_qpc = incident_qpc.QuadPart -
+                        static_cast<int64_t>(incident.lateness_qpc_ticks);
+                    incident.encoder_pending_inputs = encoder_state.pending_inputs;
+                    incident.power_snapshot_version = applied_power_snapshot_version_.load(
+                        std::memory_order_acquire);
+                    incident.controller_thread_id = GetCurrentThreadId();
+                    incident.capture_queue_depth = static_cast<uint32_t>(frame_queue_->size());
+                    incident.microphone_queue_depth = static_cast<uint32_t>(audio_queue_->size());
+                    incident.loopback_queue_depth = static_cast<uint32_t>(loopback_queue_->size());
+                    incident.capture_frames_captured = capture_->frames_captured();
+                    incident.microphone_packets_observed = audio_->runtime_info().packets_observed;
+                    incident.loopback_packets_observed = loopback_audio_->runtime_info().packets_observed;
+                    incident.capture_notifications = pipeline_wake_->notification_count(PipelineWakeSource::CaptureFrame);
+                    incident.microphone_audio_notifications = pipeline_wake_->notification_count(PipelineWakeSource::MicrophoneAudio);
+                    incident.loopback_audio_notifications = pipeline_wake_->notification_count(PipelineWakeSource::LoopbackAudio);
+                    incident.encoder_output_notifications = pipeline_wake_->notification_count(PipelineWakeSource::EncoderOutput);
+                    incident.encoder_capacity_notifications = pipeline_wake_->notification_count(PipelineWakeSource::EncoderInputCapacity);
+                    incident.encoder_capacity_available = encoder_->input_capacity_available() ? 1u : 0u;
+                    incident.stage = static_cast<uint32_t>(diagnostics_stage_.load(
+                        std::memory_order_relaxed));
+                    if (!incident_history_.capture_first_incident(incident))
+                        incident_history_.record(incident);
+                }
 #if defined(SR_LOCAL_RECORDING_PROBE)
                 LARGE_INTEGER missed_event_qpc{};
                 QueryPerformanceCounter(&missed_event_qpc);
@@ -2143,19 +2709,19 @@ void SessionController::encode_loop() {
                 last_surface_lease = frame.surface_lease;
                 have_last_frame = true;
                 ComPtr<IMFSample> encoded;
-                diagnostics_stage_.store(DiagnosticsStage::EncodingVideo, std::memory_order_relaxed);
+                set_encode_diagnostics_stage(DiagnosticsStage::EncodingVideo);
                 if (encode_frame_timed(frame.texture.Get(), output_pts, frame.surface_lease,
                                        encoded, false) && encoded) {
-                    diagnostics_stage_.store(DiagnosticsStage::MuxingVideo, std::memory_order_relaxed);
+                    set_encode_diagnostics_stage(DiagnosticsStage::MuxingVideo);
                     account_video_write(encoded.Get(), false, 0);
                 }
                 drain_async_outputs();
             } else if (have_last_frame && last_texture) {
                 ComPtr<IMFSample> encoded;
-                diagnostics_stage_.store(DiagnosticsStage::EncodingVideo, std::memory_order_relaxed);
+                set_encode_diagnostics_stage(DiagnosticsStage::EncodingVideo);
                 if (encode_frame_timed(last_texture.Get(), output_pts, last_surface_lease,
                                        encoded, true) && encoded) {
-                    diagnostics_stage_.store(DiagnosticsStage::MuxingVideo, std::memory_order_relaxed);
+                    set_encode_diagnostics_stage(DiagnosticsStage::MuxingVideo);
                     account_video_write(encoded.Get(), true, 0);
                 }
                 drain_async_outputs();
@@ -2166,34 +2732,28 @@ void SessionController::encode_loop() {
 
         // --- Audio: timestamp-align mic and loopback, mix, and write one stream ---
         {
-            diagnostics_stage_.store(DiagnosticsStage::MixingAudio, std::memory_order_relaxed);
+            set_encode_diagnostics_stage(DiagnosticsStage::MixingAudio);
             if (media_origin_session_pts >= 0) {
                 while (auto packet = audio_queue_->try_pop()) {
                     if (!machine_.is_paused() &&
                         !stopping_from_pause_.load(std::memory_order_acquire)) {
                         if (!rebase_audio_packet(*packet, L"microphone")) continue;
+                        const int64_t packet_pts = packet->pts;
+                        const uint32_t packet_frames = packet->frame_count;
                         const auto result = audio_mixer.push(std::move(*packet), true);
-                        if (result.dropped_packets != 0 || result.late_frames != 0 || result.rejected) {
-                            diagnostics_.write_event(L"event=audio_mixer_overflow source=microphone dropped=" +
-                                std::to_wstring(result.dropped_packets) + L" rejected=" +
-                                std::to_wstring(result.rejected ? 1 : 0) + L" late_frames=" +
-                                std::to_wstring(result.late_frames));
-                            report_recording_loss(L"audio_mixer_queue");
-                        }
+                        (void)handle_mixer_packet_result(L"microphone", packet_pts, packet_frames,
+                            result, microphone_mixer_loss_policy, microphone_mixer_event_reported);
                     }
                 }
                 while (auto packet = loopback_queue_->try_pop()) {
                     if (!machine_.is_paused() &&
                         !stopping_from_pause_.load(std::memory_order_acquire)) {
                         if (!rebase_audio_packet(*packet, L"loopback")) continue;
+                        const int64_t packet_pts = packet->pts;
+                        const uint32_t packet_frames = packet->frame_count;
                         const auto result = audio_mixer.push(std::move(*packet), false);
-                        if (result.dropped_packets != 0 || result.late_frames != 0 || result.rejected) {
-                            diagnostics_.write_event(L"event=audio_mixer_overflow source=loopback dropped=" +
-                                std::to_wstring(result.dropped_packets) + L" rejected=" +
-                                std::to_wstring(result.rejected ? 1 : 0) + L" late_frames=" +
-                                std::to_wstring(result.late_frames));
-                            report_recording_loss(L"audio_mixer_queue");
-                        }
+                        (void)handle_mixer_packet_result(L"loopback", packet_pts, packet_frames,
+                            result, loopback_mixer_loss_policy, loopback_mixer_event_reported);
                     }
                 }
             }
@@ -2209,36 +2769,12 @@ void SessionController::encode_loop() {
                 ? (std::max)(int64_t{0}, last_paced_pts - audio_reorder_margin_100ns)
                 : 0;
             for (unsigned blocks = 0; blocks < 200; ++blocks) {
-                auto mixed = audio_mixer.take_until(audio_watermark);
-                if (!mixed) break;
-                if (!write_mixed_audio(*mixed)) break;
-                if (!continue_audio_pass(blocks + 1, mixed->pts,
+                if (!audio_mixer.take_until_into(audio_watermark, mixed_audio_storage)) break;
+                if (!write_mixed_audio(mixed_audio_storage)) break;
+                if (!continue_audio_pass(blocks + 1, mixed_audio_storage.pts,
                                          last_paced_pts, have_last_frame)) break;
             }
-            diagnostics_stage_.store(DiagnosticsStage::WaitingForFrame, std::memory_order_relaxed);
-        }
-
-        const ULONGLONG now_ms = GetTickCount64();
-
-        // Dynamic power monitoring — check every 10 seconds.
-        // Keep this timestamp session-local so each recording starts fresh.
-        if (now_ms - last_power_check_ms >= kPowerCheckIntervalMs) {
-            bool on_ac = PowerModeDetector::is_on_ac_power();
-            if (on_ac != last_power_ac_.load(std::memory_order_acquire)) {
-                last_power_ac_.store(on_ac, std::memory_order_release);
-                SR_LOG_INFO(L"[Power] Switched to %s power", on_ac ? L"AC" : L"Battery");
-                // Keep capture work within the active power budget. The
-                // encoder's sample timestamps remain on the source clock.
-                const uint32_t new_fps = on_ac
-                    ? encoder_->output_fps()
-                    : (active_high_quality_
-                        ? encoder_->output_fps()
-                        : (std::min)(encoder_->output_fps(),
-                                     PowerModeDetector::kBatteryMaxFps));
-                capture_->set_target_fps(new_fps);
-                SR_LOG_INFO(L"[Power] Capture cadence changed to %u fps", new_fps);
-            }
-            last_power_check_ms = now_ms;
+            set_encode_diagnostics_stage(DiagnosticsStage::WaitingForFrame);
         }
 
         // Do not sleep before draining any media already queued when this
@@ -2280,14 +2816,42 @@ void SessionController::encode_loop() {
                                              static_cast<long double>(qpc_ticks_per_second) / 10'000'000.0L);
                 }
             }
-            const ULONGLONG until_power_check_ms =
-                now_ms >= last_power_check_ms + kPowerCheckIntervalMs
-                    ? 0 : last_power_check_ms + kPowerCheckIntervalMs - now_ms;
-            const auto power_check_wait = std::chrono::milliseconds(until_power_check_ms);
-            const bool power_check_can_wake = power_check_wait <= sleep_for;
-            if (power_check_can_wake) {
-                if (power_check_wait < sleep_for) frame_deadline_can_wake = false;
-                sleep_for = power_check_wait;
+            const uint64_t watchdog_now = GetTickCount64();
+            const auto microphone_health = audio_->runtime_info();
+            const auto loopback_health = loopback_audio_->runtime_info();
+            uint64_t health_wait_ms = (std::min)(
+                AudioSourceHealth::milliseconds_until_starvation(
+                    microphone_capture_enabled_, microphone_health.started, true,
+                    microphone_health.started_at_tick_ms,
+                    microphone_health.last_packet_activity_tick_ms, watchdog_now),
+                AudioSourceHealth::milliseconds_until_starvation(
+                    loopback_capture_enabled_, loopback_health.started, false,
+                    loopback_health.started_at_tick_ms,
+                    loopback_health.last_packet_activity_tick_ms, watchdog_now));
+            if (AudioSourceHealth::worker_failed(microphone_capture_enabled_, microphone_health.worker_state) ||
+                AudioSourceHealth::worker_failed(loopback_capture_enabled_, loopback_health.worker_state)) {
+                health_wait_ms = 0;
+            }
+            if (health_wait_ms != UINT64_MAX && health_wait_ms <
+                    static_cast<uint64_t>((std::max<int64_t>)(1, sleep_for.count()))) {
+                sleep_for = std::chrono::milliseconds((std::max<uint64_t>)(1, health_wait_ms));
+                // This timeout exists to check source health, not to represent
+                // a frame deadline, so keep it out of deadline metrics.
+                frame_deadline_can_wake = false;
+                requested_deadline_qpc = 0;
+            }
+            int64_t incident_wait_entry_qpc = 0;
+            uint32_t incident_wait_error = ERROR_SUCCESS;
+            uint32_t incident_wait_flags = 0;
+            uint32_t incident_timer_create_error = ERROR_SUCCESS;
+            uint32_t incident_notification_event_create_error = ERROR_SUCCESS;
+            uint32_t incident_fallback_error = ERROR_SUCCESS;
+            uint32_t incident_notification_signal_error = ERROR_SUCCESS;
+            uint32_t incident_timer_cancel_error = ERROR_SUCCESS;
+            if (incident_history_.enabled()) {
+                LARGE_INTEGER qpc{};
+                QueryPerformanceCounter(&qpc);
+                incident_wait_entry_qpc = qpc.QuadPart;
             }
 #if defined(SR_LOCAL_RECORDING_PROBE)
             LARGE_INTEGER wait_plan_qpc{};
@@ -2297,7 +2861,15 @@ void SessionController::encode_loop() {
                 ? pipeline_wake_->wait_for_change_high_resolution_probe(
                     wake_probe_snapshot, requested_deadline_qpc)
                 : pipeline_wake_->wait_for_change_probe(wake_probe_snapshot, sleep_for);
+            incident_wait_flags = (probe_wait.used_high_resolution_timer ? 1u : 0u) |
+                                  (probe_wait.fallback_used ? 2u : 0u);
+            incident_fallback_error = probe_wait.fallback_error;
+            incident_notification_signal_error = probe_wait.notification_signal_error;
+            incident_timer_cancel_error = probe_wait.timer_cancel_error;
+            incident_timer_create_error = probe_wait.timer_create_error;
+            incident_notification_event_create_error = probe_wait.notification_event_create_error;
             if (probe_wait.wait_error != ERROR_SUCCESS) {
+                incident_wait_error = probe_wait.wait_error;
                 diagnostics_.write_event(L"event=probe_high_resolution_wait_error win32_error=" +
                     std::to_wstring(probe_wait.wait_error) +
                     L" fallback=condition_variable");
@@ -2378,6 +2950,14 @@ void SessionController::encode_loop() {
                 const auto wait_result = pipeline_wake_->wait_for_change_until_qpc_deadline(
                     observed_wake_generation, requested_deadline_qpc);
                 wake_notified = wait_result.changed;
+                incident_wait_error = wait_result.wait_error;
+                incident_wait_flags = (wait_result.used_high_resolution_timer ? 1u : 0u) |
+                                      (wait_result.fallback_used ? 2u : 0u);
+                incident_timer_create_error = wait_result.timer_create_error;
+                incident_notification_event_create_error = wait_result.notification_event_create_error;
+                incident_fallback_error = wait_result.fallback_error;
+                incident_notification_signal_error = wait_result.notification_signal_error;
+                incident_timer_cancel_error = wait_result.timer_cancel_error;
                 ++qpc_deadline_waits;
                 if (wait_result.used_high_resolution_timer) ++high_resolution_timer_waits;
                 if (wait_result.fallback_used) {
@@ -2401,6 +2981,45 @@ void SessionController::encode_loop() {
                 wake_notified = pipeline_wake_->wait_for_change(observed_wake_generation, sleep_for);
             }
 #endif
+            if (incident_history_.enabled()) {
+                LARGE_INTEGER qpc{};
+                QueryPerformanceCounter(&qpc);
+                const auto encoder_state = encoder_->diagnostics_snapshot();
+                ControllerIncidentEvent event{};
+                event.kind = ControllerIncidentEventKind::Wait;
+                event.qpc_ticks = qpc.QuadPart;
+                event.qpc_frequency = QPCClock::instance().frequency();
+                event.iteration_start_qpc = incident_iteration_start_qpc;
+                event.requested_deadline_qpc = requested_deadline_qpc;
+                event.wait_entry_qpc = incident_wait_entry_qpc;
+                event.wait_return_qpc = qpc.QuadPart;
+                event.encoder_pending_inputs = encoder_state.pending_inputs;
+                event.power_snapshot_version = applied_power_snapshot_version_.load(
+                    std::memory_order_acquire);
+                event.controller_thread_id = GetCurrentThreadId();
+                event.capture_queue_depth = static_cast<uint32_t>(frame_queue_->size());
+                event.microphone_queue_depth = static_cast<uint32_t>(audio_queue_->size());
+                event.loopback_queue_depth = static_cast<uint32_t>(loopback_queue_->size());
+                event.capture_frames_captured = capture_->frames_captured();
+                event.microphone_packets_observed = audio_->runtime_info().packets_observed;
+                event.loopback_packets_observed = loopback_audio_->runtime_info().packets_observed;
+                event.capture_notifications = pipeline_wake_->notification_count(PipelineWakeSource::CaptureFrame);
+                event.microphone_audio_notifications = pipeline_wake_->notification_count(PipelineWakeSource::MicrophoneAudio);
+                event.loopback_audio_notifications = pipeline_wake_->notification_count(PipelineWakeSource::LoopbackAudio);
+                event.encoder_output_notifications = pipeline_wake_->notification_count(PipelineWakeSource::EncoderOutput);
+                event.encoder_capacity_notifications = pipeline_wake_->notification_count(PipelineWakeSource::EncoderInputCapacity);
+                event.encoder_capacity_available = encoder_->input_capacity_available() ? 1u : 0u;
+                event.wait_result = wake_notified ? 1u : 0u;
+                event.wait_error = incident_wait_error;
+                event.wait_flags = incident_wait_flags;
+                event.timer_create_error = incident_timer_create_error;
+                event.notification_event_create_error = incident_notification_event_create_error;
+                event.fallback_error = incident_fallback_error;
+                event.notification_signal_error = incident_notification_signal_error;
+                event.timer_cancel_error = incident_timer_cancel_error;
+                event.stage = static_cast<uint32_t>(diagnostics_stage_.load(std::memory_order_relaxed));
+                incident_history_.record(event);
+            }
             if (wake_notified) {
 #if defined(SR_LOCAL_RECORDING_PROBE)
                 if (probe_wait.blocked) ++pipeline_wait_notifications;
@@ -2411,7 +3030,6 @@ void SessionController::encode_loop() {
                 ++pipeline_wait_timeouts;
 #endif
                 if (frame_deadline_can_wake) ++controller_video_deadline_wakeups;
-                if (power_check_can_wake) ++controller_power_check_wakeups;
             }
 #if defined(SR_LOCAL_RECORDING_PROBE)
             if (frame_deadline_can_wake && requested_deadline_qpc > 0) {
@@ -2450,10 +3068,10 @@ void SessionController::encode_loop() {
         std::to_wstring(pacer_.skipped_slots()) + L" coalesced_captures=" +
         std::to_wstring(coalesced_capture_frames) + L" scheduled_frames=" +
         std::to_wstring(scheduled_output_frames) + L" scheduled_output_fps_milli=" +
-        std::to_wstring(output_fps_milli) + L" controller_wakeups=" +
+        std::to_wstring(output_fps_milli) + L" stop_boundary_video_discards=" +
+        std::to_wstring(stop_boundary_video_discards) + L" controller_wakeups=" +
         std::to_wstring(controller_wakeups) + L" controller_video_deadline_wakeups=" +
-        std::to_wstring(controller_video_deadline_wakeups) + L" controller_power_check_wakeups=" +
-        std::to_wstring(controller_power_check_wakeups) + L" high_resolution_timer_available_at_start=" +
+        std::to_wstring(controller_video_deadline_wakeups) + L" high_resolution_timer_available_at_start=" +
         (high_resolution_timer_available_at_start ? L"true" : L"false") +
         L" high_resolution_timer_available_at_end=" +
         (pipeline_wake_->high_resolution_probe_wait_available() ? L"true" : L"false") +
@@ -2540,12 +3158,27 @@ void SessionController::encode_loop() {
     // Capture is stopped before this thread is joined. Close the audio stream
     // at the same output boundary as video, padding a final partial interval
     // with bounded silence rather than ending at the last WASAPI packet.
-    if (!output_failure_reported_.load(std::memory_order_acquire)) {
+    if (recording_drain_policy_.incomplete() &&
+        recording_drain_policy_.can_drain_accepted_output() &&
+        !recording_stop_boundary_.producers_stopped()) {
+        if (on_stop_requested_) {
+            recording_stop_boundary_.wait_for_producers_stopped();
+        } else {
+            diagnostics_.write_event(
+                L"event=recording_drain_skipped reason=stop_dispatcher_unavailable");
+        }
+    }
+    if (recording_drain_policy_.can_drain_accepted_output() &&
+        (!recording_drain_policy_.incomplete() || recording_stop_boundary_.producers_stopped())) {
         if (first_scheduled_pts >= 0) {
-            const int64_t final_audio_watermark = last_paced_pts +
-                10'000'000LL / static_cast<int64_t>(pacer_.fps());
-            while (auto mixed = audio_mixer.take_until(final_audio_watermark)) {
-                if (!write_mixed_audio(*mixed)) break;
+            const int64_t stop_session_pts = recording_stop_boundary_.cutoff_pts();
+            const int64_t stop_media_pts = media_origin_session_pts >= 0 &&
+                    stop_session_pts >= media_origin_session_pts
+                ? stop_session_pts - media_origin_session_pts : -1;
+            const int64_t final_audio_watermark = cfr_final_audio_watermark(
+                last_paced_pts, pacer_.fps(), stop_media_pts);
+            while (audio_mixer.take_until_into(final_audio_watermark, mixed_audio_storage)) {
+                if (!write_mixed_audio(mixed_audio_storage)) break;
             }
         }
     }
@@ -2557,6 +3190,34 @@ void SessionController::encode_loop() {
         L" pre_origin_trimmed_frames=" + std::to_wstring(audio_preroll_trimmed_frames) +
         L" pre_origin_discarded_frames=" + std::to_wstring(audio_preroll_discarded_frames) +
         L" media_origin_session_pts=" + std::to_wstring(media_origin_session_pts));
+
+    if (!adaptive_recording_enabled_) {
+        SessionDiagnostics::RecordingTimingInfo timing_info;
+        timing_info.clock_anchor_qpc = sync_.anchor_qpc();
+        timing_info.clock_qpc_frequency = sync_.qpc_frequency();
+        timing_info.media_origin_session_pts = media_origin_session_pts;
+        const int64_t stop_session_pts = recording_stop_boundary_.cutoff_pts();
+        timing_info.media_stop_cutoff_pts = media_origin_session_pts >= 0 &&
+                stop_session_pts >= media_origin_session_pts
+            ? stop_session_pts - media_origin_session_pts : -1;
+        for (const auto& interval : sync_.pause_intervals_qpc_snapshot())
+            timing_info.pause_intervals_qpc.emplace_back(interval.start_qpc, interval.end_qpc);
+        timing_info.build_commit = SR_BUILD_COMMIT;
+        timing_info.build_tree = SR_BUILD_TREE_STATE;
+        timing_info.build_configuration = SR_BUILD_CONFIGURATION;
+        timing_info.encoder_mode = L"fixed_fps";
+        timing_info.power_snapshot_at_end = power_snapshot_at_stop_.version
+            ? power_snapshot_at_stop_ : power_state_monitor_.snapshot();
+        timing_info.power_state_at_end = power_source_name(timing_info.power_snapshot_at_end.source);
+        timing_info.width = encoder_->output_width();
+        timing_info.height = encoder_->output_height();
+        timing_info.max_fps = encoder_->output_fps();
+        timing_info.bitrate_bps = encoder_->output_bitrate();
+        timing_info.microphone_enabled = microphone_capture_enabled_;
+        timing_info.loopback_enabled = loopback_capture_enabled_;
+        if (!diagnostics_.write_recording_timing_sidecar(timing_info))
+            diagnostics_.write_event(L"event=recording_timing_sidecar_write_failed");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2573,7 +3234,11 @@ void SessionController::notify_warning(const std::wstring& msg) {
 }
 
 void SessionController::report_recording_loss(const wchar_t* stage, const std::wstring& detail) {
-    if (output_failure_reported_.exchange(true, std::memory_order_acq_rel)) return;
+    // Freeze the media boundary before publishing incompleteness: the encode
+    // thread may observe that flag and leave its main loop before UI Stop is
+    // dispatched on another thread.
+    recording_stop_boundary_.publish_cutoff_if_unset(sync_.now_pts());
+    if (!recording_drain_policy_.report_failure(stage)) return;
     diagnostics_.write_event(L"event=recording_loss stage=" + std::wstring(stage) +
                              (detail.empty() ? L"" : L" detail=" + detail));
     // Do not show a modal dialog while the recoverable queue is being drained.

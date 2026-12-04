@@ -7,6 +7,7 @@
 #include <algorithm>
 #include "utils/render_frame.h"     // EncoderProfile
 #include "utils/logging.h"
+#include "encoder/power_state_monitor.h"
 
 namespace sr {
 
@@ -18,14 +19,17 @@ public:
     static constexpr uint32_t kBatteryMaxWidth = 848;
     static constexpr uint32_t kBatteryMaxHeight = 480;
 
-    // Returns true when the system is on AC power (charger connected).
-    // Returns true on failure (assumes AC to avoid unexpected quality reduction).
-    static bool is_on_ac_power() {
+    static PowerSource detect_power_source() {
         SYSTEM_POWER_STATUS sps{};
-        if (!GetSystemPowerStatus(&sps)) return true; // assume AC on API failure
-        // ACLineStatus: 0 = offline (battery), 1 = online (AC), 255 = unknown
-        // Treat unknown as AC (don't penalise desktop machines without a battery).
-        return sps.ACLineStatus != 0;
+        if (!GetSystemPowerStatus(&sps)) return PowerSource::Unknown;
+        if (sps.ACLineStatus == 0) return PowerSource::Battery;
+        if (sps.ACLineStatus == 1) return PowerSource::Ac;
+        return PowerSource::Unknown;
+    }
+
+    // Compatibility helper: true means an affirmative AC observation only.
+    static bool is_on_ac_power() {
+        return detect_power_source() == PowerSource::Ac;
     }
 
     static EncoderProfile clamp_for_battery(const EncoderProfile& requested) {
@@ -74,7 +78,29 @@ public:
     //   AC power  → unchanged (use requested profile)
     //   Battery   → aggressive: 15fps / 1.5Mbps / 848x480
     static EncoderProfile clamp_for_power(const EncoderProfile& requested) {
-        return clamp_for_power_state(requested, is_on_ac_power());
+        return detect_power_source() == PowerSource::Battery
+            ? clamp_for_battery(requested) : requested;
+    }
+};
+
+// Shared recording policy. Unknown, AC and UPS states preserve the requested
+// profile; the legacy battery clamp applies only to a confirmed battery state.
+class RecordingPowerPolicy {
+public:
+    static EncoderProfile apply_startup_profile(const EncoderProfile& requested,
+                                                PowerSource source,
+                                                bool high_quality) {
+        if (!high_quality && source == PowerSource::Battery)
+            return PowerModeDetector::clamp_for_battery(requested);
+        return requested;
+    }
+
+    static uint32_t capture_target_fps(uint32_t encoder_fps,
+                                       PowerSource source,
+                                       bool high_quality) {
+        if (!high_quality && source == PowerSource::Battery)
+            return (std::min)(encoder_fps, PowerModeDetector::kBatteryMaxFps);
+        return encoder_fps;
     }
 };
 

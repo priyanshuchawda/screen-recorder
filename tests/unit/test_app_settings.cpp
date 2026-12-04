@@ -50,6 +50,8 @@ protected:
         GetPrivateProfileStringW(L"Storage", L"output_dir", L"",
                                  buf, MAX_PATH, test_ini_.c_str());
         s.output_dir = buf;
+        s.adaptive_recording_enabled = GetPrivateProfileIntW(
+            L"Video", L"adaptive_recording", 0, test_ini_.c_str()) != 0;
         return s;
     }
 
@@ -61,6 +63,8 @@ protected:
         _snwprintf_s(buf, _countof(buf), _TRUNCATE, L"%u", s.resolution_height);
         WritePrivateProfileStringW(L"Video",   L"resolution_height", buf, test_ini_.c_str());
         WritePrivateProfileStringW(L"Storage", L"output_dir",   s.output_dir.c_str(), test_ini_.c_str());
+        WritePrivateProfileStringW(L"Video", L"adaptive_recording",
+                                   s.adaptive_recording_enabled ? L"1" : L"0", test_ini_.c_str());
     }
 };
 
@@ -70,6 +74,15 @@ TEST_F(AppSettingsTest, DefaultsAre30FpsAndEmptyDir) {
     EXPECT_EQ(s.fps, 30u);
     EXPECT_EQ(s.resolution_height, 480u);
     EXPECT_TRUE(s.output_dir.empty());
+}
+
+TEST_F(AppSettingsTest, AdaptiveModeDefaultsToDisabledAndCanBeOptedIn) {
+    auto s = LoadFromIni();
+    EXPECT_FALSE(s.adaptive_recording_enabled);
+
+    s.adaptive_recording_enabled = true;
+    SaveToIni(s);
+    EXPECT_TRUE(LoadFromIni().adaptive_recording_enabled);
 }
 
 // Round-trip: save 60fps, reload and confirm

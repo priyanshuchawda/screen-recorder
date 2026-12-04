@@ -19,6 +19,11 @@
 #include <algorithm>
 #include <cstdlib>
 #include <atomic>
+#ifdef SR_LOCAL_VFR_PROBE
+#include <cstdio>
+#include <string>
+#include <vector>
+#endif
 
 #pragma comment(lib, "mfplat.lib")
 #pragma comment(lib, "mfuuid.lib")
@@ -140,38 +145,219 @@ static HRESULT ConfigureInputType(IMFTransform* mft,
     return mft->SetInputType(0, in_type.Get(), 0);
 }
 
+#ifdef SR_LOCAL_VFR_PROBE
+static std::wstring CodecVariantText(const VARIANT& value) {
+    switch (value.vt) {
+    case VT_EMPTY: return L"empty";
+    case VT_BOOL: return value.boolVal == VARIANT_TRUE ? L"true" : L"false";
+    case VT_UI1: return std::to_wstring(value.bVal);
+    case VT_I2: return std::to_wstring(value.iVal);
+    case VT_UI2: return std::to_wstring(value.uiVal);
+    case VT_I4: return std::to_wstring(value.lVal);
+    case VT_UI4: return std::to_wstring(value.ulVal);
+    case VT_I8: return std::to_wstring(value.llVal);
+    case VT_UI8: return std::to_wstring(value.ullVal);
+    case VT_R4: return std::to_wstring(value.fltVal);
+    case VT_R8: return std::to_wstring(value.dblVal);
+    default: return L"unsupported_variant_type";
+    }
+}
+
+static void LogCodecProperty(ICodecAPI* codec_api, REFGUID key,
+                             const wchar_t* name, const VARIANT* requested,
+                             bool is_hw) {
+    if (!codec_api) return;
+    const HRESULT supported_hr = codec_api->IsSupported(&key);
+    const HRESULT modifiable_hr = codec_api->IsModifiable(&key);
+    VARIANT before{};
+    const HRESULT before_hr = codec_api->GetValue(&key, &before);
+    VARIANT min_value{}, max_value{}, step{};
+    const HRESULT range_hr = codec_api->GetParameterRange(
+        &key, &min_value, &max_value, &step);
+    VARIANT* supported_values = nullptr;
+    ULONG supported_value_count = 0;
+    const HRESULT values_hr = codec_api->GetParameterValues(
+        &key, &supported_values, &supported_value_count);
+    std::wstring values_text;
+    if (SUCCEEDED(values_hr) && supported_values) {
+        for (ULONG i = 0; i < supported_value_count; ++i) {
+            if (!values_text.empty()) values_text += L",";
+            values_text += CodecVariantText(supported_values[i]);
+        }
+    }
+
+    HRESULT set_hr = E_NOTIMPL;
+    VARIANT after{};
+    HRESULT after_hr = E_NOTIMPL;
+    if (requested) {
+        set_hr = codec_api->SetValue(&key, const_cast<VARIANT*>(requested));
+        after_hr = codec_api->GetValue(&key, &after);
+    }
+
+    if (wcscmp(name, L"low_latency") == 0) {
+        wchar_t path[32768]{};
+        const DWORD path_length = GetEnvironmentVariableW(
+            L"SR_LOCAL_CODEC_TRACE_PATH", path, static_cast<DWORD>(std::size(path)));
+        if (path_length > 0 && path_length < std::size(path)) {
+            wchar_t record[512]{};
+            swprintf_s(record,
+                L"event=encoder_low_latency is_hw=%u requested=%ls set_hr=0x%08X readback_hr=0x%08X readback_vt=%u readback=%ls\r\n",
+                is_hw ? 1u : 0u, requested ? CodecVariantText(*requested).c_str() : L"none",
+                static_cast<unsigned>(set_hr), static_cast<unsigned>(after_hr), after.vt,
+                SUCCEEDED(after_hr) ? CodecVariantText(after).c_str() : L"unavailable");
+            const int wide_length = static_cast<int>(wcslen(record));
+            const int byte_length = WideCharToMultiByte(CP_UTF8, 0, record, wide_length,
+                nullptr, 0, nullptr, nullptr);
+            if (byte_length > 0) {
+                std::vector<char> utf8(static_cast<size_t>(byte_length));
+                WideCharToMultiByte(CP_UTF8, 0, record, wide_length,
+                    utf8.data(), byte_length, nullptr, nullptr);
+                HANDLE trace = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ,
+                    nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (trace != INVALID_HANDLE_VALUE) {
+                    DWORD written = 0;
+                    WriteFile(trace, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr);
+                    CloseHandle(trace);
+                }
+            }
+        }
+    }
+
+    std::wprintf(L"event=codecapi_property name=%s supported_hr=0x%08X modifiable_hr=0x%08X before_hr=0x%08X before_vt=%u before=%s range_hr=0x%08X min_vt=%u min=%s max_vt=%u max=%s step_vt=%u step=%s values_hr=0x%08X values=%s requested_vt=%u requested=%s set_hr=0x%08X readback_hr=0x%08X readback_vt=%u readback=%s\n",
+        name, static_cast<unsigned>(supported_hr), static_cast<unsigned>(modifiable_hr),
+        static_cast<unsigned>(before_hr), before.vt, CodecVariantText(before).c_str(),
+        static_cast<unsigned>(range_hr), min_value.vt, CodecVariantText(min_value).c_str(),
+        max_value.vt, CodecVariantText(max_value).c_str(), step.vt,
+        CodecVariantText(step).c_str(), static_cast<unsigned>(values_hr),
+        values_text.empty() ? L"none_or_unavailable" : values_text.c_str(),
+        requested ? requested->vt : 0,
+        requested ? CodecVariantText(*requested).c_str() : L"not_requested",
+        static_cast<unsigned>(set_hr), static_cast<unsigned>(after_hr), after.vt,
+        requested ? CodecVariantText(after).c_str() : L"not_requested");
+
+    VariantClear(&before);
+    VariantClear(&min_value);
+    VariantClear(&max_value);
+    VariantClear(&step);
+    VariantClear(&after);
+    if (supported_values) {
+        for (ULONG i = 0; i < supported_value_count; ++i) VariantClear(&supported_values[i]);
+        CoTaskMemFree(supported_values);
+    }
+}
+
+static void LogProbeOutputType(IMFTransform* mft) {
+    ComPtr<IMFMediaType> type;
+    const HRESULT type_hr = mft->GetOutputCurrentType(0, &type);
+    if (FAILED(type_hr) || !type) {
+        std::wprintf(L"event=encoder_output_type_readback hr=0x%08X\n", static_cast<unsigned>(type_hr));
+        return;
+    }
+    UINT32 profile = 0, level = 0, bitrate = 0, width = 0, height = 0;
+    UINT32 fps_num = 0, fps_den = 0;
+    const HRESULT profile_hr = type->GetUINT32(MF_MT_MPEG2_PROFILE, &profile);
+    const HRESULT level_hr = type->GetUINT32(MF_MT_MPEG2_LEVEL, &level);
+    const HRESULT bitrate_hr = type->GetUINT32(MF_MT_AVG_BITRATE, &bitrate);
+    const HRESULT size_hr = MFGetAttributeSize(type.Get(), MF_MT_FRAME_SIZE, &width, &height);
+    const HRESULT fps_hr = MFGetAttributeRatio(type.Get(), MF_MT_FRAME_RATE, &fps_num, &fps_den);
+    std::wprintf(L"event=encoder_output_type_readback hr=0x%08X profile_hr=0x%08X profile=%u level_hr=0x%08X level=%u bitrate_hr=0x%08X bitrate_bps=%u size_hr=0x%08X width=%u height=%u fps_hr=0x%08X fps_num=%u fps_den=%u\n",
+        static_cast<unsigned>(type_hr), static_cast<unsigned>(profile_hr), profile,
+        static_cast<unsigned>(level_hr), level, static_cast<unsigned>(bitrate_hr), bitrate,
+        static_cast<unsigned>(size_hr), width, height, static_cast<unsigned>(fps_hr), fps_num, fps_den);
+}
+
+static std::wstring LocalCodecExperiment() {
+    wchar_t* value = nullptr;
+    size_t value_length = 0;
+    if (_wdupenv_s(&value, &value_length, L"SR_CODEC_EXPERIMENT") != 0 || !value) {
+        return L"baseline";
+    }
+    std::wstring result(value);
+    std::free(value);
+    return result;
+}
+#endif
+
 // Apply encoder codec attributes (CBR, low-latency, no B-frames, ~1s GOP)
 static void ApplyEncoderAttributes(IMFTransform* mft, uint32_t fps,
                                    uint32_t bitrate, bool is_hw)
 {
     ComPtr<ICodecAPI> codec_api;
-    if (FAILED(mft->QueryInterface(IID_PPV_ARGS(&codec_api)))) return;
+    const HRESULT codec_api_hr = mft->QueryInterface(IID_PPV_ARGS(&codec_api));
+    if (FAILED(codec_api_hr)) {
+#ifdef SR_LOCAL_VFR_PROBE
+        std::wprintf(L"event=codecapi_interface hr=0x%08X is_hw=%u\n",
+                    static_cast<unsigned>(codec_api_hr), is_hw ? 1u : 0u);
+#endif
+        return;
+    }
+
+#ifdef SR_LOCAL_VFR_PROBE
+    const auto experiment = LocalCodecExperiment();
+    auto set_value = [&](REFGUID key, const wchar_t* name, VARIANT& value) {
+        LogCodecProperty(codec_api.Get(), key, name, &value, is_hw);
+    };
+#else
+    auto set_value = [&](REFGUID key, const wchar_t*, VARIANT& value) {
+        codec_api->SetValue(&key, &value);
+    };
+#endif
 
     // Rate control mode: CBR
     VARIANT v{};
     v.vt   = VT_UI4;
     v.ulVal = eAVEncCommonRateControlMode_CBR;
-    codec_api->SetValue(&CODECAPI_AVEncCommonRateControlMode, &v);
+    set_value(CODECAPI_AVEncCommonRateControlMode, L"rate_control", v);
 
     // Bitrate
     v.vt   = VT_UI4;
     v.ulVal = bitrate;
-    codec_api->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
+    set_value(CODECAPI_AVEncCommonMeanBitRate, L"mean_bitrate", v);
 
     // Low latency
     v.vt      = VT_BOOL;
     v.boolVal = VARIANT_TRUE;
-    codec_api->SetValue(&CODECAPI_AVLowLatencyMode, &v);
+#ifdef SR_LOCAL_VFR_PROBE
+    if (experiment == L"low_latency_off") v.boolVal = VARIANT_FALSE;
+#endif
+    set_value(CODECAPI_AVLowLatencyMode, L"low_latency", v);
 
     // No B-frames
     v.vt   = VT_UI4;
     v.ulVal = 0;
-    codec_api->SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &v);
+#ifdef SR_LOCAL_VFR_PROBE
+    if (experiment == L"bframes_2") v.ulVal = 2;
+#endif
+    set_value(CODECAPI_AVEncMPVDefaultBPictureCount, L"b_frames", v);
 
     // GOP size = 1 * fps (about 1 second)
     v.vt   = VT_UI4;
     v.ulVal = fps;
-    codec_api->SetValue(&CODECAPI_AVEncMPVGOPSize, &v);
+#ifdef SR_LOCAL_VFR_PROBE
+    if (experiment == L"gop_2s") v.ulVal = fps * 2;
+#endif
+    set_value(CODECAPI_AVEncMPVGOPSize, L"gop_frames", v);
+
+#ifdef SR_LOCAL_VFR_PROBE
+    if (experiment == L"quality_speed_0") {
+        v.vt = VT_UI4;
+        v.ulVal = 0;
+        set_value(CODECAPI_AVEncCommonQualityVsSpeed, L"quality_vs_speed", v);
+    } else {
+        LogCodecProperty(codec_api.Get(), CODECAPI_AVEncCommonQualityVsSpeed,
+                         L"quality_vs_speed", nullptr, is_hw);
+    }
+    LogCodecProperty(codec_api.Get(), CODECAPI_AVEncCommonMaxBitRate,
+                     L"maximum_bitrate", nullptr, is_hw);
+    LogCodecProperty(codec_api.Get(), CODECAPI_AVEncCommonBufferSize,
+                     L"rate_control_buffer_size", nullptr, is_hw);
+    LogCodecProperty(codec_api.Get(), CODECAPI_AVEncVideoMaxNumRefFrame,
+                     L"maximum_reference_frames", nullptr, is_hw);
+    LogCodecProperty(codec_api.Get(), CODECAPI_AVEncNumWorkerThreads,
+                     L"encoder_worker_threads", nullptr, is_hw);
+    std::wprintf(L"event=codecapi_experiment name=%s is_hw=%u gop_frames_requested=%u\n",
+        experiment.c_str(), is_hw ? 1u : 0u, fps);
+#endif
 
     (void)is_hw;
 }
@@ -280,6 +466,9 @@ bool VideoEncoder::try_init_hw(const EncoderProfile& profile,
         }
 
         ApplyEncoderAttributes(mft.Get(), profile.fps, profile.bitrate_bps, true);
+#ifdef SR_LOCAL_VFR_PROBE
+        LogProbeOutputType(mft.Get());
+#endif
 
         MFT_OUTPUT_STREAM_INFO output_stream_info{};
         hr = mft->GetOutputStreamInfo(0, &output_stream_info);
@@ -362,6 +551,10 @@ bool VideoEncoder::try_init_hw(const EncoderProfile& profile,
         WCHAR selected_clsid_text[40]{};
         const HRESULT selected_clsid_hr = activates[i]->GetGUID(MFT_TRANSFORM_CLSID_Attribute, &selected_clsid);
         if (SUCCEEDED(selected_clsid_hr)) StringFromGUID2(selected_clsid, selected_clsid_text, _countof(selected_clsid_text));
+#ifdef SR_LOCAL_VFR_PROBE
+        active_mft_name_ = name;
+        active_mft_clsid_ = selected_clsid_text;
+#endif
         SR_LOG_INFO(L"HW H.264 async encoder active: %s (%ux%u @ %u fps, %u bps)",
             name, profile.width, profile.height, profile.fps, profile.bitrate_bps);
         SR_LOG_INFO(L"event=hardware_encoder_negotiated mode=hardware_mft codec=H264 mft=%s selected_clsid=%s selected_clsid_hr=0x%08X width=%u height=%u fps_num=%u fps_den=1 bitrate_bps=%u input_format=NV12 output_format=H264 async=1 input_type_set=1 output_type_set=1 candidate_index=%u candidate_count=%u selection=global_production_order",
@@ -417,11 +610,10 @@ void VideoEncoder::async_worker_loop() {
     std::optional<AsyncEncodedOutput> blocked_output;
     AsyncMftStallWatchdog watchdog(std::chrono::milliseconds(5'000));
 
-    auto record_sample_time = [](IMFSample* sample, int64_t pts, uint32_t fps) {
+    auto record_sample_time = [](IMFSample* sample, int64_t pts, int64_t duration_100ns) {
         if (!sample) return E_POINTER;
         const HRESULT time_hr = sample->SetSampleTime(pts);
-        const HRESULT duration_hr = sample->SetSampleDuration(
-            10'000'000LL / static_cast<int64_t>((std::max)(1u, fps)));
+        const HRESULT duration_hr = sample->SetSampleDuration(duration_100ns);
         return FAILED(time_hr) ? time_hr : duration_hr;
     };
 
@@ -531,6 +723,14 @@ void VideoEncoder::async_worker_loop() {
             if (output_buffer.pEvents) output_buffer.pEvents->Release();
             LONGLONG output_pts = 0;
             const HRESULT output_time_hr = encoded.sample->GetSampleTime(&output_pts);
+#ifdef SR_LOCAL_VFR_PROBE
+            LONGLONG output_duration = 0;
+            encoded.mft_pts_hr = output_time_hr;
+            encoded.mft_pts_before_normalization = SUCCEEDED(output_time_hr) ? output_pts : -1;
+            encoded.mft_duration_hr = encoded.sample->GetSampleDuration(&output_duration);
+            encoded.mft_duration_before_normalization = SUCCEEDED(encoded.mft_duration_hr)
+                ? output_duration : -1;
+#endif
             auto metadata_it = async_pending_frames_.begin();
             if (SUCCEEDED(output_time_hr)) {
                 metadata_it = std::find_if(async_pending_frames_.begin(), async_pending_frames_.end(),
@@ -538,26 +738,39 @@ void VideoEncoder::async_worker_loop() {
                         return metadata.pts == output_pts;
                     });
             }
+            const bool required_timestamp_missing =
+                output_time_hr == MF_E_NO_SAMPLE_TIMESTAMP &&
+                !async_pending_frames_.empty() &&
+                async_pending_frames_.front().require_output_identity;
             if ((FAILED(output_time_hr) && output_time_hr != MF_E_NO_SAMPLE_TIMESTAMP) ||
+                required_timestamp_missing ||
                 async_pending_frames_.empty() ||
                 (SUCCEEDED(output_time_hr) && metadata_it == async_pending_frames_.end())) {
                 output_timestamp_errors_.fetch_add(1, std::memory_order_relaxed);
-                SR_LOG_ERROR(L"Async encoder output timestamp did not match an accepted input (hr=0x%08X pts=%lld)",
-                             output_time_hr, output_pts);
+                SR_LOG_ERROR(L"Async encoder output could not be matched to an accepted input (hr=0x%08X pts=%lld explicit_identity_required=%u)",
+                             output_time_hr, output_pts,
+                             required_timestamp_missing ? 1u : 0u);
                 async_scheduler_->fail(E_UNEXPECTED);
             } else {
                 // Match by the transform-preserved PTS when available. This
                 // keeps frame IDs correct even if an MFT reorders output;
-                // FIFO remains the fallback for transforms that omit PTS.
+                // FIFO fallback is restricted to legacy fixed-FPS inputs.
                 const auto metadata = *metadata_it;
                 async_pending_frames_.erase(metadata_it);
                 encoded.frame_id = metadata.frame_id;
                 encoded.pts = metadata.pts;
                 encoded.synthetic = metadata.synthetic;
+#ifdef SR_LOCAL_VFR_PROBE
+                encoded.force_keyframe_requested = metadata.force_keyframe_requested;
+                encoded.force_keyframe_query_hr = metadata.force_keyframe_query_hr;
+                encoded.force_keyframe_set_hr = metadata.force_keyframe_set_hr;
+                encoded.force_keyframe_attempts = metadata.force_keyframe_attempts;
+#endif
                 const auto latency_us = std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now() - metadata.accepted_at).count();
                 async_accept_to_output_us_.record(static_cast<uint64_t>((std::max)(0LL, latency_us)));
-                const HRESULT timestamp_hr = record_sample_time(encoded.sample.Get(), metadata.pts, out_fps_);
+                const HRESULT timestamp_hr = record_sample_time(
+                    encoded.sample.Get(), metadata.pts, metadata.duration_100ns);
                 if (FAILED(timestamp_hr)) {
                     output_timestamp_errors_.fetch_add(1, std::memory_order_relaxed);
                     async_scheduler_->fail(timestamp_hr);
@@ -583,11 +796,19 @@ void VideoEncoder::async_worker_loop() {
                 if (input.force_keyframe) {
                     ComPtr<ICodecAPI> codec_api;
                     const HRESULT query_hr = mft_->QueryInterface(IID_PPV_ARGS(&codec_api));
+#ifdef SR_LOCAL_VFR_PROBE
+                    ++input.force_keyframe_attempts;
+                    input.force_keyframe_query_hr = query_hr;
+                    input.force_keyframe_set_hr = FAILED(query_hr) ? query_hr : E_PENDING;
+#endif
                     if (SUCCEEDED(query_hr)) {
                         VARIANT value{};
                         value.vt = VT_UI4;
                         value.ulVal = 1;
                         const HRESULT keyframe_hr = codec_api->SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &value);
+#ifdef SR_LOCAL_VFR_PROBE
+                        input.force_keyframe_set_hr = keyframe_hr;
+#endif
                         if (FAILED(keyframe_hr)) SR_LOG_WARN(L"Forcing encoder keyframe failed: 0x%08X", keyframe_hr);
                     }
                 }
@@ -609,8 +830,20 @@ void VideoEncoder::async_worker_loop() {
                         notify_pipeline(PipelineWakeSource::EncoderInputCapacity);
                     }
                     try {
-                        async_pending_frames_.push_back({ input.frame_id, input.pts, input.synthetic,
-                                                          std::chrono::steady_clock::now() });
+                        AcceptedFrameMetadata metadata{};
+                        metadata.frame_id = input.frame_id;
+                        metadata.pts = input.pts;
+                        metadata.duration_100ns = input.duration_100ns;
+                        metadata.synthetic = input.synthetic;
+                        metadata.require_output_identity = input.require_output_identity;
+                        metadata.accepted_at = std::chrono::steady_clock::now();
+#ifdef SR_LOCAL_VFR_PROBE
+                        metadata.force_keyframe_requested = input.force_keyframe;
+                        metadata.force_keyframe_query_hr = input.force_keyframe_query_hr;
+                        metadata.force_keyframe_set_hr = input.force_keyframe_set_hr;
+                        metadata.force_keyframe_attempts = input.force_keyframe_attempts;
+#endif
+                        async_pending_frames_.push_back(std::move(metadata));
                     } catch (...) {
                         // ProcessInput accepted the sample. Preserve truthful
                         // accounting even if the metadata ledger cannot grow.
@@ -819,10 +1052,16 @@ bool VideoEncoder::initialize(const EncoderProfile& profile,
     output_errors_.store(0, std::memory_order_relaxed);
     scheduler_errors_.store(0, std::memory_order_relaxed);
     input_accounting_errors_.store(0, std::memory_order_relaxed);
-    pending_video_pts_.clear();
+    synchronous_pending_metadata_.clear();
+#ifdef SR_LOCAL_VFR_PROBE
+    active_mft_name_.clear();
+    active_mft_clsid_.clear();
+#endif
     async_pending_frames_.clear();
     async_worker_wakeups_.store(0, std::memory_order_relaxed);
     next_frame_id_.store(0, std::memory_order_relaxed);
+    last_explicit_submission_id_.store(0, std::memory_order_relaxed);
+    explicit_submission_identity_mode_.store(false, std::memory_order_relaxed);
     async_event_wait_us_.reset();
     async_input_queue_residence_us_.reset();
     async_process_input_us_.reset();
@@ -935,11 +1174,66 @@ bool VideoEncoder::encode_frame(ID3D11Texture2D* nv12_texture, int64_t pts,
                                  std::shared_ptr<TextureSurfaceLease> surface_lease,
                                  bool synthetic)
 {
+    if (explicit_submission_identity_mode_.load(std::memory_order_acquire)) return false;
+    return encode_frame_impl(nv12_texture, pts, out_sample,
+                             std::move(surface_lease), synthetic, 0);
+}
+
+#ifdef SR_LOCAL_VFR_PROBE
+bool VideoEncoder::encode_frame_vfr_probe(ID3D11Texture2D* nv12_texture, int64_t pts,
+                                           int64_t duration_100ns,
+                                           ComPtr<IMFSample>& out_sample,
+                                           std::shared_ptr<TextureSurfaceLease> surface_lease)
+{
+    if (duration_100ns <= 0) return false;
+    return encode_frame_impl(nv12_texture, pts, out_sample,
+                             std::move(surface_lease), false, duration_100ns);
+}
+#endif
+
+bool VideoEncoder::encode_frame_adaptive(
+    ID3D11Texture2D* nv12_texture, uint64_t submission_id, int64_t pts,
+    int64_t duration_hint_100ns,
+    std::shared_ptr<TextureSurfaceLease> surface_lease) {
+    if (!hw_async_mft_ || submission_id == 0 || duration_hint_100ns <= 0) {
+        return false;
+    }
+    bool identity_mode = explicit_submission_identity_mode_.load(std::memory_order_acquire);
+    if (!identity_mode) {
+        if (input_samples_offered_.load(std::memory_order_acquire) != 0) return false;
+        bool expected = false;
+        explicit_submission_identity_mode_.compare_exchange_strong(
+            expected, true, std::memory_order_acq_rel);
+    }
+    uint64_t previous = last_explicit_submission_id_.load(std::memory_order_relaxed);
+    if (submission_id <= previous ||
+        !last_explicit_submission_id_.compare_exchange_strong(
+            previous, submission_id, std::memory_order_acq_rel)) {
+        return false;
+    }
+    ComPtr<IMFSample> unused_sync_output;
+    return encode_frame_impl(nv12_texture, pts, unused_sync_output,
+        std::move(surface_lease), false, duration_hint_100ns,
+        submission_id, true);
+}
+
+bool VideoEncoder::encode_frame_impl(ID3D11Texture2D* nv12_texture, int64_t pts,
+                                      ComPtr<IMFSample>& out_sample,
+                                      std::shared_ptr<TextureSurfaceLease> surface_lease,
+                                      bool synthetic, int64_t requested_duration_100ns,
+                                      uint64_t explicit_frame_id,
+                                      bool require_output_identity)
+{
     if (!initialized_ || !mft_) {
         if (initialized_) input_preparation_errors_.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
-    const uint64_t frame_id = next_frame_id_.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (require_output_identity && (!hw_async_mft_ || explicit_frame_id == 0)) {
+        input_preparation_errors_.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    const uint64_t frame_id = explicit_frame_id != 0 ? explicit_frame_id
+        : next_frame_id_.fetch_add(1, std::memory_order_relaxed) + 1;
     input_samples_offered_.fetch_add(1, std::memory_order_relaxed);
     if (hw_async_mft_ && async_scheduler_->failed()) {
         input_samples_not_accepted_.fetch_add(1, std::memory_order_relaxed);
@@ -993,7 +1287,7 @@ bool VideoEncoder::encode_frame(ID3D11Texture2D* nv12_texture, int64_t pts,
             SR_LOG_ERROR(L"MFCreateDXGISurfaceBuffer failed: 0x%08X", hr);
             if (recover_stalled_hardware()) {
                 input_samples_retried_.fetch_add(1, std::memory_order_relaxed);
-                return encode_frame(nv12_texture, pts, out_sample, surface_lease, synthetic);
+                return encode_frame_impl(nv12_texture, pts, out_sample, surface_lease, synthetic, requested_duration_100ns);
             }
             return fail_preparation();
         }
@@ -1081,8 +1375,11 @@ bool VideoEncoder::encode_frame(ID3D11Texture2D* nv12_texture, int64_t pts,
         return fail_preparation();
     }
 
-    // Compute duration (100ns)
-    int64_t duration = 10'000'000LL / static_cast<int64_t>(out_fps_);
+    // Existing production callers remain CFR; the excluded probe supplies
+    // explicit durations to test the complete hardware MFT/MP4 path.
+    const int64_t duration = requested_duration_100ns > 0
+        ? requested_duration_100ns
+        : 10'000'000LL / static_cast<int64_t>(out_fps_);
     hr = sample->SetSampleDuration(duration);
     if (FAILED(hr)) {
         SR_LOG_ERROR(L"Setting encoder input duration failed: 0x%08X", hr);
@@ -1096,8 +1393,10 @@ bool VideoEncoder::encode_frame(ID3D11Texture2D* nv12_texture, int64_t pts,
         DeferredInput queued{};
         queued.sample = std::move(sample);
         queued.pts = pts;
+        queued.duration_100ns = duration;
         queued.frame_id = frame_id;
         queued.synthetic = synthetic;
+        queued.require_output_identity = require_output_identity;
         queued.force_keyframe = force_keyframe;
         queued.queued_at = std::chrono::steady_clock::now();
         if (!async_scheduler_->enqueue_input(std::move(queued))) {
@@ -1133,14 +1432,17 @@ bool VideoEncoder::encode_frame(ID3D11Texture2D* nv12_texture, int64_t pts,
             SR_LOG_ERROR(L"ProcessInput failed: 0x%08X", hr);
             if (recover_stalled_hardware()) {
                 input_samples_retried_.fetch_add(1, std::memory_order_relaxed);
-                return encode_frame(nv12_texture, pts, out_sample, surface_lease, synthetic);
+                    return encode_frame_impl(nv12_texture, pts, out_sample, surface_lease,
+                        synthetic, requested_duration_100ns, explicit_frame_id,
+                        require_output_identity);
             }
             return false;
         }
         if (SUCCEEDED(hr)) {
             input_samples_accepted_.fetch_add(1, std::memory_order_relaxed);
             try {
-                pending_video_pts_.push_back(pts);
+                synchronous_pending_metadata_.push_back(
+                    {frame_id, pts, duration, synthetic});
             } catch (...) {
                 input_accounting_errors_.fetch_add(1, std::memory_order_relaxed);
                 pending_inputs_abandoned_.fetch_add(1, std::memory_order_relaxed);
@@ -1181,7 +1483,9 @@ bool VideoEncoder::encode_frame(ID3D11Texture2D* nv12_texture, int64_t pts,
             if (out_buf.pEvents) out_buf.pEvents->Release();
             if (recover_stalled_hardware(sample.Get())) {
                 input_samples_retried_.fetch_add(1, std::memory_order_relaxed);
-                return encode_frame(nv12_texture, pts, out_sample, surface_lease);
+                return encode_frame_impl(nv12_texture, pts, out_sample, surface_lease,
+                    synthetic, requested_duration_100ns, explicit_frame_id,
+                    require_output_identity);
             }
             return false; // normal: no encoded sample ready yet
         }
@@ -1201,7 +1505,9 @@ bool VideoEncoder::encode_frame(ID3D11Texture2D* nv12_texture, int64_t pts,
                         if (out_buf.pSample) out_buf.pSample->Release();
                         if (out_buf.pEvents) out_buf.pEvents->Release();
                         input_samples_retried_.fetch_add(1, std::memory_order_relaxed);
-                        return encode_frame(nv12_texture, pts, out_sample, surface_lease, synthetic);
+                        return encode_frame_impl(nv12_texture, pts, out_sample, surface_lease,
+                            synthetic, requested_duration_100ns, explicit_frame_id,
+                            require_output_identity);
                     }
                 }
             }
@@ -1209,7 +1515,9 @@ bool VideoEncoder::encode_frame(ID3D11Texture2D* nv12_texture, int64_t pts,
             if (out_buf.pEvents) out_buf.pEvents->Release();
             if (recover_stalled_hardware(sample.Get())) {
                 input_samples_retried_.fetch_add(1, std::memory_order_relaxed);
-                return encode_frame(nv12_texture, pts, out_sample, surface_lease, synthetic);
+                return encode_frame_impl(nv12_texture, pts, out_sample, surface_lease,
+                    synthetic, requested_duration_100ns, explicit_frame_id,
+                    require_output_identity);
             }
             return false;
         }
@@ -1241,7 +1549,7 @@ bool VideoEncoder::switch_to_software_fallback() {
     const uint32_t fps = out_fps_;
 
     const uint64_t abandoned = abandon_pending_encoder_inputs(
-        pending_video_pts_, pending_input_count_, pending_inputs_abandoned_);
+        synchronous_pending_metadata_, pending_input_count_, pending_inputs_abandoned_);
     if (abandoned != 0) {
         SR_LOG_ERROR(L"Encoder fallback abandoned %llu accepted input frame(s)",
                      static_cast<unsigned long long>(abandoned));
@@ -1282,9 +1590,13 @@ bool VideoEncoder::stamp_output_sample(IMFSample* sample, int64_t fallback_pts) 
     output_samples_produced_.fetch_add(1, std::memory_order_relaxed);
 
     int64_t output_pts = fallback_pts;
-    if (!pending_video_pts_.empty()) {
-        output_pts = pending_video_pts_.front();
-        pending_video_pts_.pop_front();
+    int64_t output_duration = 10'000'000LL /
+        static_cast<int64_t>((std::max)(1u, out_fps_));
+    if (!synchronous_pending_metadata_.empty()) {
+        const SynchronousPendingMetadata metadata = synchronous_pending_metadata_.front();
+        synchronous_pending_metadata_.pop_front();
+        output_pts = metadata.pts;
+        output_duration = metadata.duration_100ns;
         pending_input_count_.fetch_sub(1, std::memory_order_relaxed);
     } else {
         LONGLONG mft_pts = 0;
@@ -1294,9 +1606,7 @@ bool VideoEncoder::stamp_output_sample(IMFSample* sample, int64_t fallback_pts) 
     }
 
     const HRESULT time_hr = sample->SetSampleTime(output_pts);
-    const int64_t duration = 10'000'000LL /
-        static_cast<int64_t>((std::max)(1u, out_fps_));
-    const HRESULT duration_hr = sample->SetSampleDuration(duration);
+    const HRESULT duration_hr = sample->SetSampleDuration(output_duration);
     if (FAILED(time_hr) || FAILED(duration_hr)) {
         output_timestamp_errors_.fetch_add(1, std::memory_order_relaxed);
         SR_LOG_ERROR(L"Could not restore encoded video timestamps (time=0x%08X, duration=0x%08X)",
@@ -1366,9 +1676,9 @@ bool VideoEncoder::flush(std::vector<AsyncEncodedOutput>& out_samples) {
             return false;
         }
     }
-    if (!pending_video_pts_.empty()) {
+    if (!synchronous_pending_metadata_.empty()) {
         SR_LOG_ERROR(L"Synchronous MFT drain left %llu pending input timestamp(s)",
-                     static_cast<unsigned long long>(pending_input_count_.load(std::memory_order_relaxed)));
+                     static_cast<unsigned long long>(synchronous_pending_metadata_.size()));
         drain_ok = false;
     }
     return encoder_drain_succeeded(true, false, drain_ok,
@@ -1519,8 +1829,8 @@ void VideoEncoder::shutdown() {
     if (hw_async_mft_) {
         const uint64_t pending_inputs = pending_input_count_.exchange(0, std::memory_order_relaxed);
         if (pending_inputs != 0) pending_inputs_abandoned_.fetch_add(pending_inputs, std::memory_order_relaxed);
-    } else if (!pending_video_pts_.empty()) {
-        abandon_pending_encoder_inputs(pending_video_pts_, pending_input_count_, pending_inputs_abandoned_);
+    } else if (!synchronous_pending_metadata_.empty()) {
+        abandon_pending_encoder_inputs(synchronous_pending_metadata_, pending_input_count_, pending_inputs_abandoned_);
     }
     async_pending_frames_.clear();
     const std::size_t discarded_outputs = async_scheduler_->discard_outputs();

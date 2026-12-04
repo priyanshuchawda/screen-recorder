@@ -17,6 +17,8 @@
 #include "app/telemetry.h"
 #include "app/camera_overlay.h"
 #include "audio/audio_mixer.h"
+#include "audio/audio_mixer_loss_policy.h"
+#include "audio/audio_source_health.h"
 #include "sync/frame_pacer.h"
 #include "encoder/power_mode.h"
 #include "utils/bounded_queue.h"
@@ -24,6 +26,7 @@
 #include "capture/capture_engine.h"   // T039 / T043
 #include "capture/capture_cadence.h"
 #include "controller/audio_write_schedule.h"
+#include "controller/recording_drain_policy.h"
 #include "audio/audio_engine.h"
 #include "storage/mux_writer.h"
 
@@ -34,6 +37,29 @@ TEST(AudioQueueRecovery, BuffersTwentySecondsOfTenMillisecondPackets) {
 TEST(AudioWriteSchedule, CatchesUpBeyondFourBlocksWhenVideoIsAhead) {
     EXPECT_TRUE(sr::continue_audio_pass(4, 6'000'000, 10'000'000, true));
     EXPECT_FALSE(sr::continue_audio_pass(40, 10'000'000, 10'000'000, true));
+}
+
+TEST(RecordingStopBoundary, DelayedStopDispatchKeepsFailureCutoffAndWaitsForProducers) {
+    sr::RecordingStopBoundary boundary;
+    boundary.reset();
+    ASSERT_TRUE(boundary.publish_cutoff_if_unset(4'200'000));
+    EXPECT_FALSE(boundary.producers_stopped());
+
+    std::atomic<bool> finalization_started{false};
+    std::thread adaptive_finalizer([&] {
+        boundary.wait_for_producers_stopped();
+        EXPECT_EQ(boundary.cutoff_pts(), 4'200'000);
+        finalization_started.store(true, std::memory_order_release);
+    });
+
+    // Model the asynchronous UI Stop dispatch delay: a later normal Stop
+    // cutoff cannot replace the failure-time media boundary or finalize while
+    // capture workers are still producing queue entries.
+    EXPECT_FALSE(boundary.publish_cutoff_if_unset(9'900'000));
+    EXPECT_FALSE(finalization_started.load(std::memory_order_acquire));
+    boundary.mark_producers_stopped();
+    adaptive_finalizer.join();
+    EXPECT_TRUE(finalization_started.load(std::memory_order_acquire));
 }
 
 TEST(AudioWriteSchedule, BoundsWorkAndHandlesMissingVideo) {
@@ -188,6 +214,36 @@ TEST(M4FixedFramePacer, StopsRegularCfrDeadlinesAtStopRequestButAllowsDrain) {
     // Once producers have stopped, the controller can still emit one final
     // pending frame on the next CFR grid point through the drain path.
     EXPECT_EQ(pacer.emit_next(true), 166'666);
+}
+
+TEST(M4FixedFramePacer, FinalPendingSlotMustNotStartAfterStopCutoff) {
+    sr::FixedFramePacer pacer(60);
+    pacer.begin(0);
+    ASSERT_EQ(pacer.emit_due(0, true), 0);
+    const int64_t pending_slot = pacer.next_deadline();
+    EXPECT_FALSE(sr::cfr_slot_within_stop_cutoff(pending_slot, pending_slot - 1));
+    EXPECT_TRUE(sr::cfr_slot_within_stop_cutoff(pending_slot, pending_slot));
+    EXPECT_TRUE(sr::cfr_slot_within_stop_cutoff(pending_slot, pending_slot + 1));
+    EXPECT_FALSE(sr::cfr_slot_within_stop_cutoff(pending_slot, -1));
+    EXPECT_FALSE(sr::cfr_slot_within_stop_cutoff(-1, pending_slot));
+}
+
+TEST(M4FixedFramePacer, FinalPendingAdmissionRequiresStopAndAvailableCapacity) {
+    constexpr int64_t slot = 166'666;
+    EXPECT_FALSE(sr::cfr_final_pending_can_submit(false, true, slot, slot));
+    EXPECT_FALSE(sr::cfr_final_pending_can_submit(true, false, slot, slot));
+    EXPECT_TRUE(sr::cfr_final_pending_can_submit(true, true, slot, slot));
+    // If the frozen Stop cutoff excludes the slot, later capacity recovery
+    // still cannot admit it. The same rule applies when Stop occurs paused.
+    EXPECT_FALSE(sr::cfr_final_pending_can_submit(true, true, slot, slot - 1));
+}
+
+TEST(M4FixedFramePacer, FinalAudioWatermarkIsBoundedByStopCutoff) {
+    constexpr int64_t last_video_pts = 144'666'660;
+    constexpr int64_t stop_cutoff = 144'817'826;
+    EXPECT_EQ(sr::cfr_final_audio_watermark(last_video_pts, 60, stop_cutoff), stop_cutoff);
+    EXPECT_EQ(sr::cfr_final_audio_watermark(last_video_pts, 60, -1), 144'833'326);
+    EXPECT_EQ(sr::cfr_final_audio_watermark(-1, 60, stop_cutoff), -1);
 }
 
 TEST(M4FixedFramePacer, StartupVideoTimeoutRequiresMissingOriginAndElapsedLimit) {
@@ -761,8 +817,178 @@ TEST(AudioMixerBoundsTest, DropsOldestPacketsAtDurationLimitAndReportsLoss) {
     EXPECT_EQ(stats.rejected_packets, 0u);
     EXPECT_EQ(stats.microphone_packets, 200u);
     EXPECT_LE(stats.microphone_bytes, sr::AudioTimelineMixer::kMaxBufferedBytes);
-    EXPECT_LE(stats.microphone_high_water_duration_100ns, 20'000'000);
-    EXPECT_EQ(stats.microphone_high_water_packets, 200u);
+    EXPECT_EQ(stats.microphone_high_water_duration_100ns, 20'100'000);
+    EXPECT_EQ(stats.microphone_high_water_packets, 201u);
+    const auto last = mixer.push(make_mixer_test_packet(25'000'000), true);
+    EXPECT_EQ(last.dropped_packets, 1u);
+    EXPECT_EQ(last.lost_frames, 480u);
+    EXPECT_EQ(last.queue_packets_before, 200u);
+    EXPECT_EQ(last.queue_packets_after, 200u);
+    EXPECT_EQ(last.queue_duration_before_100ns, 20'000'000);
+    EXPECT_EQ(last.queue_duration_after_100ns, 20'000'000);
+}
+
+TEST(AudioMixerLossPolicyTest, IsolatedPacketLossDoesNotRequireStop) {
+    sr::AudioMixerLossPolicy policy;
+    EXPECT_FALSE(policy.record(100, 480));
+    EXPECT_EQ(policy.recent_lost_frames(), 480u);
+    EXPECT_FALSE(policy.latched());
+}
+
+TEST(AudioMixerLossPolicyTest, PersistentLossWithinWindowRequiresStop) {
+    sr::AudioMixerLossPolicy policy;
+    for (uint64_t i = 0; i < 99; ++i) {
+        EXPECT_FALSE(policy.record(100 + i * 40, 480));
+    }
+    EXPECT_TRUE(policy.record(100 + 99 * 40, 480));
+    EXPECT_TRUE(policy.latched());
+}
+
+TEST(AudioMixerLossPolicyTest, LossWindowExpiresBeforeNewEvents) {
+    sr::AudioMixerLossPolicy policy;
+    EXPECT_FALSE(policy.record(100, 24'000));
+    EXPECT_FALSE(policy.record(5'100, 24'000));
+    EXPECT_EQ(policy.recent_lost_frames(), 24'000u);
+}
+
+TEST(AudioMixerLossPolicyTest, HighEventRateDoesNotEvictSmallLosses) {
+    sr::AudioMixerLossPolicy policy;
+    for (uint64_t i = 0; i < 513; ++i) {
+        EXPECT_FALSE(policy.record(100, 1));
+    }
+    EXPECT_EQ(policy.recent_lost_frames(), 513u);
+    for (uint64_t i = 0; i < 98; ++i) {
+        EXPECT_FALSE(policy.record(101, 480));
+    }
+    EXPECT_TRUE(policy.record(101, 480));
+    EXPECT_EQ(policy.recent_lost_frames(), 48'033u);
+}
+
+TEST(AudioMixerLossPolicyTest, ExactFiveSecondBoundaryExpiresEarlierLoss) {
+    sr::AudioMixerLossPolicy policy;
+    EXPECT_FALSE(policy.record(100, 24'000));
+    EXPECT_FALSE(policy.record(5'100, 24'000));
+    EXPECT_EQ(policy.recent_lost_frames(), 24'000u);
+    EXPECT_FALSE(policy.latched());
+}
+
+TEST(AudioSourceHealthTest, DetectsMissingMicrophonePacketAfterStartupGrace) {
+    EXPECT_FALSE(sr::AudioSourceHealth::is_starved(true, true, true, 100, 0, 2'099));
+    EXPECT_TRUE(sr::AudioSourceHealth::is_starved(true, true, true, 100, 0, 2'100));
+}
+
+TEST(AudioSourceHealthTest, LoopbackWithoutPlaybackIsNotMisclassifiedAsStarved) {
+    EXPECT_FALSE(sr::AudioSourceHealth::is_starved(true, true, false, 100, 0, 60'000));
+    EXPECT_FALSE(sr::AudioSourceHealth::is_starved(true, true, false, 100, 2'000, 60'000));
+    EXPECT_FALSE(sr::AudioSourceHealth::is_starved(false, true, true, 100, 0, 60'000));
+}
+
+TEST(AudioSourceHealthTest, WorkerFailureIsDetectedEvenBeforeFirstLoopbackPacket) {
+    EXPECT_TRUE(sr::AudioSourceHealth::worker_failed(
+        true, sr::AudioCaptureWorkerState::Failed));
+    EXPECT_FALSE(sr::AudioSourceHealth::worker_failed(
+        false, sr::AudioCaptureWorkerState::Failed));
+    EXPECT_FALSE(sr::AudioSourceHealth::worker_failed(
+        true, sr::AudioCaptureWorkerState::Running));
+    EXPECT_FALSE(sr::AudioSourceHealth::worker_failed(
+        true, sr::AudioCaptureWorkerState::RecoverableError));
+}
+
+TEST(AudioSourceHealthTest, SeparatesTerminalWasapiErrorsFromRecoverableBufferErrors) {
+    EXPECT_TRUE(sr::is_terminal_audio_capture_hresult(AUDCLNT_E_DEVICE_INVALIDATED));
+    EXPECT_TRUE(sr::is_terminal_audio_capture_hresult(AUDCLNT_E_RESOURCES_INVALIDATED));
+    EXPECT_TRUE(sr::is_terminal_audio_capture_hresult(AUDCLNT_E_SERVICE_NOT_RUNNING));
+    EXPECT_TRUE(sr::is_terminal_audio_capture_hresult(AUDCLNT_E_OUT_OF_ORDER));
+    EXPECT_FALSE(sr::is_terminal_audio_capture_hresult(AUDCLNT_E_BUFFER_ERROR));
+    EXPECT_FALSE(sr::is_terminal_audio_capture_hresult(AUDCLNT_E_BUFFER_OPERATION_PENDING));
+}
+
+TEST(AudioCaptureWorkerTerminationTest, TerminalGetBufferErrorLeavesOuterEventLoop) {
+    sr::AudioCaptureWorkerTermination termination;
+    unsigned outer_events = 0;
+    bool published = false;
+    while (outer_events < 3) {
+        ++outer_events;
+        // Model the worker's inner packet drain: a terminal GetBuffer result
+        // breaks this loop, then the shared decision controls the outer loop.
+        for (;;) {
+            termination.fail(static_cast<int32_t>(AUDCLNT_E_DEVICE_INVALIDATED));
+            break;
+        }
+        if (termination.should_exit_event_loop()) break;
+    }
+    if (termination.should_publish_failure(true)) published = true;
+    EXPECT_EQ(outer_events, 1u);
+    EXPECT_TRUE(published);
+    EXPECT_EQ(termination.error(), static_cast<int32_t>(AUDCLNT_E_DEVICE_INVALIDATED));
+    EXPECT_FALSE(termination.should_publish_failure(false));
+}
+
+TEST(AudioCaptureWorkerTerminationTest, RepeatedRecoverableErrorsEscalateButSingleErrorDoesNot) {
+    EXPECT_FALSE(sr::AudioSourceHealth::should_fail_capture_worker(false, 1));
+    EXPECT_FALSE(sr::AudioSourceHealth::should_fail_capture_worker(
+        false, sr::AudioSourceHealth::kMaxConsecutiveCaptureErrors - 1));
+    EXPECT_TRUE(sr::AudioSourceHealth::should_fail_capture_worker(
+        false, sr::AudioSourceHealth::kMaxConsecutiveCaptureErrors));
+    EXPECT_TRUE(sr::AudioSourceHealth::should_fail_capture_worker(true, 1));
+}
+
+TEST(RecordingDrainPolicyTest, UpstreamStopKeepsAcceptedOutputDrainEligible) {
+    sr::RecordingDrainPolicy policy;
+    EXPECT_TRUE(policy.should_admit_new_work());
+    EXPECT_TRUE(policy.can_drain_accepted_output());
+    EXPECT_TRUE(policy.report_failure(L"audio_capture_worker"));
+    EXPECT_TRUE(policy.incomplete());
+    EXPECT_FALSE(policy.should_admit_new_work());
+    EXPECT_TRUE(policy.can_drain_accepted_output());
+    EXPECT_FALSE(policy.report_failure(L"media_writer_worker"));
+    EXPECT_FALSE(policy.can_drain_accepted_output());
+    policy.reset();
+    EXPECT_FALSE(policy.incomplete());
+    EXPECT_TRUE(policy.can_drain_accepted_output());
+}
+
+TEST(AudioSourceHealthTest, PacketActivityRestartsStarvationDeadline) {
+    EXPECT_FALSE(sr::AudioSourceHealth::is_starved(true, true, true, 100, 2'000, 3'999));
+    EXPECT_TRUE(sr::AudioSourceHealth::is_starved(true, true, true, 100, 2'000, 4'000));
+    EXPECT_EQ(sr::AudioSourceHealth::milliseconds_until_starvation(
+        true, true, true, 100, 2'000, 3'500), 500u);
+}
+
+TEST(AudioMixerLossAccountingTest, PartiallyLateFramesAreNotCountedAgainOnEviction) {
+    sr::AudioTimelineMixer mixer;
+    mixer.begin_timeline(0);
+    ASSERT_TRUE(mixer.take_until(100'000).has_value()); // Advances mixer to 10 ms.
+
+    auto partially_late = mixer.push(make_mixer_test_packet(50'000), true);
+    ASSERT_TRUE(partially_late.accepted);
+    EXPECT_EQ(partially_late.late_frames, 240u);
+    EXPECT_EQ(partially_late.lost_frames, 240u);
+
+    auto timestamp_outlier = mixer.push(make_mixer_test_packet(20'050'000), true);
+    EXPECT_TRUE(timestamp_outlier.queue_limit_eviction);
+    EXPECT_EQ(timestamp_outlier.queue_evicted_packets, 1u);
+    EXPECT_EQ(timestamp_outlier.first_evicted_packet_pts_100ns, 50'000);
+    EXPECT_EQ(timestamp_outlier.first_evicted_packet_frames, 480u);
+    EXPECT_EQ(timestamp_outlier.lost_frames, 240u);
+}
+
+TEST(AudioMixerLossAccountingTest, EvictionExcludesPartiallyLateAndAlreadyMixedFrames) {
+    sr::AudioTimelineMixer mixer;
+    mixer.begin_timeline(0);
+    ASSERT_TRUE(mixer.take_until(100'000).has_value()); // 0-10 ms emitted.
+
+    const auto first = mixer.push(make_mixer_test_packet(50'000, 1'440), true);
+    ASSERT_TRUE(first.accepted);
+    EXPECT_EQ(first.late_frames, 240u);
+
+    ASSERT_TRUE(mixer.take_until(200'000).has_value()); // Mixes 10-20 ms.
+    const auto outlier = mixer.push(make_mixer_test_packet(20'500'000), true);
+    ASSERT_TRUE(outlier.queue_limit_eviction);
+    EXPECT_EQ(outlier.first_evicted_packet_frames, 1'440u);
+    // 5 ms were already late and another 10 ms were emitted. Only the 15 ms
+    // suffix that never reached a mixer block is newly lost.
+    EXPECT_EQ(outlier.lost_frames, 720u);
 }
 
 TEST(AudioMixerBoundsTest, RejectsSingleOversizedPacket) {
@@ -849,6 +1075,20 @@ TEST(AudioMixerTimelineTest, RepeatedWatermarkDoesNotAdvanceDuringPause) {
     EXPECT_EQ(resumed->pts, 100'000);
 }
 
+TEST(AudioMixerTimelineTest, AdaptiveAdmissionBoundsWholePcmBlockBeforeConsuming) {
+    sr::AudioTimelineMixer mixer;
+    mixer.begin_timeline();
+
+    EXPECT_FALSE(mixer.take_until(100'000, 99'999).has_value());
+    // A rejected admission did not advance the timeline; once the entire
+    // 10 ms sample fits the cap, exactly that block is emitted.
+    auto admitted = mixer.take_until(100'000, 100'000);
+    ASSERT_TRUE(admitted.has_value());
+    EXPECT_EQ(admitted->pts, 0);
+    EXPECT_EQ(admitted->frames, sr::AudioTimelineMixer::kBlockFrames);
+    EXPECT_FALSE(mixer.take_until(200'000, 199'999).has_value());
+}
+
 TEST(AudioMixerTimelineTest, AddsLeadingAndTrailingSilenceAroundLateSource) {
     sr::AudioTimelineMixer mixer;
     mixer.begin_timeline();
@@ -893,6 +1133,22 @@ TEST(AudioMixerTimelineTest, ReportsAudioPacketsThatArriveAfterTheirTimelineWasE
     EXPECT_EQ(late.dropped_packets, 1u);
     EXPECT_EQ(late.late_frames, 480u);
     EXPECT_EQ(mixer.stats().late_packet_frames, 480u);
+}
+
+TEST(AudioMixerTimelineTest, QueuedStartupAudioSurvivesVideoOriginAndLeadingWatermark) {
+    sr::AudioTimelineMixer mixer;
+    mixer.begin_timeline();
+
+    // Audio can start before WGC produces the first frame. Once the media
+    // origin is selected, the controller may advance the bounded audio
+    // watermark; already queued source audio must be mixed instead of being
+    // classified as late after leading silence has been committed.
+    ASSERT_TRUE(mixer.push(make_mixer_test_packet(0), false).accepted);
+    auto source = mixer.take_until(200'000);
+    ASSERT_TRUE(source.has_value());
+    EXPECT_EQ(source->pts, 0);
+    EXPECT_TRUE(source->has_source_audio);
+    EXPECT_EQ(mixer.stats().late_packet_frames, 0u);
 }
 
 TEST(AudioEngineStartupTest, RejectsStartBeforeSuccessfulInitialization) {

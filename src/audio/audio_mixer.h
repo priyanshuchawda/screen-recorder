@@ -9,8 +9,10 @@
 #include <limits>
 #include <optional>
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <deque>
+#include <type_traits>
 #include <vector>
 
 namespace sr {
@@ -53,12 +55,18 @@ inline std::optional<size_t> find_loopback_mix_candidate(
     return best_index;
 }
 
-struct MixedAudioBlock {
+inline constexpr size_t kMixedAudioSamplesPerBlock = 480u * 2u;
+
+template <typename SampleStorage>
+struct BasicMixedAudioBlock {
     int64_t pts = 0;
     uint32_t frames = 0;
-    std::vector<float> stereo;
+    SampleStorage stereo{};
     bool has_source_audio = false;
 };
+
+using MixedAudioBlock = BasicMixedAudioBlock<std::vector<float>>;
+using InlineMixedAudioBlock = BasicMixedAudioBlock<std::array<float, kMixedAudioSamplesPerBlock>>;
 
 struct AudioMixerStats {
     uint64_t dropped_packets = 0;
@@ -82,7 +90,23 @@ struct AudioMixerPushResult {
     bool accepted = false;
     uint64_t dropped_packets = 0;
     uint64_t late_frames = 0;
+    uint64_t lost_frames = 0;
     bool rejected = false;
+    bool fully_late_packet = false;
+    bool queue_limit_eviction = false;
+    uint64_t queue_evicted_packets = 0;
+    int64_t first_evicted_packet_pts_100ns = -1;
+    uint32_t first_evicted_packet_frames = 0;
+    int64_t capture_arrival_qpc_ticks = 0;
+    int64_t wasapi_qpc_position_100ns = 0;
+    uint64_t wasapi_device_position = 0;
+    uint32_t wasapi_buffer_flags = 0;
+    size_t queue_packets_before = 0;
+    size_t queue_bytes_before = 0;
+    int64_t queue_duration_before_100ns = 0;
+    size_t queue_packets_after = 0;
+    size_t queue_bytes_after = 0;
+    int64_t queue_duration_after_100ns = 0;
 };
 
 struct AudioPacketRebaseResult {
@@ -164,26 +188,45 @@ public:
 
     AudioMixerPushResult push(AudioPacket packet, bool microphone) {
         AudioMixerPushResult result;
+        PacketQueue& queue = microphone ? microphone_ : loopback_;
+        capture_queue_stats(queue, result.queue_packets_before, result.queue_bytes_before,
+                            result.queue_duration_before_100ns);
+        result.capture_arrival_qpc_ticks = packet.capture_arrival_qpc_ticks;
+        result.wasapi_qpc_position_100ns = packet.wasapi_qpc_position_100ns;
+        result.wasapi_device_position = packet.wasapi_device_position;
+        result.wasapi_buffer_flags = packet.wasapi_buffer_flags;
         if (!valid(packet) || packet.pts < 0 || packet.buffer.size() > kMaxBufferedBytes ||
             packet.frame_count > static_cast<uint32_t>(kMaxBufferedFrames)) {
             ++stats_.rejected_packets;
             result.rejected = true;
+            result.lost_frames = packet.frame_count;
+            capture_queue_stats(queue, result.queue_packets_after, result.queue_bytes_after,
+                                result.queue_duration_after_100ns);
             return result;
         }
         const int64_t start = to_frame(packet.pts);
         const int64_t end = start + duration_frames(packet);
         if (timeline_started_ && start < next_frame_) {
             result.late_frames = static_cast<uint64_t>((std::min)(end, next_frame_) - start);
+            result.lost_frames = result.late_frames;
+            packet.mixer_late_frames_accounted = result.late_frames;
             stats_.late_packet_frames += result.late_frames;
             if (end <= next_frame_) {
                 ++stats_.dropped_packets;
                 result.dropped_packets = 1;
+                result.fully_late_packet = true;
+                capture_queue_stats(queue, result.queue_packets_after, result.queue_bytes_after,
+                                    result.queue_duration_after_100ns);
                 return result;
             }
         }
         if (end <= next_frame_) {
             ++stats_.dropped_packets;
             result.dropped_packets = 1;
+            result.lost_frames = packet.frame_count;
+            result.fully_late_packet = true;
+            capture_queue_stats(queue, result.queue_packets_after, result.queue_bytes_after,
+                                result.queue_duration_after_100ns);
             return result;
         }
         if (!initialized_) {
@@ -198,7 +241,6 @@ public:
         } else if (!emitted_) {
             next_frame_ = (std::min)(next_frame_, (start / kBlockFrames) * kBlockFrames);
         }
-        PacketQueue& queue = microphone ? microphone_ : loopback_;
         const size_t packet_bytes = packet.buffer.size();
         const auto insert_at = std::upper_bound(queue.packets.begin(), queue.packets.end(), packet,
             [](const AudioPacket& incoming, const AudioPacket& queued) {
@@ -207,11 +249,26 @@ public:
         queue.packets.insert(insert_at, std::move(packet));
         queue.bytes += packet_bytes;
 
-        // Keep the most recent audio when a source falls behind. Any eviction
-        // is reported to the controller, which marks the recording incomplete
-        // and requests a safe stop rather than silently losing spoken content.
+        // Record the transient peak before trimming, so diagnostics expose a
+        // timestamp-span outlier even when the bounded queue evicts it at once.
+        update_high_water(queue, microphone);
+        // Keep the newest packet when an outlier temporarily exceeds the
+        // bounded queue's packet, byte, or media-span limit. Callers can keep
+        // the recording running and decide whether repeated loss is terminal.
         while (!within_limits(queue)) {
             if (queue.packets.empty()) break;
+            const AudioPacket& evicted = queue.packets.front();
+            if (!result.queue_limit_eviction) {
+                result.first_evicted_packet_pts_100ns = evicted.pts;
+                result.first_evicted_packet_frames = evicted.frame_count;
+            }
+            result.queue_limit_eviction = true;
+            ++result.queue_evicted_packets;
+            const uint64_t packet_frames = static_cast<uint64_t>(duration_frames(evicted));
+            const uint64_t already_accounted = (std::min)(packet_frames,
+                (std::max)(evicted.mixer_late_frames_accounted,
+                           evicted.mixer_consumed_frames_accounted));
+            result.lost_frames += packet_frames - already_accounted;
             queue.bytes -= queue.packets.front().buffer.size();
             queue.packets.pop_front();
             ++stats_.dropped_packets;
@@ -223,7 +280,8 @@ public:
             result.rejected = true;
         }
         latest_end_ = (std::max)(latest_end_, end);
-        update_high_water(queue, microphone);
+        capture_queue_stats(queue, result.queue_packets_after, result.queue_bytes_after,
+                            result.queue_duration_after_100ns);
         if (result.dropped_packets != 0 && result.accepted) {
             // The newly inserted packet may itself have been the oldest when
             // timestamps arrived out of order. Confirm it remains queued.
@@ -236,19 +294,20 @@ public:
     }
 
     std::optional<MixedAudioBlock> take(bool flush = false) {
-        if (!initialized_) return std::nullopt;
-        const int64_t block_end = next_frame_ + kBlockFrames;
-        if (!flush && latest_end_ < block_end + kReorderFrames) return std::nullopt;
-        if (flush && next_frame_ >= latest_end_) return std::nullopt;
-
         MixedAudioBlock block;
-        block.pts = frames_to_pts(next_frame_);
-        block.frames = kBlockFrames;
-        block.stereo.assign(static_cast<size_t>(kBlockFrames) * 2, 0.0f);
-        block.has_source_audio = mix_source(microphone_.packets, block, next_frame_, block_end, true);
-        block.has_source_audio = mix_source(loopback_.packets, block, next_frame_, block_end, false) ||
-                                 block.has_source_audio;
-        limit(block.stereo);
+        if (!take_into(block, flush)) return std::nullopt;
+        return block;
+    }
+
+    // Caller-owned forms let a producer reuse the output vector or compare an
+    // inline fixed-size block without changing the mix/timeline algorithm.
+    bool take_into(MixedAudioBlock& block, bool flush = false) {
+        if (!initialized_) return false;
+        const int64_t block_end = next_frame_ + kBlockFrames;
+        if (!flush && latest_end_ < block_end + kReorderFrames) return false;
+        if (flush && next_frame_ >= latest_end_) return false;
+
+        populate_block(block, next_frame_, block_end);
 
         emitted_ = true;
         next_frame_ = block_end;
@@ -258,26 +317,45 @@ public:
             initialized_ = false;
             emitted_ = false;
         }
-        return block;
+        return true;
+    }
+
+    template <typename SampleStorage>
+    bool take_into(BasicMixedAudioBlock<SampleStorage>& block, bool flush = false) {
+        if (!initialized_) return false;
+        const int64_t block_end = next_frame_ + kBlockFrames;
+        if (!flush && latest_end_ < block_end + kReorderFrames) return false;
+        if (flush && next_frame_ >= latest_end_) return false;
+
+        populate_block(block, next_frame_, block_end);
+
+        emitted_ = true;
+        next_frame_ = block_end;
+        discard_consumed(microphone_, next_frame_);
+        discard_consumed(loopback_, next_frame_);
+        if (next_frame_ >= latest_end_) {
+            initialized_ = false;
+            emitted_ = false;
+        }
+        return true;
     }
 
     // Emit complete 10 ms blocks through the caller's safe common-clock
     // watermark. The caller keeps a reorder margin so normally late WASAPI
     // packets can still be mixed before silence is committed to output.
     std::optional<MixedAudioBlock> take_until(int64_t watermark_pts_100ns) {
-        if (!timeline_started_ || watermark_pts_100ns < 0) return std::nullopt;
+        MixedAudioBlock block;
+        if (!take_until_into(watermark_pts_100ns, block)) return std::nullopt;
+        return block;
+    }
+
+    bool take_until_into(int64_t watermark_pts_100ns, MixedAudioBlock& block) {
+        if (!timeline_started_ || watermark_pts_100ns < 0) return false;
         const int64_t watermark_frame = to_frame(watermark_pts_100ns);
         const int64_t block_end = next_frame_ + kBlockFrames;
-        if (block_end > watermark_frame) return std::nullopt;
+        if (block_end > watermark_frame) return false;
 
-        MixedAudioBlock block;
-        block.pts = frames_to_pts(next_frame_);
-        block.frames = kBlockFrames;
-        block.stereo.assign(static_cast<size_t>(kBlockFrames) * 2, 0.0f);
-        block.has_source_audio = mix_source(microphone_.packets, block, next_frame_, block_end, true);
-        block.has_source_audio = mix_source(loopback_.packets, block, next_frame_, block_end, false) ||
-                                 block.has_source_audio;
-        limit(block.stereo);
+        populate_block(block, next_frame_, block_end);
 
         if (!block.has_source_audio) {
             ++stats_.generated_silence_blocks;
@@ -288,7 +366,50 @@ public:
         discard_consumed(microphone_, next_frame_);
         discard_consumed(loopback_, next_frame_);
         initialized_ = true;
-        return block;
+        return true;
+    }
+
+    template <typename SampleStorage>
+    bool take_until_into(int64_t watermark_pts_100ns,
+                         BasicMixedAudioBlock<SampleStorage>& block) {
+        if (!timeline_started_ || watermark_pts_100ns < 0) return false;
+        const int64_t watermark_frame = to_frame(watermark_pts_100ns);
+        const int64_t block_end = next_frame_ + kBlockFrames;
+        if (block_end > watermark_frame) return false;
+
+        populate_block(block, next_frame_, block_end);
+        if (!block.has_source_audio) {
+            ++stats_.generated_silence_blocks;
+            stats_.generated_silence_frames += kBlockFrames;
+        }
+        emitted_ = true;
+        next_frame_ = block_end;
+        discard_consumed(microphone_, next_frame_);
+        discard_consumed(loopback_, next_frame_);
+        initialized_ = true;
+        return true;
+    }
+
+    // Adaptive interleave variant: the complete PCM block must fit both the
+    // common-clock watermark and the coordinator's bounded audio admission
+    // horizon before the mixer consumes source packets or advances its clock.
+    std::optional<MixedAudioBlock> take_until(int64_t watermark_pts_100ns,
+                                              int64_t admission_limit_100ns) {
+        if (!timeline_started_ || watermark_pts_100ns < 0 ||
+            admission_limit_100ns < 0) return std::nullopt;
+        const int64_t block_end = next_frame_ + kBlockFrames;
+        if (frames_to_pts(block_end) > admission_limit_100ns) return std::nullopt;
+        return take_until(watermark_pts_100ns);
+    }
+
+    template <typename SampleStorage>
+    bool take_until_into(int64_t watermark_pts_100ns, int64_t admission_limit_100ns,
+                         BasicMixedAudioBlock<SampleStorage>& block) {
+        if (!timeline_started_ || watermark_pts_100ns < 0 ||
+            admission_limit_100ns < 0) return false;
+        const int64_t block_end = next_frame_ + kBlockFrames;
+        if (frames_to_pts(block_end) > admission_limit_100ns) return false;
+        return take_until_into(watermark_pts_100ns, block);
     }
 
     AudioMixerStats stats() const {
@@ -298,6 +419,10 @@ public:
         result.microphone_bytes = microphone_.bytes;
         result.loopback_bytes = loopback_.bytes;
         return result;
+    }
+
+    int64_t next_block_pts_100ns() const {
+        return frames_to_pts(next_frame_);
     }
 
     void reset() {
@@ -312,6 +437,24 @@ public:
     }
 
 private:
+    template <typename SampleStorage>
+    void populate_block(BasicMixedAudioBlock<SampleStorage>& block,
+                        int64_t block_start, int64_t block_end) {
+        block.pts = frames_to_pts(block_start);
+        block.frames = kBlockFrames;
+        if constexpr (std::is_same_v<SampleStorage, std::vector<float>>) {
+            block.stereo.assign(kMixedAudioSamplesPerBlock, 0.0f);
+        } else {
+            block.stereo.fill(0.0f);
+        }
+        block.has_source_audio = mix_source(microphone_.packets, block,
+                                             block_start, block_end, true);
+        block.has_source_audio = mix_source(loopback_.packets, block,
+                                             block_start, block_end, false) ||
+                                 block.has_source_audio;
+        limit(block.stereo);
+    }
+
     struct PacketQueue {
         std::deque<AudioPacket> packets;
         size_t bytes = 0;
@@ -353,7 +496,9 @@ private:
         std::memcpy(&value, packet.buffer.data() + index * sizeof(int16_t), sizeof(int16_t));
         return static_cast<float>(value) / 32768.0f;
     }
-    static bool mix_source(std::deque<AudioPacket>& packets, MixedAudioBlock& block,
+    template <typename SampleStorage>
+    static bool mix_source(std::deque<AudioPacket>& packets,
+                           BasicMixedAudioBlock<SampleStorage>& block,
                            int64_t block_start, int64_t block_end, bool microphone) {
         bool has_source_audio = false;
         for (const auto& packet : packets) {
@@ -388,9 +533,19 @@ private:
             queue.bytes <= kMaxBufferedBytes &&
             queued_duration_frames(queue) <= kMaxBufferedFrames;
     }
+    static int64_t queued_duration_100ns(const PacketQueue& queue) {
+        const int64_t frames = queued_duration_frames(queue);
+        return frames * 10'000'000LL / kOutputRate;
+    }
+    static void capture_queue_stats(const PacketQueue& queue, size_t& packets,
+                                    size_t& bytes, int64_t& duration_100ns) {
+        packets = queue.packets.size();
+        bytes = queue.bytes;
+        duration_100ns = queued_duration_100ns(queue);
+    }
     void update_high_water(const PacketQueue& queue, bool microphone) {
         const size_t packets = queue.packets.size();
-        const int64_t duration = queued_duration_frames(queue) * 10'000'000LL / kOutputRate;
+        const int64_t duration = queued_duration_100ns(queue);
         if (microphone) {
             stats_.microphone_high_water_packets = (std::max)(stats_.microphone_high_water_packets, packets);
             stats_.microphone_high_water_bytes = (std::max)(stats_.microphone_high_water_bytes, queue.bytes);
@@ -404,13 +559,21 @@ private:
         }
     }
     static void discard_consumed(PacketQueue& queue, int64_t frame) {
+        for (auto& packet : queue.packets) {
+            const int64_t packet_start = to_frame(packet.pts);
+            const int64_t consumed = (std::clamp)(frame - packet_start,
+                int64_t{0}, duration_frames(packet));
+            packet.mixer_consumed_frames_accounted = (std::max)(
+                packet.mixer_consumed_frames_accounted, static_cast<uint64_t>(consumed));
+        }
         while (!queue.packets.empty() && to_frame(queue.packets.front().pts) +
                duration_frames(queue.packets.front()) <= frame) {
             queue.bytes -= queue.packets.front().buffer.size();
             queue.packets.pop_front();
         }
     }
-    static void limit(std::vector<float>& samples) {
+    template <typename SampleStorage>
+    static void limit(SampleStorage& samples) {
         constexpr float start = 0.82f;
         constexpr float knee = 0.12f;
         for (float& sample : samples) {

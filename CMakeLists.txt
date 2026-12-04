@@ -66,6 +66,8 @@ set(WIN_LIBS
     gdi32
     Propsys
     avrt
+    user32
+    PowrProf
 )
 
 # Collect all source files by module
@@ -118,6 +120,15 @@ target_include_directories(ScreenRecorderUiSmoke PRIVATE ${CMAKE_SOURCE_DIR}/src
 target_compile_definitions(ScreenRecorderUiSmoke PRIVATE SR_LOCAL_DESKTOP_UI_SMOKE)
 target_link_libraries(ScreenRecorderUiSmoke PRIVATE screen_recorder_core)
 
+# Local-only performance runner build. It is the full desktop app and core,
+# with a test-only settings-file override so matched runs never edit user INI.
+add_executable(ScreenRecorderPerfTest WIN32 EXCLUDE_FROM_ALL
+    ${APP_SRC}
+)
+target_include_directories(ScreenRecorderPerfTest PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_definitions(ScreenRecorderPerfTest PRIVATE SR_LOCAL_DESKTOP_PERF_TEST)
+target_link_libraries(ScreenRecorderPerfTest PRIVATE screen_recorder_core)
+
 # Native Win32 driver for the isolated desktop UI smoke. It covers every
 # display with a synthetic topmost surface before launching the smoke target.
 add_executable(desktop_ui_smoke EXCLUDE_FROM_ALL
@@ -125,6 +136,15 @@ add_executable(desktop_ui_smoke EXCLUDE_FROM_ALL
 )
 target_compile_definitions(desktop_ui_smoke PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
 target_link_libraries(desktop_ui_smoke PRIVATE user32 gdi32 dwmapi)
+
+# Local-only desktop runner for bounded adaptive A/V diagnostics and matched
+# motion profiling. It preserves the synthetic privacy cover and is excluded
+# from normal builds and hosted CI.
+add_executable(desktop_audio_trace_runner EXCLUDE_FROM_ALL
+    tests/manual/desktop_audio_trace_runner.cpp
+)
+target_compile_definitions(desktop_audio_trace_runner PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
+target_link_libraries(desktop_audio_trace_runner PRIVATE user32 gdi32 dwmapi psapi)
 
 # Read-only M0 inventory probe. This queries the same preferred D3D11 adapter
 # and hardware encoder enumeration as the recorder without starting capture or
@@ -134,6 +154,93 @@ add_dependencies(hardware_inventory_probe refresh_build_info)
 target_include_directories(hardware_inventory_probe PRIVATE ${CMAKE_SOURCE_DIR}/src ${SCREEN_RECORDER_GENERATED_DIR})
 target_compile_definitions(hardware_inventory_probe PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
 target_link_libraries(hardware_inventory_probe PRIVATE screen_recorder_core)
+
+# Local-only D3D11 NV12 surface allocation experiment. It measures texture and
+# video-processor output-view creation on the recorder-selected adapter without
+# starting capture, encoding or writing a recording. Excluded from normal builds.
+add_executable(nv12_surface_pool_probe EXCLUDE_FROM_ALL
+    tools/nv12_surface_pool_probe.cpp
+)
+add_dependencies(nv12_surface_pool_probe refresh_build_info)
+target_include_directories(nv12_surface_pool_probe PRIVATE ${CMAKE_SOURCE_DIR}/src ${SCREEN_RECORDER_GENERATED_DIR})
+target_link_libraries(nv12_surface_pool_probe PRIVATE screen_recorder_core psapi)
+
+# Isolated D3D11 VideoProcessor probe. Measures CPU-side command submission
+# for scaling and same-resolution BGRA->NV12 work; it does not claim GPU time.
+add_executable(d3d11_conversion_timing_probe EXCLUDE_FROM_ALL
+    tools/d3d11_conversion_timing_probe.cpp
+)
+add_dependencies(d3d11_conversion_timing_probe refresh_build_info)
+target_include_directories(d3d11_conversion_timing_probe PRIVATE
+    ${CMAKE_SOURCE_DIR}/src ${SCREEN_RECORDER_GENERATED_DIR})
+target_link_libraries(d3d11_conversion_timing_probe PRIVATE screen_recorder_core)
+
+# Local-only M4.2 feasibility experiment. This duplicates the core only for
+# probe diagnostics and the explicit-duration feasibility helper. The desktop
+# app now exposes adaptive submission behind a persisted opt-in; CFR remains
+# its default behavior.
+add_library(screen_recorder_vfr_probe_core STATIC EXCLUDE_FROM_ALL ${SCREEN_RECORDER_CORE_SOURCES})
+add_dependencies(screen_recorder_vfr_probe_core refresh_build_info)
+target_include_directories(screen_recorder_vfr_probe_core PUBLIC ${CMAKE_SOURCE_DIR}/src PRIVATE ${SCREEN_RECORDER_GENERATED_DIR})
+target_compile_definitions(screen_recorder_vfr_probe_core PUBLIC SR_LOCAL_VFR_PROBE)
+target_link_libraries(screen_recorder_vfr_probe_core PUBLIC ${WIN_LIBS} oleaut32)
+
+# Local-only Quick Sync comparison target. It links the excluded VFR probe
+# core so the low-latency override and CodecAPI trace cannot enter production.
+add_executable(ScreenRecorderEncoderPerfTest WIN32 EXCLUDE_FROM_ALL
+    ${APP_SRC}
+)
+target_include_directories(ScreenRecorderEncoderPerfTest PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_definitions(ScreenRecorderEncoderPerfTest PRIVATE SR_LOCAL_DESKTOP_PERF_TEST)
+target_link_libraries(ScreenRecorderEncoderPerfTest PRIVATE screen_recorder_vfr_probe_core)
+
+add_executable(vfr_feasibility_probe EXCLUDE_FROM_ALL
+    tools/experimental/vfr_feasibility_probe.cpp
+)
+add_dependencies(vfr_feasibility_probe refresh_build_info)
+target_include_directories(vfr_feasibility_probe PRIVATE ${CMAKE_SOURCE_DIR}/src ${SCREEN_RECORDER_GENERATED_DIR})
+target_compile_definitions(vfr_feasibility_probe PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
+target_link_libraries(vfr_feasibility_probe PRIVATE screen_recorder_vfr_probe_core)
+
+# Isolated synthetic Media Foundation MP4 crash-baseline probe. A separate
+# supervisor terminates this child at explicit checkpoints; it never captures
+# the desktop and is excluded from normal builds and test automation.
+add_executable(crash_recovery_baseline_probe EXCLUDE_FROM_ALL
+    tools/experimental/crash_recovery_baseline_probe.cpp
+)
+target_compile_definitions(crash_recovery_baseline_probe PRIVATE
+    WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE
+)
+target_link_libraries(crash_recovery_baseline_probe PRIVATE
+    mf mfplat mfreadwrite mfuuid ole32
+)
+
+add_executable(vfr_live_interleave_probe EXCLUDE_FROM_ALL
+    tools/experimental/vfr_live_interleave_probe.cpp
+)
+add_dependencies(vfr_live_interleave_probe refresh_build_info)
+target_include_directories(vfr_live_interleave_probe PRIVATE ${CMAKE_SOURCE_DIR}/src ${SCREEN_RECORDER_GENERATED_DIR})
+target_compile_definitions(vfr_live_interleave_probe PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
+target_link_libraries(vfr_live_interleave_probe PRIVATE screen_recorder_vfr_probe_core)
+
+add_executable(adaptive_live_coordinator_probe EXCLUDE_FROM_ALL
+    tools/experimental/adaptive_live_coordinator_probe.cpp
+)
+add_dependencies(adaptive_live_coordinator_probe refresh_build_info)
+target_include_directories(adaptive_live_coordinator_probe PRIVATE ${CMAKE_SOURCE_DIR}/src ${SCREEN_RECORDER_GENERATED_DIR})
+target_compile_definitions(adaptive_live_coordinator_probe PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
+target_link_libraries(adaptive_live_coordinator_probe PRIVATE screen_recorder_vfr_probe_core)
+
+# Local-only end-to-end M4.2 experiment. This reuses the production WGC,
+# WASAPI, encoder, mixer, and mux components but remains excluded from the
+# desktop application and default build.
+add_executable(adaptive_recording_probe EXCLUDE_FROM_ALL
+    tools/experimental/adaptive_recording_probe.cpp
+)
+add_dependencies(adaptive_recording_probe refresh_build_info benchmark_workload)
+target_include_directories(adaptive_recording_probe PRIVATE ${CMAKE_SOURCE_DIR}/src ${SCREEN_RECORDER_GENERATED_DIR})
+target_compile_definitions(adaptive_recording_probe PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
+target_link_libraries(adaptive_recording_probe PRIVATE screen_recorder_vfr_probe_core psapi)
 
 install(TARGETS ScreenRecorder
     RUNTIME DESTINATION .
@@ -190,6 +297,30 @@ add_executable(scheduler_wait_probe EXCLUDE_FROM_ALL
     tools/benchmark/scheduler_wait_probe.cpp
 )
 target_compile_definitions(scheduler_wait_probe PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
+
+# Local Release experiment for audio mixer output allocation strategies. It is
+# standalone, excludes desktop capture/encoding, and is not part of CI.
+add_executable(audio_mixer_allocation_benchmark EXCLUDE_FROM_ALL
+    tools/benchmark/audio_mixer_allocation_benchmark.cpp
+    tools/benchmark/audio_mixer_allocation_sink.cpp
+)
+target_include_directories(audio_mixer_allocation_benchmark PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_definitions(audio_mixer_allocation_benchmark PRIVATE
+    WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE WINRT_LEAN_AND_MEAN
+)
+
+# Isolated Media Foundation AAC sink-writer experiment comparing fresh audio
+# samples/buffers with tracked sample reuse. Excluded from default builds.
+add_executable(mf_audio_sample_reuse_probe EXCLUDE_FROM_ALL
+    tools/benchmark/mf_audio_sample_reuse_probe.cpp
+)
+target_include_directories(mf_audio_sample_reuse_probe PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_definitions(mf_audio_sample_reuse_probe PRIVATE
+    WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE
+)
+target_link_libraries(mf_audio_sample_reuse_probe PRIVATE
+    mfplat mfreadwrite mfuuid ole32 psapi
+)
 
 # Packaging
 set(CPACK_PACKAGE_NAME "ScreenRecorder")

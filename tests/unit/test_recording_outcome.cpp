@@ -152,6 +152,15 @@ TEST(RecordingOutcomeTest, AudioMixerOverflowMakesFinalizedRecordingIncomplete) 
     EXPECT_EQ(sr::classify_recording_outcome(input), sr::RecordingOutcome::Incomplete);
 }
 
+TEST(RecordingOutcomeTest, LateAudioMixerFramesMakeFinalizedRecordingIncomplete) {
+    sr::RecordingOutcomeInputs input;
+    input.finalized = true;
+    input.encoder_drain_complete = true;
+    input.audio_mixer_late_packet_frames = 480;
+    EXPECT_EQ(sr::classify_recording_outcome(input), sr::RecordingOutcome::Incomplete);
+    EXPECT_FALSE(sr::has_only_scheduled_video_deadline_misses(input));
+}
+
 TEST(RecordingOutcomeTest, EncoderInputPreparationFailureMakesRecordingIncomplete) {
     sr::RecordingOutcomeInputs input;
     input.finalized = true;

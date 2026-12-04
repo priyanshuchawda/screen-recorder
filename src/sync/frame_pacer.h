@@ -18,10 +18,37 @@ inline constexpr bool should_drain_capture_queue(
 }
 
 // Stop requests end the regular CFR cadence immediately. The controller may
-// keep its worker alive to drain producer queues and submit a final pending
-// image, but shutdown work must not create new scheduled frame deadlines.
+// keep its worker alive to drain admitted work and submit one final pending
+// image only when its CFR slot is on or before the stop cutoff. Shutdown work
+// must not create a post-cutoff frame deadline.
 inline constexpr bool should_advance_cfr_schedule(bool encode_active, bool recording) {
     return encode_active && recording;
+}
+
+// A CFR frame whose input was already admitted before Stop can drain normally.
+// A pending frame that has not yet been admitted may only start on or before
+// the authoritative stop cutoff.
+inline bool cfr_slot_within_stop_cutoff(int64_t slot_pts,
+                                        int64_t stop_cutoff_pts) noexcept {
+    return slot_pts >= 0 && stop_cutoff_pts >= 0 && slot_pts <= stop_cutoff_pts;
+}
+
+inline bool cfr_final_pending_can_submit(bool stopping,
+                                         bool encoder_has_capacity,
+                                         int64_t slot_pts,
+                                         int64_t stop_cutoff_pts) noexcept {
+    return stopping && encoder_has_capacity &&
+           cfr_slot_within_stop_cutoff(slot_pts, stop_cutoff_pts);
+}
+
+inline int64_t cfr_final_audio_watermark(int64_t last_video_pts,
+                                         uint32_t fps,
+                                         int64_t stop_cutoff_pts) noexcept {
+    if (last_video_pts < 0) return -1;
+    const int64_t frame_duration = 10'000'000LL / (std::max)(1u, fps);
+    const int64_t video_end = last_video_pts > (std::numeric_limits<int64_t>::max)() - frame_duration
+        ? (std::numeric_limits<int64_t>::max)() : last_video_pts + frame_duration;
+    return stop_cutoff_pts >= 0 ? (std::min)(video_end, stop_cutoff_pts) : video_end;
 }
 
 inline constexpr bool startup_video_timeout_elapsed(

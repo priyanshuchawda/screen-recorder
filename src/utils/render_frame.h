@@ -5,8 +5,10 @@
 #include <d3d11.h>
 #include <wrl/client.h>
 #include <cstdint>
+#include <cstddef>
 #include <atomic>
 #include <memory>
+#include <utility>
 #include <vector>
 #include <string>
 
@@ -14,20 +16,73 @@ namespace sr {
 
 using Microsoft::WRL::ComPtr;
 
+struct Nv12SurfacePoolTelemetry {
+    std::atomic<size_t> capacity{0};
+    std::atomic<size_t> leased{0};
+    std::atomic<size_t> leased_high_water{0};
+    std::atomic<bool> active{false};
+
+    void acquire() noexcept {
+        const size_t now = leased.fetch_add(1, std::memory_order_acq_rel) + 1;
+        size_t high = leased_high_water.load(std::memory_order_relaxed);
+        while (now > high && !leased_high_water.compare_exchange_weak(
+                   high, now, std::memory_order_relaxed, std::memory_order_relaxed)) {}
+    }
+    void release() noexcept { leased.fetch_sub(1, std::memory_order_acq_rel); }
+};
+
 struct TextureSurfaceSlot {
+    explicit TextureSurfaceSlot(std::shared_ptr<Nv12SurfacePoolTelemetry> owner = {})
+        : telemetry(std::move(owner)) {}
+
     std::atomic<bool> available{ true };
+    std::shared_ptr<Nv12SurfacePoolTelemetry> telemetry;
+
+    bool try_acquire() noexcept {
+        bool expected = true;
+        if (!available.compare_exchange_strong(expected, false, std::memory_order_acq_rel)) return false;
+        if (telemetry) telemetry->acquire();
+        return true;
+    }
+    void release() noexcept {
+        if (!available.exchange(true, std::memory_order_acq_rel) && telemetry) telemetry->release();
+    }
 };
 
 struct TextureSurfaceLease {
     explicit TextureSurfaceLease(std::shared_ptr<TextureSurfaceSlot> owner_slot)
         : slot(std::move(owner_slot)) {}
     ~TextureSurfaceLease() {
-        if (slot) slot->available.store(true, std::memory_order_release);
+        if (slot) slot->release();
     }
     TextureSurfaceLease(const TextureSurfaceLease&) = delete;
     TextureSurfaceLease& operator=(const TextureSurfaceLease&) = delete;
     std::shared_ptr<TextureSurfaceSlot> slot;
 };
+
+// A surface is reserved before the D3D video-processor blit. If creating the
+// shared lease record then fails, release that reservation so the pool cannot
+// leak a slot permanently. Factory injection keeps the failure path testable.
+template <typename LeaseFactory>
+std::shared_ptr<TextureSurfaceLease> try_make_texture_surface_lease(
+    const std::shared_ptr<TextureSurfaceSlot>& slot, LeaseFactory&& factory) noexcept {
+    if (!slot) return {};
+    try {
+        auto lease = std::forward<LeaseFactory>(factory)(slot);
+        if (lease) return lease;
+    } catch (...) {
+    }
+    slot->release();
+    return {};
+}
+
+inline std::shared_ptr<TextureSurfaceLease> make_texture_surface_lease(
+    const std::shared_ptr<TextureSurfaceSlot>& slot) noexcept {
+    return try_make_texture_surface_lease(slot,
+        [](const std::shared_ptr<TextureSurfaceSlot>& owner) {
+            return std::make_shared<TextureSurfaceLease>(owner);
+        });
+}
 
 // Video frame from capture engine, GPU-backed
 struct RenderFrame {
@@ -55,6 +110,16 @@ struct AudioPacket {
     uint16_t             channels = 2;
     uint16_t             bits_per_sample = 16;
     bool                 is_float = false;
+    // Frames already reported late by AudioTimelineMixer. This prevents a
+    // later queue eviction from counting the same leading frames twice.
+    uint64_t             mixer_late_frames_accounted = 0;
+    // Source frames already represented in emitted mixer blocks. Used to avoid
+    // counting an evicted packet's consumed prefix as additional loss.
+    uint64_t             mixer_consumed_frames_accounted = 0;
+    int64_t              capture_arrival_qpc_ticks = 0;
+    int64_t              wasapi_qpc_position_100ns = 0;
+    uint64_t             wasapi_device_position = 0;
+    uint32_t             wasapi_buffer_flags = 0;
 
     AudioPacket() = default;
     AudioPacket(AudioPacket&&) noexcept = default;

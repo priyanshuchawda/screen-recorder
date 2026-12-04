@@ -5,6 +5,26 @@ $ErrorActionPreference = 'Stop'
 $compareScript = Join-Path $PSScriptRoot 'Compare-Benchmarks.ps1'
 $accountingModule = Join-Path $PSScriptRoot 'WriterAccounting.psm1'
 Import-Module $accountingModule -Force
+Import-Module (Join-Path $PSScriptRoot 'BenchmarkMetrics.psm1') -Force
+$cpuCheck = Get-NormalizedProcessCpuPercent -CpuSeconds 18 -WallSeconds 60 -LogicalProcessors 12
+if ([math]::Abs($cpuCheck - 2.5) -gt 0.000001 -or
+    $null -ne (Get-NormalizedProcessCpuPercent -CpuSeconds 1 -WallSeconds 0 -LogicalProcessors 12)) {
+    throw 'Normalized process CPU calculation did not use the measured process interval and processor count.'
+}
+$balancedGuid = '381b4222-f694-41f0-9685-ff5bb260df2e'
+if (-not (Test-BenchmarkPowerBoundary -AcStart $true -AcEnd $true -BatterySaverStart $false -BatterySaverEnd $false -PlanGuidStart $balancedGuid -PlanGuidEnd $balancedGuid -RequireAcBalanced) -or
+    (Test-BenchmarkPowerBoundary -AcStart $true -AcEnd $false -BatterySaverStart $false -BatterySaverEnd $false -PlanGuidStart $balancedGuid -PlanGuidEnd $balancedGuid -RequireAcBalanced) -or
+    (Test-BenchmarkPowerBoundary -AcStart $true -AcEnd $true -BatterySaverStart $false -BatterySaverEnd $false -PlanGuidStart $balancedGuid -PlanGuidEnd 'a1841308-3541-4fab-bc81-f71556f20b4a' -RequireAcBalanced)) {
+    throw 'Matched-pilot eligibility did not reject changed AC or power-plan boundary conditions.'
+}
+if ((Get-BenchmarkSampleSchedule -NextDeadlineSeconds 1 -CurrentElapsedSeconds 0.35).sleep_milliseconds -ne 650) {
+    throw 'Sampling work duration was not subtracted from the next absolute sample interval.'
+}
+$lateSample = Get-BenchmarkSampleSchedule -NextDeadlineSeconds 1 -CurrentElapsedSeconds 1.35
+if ($lateSample.next_deadline_seconds -ne 2 -or $lateSample.sleep_milliseconds -ne 650 -or $lateSample.missed_slots -ne 1) {
+    throw 'Late sample scheduling did not skip the elapsed slot without accumulating drift.'
+}
+Write-Output 'PASS uses final process CPU over the bounded wall interval and invalidates unmatched power boundaries'
 $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ('sr-benchmark-integrity-' + [guid]::NewGuid().ToString('N'))
 [IO.Directory]::CreateDirectory($tempRoot) | Out-Null
 $scenarioRevision = '1' * 64
@@ -25,7 +45,7 @@ function New-Run([string]$campaign,[string]$runId,[string]$commit,[string]$exeHa
             active_power_plan_guid_start='a1841308-3541-4fab-bc81-f71556f20b4a';active_power_plan_guid_end='a1841308-3541-4fab-bc81-f71556f20b4a'
             gpu_driver_version='32.0.101.7088';display_signature='1920x1080@60005';audio_signature='mic+loopback-48k';capture_mode='WGC'
             power_source='AC';power_source_end='AC';battery_saver='off';battery_saver_end='off';encoder_signature='H264-720p30'}
-        process=[ordered]@{exit_code=0;timed_out=$false;timeout_seconds=60;elapsed_seconds=5.0;cpu_seconds=0.1;normalized_cpu_percent=$cpu;private_bytes_sampled_peak=100000000;working_set_bytes_sampled_peak=110000000}
+        process=[ordered]@{exit_code=0;timed_out=$false;timeout_seconds=60;elapsed_seconds=5.0;cpu_seconds=0.1;normalized_cpu_percent=$cpu;private_bytes_sampled_peak=100000000;working_set_bytes_sampled_peak=110000000;resource_sample_count=5;wakeup_accounting='not comparable';wakeups_comparable=$false}
         workload=[ordered]@{revision=$scenarioRevision;scenario='static';requested_fps=0;executable_sha256=$workloadHash;process_id=1234;exit_code=0;timed_out=$false;summary_present=$true;requested_updates=1;generated_updates=1;paint_completions=1;presentation_evidence='gdi_paint_completion_only';missed_updates=0;elapsed_seconds=5.0;cpu_seconds=0.01;normalized_cpu_percent=0.1;private_bytes_sampled_peak=10000000;working_set_bytes_sampled_peak=12000000}
         recording_counters=[ordered]@{
             outcome=if($success){'complete'}else{'incomplete'};frames_captured=10;frames_encoded=10;video_frames_written=10
@@ -35,7 +55,7 @@ function New-Run([string]$campaign,[string]$runId,[string]$commit,[string]$exeHa
             audio_accepted=10;audio_written=10;audio_discarded=0;audio_queue_rejections=0;audio_sink_write_failures=0
             writer_accounting_errors=@()
         };media=[ordered]@{codec='h264';audio_codec='aac';video_presentation_fps=30.0}
-        validation=[ordered]@{complete_recording_outcome=$success;mandatory_counters_present=$success;writer_accounting_reconciles=$success;writer_loss_free=$success;recording_loss_free=$success;provenance_matches=$true;workload_summary_valid=$true;inventory_probe_succeeded=$true;media_verification_passed=$success;process_not_timed_out=$true}
+        validation=[ordered]@{complete_recording_outcome=$success;mandatory_counters_present=$success;writer_accounting_reconciles=$success;writer_loss_free=$success;recording_loss_free=$success;provenance_matches=$true;workload_summary_valid=$true;inventory_probe_succeeded=$true;media_verification_passed=$success;process_not_timed_out=$true;resource_samples_complete=$true;required_power_conditions_matched=$true}
         run_success=$success
     }
 }

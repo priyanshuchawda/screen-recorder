@@ -6,6 +6,7 @@
 // WinRT / WGC includes (kept in .cpp to isolate from header via PIMPL)
 #include <winrt/base.h>
 #include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Foundation.Metadata.h>
 #include <winrt/Windows.Graphics.Capture.h>
 #include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
@@ -13,6 +14,7 @@
 #include <windows.graphics.directx.direct3d11.interop.h>
 
 #include "capture/capture_engine.h"
+#include "capture/wgc_dirty_region_policy.h"
 #include "encoder/async_mft_limits.h"
 #include "sync/sync_manager.h"
 #include "capture/capture_cadence.h"
@@ -64,6 +66,7 @@ struct CaptureEngineImpl {
     std::array<winrt::com_ptr<ID3D11Texture2D>, kNv12TextureCount> nv12_tex{};
     std::array<winrt::com_ptr<ID3D11VideoProcessorOutputView>, kNv12TextureCount> vp_out_view{};
     std::array<std::shared_ptr<TextureSurfaceSlot>, kNv12TextureCount> nv12_slots{};
+    std::shared_ptr<Nv12SurfacePoolTelemetry> surface_pool_telemetry;
     uint32_t write_idx_ = 0;
 
     // Cache VP input views for rotating frame-pool textures (usually 2).
@@ -86,6 +89,13 @@ struct CaptureEngineImpl {
     uint32_t applied_native_fps = 0; // WGC callback/session setup thread only.
     CaptureCadence capture_cadence;
     bool min_update_interval_checked = false;
+    bool dirty_region_session_property_checked = false;
+    bool dirty_region_frame_properties_checked = false;
+    bool has_complete_converted_frame = false;
+    bool dirty_change_pending = false;
+    bool previous_cursor_info_valid = false;
+    CURSORINFO previous_cursor_info{};
+    int64_t last_converted_capture_pts_100ns = -1;
 
     void apply_min_update_interval(uint32_t fps) {
         if (!session) return;
@@ -119,6 +129,73 @@ struct CaptureEngineImpl {
         }
     }
 
+    bool configure_dirty_regions_report_only(bool enabled, bool skip_empty_frames) {
+        parent->wgc_dirty_region_report_only_requested_.store(enabled, std::memory_order_relaxed);
+        parent->wgc_empty_dirty_region_skip_requested_.store(enabled && skip_empty_frames,
+                                                              std::memory_order_relaxed);
+        if (!session) {
+            parent->wgc_dirty_region_configuration_hresult_.store(E_UNEXPECTED, std::memory_order_relaxed);
+            return false;
+        }
+        try {
+            if (!dirty_region_session_property_checked) {
+                const bool supported = winrt::Windows::Foundation::Metadata::ApiInformation::IsPropertyPresent(
+                    L"Windows.Graphics.Capture.GraphicsCaptureSession", L"DirtyRegionMode");
+                parent->wgc_dirty_region_session_property_supported_.store(supported, std::memory_order_relaxed);
+                dirty_region_session_property_checked = true;
+            }
+            if (!dirty_region_frame_properties_checked) {
+                const bool regions = winrt::Windows::Foundation::Metadata::ApiInformation::IsPropertyPresent(
+                    L"Windows.Graphics.Capture.Direct3D11CaptureFrame", L"DirtyRegions");
+                const bool mode = winrt::Windows::Foundation::Metadata::ApiInformation::IsPropertyPresent(
+                    L"Windows.Graphics.Capture.Direct3D11CaptureFrame", L"DirtyRegionMode");
+                parent->wgc_dirty_region_frame_properties_supported_.store(
+                    regions && mode, std::memory_order_relaxed);
+                dirty_region_frame_properties_checked = true;
+            }
+            if (!enabled) {
+                parent->wgc_dirty_region_report_only_applied_.store(false, std::memory_order_relaxed);
+                parent->wgc_dirty_region_configuration_hresult_.store(S_OK, std::memory_order_relaxed);
+                return true;
+            }
+            if (!parent->wgc_dirty_region_session_property_supported_.load(std::memory_order_relaxed)) {
+                parent->wgc_dirty_region_configuration_hresult_.store(E_NOTIMPL, std::memory_order_relaxed);
+                return false;
+            }
+            session.DirtyRegionMode(wgc::GraphicsCaptureDirtyRegionMode::ReportOnly);
+            const bool applied = session.DirtyRegionMode() == wgc::GraphicsCaptureDirtyRegionMode::ReportOnly;
+            parent->wgc_dirty_region_report_only_applied_.store(applied, std::memory_order_relaxed);
+            parent->wgc_dirty_region_configuration_hresult_.store(applied ? S_OK : E_FAIL,
+                                                                   std::memory_order_relaxed);
+            return applied;
+        } catch (const winrt::hresult_error& error) {
+            parent->wgc_dirty_region_report_only_applied_.store(false, std::memory_order_relaxed);
+            parent->wgc_dirty_region_configuration_hresult_.store(error.code().value, std::memory_order_relaxed);
+            SR_LOG_WARN(L"WGC dirty-region ReportOnly configuration failed: 0x%08X", error.code().value);
+            return false;
+        } catch (...) {
+            parent->wgc_dirty_region_report_only_applied_.store(false, std::memory_order_relaxed);
+            parent->wgc_dirty_region_configuration_hresult_.store(E_FAIL, std::memory_order_relaxed);
+            return false;
+        }
+    }
+
+    bool cursor_state_changed() {
+        CURSORINFO current{};
+        current.cbSize = sizeof(current);
+        if (!GetCursorInfo(&current)) {
+            parent->wgc_cursor_state_query_failures_.fetch_add(1, std::memory_order_relaxed);
+            return true; // Unknown cursor state must conservatively force conversion.
+        }
+        const bool changed = !previous_cursor_info_valid ||
+            current.ptScreenPos.x != previous_cursor_info.ptScreenPos.x ||
+            current.ptScreenPos.y != previous_cursor_info.ptScreenPos.y ||
+            current.flags != previous_cursor_info.flags || current.hCursor != previous_cursor_info.hCursor;
+        previous_cursor_info = current;
+        previous_cursor_info_valid = true;
+        return changed;
+    }
+
     // -----------------------------------------------------------------------
     // setup_video_processor — create D3D11 VP from in_w x in_h (BGRA) to
     // out_w x out_h (NV12). Handles aspect-ratio-preserving GPU scaling
@@ -128,7 +205,7 @@ struct CaptureEngineImpl {
         // Release old GPU objects so they can be recreated
         for (auto& view : vp_out_view) { view = nullptr; }
         for (auto& tex  : nv12_tex)    { tex  = nullptr; }
-        for (auto& slot : nv12_slots) slot = std::make_shared<TextureSurfaceSlot>();
+        for (auto& slot : nv12_slots) slot = std::make_shared<TextureSurfaceSlot>(surface_pool_telemetry);
         for (auto& tex  : cached_in_tex)  { tex  = nullptr; }
         for (auto& view : cached_in_view) { view = nullptr; }
         write_idx_ = 0;
@@ -290,9 +367,7 @@ struct CaptureEngineImpl {
         bool found_free_surface = false;
         for (size_t attempt = 0; attempt < nv12_tex.size(); ++attempt) {
             const size_t idx = (write_idx_ + attempt) % nv12_tex.size();
-            bool expected = true;
-            if (nv12_slots[idx]->available.compare_exchange_strong(
-                    expected, false, std::memory_order_acq_rel)) {
+            if (nv12_slots[idx]->try_acquire()) {
                 out_idx = static_cast<uint32_t>(idx);
                 write_idx_ = static_cast<uint32_t>((idx + 1) % nv12_tex.size());
                 found_free_surface = true;
@@ -302,7 +377,7 @@ struct CaptureEngineImpl {
         if (!found_free_surface) return false;
         auto out_view = vp_out_view[out_idx];
         if (!out_view) {
-            nv12_slots[out_idx]->available.store(true, std::memory_order_release);
+            nv12_slots[out_idx]->release();
             return false;
         }
 
@@ -320,15 +395,11 @@ struct CaptureEngineImpl {
             } else {
                 SR_LOG_ERROR(L"VideoProcessorBlt failed: 0x%08X", hr);
             }
-            nv12_slots[out_idx]->available.store(true, std::memory_order_release);
+            nv12_slots[out_idx]->release();
             return false;
         }
-        try {
-            out_lease = std::make_shared<TextureSurfaceLease>(nv12_slots[out_idx]);
-        } catch (...) {
-            nv12_slots[out_idx]->available.store(true, std::memory_order_release);
-            return false;
-        }
+        out_lease = make_texture_surface_lease(nv12_slots[out_idx]);
+        if (!out_lease) return false;
         return true;
     }
 
@@ -344,6 +415,7 @@ struct CaptureEngineImpl {
     void on_frame_arrived(wgc::Direct3D11CaptureFramePool const& pool,
                           winrt::Windows::Foundation::IInspectable const&)
     {
+        parent->wgc_frame_arrived_callbacks_.fetch_add(1, std::memory_order_relaxed);
         parent->set_frame_callback_stage(CaptureEngine::FrameCallbackStage::GetFrame);
         auto reset_callback_stage = std::unique_ptr<void, std::function<void(void*)>>(
             reinterpret_cast<void*>(1), [this](void*) {
@@ -352,19 +424,90 @@ struct CaptureEngineImpl {
 
         auto frame = pool.TryGetNextFrame();
         if (!frame) return;
+        parent->wgc_frames_acquired_.fetch_add(1, std::memory_order_relaxed);
+        auto dirty_state = WgcDirtyRegionMetadataState::NotRequested;
         // Probe-only fault injection: consume each WGC callback promptly but
         // suppress usable-frame delivery so the controller's missing-origin
         // watchdog can be tested independently of a blocked callback.
         if (try_suppress_probe_capture_frame()) return;
         apply_min_update_interval(requested_native_fps.load(std::memory_order_relaxed));
 
-        if (parent->sync_manager_ && parent->sync_manager_->is_paused()) return;
+        if (parent->sync_manager_ && parent->sync_manager_->is_paused()) {
+            dirty_change_pending = true;
+            return;
+        }
 
         // T034: Detect resolution change — compare WGC content size to VP input
         parent->set_frame_callback_stage(CaptureEngine::FrameCallbackStage::ReadFrameMetadata);
         auto content_size = frame.ContentSize();
         uint32_t frame_w = static_cast<uint32_t>(content_size.Width);
         uint32_t frame_h = static_cast<uint32_t>(content_size.Height);
+
+        // ReportOnly is requested only by the local adaptive probe. Metadata is
+        // observational here; normal capture still converts every usable frame.
+        // Empty regions are counted as candidates, never treated as unchanged by
+        // the production path without a separately enabled/validated filter.
+        if (parent->wgc_dirty_region_report_only_requested_.load(std::memory_order_relaxed)) {
+            if (!parent->wgc_dirty_region_frame_properties_supported_.load(std::memory_order_relaxed)) {
+                parent->wgc_dirty_metadata_unavailable_frames_.fetch_add(1, std::memory_order_relaxed);
+                dirty_state = WgcDirtyRegionMetadataState::Unsupported;
+            } else {
+                try {
+                    auto frame2 = frame.try_as<wgc::IDirect3D11CaptureFrame2>();
+                    if (!frame2) {
+                        parent->wgc_dirty_metadata_unavailable_frames_.fetch_add(1, std::memory_order_relaxed);
+                        dirty_state = WgcDirtyRegionMetadataState::Unavailable;
+                    } else if (frame2.DirtyRegionMode() != wgc::GraphicsCaptureDirtyRegionMode::ReportOnly) {
+                        parent->wgc_dirty_mode_mismatch_frames_.fetch_add(1, std::memory_order_relaxed);
+                        dirty_state = WgcDirtyRegionMetadataState::ModeMismatch;
+                    } else {
+                        const auto regions = frame2.DirtyRegions();
+                        const uint32_t count = regions.Size();
+                        bool valid_regions = frame_w > 0 && frame_h > 0;
+                        parent->wgc_dirty_metadata_available_frames_.fetch_add(1, std::memory_order_relaxed);
+                        parent->wgc_dirty_rectangles_total_.fetch_add(count, std::memory_order_relaxed);
+                        uint64_t area_sum = 0;
+                        for (const auto& rect : regions) {
+                            const int64_t right = static_cast<int64_t>(rect.X) + rect.Width;
+                            const int64_t bottom = static_cast<int64_t>(rect.Y) + rect.Height;
+                            if (rect.Width <= 0 || rect.Height <= 0 || rect.X < 0 || rect.Y < 0 ||
+                                right > frame_w || bottom > frame_h) {
+                                parent->wgc_dirty_invalid_rectangles_.fetch_add(1, std::memory_order_relaxed);
+                                valid_regions = false;
+                                continue;
+                            }
+                            const uint64_t area = static_cast<uint64_t>(rect.Width) *
+                                                  static_cast<uint64_t>(rect.Height);
+                            area_sum = area > UINT64_MAX - area_sum ? UINT64_MAX : area_sum + area;
+                        }
+                        parent->wgc_dirty_area_sum_pixels_.fetch_add(area_sum, std::memory_order_relaxed);
+                        const uint64_t frame_area = static_cast<uint64_t>(frame_w) * frame_h;
+                        parent->wgc_dirty_frame_area_sum_pixels_.fetch_add(frame_area, std::memory_order_relaxed);
+                        if (!valid_regions) {
+                            dirty_state = WgcDirtyRegionMetadataState::InvalidRegions;
+                        } else if (count == 0) {
+                            parent->wgc_dirty_empty_region_frames_.fetch_add(1, std::memory_order_relaxed);
+                            dirty_state = WgcDirtyRegionMetadataState::Empty;
+                        } else {
+                            parent->wgc_dirty_nonempty_region_frames_.fetch_add(1, std::memory_order_relaxed);
+                            dirty_state = WgcDirtyRegionMetadataState::NonEmpty;
+                        }
+                    }
+                } catch (const winrt::hresult_error& error) {
+                    if (error.code() == E_NOINTERFACE || error.code() == REGDB_E_CLASSNOTREG) {
+                        parent->wgc_dirty_metadata_unavailable_frames_.fetch_add(1, std::memory_order_relaxed);
+                        dirty_state = WgcDirtyRegionMetadataState::Unavailable;
+                    } else {
+                        parent->wgc_dirty_metadata_failure_frames_.fetch_add(1, std::memory_order_relaxed);
+                        dirty_state = WgcDirtyRegionMetadataState::ApiFailure;
+                    }
+                } catch (...) {
+                    parent->wgc_dirty_metadata_failure_frames_.fetch_add(1, std::memory_order_relaxed);
+                    dirty_state = WgcDirtyRegionMetadataState::ApiFailure;
+                }
+            }
+            if (dirty_state != WgcDirtyRegionMetadataState::Empty) dirty_change_pending = true;
+        }
 
         int64_t capture_pts = 0;
         int64_t absolute_qpc_100ns = 0;
@@ -380,6 +523,7 @@ struct CaptureEngineImpl {
             const auto mapping = parent->sync_manager_->map_qpc_100ns(
                 absolute_qpc_100ns, 0, capture_pts);
             if (mapping != TimestampMappingStatus::Mapped) {
+                dirty_change_pending = true;
                 if (mapping == TimestampMappingStatus::OverlapsPause) {
                     parent->system_relative_pause_rejections_.fetch_add(1, std::memory_order_relaxed);
                 } else {
@@ -412,6 +556,7 @@ struct CaptureEngineImpl {
             return;
         }
 
+        bool resized_or_recreated = false;
         if (frame_w != vp_width || frame_h != vp_height) {
             SR_LOG_INFO(L"WGC resolution changed: %ux%u -> %ux%u — recreating VP",
                         vp_width, vp_height, frame_w, frame_h);
@@ -422,6 +567,33 @@ struct CaptureEngineImpl {
                 parent->frames_dropped_.fetch_add(1, std::memory_order_relaxed);
                 return;
             }
+            has_complete_converted_frame = false;
+            dirty_change_pending = true;
+            resized_or_recreated = true;
+        }
+
+        // Experimental only: an empty, valid ReportOnly region list may avoid
+        // acquiring an NV12 output surface and submitting VideoProcessorBlt.
+        // Force a full conversion before the opening image and after resize.
+        const bool skip_requested =
+            parent->wgc_empty_dirty_region_skip_requested_.load(std::memory_order_relaxed) &&
+            parent->wgc_dirty_region_report_only_applied_.load(std::memory_order_relaxed);
+        const bool cursor_check_needed = skip_requested &&
+            dirty_state == WgcDirtyRegionMetadataState::Empty &&
+            has_complete_converted_frame && !dirty_change_pending;
+        const bool cursor_changed = cursor_check_needed && cursor_state_changed();
+        if (cursor_changed) {
+            parent->wgc_cursor_state_forced_conversions_.fetch_add(1, std::memory_order_relaxed);
+            dirty_change_pending = true;
+        }
+        constexpr int64_t kDirtyFilterHeartbeat100ns = 500LL * 10'000;
+        const bool heartbeat_due = last_converted_capture_pts_100ns < 0 ||
+            capture_pts - last_converted_capture_pts_100ns >= kDirtyFilterHeartbeat100ns;
+        if (should_skip_wgc_empty_dirty_region_frame(skip_requested, dirty_state,
+                has_complete_converted_frame, resized_or_recreated, dirty_change_pending,
+                cursor_changed, heartbeat_due)) {
+            parent->wgc_empty_dirty_region_frames_skipped_.fetch_add(1, std::memory_order_relaxed);
+            return;
         }
 
         parent->set_frame_callback_stage(CaptureEngine::FrameCallbackStage::ReadSurface);
@@ -467,6 +639,9 @@ struct CaptureEngineImpl {
             parent->frames_dropped_.fetch_add(1, std::memory_order_relaxed);
             return;
         }
+        has_complete_converted_frame = true;
+        dirty_change_pending = false;
+        last_converted_capture_pts_100ns = capture_pts;
         const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - conversion_started).count();
         const uint64_t duration_us = static_cast<uint64_t>((std::max)(0LL, elapsed_us));
@@ -527,6 +702,27 @@ bool CaptureEngine::is_wgc_supported() {
 CaptureEngine::CaptureEngine()  = default;
 CaptureEngine::~CaptureEngine() { stop(); }
 
+bool CaptureEngine::configure_wgc_dirty_regions_report_only_for_experiment(bool enabled,
+                                                                            bool skip_empty_frames) {
+    if (!impl_) return false;
+    return impl_->configure_dirty_regions_report_only(enabled, skip_empty_frames);
+}
+
+CaptureEngine::Nv12SurfacePoolSnapshot CaptureEngine::nv12_surface_pool_snapshot() const {
+    std::shared_ptr<Nv12SurfacePoolTelemetry> telemetry;
+    {
+        std::lock_guard<std::mutex> lock(surface_pool_telemetry_mutex_);
+        telemetry = surface_pool_telemetry_;
+    }
+    if (!telemetry) return {};
+    return {
+        telemetry->capacity.load(std::memory_order_acquire),
+        telemetry->leased.load(std::memory_order_acquire),
+        telemetry->leased_high_water.load(std::memory_order_acquire),
+        telemetry->active.load(std::memory_order_acquire)
+    };
+}
+
 bool CaptureEngine::initialize(ID3D11Device* device,
                                 ID3D11DeviceContext* context,
                                 FrameQueue* queue,
@@ -559,6 +755,13 @@ bool CaptureEngine::initialize_impl(ID3D11Device* device,
     device_lost_.store(false, std::memory_order_relaxed);
 
     impl_ = std::make_unique<CaptureEngineImpl>();
+    impl_->surface_pool_telemetry = std::make_shared<Nv12SurfacePoolTelemetry>();
+    impl_->surface_pool_telemetry->capacity.store(impl_->nv12_slots.size(), std::memory_order_release);
+    impl_->surface_pool_telemetry->active.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(surface_pool_telemetry_mutex_);
+        surface_pool_telemetry_ = impl_->surface_pool_telemetry;
+    }
     impl_->d3d_device  = device;
     impl_->d3d_context = context;
     impl_->queue       = queue;
@@ -740,6 +943,9 @@ void CaptureEngine::stop() {
     }
 
     SR_LOG_INFO(L"WGC stop: releasing capture resources");
+    if (impl_->surface_pool_telemetry) {
+        impl_->surface_pool_telemetry->active.store(false, std::memory_order_release);
+    }
     impl_.reset();
     SR_LOG_INFO(L"WGC capture stopped");
 }
