@@ -18,6 +18,7 @@
 #include "app/camera_overlay.h"
 #include "audio/audio_mixer.h"
 #include "audio/audio_mixer_loss_policy.h"
+#include "audio/audio_source_health.h"
 #include "sync/frame_pacer.h"
 #include "encoder/power_mode.h"
 #include "utils/bounded_queue.h"
@@ -824,6 +825,62 @@ TEST(AudioMixerLossPolicyTest, LossWindowExpiresBeforeNewEvents) {
     EXPECT_FALSE(policy.record(100, 24'000));
     EXPECT_FALSE(policy.record(5'100, 24'000));
     EXPECT_EQ(policy.recent_lost_frames(), 24'000u);
+}
+
+TEST(AudioMixerLossPolicyTest, HighEventRateDoesNotEvictSmallLosses) {
+    sr::AudioMixerLossPolicy policy;
+    for (uint64_t i = 0; i < 513; ++i) {
+        EXPECT_FALSE(policy.record(100, 1));
+    }
+    EXPECT_EQ(policy.recent_lost_frames(), 513u);
+    for (uint64_t i = 0; i < 98; ++i) {
+        EXPECT_FALSE(policy.record(101, 480));
+    }
+    EXPECT_TRUE(policy.record(101, 480));
+    EXPECT_EQ(policy.recent_lost_frames(), 48'033u);
+}
+
+TEST(AudioMixerLossPolicyTest, ExactFiveSecondBoundaryExpiresEarlierLoss) {
+    sr::AudioMixerLossPolicy policy;
+    EXPECT_FALSE(policy.record(100, 24'000));
+    EXPECT_FALSE(policy.record(5'100, 24'000));
+    EXPECT_EQ(policy.recent_lost_frames(), 24'000u);
+    EXPECT_FALSE(policy.latched());
+}
+
+TEST(AudioSourceHealthTest, DetectsMissingMicrophonePacketAfterStartupGrace) {
+    EXPECT_FALSE(sr::AudioSourceHealth::is_starved(true, true, true, 0, 100, 0, 2'099));
+    EXPECT_TRUE(sr::AudioSourceHealth::is_starved(true, true, true, 0, 100, 0, 2'100));
+}
+
+TEST(AudioSourceHealthTest, LoopbackWithoutPlaybackIsNotMisclassifiedAsStarved) {
+    EXPECT_FALSE(sr::AudioSourceHealth::is_starved(true, true, false, 0, 100, 0, 60'000));
+    EXPECT_FALSE(sr::AudioSourceHealth::is_starved(false, true, true, 0, 100, 0, 60'000));
+}
+
+TEST(AudioSourceHealthTest, PacketActivityRestartsStarvationDeadline) {
+    EXPECT_FALSE(sr::AudioSourceHealth::is_starved(true, true, true, 50, 100, 2'000, 3'999));
+    EXPECT_TRUE(sr::AudioSourceHealth::is_starved(true, true, true, 50, 100, 2'000, 4'000));
+    EXPECT_EQ(sr::AudioSourceHealth::milliseconds_until_starvation(
+        true, true, true, 50, 100, 2'000, 3'500), 500u);
+}
+
+TEST(AudioMixerLossAccountingTest, PartiallyLateFramesAreNotCountedAgainOnEviction) {
+    sr::AudioTimelineMixer mixer;
+    mixer.begin_timeline(0);
+    ASSERT_TRUE(mixer.take_until(100'000).has_value()); // Advances mixer to 10 ms.
+
+    auto partially_late = mixer.push(make_mixer_test_packet(50'000), true);
+    ASSERT_TRUE(partially_late.accepted);
+    EXPECT_EQ(partially_late.late_frames, 240u);
+    EXPECT_EQ(partially_late.lost_frames, 240u);
+
+    auto timestamp_outlier = mixer.push(make_mixer_test_packet(20'050'000), true);
+    EXPECT_TRUE(timestamp_outlier.queue_limit_eviction);
+    EXPECT_EQ(timestamp_outlier.queue_evicted_packets, 1u);
+    EXPECT_EQ(timestamp_outlier.first_evicted_packet_pts_100ns, 50'000);
+    EXPECT_EQ(timestamp_outlier.first_evicted_packet_frames, 480u);
+    EXPECT_EQ(timestamp_outlier.lost_frames, 240u);
 }
 
 TEST(AudioMixerBoundsTest, RejectsSingleOversizedPacket) {

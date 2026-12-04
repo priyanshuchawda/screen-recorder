@@ -13,6 +13,7 @@
 #include "audio/audio_sample_factory.h"
 #include "audio/adaptive_audio_preroll.h"
 #include "audio/audio_mixer_loss_policy.h"
+#include "audio/audio_source_health.h"
 #include "capture/capture_engine.h"
 #include "encoder/video_encoder.h"
 #include "storage/mux_writer.h"
@@ -131,6 +132,40 @@ void SessionController::encode_adaptive_loop() {
     const auto fail = [this, &failure](const wchar_t* stage) {
         failure = true;
         report_recording_loss(stage);
+    };
+    bool microphone_starvation_reported = false;
+    bool loopback_starvation_reported = false;
+    const auto check_audio_source_health = [this, &failure, &fail,
+                                             &microphone_starvation_reported,
+                                             &loopback_starvation_reported]() {
+        const uint64_t now_ms = GetTickCount64();
+        const auto check_source = [this, &fail, now_ms](AudioEngine& engine, bool enabled,
+            bool require_first_packet, bool& reported, const wchar_t* source) {
+            if (reported || !enabled) return true;
+            const auto health = engine.runtime_info();
+            if (!AudioSourceHealth::is_starved(enabled, health.started, require_first_packet,
+                    health.capture_packets, health.started_at_tick_ms,
+                    health.last_packet_activity_tick_ms, now_ms)) return true;
+            diagnostics_.write_event(L"event=audio_source_starvation source=" +
+                std::wstring(source) + L" timeout_ms=" +
+                std::to_wstring(AudioSourceHealth::kStarvationTimeoutMs) +
+                L" capture_packets=" + std::to_wstring(health.capture_packets) +
+                L" packets_enqueued=" + std::to_wstring(health.packets_observed) +
+                L" last_activity_tick_ms=" + std::to_wstring(health.last_packet_activity_tick_ms) +
+                L" event_wait_timeouts=" + std::to_wstring(health.event_wait_timeouts) +
+                L" event_wait_errors=" + std::to_wstring(health.event_wait_errors) +
+                L" last_event_wait_error=" + std::to_wstring(health.last_event_wait_error) +
+                L" get_buffer_errors=" + std::to_wstring(health.get_buffer_errors) +
+                L" last_get_buffer_hresult=" + std::to_wstring(health.last_get_buffer_hresult));
+            reported = true;
+            fail(L"adaptive_audio_source_starvation");
+            return false;
+        };
+        const bool microphone_ok = check_source(*audio_, microphone_capture_enabled_, true,
+            microphone_starvation_reported, L"microphone");
+        const bool loopback_ok = check_source(*loopback_audio_, loopback_capture_enabled_, false,
+            loopback_starvation_reported, L"loopback");
+        return microphone_ok && loopback_ok && !failure;
     };
     const auto check_encoder_capacity = [this] {
         const bool available = encoder_->register_input_capacity_waiter();
@@ -397,13 +432,23 @@ void SessionController::encode_adaptive_loop() {
                                                     : loopback_mixer_event_reported;
             const bool persistent_loss = policy.record(GetTickCount64(), lost_frames);
             if (!first_event_reported || persistent_loss) {
+                LARGE_INTEGER loss_qpc{};
+                QueryPerformanceCounter(&loss_qpc);
                 diagnostics_.write_event(L"event=audio_mixer_degraded source=" +
                     std::wstring(microphone ? L"microphone" : L"loopback") +
+                    L" loss_qpc_ticks=" + std::to_wstring(loss_qpc.QuadPart) +
+                    L" loss_qpc_frequency=" +
+                        std::to_wstring(QPCClock::instance().frequency()) +
                     L" packet_pts_100ns=" + std::to_wstring(input_pts) +
                     L" packet_frames=" + std::to_wstring(input_frames) +
                     L" accepted=" + std::to_wstring(pushed.accepted ? 1 : 0) +
                     L" dropped_packets=" + std::to_wstring(pushed.dropped_packets) +
                     L" rejected=" + std::to_wstring(pushed.rejected ? 1 : 0) +
+                    L" fully_late_packet=" + std::to_wstring(pushed.fully_late_packet ? 1 : 0) +
+                    L" queue_limit_eviction=" + std::to_wstring(pushed.queue_limit_eviction ? 1 : 0) +
+                    L" queue_evicted_packets=" + std::to_wstring(pushed.queue_evicted_packets) +
+                    L" first_evicted_pts_100ns=" + std::to_wstring(pushed.first_evicted_packet_pts_100ns) +
+                    L" first_evicted_frames=" + std::to_wstring(pushed.first_evicted_packet_frames) +
                     L" late_frames=" + std::to_wstring(pushed.late_frames) +
                     L" lost_frames=" + std::to_wstring(lost_frames) +
                     L" recent_lost_frames_5s=" + std::to_wstring(policy.recent_lost_frames()) +
@@ -412,7 +457,11 @@ void SessionController::encode_adaptive_loop() {
                     L" queue_before_span_100ns=" + std::to_wstring(pushed.queue_duration_before_100ns) +
                     L" queue_after_packets=" + std::to_wstring(pushed.queue_packets_after) +
                     L" queue_after_bytes=" + std::to_wstring(pushed.queue_bytes_after) +
-                    L" queue_after_span_100ns=" + std::to_wstring(pushed.queue_duration_after_100ns));
+                    L" queue_after_span_100ns=" + std::to_wstring(pushed.queue_duration_after_100ns) +
+                    L" capture_arrival_qpc_ticks=" + std::to_wstring(pushed.capture_arrival_qpc_ticks) +
+                    L" wasapi_qpc_position_100ns=" + std::to_wstring(pushed.wasapi_qpc_position_100ns) +
+                    L" wasapi_device_position=" + std::to_wstring(pushed.wasapi_device_position) +
+                    L" wasapi_buffer_flags=" + std::to_wstring(pushed.wasapi_buffer_flags));
                 first_event_reported = true;
             }
             if (!audio_loss_status_reported) {
@@ -536,6 +585,7 @@ void SessionController::encode_adaptive_loop() {
         std::to_wstring(kHeartbeat100ns) + L" encoder_mode=async_hardware_mft");
 
     while (!failure && !output_failure_reported_.load(std::memory_order_acquire)) {
+        if (!check_audio_source_health()) break;
         int64_t incident_iteration_start_qpc = 0;
         if (incident_history_.enabled()) {
             auto event = make_incident_event(ControllerIncidentEventKind::Iteration);
@@ -892,28 +942,50 @@ void SessionController::encode_adaptive_loop() {
                 opening_wait_session_pts >= 0, video_due, audio_due).value_or(-1);
         }
 
+        const uint64_t watchdog_now = GetTickCount64();
+        const auto microphone_health = audio_->runtime_info();
+        const auto loopback_health = loopback_audio_->runtime_info();
+        const uint64_t health_wait_ms = (std::min)(
+            AudioSourceHealth::milliseconds_until_starvation(
+                microphone_capture_enabled_, microphone_health.started, true,
+                microphone_health.capture_packets, microphone_health.started_at_tick_ms,
+                microphone_health.last_packet_activity_tick_ms, watchdog_now),
+            AudioSourceHealth::milliseconds_until_starvation(
+                loopback_capture_enabled_, loopback_health.started, false,
+                loopback_health.capture_packets, loopback_health.started_at_tick_ms,
+                loopback_health.last_packet_activity_tick_ms, watchdog_now));
         auto wait_for = std::chrono::milliseconds(10'000);
         if (deadline_pts >= 0 && origin_session_pts >= 0) {
             const int64_t remaining = deadline_pts -
                 (std::max)(int64_t{0}, sync_.now_pts() - origin_session_pts);
             if (remaining <= 0) continue;
-            LARGE_INTEGER now_qpc{}; QueryPerformanceCounter(&now_qpc);
-            const int64_t frequency = QPCClock::instance().frequency();
-            if (frequency > 0) {
-                const int64_t deadline_qpc = now_qpc.QuadPart + static_cast<int64_t>(
-                    static_cast<long double>(remaining) * frequency / kTicksPerSecond);
-                set_incident_stage(DiagnosticsStage::WaitingForFrame);
-                LARGE_INTEGER entry_qpc{};
-                if (incident_history_.enabled()) QueryPerformanceCounter(&entry_qpc);
-                const auto result = pipeline_wake_->wait_for_change_until_qpc_deadline(
-                    observed_generation, deadline_qpc);
-                if (result.changed) ++controller_wakeups;
-                record_adaptive_wait(incident_iteration_start_qpc, deadline_qpc,
-                    entry_qpc.QuadPart, &result, result.changed);
-                continue;
+            const uint64_t media_wait_ms = static_cast<uint64_t>((remaining + 9'999) / 10'000);
+            if (health_wait_ms != UINT64_MAX && health_wait_ms < media_wait_ms) {
+                wait_for = std::chrono::milliseconds((std::max<uint64_t>)(1, health_wait_ms));
+            } else {
+                LARGE_INTEGER now_qpc{};
+                QueryPerformanceCounter(&now_qpc);
+                const int64_t frequency = QPCClock::instance().frequency();
+                if (frequency > 0) {
+                    const int64_t deadline_qpc = now_qpc.QuadPart + static_cast<int64_t>(
+                        static_cast<long double>(remaining) * frequency / kTicksPerSecond);
+                    set_incident_stage(DiagnosticsStage::WaitingForFrame);
+                    LARGE_INTEGER entry_qpc{};
+                    if (incident_history_.enabled()) QueryPerformanceCounter(&entry_qpc);
+                    const auto result = pipeline_wake_->wait_for_change_until_qpc_deadline(
+                        observed_generation, deadline_qpc);
+                    if (result.changed) ++controller_wakeups;
+                    record_adaptive_wait(incident_iteration_start_qpc, deadline_qpc,
+                        entry_qpc.QuadPart, &result, result.changed);
+                    continue;
+                }
+                wait_for = std::chrono::milliseconds((std::max)(int64_t{1},
+                    (remaining + 9'999) / 10'000));
             }
-            wait_for = std::chrono::milliseconds((std::max)(int64_t{1},
-                (remaining + 9'999) / 10'000));
+        }
+        if (health_wait_ms != UINT64_MAX && health_wait_ms <
+                static_cast<uint64_t>((std::max<int64_t>)(1, wait_for.count()))) {
+            wait_for = std::chrono::milliseconds((std::max<uint64_t>)(1, health_wait_ms));
         }
         if (!frame_queue_->empty() || !audio_queue_->empty() || !loopback_queue_->empty()) continue;
         set_incident_stage(DiagnosticsStage::WaitingForFrame);

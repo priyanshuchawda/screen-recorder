@@ -7,34 +7,28 @@
 namespace sr {
 
 // Packet-local mixer loss is recoverable. Stop only after at least one second
-// of audio-frame loss accumulates within the rolling five-second window.
-// Storage is fixed-capacity because this policy is called on the audio path.
+// of audio-frame loss accumulates in the rolling five-second window. A fixed
+// 1 ms ring bounds memory while aggregating arbitrarily many events per tick,
+// so event rate cannot silently evict loss accounting.
 class AudioMixerLossPolicy {
 public:
     static constexpr uint64_t kWindowMs = 5'000;
     static constexpr uint64_t kStopLostFrames = 48'000;
-    static constexpr size_t kEventCapacity = 512;
+    static constexpr size_t kBucketCount = kWindowMs + 1;
 
     bool record(uint64_t now_ms, uint64_t lost_frames) noexcept {
         if (latched_) return true;
         if (lost_frames == 0) return false;
 
-        while (count_ != 0) {
-            const Event& oldest = events_[head_];
-            if (now_ms < oldest.time_ms || now_ms - oldest.time_ms < kWindowMs) break;
-            recent_lost_frames_ -= oldest.frames;
-            head_ = (head_ + 1) % kEventCapacity;
-            --count_;
+        uint64_t current_bucket = now_ms;
+        if (initialized_ && current_bucket < current_bucket_) {
+            // A monotonic clock should not move backwards. If it does, retain
+            // the later bucket conservatively so prior loss is not forgotten.
+            current_bucket = current_bucket_;
         }
-
-        if (count_ == kEventCapacity) {
-            recent_lost_frames_ -= events_[head_].frames;
-            head_ = (head_ + 1) % kEventCapacity;
-            --count_;
-        }
-        const size_t tail = (head_ + count_) % kEventCapacity;
-        events_[tail] = {now_ms, lost_frames};
-        ++count_;
+        advance(current_bucket);
+        const size_t index = static_cast<size_t>(current_bucket % kBucketCount);
+        buckets_[index] = saturating_add(buckets_[index], lost_frames);
         recent_lost_frames_ = saturating_add(recent_lost_frames_, lost_frames);
         latched_ = recent_lost_frames_ >= kStopLostFrames;
         return latched_;
@@ -44,19 +38,45 @@ public:
     bool latched() const noexcept { return latched_; }
 
 private:
-    struct Event {
-        uint64_t time_ms = 0;
-        uint64_t frames = 0;
-    };
-
     static uint64_t saturating_add(uint64_t left, uint64_t right) noexcept {
         return right > UINT64_MAX - left ? UINT64_MAX : left + right;
     }
 
-    std::array<Event, kEventCapacity> events_{};
-    size_t head_ = 0;
-    size_t count_ = 0;
+    void advance(uint64_t current_bucket) noexcept {
+        // The policy expires events at age >= 5,000 ms, matching the original
+        // rolling-window boundary exactly at GetTickCount64's millisecond
+        // resolution.
+        const uint64_t oldest_to_keep = current_bucket >= kWindowMs
+            ? current_bucket - kWindowMs + 1 : 0;
+        if (!initialized_) {
+            initialized_ = true;
+            current_bucket_ = current_bucket;
+            oldest_bucket_ = oldest_to_keep;
+            return;
+        }
+        if (current_bucket == current_bucket_) return;
+
+        if (oldest_to_keep > current_bucket_) {
+            // The whole previous window expired. This also bounds work after a
+            // long idle interval or system suspend/resume.
+            buckets_.fill(0);
+            recent_lost_frames_ = 0;
+        } else {
+            for (uint64_t expired = oldest_bucket_; expired < oldest_to_keep; ++expired) {
+                const size_t index = static_cast<size_t>(expired % kBucketCount);
+                recent_lost_frames_ -= buckets_[index];
+                buckets_[index] = 0;
+            }
+        }
+        oldest_bucket_ = oldest_to_keep;
+        current_bucket_ = current_bucket;
+    }
+
+    std::array<uint64_t, kBucketCount> buckets_{};
+    uint64_t current_bucket_ = 0;
+    uint64_t oldest_bucket_ = 0;
     uint64_t recent_lost_frames_ = 0;
+    bool initialized_ = false;
     bool latched_ = false;
 };
 

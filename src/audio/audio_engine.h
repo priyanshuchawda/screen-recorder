@@ -116,6 +116,17 @@ public:
         uint32_t current_engine_channels = 0;
         uint32_t buffer_frames = 0;
         uint64_t packets_observed = 0;
+        uint64_t capture_packets = 0;
+        uint64_t event_wait_timeouts = 0;
+        uint64_t event_wait_errors = 0;
+        uint64_t get_buffer_errors = 0;
+        uint32_t last_event_wait_error = 0;
+        int32_t last_get_buffer_hresult = 0;
+        uint64_t started_at_tick_ms = 0;
+        uint64_t last_packet_activity_tick_ms = 0;
+        int64_t last_packet_arrival_qpc_ticks = 0;
+        int64_t last_device_qpc_position_100ns = 0;
+        uint64_t last_device_position = 0;
     };
 
     AudioEngine()  = default;
@@ -167,6 +178,17 @@ public:
         info.initialization_succeeded = initialized_;
         info.started = started_.load(std::memory_order_acquire);
         info.packets_observed = packets_observed_.load(std::memory_order_relaxed);
+        info.capture_packets = capture_packets_.load(std::memory_order_relaxed);
+        info.event_wait_timeouts = event_wait_timeouts_.load(std::memory_order_relaxed);
+        info.event_wait_errors = event_wait_errors_.load(std::memory_order_relaxed);
+        info.get_buffer_errors = get_buffer_errors_.load(std::memory_order_relaxed);
+        info.last_event_wait_error = last_event_wait_error_.load(std::memory_order_relaxed);
+        info.last_get_buffer_hresult = last_get_buffer_hresult_.load(std::memory_order_relaxed);
+        info.started_at_tick_ms = started_at_tick_ms_.load(std::memory_order_relaxed);
+        info.last_packet_activity_tick_ms = last_packet_activity_tick_ms_.load(std::memory_order_relaxed);
+        info.last_packet_arrival_qpc_ticks = last_packet_arrival_qpc_ticks_.load(std::memory_order_relaxed);
+        info.last_device_qpc_position_100ns = last_device_qpc_position_100ns_.load(std::memory_order_relaxed);
+        info.last_device_position = last_device_position_.load(std::memory_order_relaxed);
         return info;
     }
     // Available only when SR_AUDIO_PATH_TRACE=1 was present before start().
@@ -217,6 +239,17 @@ private:
     RuntimeInfo       runtime_info_{};
     std::atomic<bool> started_{ false };
     std::atomic<uint64_t> packets_observed_{ 0 };
+    std::atomic<uint64_t> capture_packets_{ 0 };
+    std::atomic<uint64_t> event_wait_timeouts_{ 0 };
+    std::atomic<uint64_t> event_wait_errors_{ 0 };
+    std::atomic<uint64_t> get_buffer_errors_{ 0 };
+    std::atomic<uint32_t> last_event_wait_error_{ 0 };
+    std::atomic<int32_t> last_get_buffer_hresult_{ 0 };
+    std::atomic<uint64_t> started_at_tick_ms_{ 0 };
+    std::atomic<uint64_t> last_packet_activity_tick_ms_{ 0 };
+    std::atomic<int64_t> last_packet_arrival_qpc_ticks_{ 0 };
+    std::atomic<int64_t> last_device_qpc_position_100ns_{ 0 };
+    std::atomic<uint64_t> last_device_position_{ 0 };
     std::atomic<bool> muted_  { false };
     std::atomic<uint32_t> queue_drops_{ 0 };
     std::atomic<uint32_t> resampler_failures_{ 0 };

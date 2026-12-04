@@ -92,6 +92,15 @@ struct AudioMixerPushResult {
     uint64_t late_frames = 0;
     uint64_t lost_frames = 0;
     bool rejected = false;
+    bool fully_late_packet = false;
+    bool queue_limit_eviction = false;
+    uint64_t queue_evicted_packets = 0;
+    int64_t first_evicted_packet_pts_100ns = -1;
+    uint32_t first_evicted_packet_frames = 0;
+    int64_t capture_arrival_qpc_ticks = 0;
+    int64_t wasapi_qpc_position_100ns = 0;
+    uint64_t wasapi_device_position = 0;
+    uint32_t wasapi_buffer_flags = 0;
     size_t queue_packets_before = 0;
     size_t queue_bytes_before = 0;
     int64_t queue_duration_before_100ns = 0;
@@ -182,6 +191,10 @@ public:
         PacketQueue& queue = microphone ? microphone_ : loopback_;
         capture_queue_stats(queue, result.queue_packets_before, result.queue_bytes_before,
                             result.queue_duration_before_100ns);
+        result.capture_arrival_qpc_ticks = packet.capture_arrival_qpc_ticks;
+        result.wasapi_qpc_position_100ns = packet.wasapi_qpc_position_100ns;
+        result.wasapi_device_position = packet.wasapi_device_position;
+        result.wasapi_buffer_flags = packet.wasapi_buffer_flags;
         if (!valid(packet) || packet.pts < 0 || packet.buffer.size() > kMaxBufferedBytes ||
             packet.frame_count > static_cast<uint32_t>(kMaxBufferedFrames)) {
             ++stats_.rejected_packets;
@@ -196,10 +209,12 @@ public:
         if (timeline_started_ && start < next_frame_) {
             result.late_frames = static_cast<uint64_t>((std::min)(end, next_frame_) - start);
             result.lost_frames = result.late_frames;
+            packet.mixer_late_frames_accounted = result.late_frames;
             stats_.late_packet_frames += result.late_frames;
             if (end <= next_frame_) {
                 ++stats_.dropped_packets;
                 result.dropped_packets = 1;
+                result.fully_late_packet = true;
                 capture_queue_stats(queue, result.queue_packets_after, result.queue_bytes_after,
                                     result.queue_duration_after_100ns);
                 return result;
@@ -209,6 +224,7 @@ public:
             ++stats_.dropped_packets;
             result.dropped_packets = 1;
             result.lost_frames = packet.frame_count;
+            result.fully_late_packet = true;
             capture_queue_stats(queue, result.queue_packets_after, result.queue_bytes_after,
                                 result.queue_duration_after_100ns);
             return result;
@@ -241,7 +257,17 @@ public:
         // the recording running and decide whether repeated loss is terminal.
         while (!within_limits(queue)) {
             if (queue.packets.empty()) break;
-            result.lost_frames += duration_frames(queue.packets.front());
+            const AudioPacket& evicted = queue.packets.front();
+            if (!result.queue_limit_eviction) {
+                result.first_evicted_packet_pts_100ns = evicted.pts;
+                result.first_evicted_packet_frames = evicted.frame_count;
+            }
+            result.queue_limit_eviction = true;
+            ++result.queue_evicted_packets;
+            const uint64_t packet_frames = static_cast<uint64_t>(duration_frames(evicted));
+            const uint64_t prior_late_frames = (std::min)(
+                packet_frames, evicted.mixer_late_frames_accounted);
+            result.lost_frames += packet_frames - prior_late_frames;
             queue.bytes -= queue.packets.front().buffer.size();
             queue.packets.pop_front();
             ++stats_.dropped_packets;

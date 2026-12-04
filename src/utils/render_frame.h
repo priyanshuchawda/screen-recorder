@@ -110,6 +110,13 @@ struct AudioPacket {
     uint16_t             channels = 2;
     uint16_t             bits_per_sample = 16;
     bool                 is_float = false;
+    // Frames already reported late by AudioTimelineMixer. This prevents a
+    // later queue eviction from counting the same leading frames twice.
+    uint64_t             mixer_late_frames_accounted = 0;
+    int64_t              capture_arrival_qpc_ticks = 0;
+    int64_t              wasapi_qpc_position_100ns = 0;
+    uint64_t             wasapi_device_position = 0;
+    uint32_t             wasapi_buffer_flags = 0;
 
     AudioPacket() = default;
     AudioPacket(AudioPacket&&) noexcept = default;

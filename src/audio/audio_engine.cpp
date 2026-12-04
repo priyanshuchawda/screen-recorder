@@ -40,6 +40,17 @@ bool AudioEngine::initialize(AudioQueue* queue, AudioCaptureMode mode) {
     estimated_missing_duration_100ns_.store(0, std::memory_order_relaxed);
     runtime_info_ = {};
     packets_observed_.store(0, std::memory_order_relaxed);
+    capture_packets_.store(0, std::memory_order_relaxed);
+    event_wait_timeouts_.store(0, std::memory_order_relaxed);
+    event_wait_errors_.store(0, std::memory_order_relaxed);
+    get_buffer_errors_.store(0, std::memory_order_relaxed);
+    last_event_wait_error_.store(0, std::memory_order_relaxed);
+    last_get_buffer_hresult_.store(0, std::memory_order_relaxed);
+    started_at_tick_ms_.store(0, std::memory_order_relaxed);
+    last_packet_activity_tick_ms_.store(0, std::memory_order_relaxed);
+    last_packet_arrival_qpc_ticks_.store(0, std::memory_order_relaxed);
+    last_device_qpc_position_100ns_.store(0, std::memory_order_relaxed);
+    last_device_position_.store(0, std::memory_order_relaxed);
     started_.store(false, std::memory_order_release);
     queue_ = queue;
     mode_  = mode;
@@ -254,6 +265,16 @@ bool AudioEngine::start() {
         return false;
     }
     sample_count_ = 0;
+    capture_packets_.store(0, std::memory_order_relaxed);
+    event_wait_timeouts_.store(0, std::memory_order_relaxed);
+    event_wait_errors_.store(0, std::memory_order_relaxed);
+    get_buffer_errors_.store(0, std::memory_order_relaxed);
+    last_event_wait_error_.store(0, std::memory_order_relaxed);
+    last_get_buffer_hresult_.store(0, std::memory_order_relaxed);
+    last_packet_activity_tick_ms_.store(0, std::memory_order_relaxed);
+    last_packet_arrival_qpc_ticks_.store(0, std::memory_order_relaxed);
+    last_device_qpc_position_100ns_.store(0, std::memory_order_relaxed);
+    last_device_position_.store(0, std::memory_order_relaxed);
     incident_trace_.clear();
     wchar_t incident_setting[8]{};
     const DWORD incident_setting_length = GetEnvironmentVariableW(
@@ -308,6 +329,7 @@ bool AudioEngine::start() {
         return false;
     }
     started_.store(true, std::memory_order_release);
+    started_at_tick_ms_.store(GetTickCount64(), std::memory_order_release);
     ComPtr<IAudioClient3> audio_client3;
     if (SUCCEEDED(audio_client_.As(&audio_client3)) && audio_client3) {
         WAVEFORMATEX* current_format = nullptr;
@@ -445,9 +467,19 @@ void AudioEngine::capture_loop() {
         audio_path_trace_count_.store(index + 1, std::memory_order_release);
     };
     while (running_.load(std::memory_order_acquire)) {
-        DWORD wait_result = WaitForSingleObject(event_handle_, 200 /*ms timeout*/);
-        if (wait_result != WAIT_OBJECT_0) {
+        const DWORD wait_result = WaitForSingleObject(event_handle_, 200 /*ms timeout*/);
+        if (wait_result == WAIT_TIMEOUT) {
+            event_wait_timeouts_.fetch_add(1, std::memory_order_relaxed);
             continue;
+        }
+        if (wait_result != WAIT_OBJECT_0) {
+            const DWORD error = wait_result == WAIT_FAILED ? GetLastError() : ERROR_INVALID_FUNCTION;
+            last_event_wait_error_.store(error, std::memory_order_relaxed);
+            event_wait_errors_.fetch_add(1, std::memory_order_relaxed);
+            // A failed event wait cannot produce capture progress. Avoid a
+            // tight retry loop; the controller's source-health watchdog will
+            // perform a controlled Stop and diagnostics retain this error.
+            break;
         }
         if (!running_.load(std::memory_order_acquire)) break;
 
@@ -458,15 +490,30 @@ void AudioEngine::capture_loop() {
 
         UINT64 device_position = 0;
         UINT64 qpc_position = 0;
-        while (SUCCEEDED(capture_client_->GetBuffer(
-                &data, &frames_available, &flags, &device_position, &qpc_position))
-               && frames_available > 0)
-        {
+        for (;;) {
+            const HRESULT get_buffer_hr = capture_client_->GetBuffer(
+                &data, &frames_available, &flags, &device_position, &qpc_position);
+            if (FAILED(get_buffer_hr)) {
+                last_get_buffer_hresult_.store(static_cast<int32_t>(get_buffer_hr),
+                                               std::memory_order_relaxed);
+                get_buffer_errors_.fetch_add(1, std::memory_order_relaxed);
+                break;
+            }
+            if (frames_available == 0) break;
+
+            capture_packets_.fetch_add(1, std::memory_order_relaxed);
+            last_packet_activity_tick_ms_.store(GetTickCount64(), std::memory_order_relaxed);
             AudioPathPacketTrace path_trace{};
+            LARGE_INTEGER packet_arrival_qpc{};
+            const bool need_packet_qpc = audio_path_trace_enabled_ || incident_trace_.enabled();
+            if (need_packet_qpc) QueryPerformanceCounter(&packet_arrival_qpc);
+            last_packet_arrival_qpc_ticks_.store(packet_arrival_qpc.QuadPart,
+                                                 std::memory_order_relaxed);
+            last_device_qpc_position_100ns_.store(static_cast<int64_t>(qpc_position),
+                                                  std::memory_order_relaxed);
+            last_device_position_.store(device_position, std::memory_order_relaxed);
             if (audio_path_trace_enabled_) {
-                LARGE_INTEGER arrival_qpc{};
-                QueryPerformanceCounter(&arrival_qpc);
-                path_trace.arrival_qpc_ticks = arrival_qpc.QuadPart;
+                path_trace.arrival_qpc_ticks = packet_arrival_qpc.QuadPart;
                 path_trace.device_qpc_100ns = static_cast<int64_t>(qpc_position);
                 path_trace.device_position = device_position;
                 path_trace.flags = flags;
@@ -662,6 +709,10 @@ void AudioEngine::capture_loop() {
             pkt.channels     = channels_;
             pkt.bits_per_sample = static_cast<uint16_t>(bits_per_sample_);
             pkt.is_float = is_float_;
+            pkt.capture_arrival_qpc_ticks = packet_arrival_qpc.QuadPart;
+            pkt.wasapi_qpc_position_100ns = static_cast<int64_t>(qpc_position);
+            pkt.wasapi_device_position = device_position;
+            pkt.wasapi_buffer_flags = flags;
 
             pkt.buffer.resize(pkt_bytes);
             if (silence) {
