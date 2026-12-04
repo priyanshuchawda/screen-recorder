@@ -1,8 +1,8 @@
 # M6 Crash Recovery and Recording Durability Plan
 
-Status: planning and feasibility only. No production crash-recovery behavior
-has been changed by this document. Normal/CFR remains the default and adaptive
-recording remains opt-in.
+Status: M6.1 orphan handling is implemented and locally validated. Actual media
+repair and crash-survival behavior remain unimplemented and unproven. Normal/CFR
+remains the default and adaptive recording remains opt-in.
 
 ## Goal
 
@@ -19,14 +19,15 @@ been validated.
   (`src/storage/mux_writer.cpp`). This correctly distinguishes a normal
   finalized file from a partial artifact.
 - At application startup, `StorageManager::findOrphanedFiles()` discovers
-  `.partial.mp4` files (`src/storage/storage_manager.h`). The UI currently
-  offers “Recover” by calling `recover_orphan_partial()`.
-- `recover_orphan_partial()` currently renames the partial path to `.mp4`
-  without parsing, decoding, or rebuilding MP4 metadata
-  (`src/app/recovery_actions.h`). A rename is not media recovery: if the MP4
-  index or final metadata was never written, the renamed file can remain
-  unplayable or misleadingly appear complete. This existing behavior needs a
-  narrowly scoped safety decision before M6 implementation changes the UI.
+  `.partial.mp4` files (`src/storage/storage_manager.h`). The UI now offers
+  Keep, Delete, or defer. Keep leaves the file untouched and reports only its
+  filesystem size; it does not claim media validation. Delete requires a
+  second confirmation and an exclusive, non-reparse-point file handle.
+- `recover_orphan_partial()` no longer renames files. It returns
+  `ERROR_NOT_SUPPORTED` until real media validation/repair exists. This avoids
+  false recovery claims and protects existing finalized recordings.
+- `inspect_orphan_partial()` checks only the filename suffix, filesystem
+  attributes, and size. A nonzero size does not imply a valid MP4.
 - The writer queue is bounded, but a 15-second drain deadline cannot cancel a
   synchronous vendor `WriteSample` or `Finalize` call. The worker may still
   delay teardown after that deadline (`src/storage/async_media_writer.h`,
@@ -108,6 +109,55 @@ journal writes and avoid storing private screen/audio content.
    synchronization, accurately marks incomplete output, bounds memory, and
    recovers more media than the current path without claiming untested
    durability. Add explicit regression tests before any UI or writer change.
+
+### Proposed M6.2 isolated crash-baseline probe
+
+- Add an `EXCLUDE_FROM_ALL` local-only target, separate from `ScreenRecorder`
+  and the installed application. Reuse `EncoderProbe`, `VideoEncoder`, and
+  `MuxWriter` so the baseline covers the current hardware H.264 encoder and
+  Media Foundation Sink Writer path without capturing the desktop.
+- Feed deterministic synthetic NV12 frames (fixed pattern plus frame index)
+  and deterministic 48 kHz PCM blocks. Use a dedicated temporary output
+  directory and `.partial.mp4` output. Emit a JSONL status stream with build
+  hash, configuration, each submitted/written count, last PTS per stream,
+  byte size, and the checkpoint reached.
+- A separate supervisor process launches the child and waits on named events
+  or a private control pipe. At each selected checkpoint it terminates the
+  whole child process and records the exit code and elapsed time. Never kill
+  the COM writer thread by itself.
+- Checkpoints: after writer initialization but before the first media sample;
+  after a known initial set of samples is confirmed written; after a bounded
+  steady-state interval with writes continuing; and immediately around the
+  worker's `Finalize` call. Any hook needed inside `Finalize` must compile only
+  into this excluded probe core. If the supervisor cannot prove the call was
+  active at termination, label the result “around finalization,” not “during.”
+- Keep each original partial file. Run FFprobe/container inspection and a full
+  FFmpeg decode on a separate copy; record playable duration, final complete
+  packet, stream ordering, and estimated lost tail. A process-kill result says
+  nothing about sudden power loss or filesystem durability.
+
+## M6.1 implementation status
+
+- The misleading Recover/rename UI action is disabled. Keep is the safe default;
+  Delete requires a second explicit confirmation.
+- Inspection is read-only and rejects missing, unrelated, directory, and
+  reparse-point paths. It reports bytes only and leaves `media_validated=false`.
+- The recovery helper never promotes a partial to `.mp4` or replaces a finalized
+  file.
+- Deletion requires an explicit confirmation argument, a `.partial.mp4` path,
+  a regular non-reparse file, and an exclusive handle retained through delete
+  disposition. A file held by another writer is preserved.
+- Nine focused tests cover the no-overwrite regression, empty and corrupt
+  content, missing and invalid paths, directory rejection, explicit
+  confirmation, deletion isolation, and a file held open by another handle.
+- The desktop app and all configured CTest targets built in Debug and Release.
+  Both CTest suites passed 479/479. Existing MSVC C4324 alignment-padding
+  warnings appeared; no recovery-specific compiler warning was observed.
+
+This makes orphan handling safe, not crash recovery complete. The isolated
+M6.2 supervisor-driven synthetic MP4 crash probe is the next implementation
+step; the phases and measurements are specified above, but the executable has
+not yet been created or run.
 
 ## Acceptance requirements
 

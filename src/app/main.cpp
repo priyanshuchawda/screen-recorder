@@ -1156,50 +1156,58 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow)
         EnableWindow(g_btn_start, FALSE);
     }
 
-    // T030: Orphan detection — scan for *.partial.mp4 left by a previous crash
+    // T030: Inspect orphaned *.partial.mp4 files without claiming they are recovered.
     {
         auto orphans = g_storage.findOrphanedFiles();
         for (const auto& orphan : orphans) {
+            const auto inspection = sr::inspect_orphan_partial(orphan);
+            if (!inspection.succeeded) {
+                SR_LOG_WARN(L"Could not inspect orphan partial '%s': %u; keeping it",
+                            orphan.c_str(), inspection.error_code);
+                continue;
+            }
+
+            wchar_t size_text[64]{};
+            _snwprintf_s(size_text, _countof(size_text), _TRUNCATE,
+                         L"%llu bytes",
+                         static_cast<unsigned long long>(inspection.file_size_bytes));
             std::wstring msg =
                 L"An incomplete recording was found:\n\n" + orphan +
-                L"\n\nWhat would you like to do?\n\n"
-                L"Yes     \u2192 Recover (rename to .mp4 for playback)\n"
-                L"No      \u2192 Delete the incomplete file\n"
-                L"Cancel  \u2192 Ignore (keep as-is)";
+                L"\n\nSize: " + size_text +
+                L"\n\nThe media has not been validated. No recovery operation is available yet.\n\n"
+                L"Yes     \u2192 Keep the file unchanged\n"
+                L"No      \u2192 Choose whether to delete it\n"
+                L"Cancel  \u2192 Decide later";
             int choice = MessageBoxW(g_hwnd, msg.c_str(),
                                      L"Incomplete Recording Found",
-                                     MB_YESNOCANCEL | MB_ICONQUESTION);
+                                     MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON1);
             if (choice == IDYES) {
-                const auto recovery = sr::recover_orphan_partial(orphan);
-                if (recovery.succeeded) {
-                    SR_LOG_INFO(L"Orphan recovered: %s", recovery.final_path.c_str());
-                    MessageBoxW(g_hwnd,
-                        (L"Recording recovered:\n" + recovery.final_path).c_str(),
-                        L"Recovery Complete", MB_ICONINFORMATION | MB_OK);
-                } else {
-                    SR_LOG_ERROR(L"Orphan recovery failed: %u", recovery.error_code);
-                    wchar_t err[512]{};
-                    _snwprintf_s(err, _countof(err), _TRUNCATE,
-                                 L"Could not recover this recording:\n\n%s\n\nError: %u",
-                                 orphan.c_str(),
-                                 recovery.error_code);
-                    MessageBoxW(g_hwnd, err, L"Recovery Failed", MB_ICONERROR | MB_OK);
-                }
+                SR_LOG_INFO(L"Keeping unvalidated orphan partial unchanged: %s",
+                            orphan.c_str());
             } else if (choice == IDNO) {
-                const auto deletion = sr::delete_orphan_partial(orphan);
-                if (deletion.succeeded) {
-                    SR_LOG_INFO(L"Orphan deleted: %s", orphan.c_str());
-                } else {
-                    SR_LOG_ERROR(L"Orphan delete failed: %u", deletion.error_code);
-                    wchar_t err[512]{};
-                    _snwprintf_s(err, _countof(err), _TRUNCATE,
-                                 L"Could not delete this incomplete recording:\n\n%s\n\nError: %u",
-                                 orphan.c_str(),
-                                 deletion.error_code);
-                    MessageBoxW(g_hwnd, err, L"Delete Failed", MB_ICONERROR | MB_OK);
+                const int confirm = MessageBoxW(
+                    g_hwnd,
+                    (L"Permanently delete this incomplete recording?\n\n" + orphan +
+                     L"\n\nThis cannot be undone.").c_str(),
+                    L"Confirm Delete", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
+                if (confirm == IDYES) {
+                    const auto deletion = sr::delete_orphan_partial(orphan, true);
+                    if (deletion.succeeded) {
+                        SR_LOG_INFO(L"Orphan deleted after confirmation: %s",
+                                    orphan.c_str());
+                    } else {
+                        SR_LOG_ERROR(L"Orphan delete failed: %u; preserved '%s'",
+                                     deletion.error_code, orphan.c_str());
+                        wchar_t err[512]{};
+                        _snwprintf_s(err, _countof(err), _TRUNCATE,
+                                     L"Could not delete this incomplete recording:\n\n%s\n\nError: %u",
+                                     orphan.c_str(), deletion.error_code);
+                        MessageBoxW(g_hwnd, err, L"Delete Failed",
+                                    MB_ICONERROR | MB_OK);
+                    }
                 }
             }
-            // IDCANCEL = ignore, leave file as-is
+            // Cancel leaves the file unchanged.
         }
     }
 
