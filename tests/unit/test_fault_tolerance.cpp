@@ -6,8 +6,10 @@
 #include <filesystem>
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <thread>
 #include <string>
+#include <vector>
 
 #include "storage/storage_manager.h"
 
@@ -276,10 +278,49 @@ TEST(WindowsFileSharingTest, PartialFileCanBeRenamedAfterHandleClose) {
     CloseHandle(h);
 
     // Should rename OK now
-    BOOL ok = MoveFileExW(partial.c_str(), final_p.c_str(), MOVEFILE_REPLACE_EXISTING);
+    BOOL ok = MoveFileW(partial.c_str(), final_p.c_str());
     EXPECT_TRUE(ok) << "Rename should succeed after lock is released: " << GetLastError();
     EXPECT_TRUE(fs::exists(final_p));
     EXPECT_FALSE(fs::exists(partial));
+
+    remove_temp_dir(tmp_dir);
+}
+
+TEST(WindowsFileSharingTest, FinalPromotionRefusesExistingDestinationAndKeepsPartial) {
+    const std::wstring tmp_dir = make_temp_dir(L"rename_collision");
+    const std::wstring partial = tmp_dir + L"\\ScreenRec.partial.mp4";
+    const std::wstring final_p = tmp_dir + L"\\ScreenRec.mp4";
+    auto write_bytes = [](const std::wstring& path, const char* text) {
+        HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr,
+                                  CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return false;
+        const DWORD size = static_cast<DWORD>(strlen(text));
+        DWORD written = 0;
+        const BOOL ok = WriteFile(file, text, size, &written, nullptr);
+        CloseHandle(file);
+        return ok && written == size;
+    };
+    auto read_bytes = [](const std::wstring& path) {
+        HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                                  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return std::string{};
+        char buffer[64]{};
+        DWORD read = 0;
+        const BOOL ok = ReadFile(file, buffer, sizeof(buffer), &read, nullptr);
+        CloseHandle(file);
+        return ok ? std::string(buffer, read) : std::string{};
+    };
+
+    ASSERT_TRUE(write_bytes(partial, "partial media"));
+    ASSERT_TRUE(write_bytes(final_p, "existing recording"));
+
+    EXPECT_FALSE(MoveFileW(partial.c_str(), final_p.c_str()));
+    const DWORD error = GetLastError();
+    EXPECT_TRUE(error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS) << error;
+    EXPECT_TRUE(fs::exists(partial));
+    EXPECT_TRUE(fs::exists(final_p));
+    EXPECT_EQ(read_bytes(partial), "partial media");
+    EXPECT_EQ(read_bytes(final_p), "existing recording");
 
     remove_temp_dir(tmp_dir);
 }

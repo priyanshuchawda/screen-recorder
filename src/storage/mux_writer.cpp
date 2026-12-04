@@ -440,10 +440,11 @@ bool MuxWriter::finalize() {
 
     // Rename .partial.mp4 -> .mp4
     if (!partial_path_.empty() && !final_path_.empty()) {
-        if (!MoveFileExW(partial_path_.c_str(), final_path_.c_str(),
-                         MOVEFILE_REPLACE_EXISTING)) {
+        // Do not replace an existing recording if another process created
+        // the destination after StorageManager chose this filename.
+        if (!MoveFileW(partial_path_.c_str(), final_path_.c_str())) {
             DWORD err = GetLastError();
-            SR_LOG_ERROR(L"MoveFileEx '%s' -> '%s' failed: %u",
+            SR_LOG_ERROR(L"MoveFile '%s' -> '%s' failed: %u; keeping partial recording",
                          partial_path_.c_str(), final_path_.c_str(), err);
             return false;
         }
