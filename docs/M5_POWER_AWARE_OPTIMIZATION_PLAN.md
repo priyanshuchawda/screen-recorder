@@ -1027,3 +1027,16 @@ workload, run only the baseline leg using the preserved candidate executable
 and identical profile. Keep the one missed candidate workload update visible
 in any comparison interpretation. No production encoder setting, installed
 application, shortcut or Windows power configuration was changed.
+
+## M5.7.1 writer and storage efficiency audit
+
+The writer/storage source audit is complete. Existing evidence shows bounded
+queues, default Sink Writer throttling, complete accounting, low observed
+`WriteSample` call latency, and no writer loss in the documented sustained
+recording. No application-level writer bottleneck is demonstrated, so the
+production writer, queue limits, throttling, and disk-space policy remain
+unchanged. See [M5_STORAGE_EFFICIENCY_AUDIT.md](M5_STORAGE_EFFICIENCY_AUDIT.md)
+for source references, metric interpretation, and limitations. In particular,
+the 15-second queue-drain timeout does not bound a stuck synchronous sink call
+or `Finalize` teardown; crash recovery and durable partial-file handling remain
+M6 work. Physical disk I/O and energy attribution were not measured.
