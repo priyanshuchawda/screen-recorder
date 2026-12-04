@@ -38,11 +38,17 @@ periodic paths have product or monitoring behavior and were not changed here.
 The disk-space monitor checked stop state by sleeping in 500 ms increments
 between its configured 10-second disk checks. It now uses a shared, bounded
 poll-state object and a condition-variable `wait_until`; Stop changes the state
-and notifies the wait. The first disk check, threshold, interval, callback, and
-re-entrant stop behavior remain. `DiskSpacePollingTest.UsesConfiguredPollingDeadline`
+and notifies while holding the wait mutex, preventing a notification from
+falling between predicate evaluation and blocking. The worker waits behind a
+publication gate until its thread handle and poll state are visible, so an
+immediate callback-triggered Stop is safe. Concurrent Stop calls serialize
+thread-handle ownership, then join outside the wait, thread, and poll-state
+locks. The first disk check, threshold, interval, callback, restart, and
+re-entrant stop behavior remain. Focused tests cover the wait-entry race,
+prompt Stop during a long interval, immediate callback Stop, concurrent Stop,
+restart, and destruction. `DiskSpacePollingTest.UsesConfiguredPollingDeadline`
 checks that a 200 ms interval is honored rather than delayed to the former
-500 ms cadence; `CallbackCanStopItsOwnPoller` covers callback-triggered Stop.
-Debug and Release CTest each pass 469/469. This establishes
+500 ms cadence. Debug and Release CTest each pass 473/473. This establishes
 the wakeup behavior by source and test; CPU/energy benefit has not been
 measured. No other recurring wakeup change was justified by this audit.
 

@@ -15,7 +15,7 @@ benchmark was justified.
 | Sink Writer | `WriteSample` runs only on the writer worker; default Sink Writer throttling remains enabled (`src/storage/mux_writer.cpp:24-31,308-377`). | Prior live probes reported a maximum call of 3.611 ms and queue high-water of 3 packets in the feasibility pair. These are API call wall times, which may include backpressure; they are not physical disk-write latency. No output loss was reported. |
 | Sustained recording | The documented 32m32s 720p30 battery recording had 253,809/253,809 total writer submissions, zero writer rejections, discards, sink failures, or drain timeouts, and complete MP4 decoding (`docs/M5_POWER_AWARE_OPTIMIZATION_PLAN.md`, “2026-12-03 long battery recording: deadline incident”). | This is useful sustained correctness evidence. The session was marked incomplete for seven CFR deadline misses, clustered in one controller scheduling incident; its cause remains unresolved. There was no evidence of writer pressure. The submitted audio count is mixed PCM blocks, not encoded AAC packets. |
 | Writer diagnostics | Final diagnostics expose accepted/written counts, queue high-water bytes and packets, rejection/discard/failure counts, `WriteSample` total/max and percentile histogram, queue-drain duration, Sink Writer `Finalize` duration, and output bytes (`src/controller/session_controller.cpp:929-967`). | Good application-level observability. The historical diagnostic review reported a P95 histogram bound of 256 μs, a 2 ms queue drain, and 63 ms finalization for the long recording. These reported values were not re-extracted from raw artifacts in this audit. No reliable OS or physical disk I/O operation/size counters were present. |
-| Disk-space monitoring | A dedicated thread calls `GetDiskFreeSpaceExW` at the configured 10-second interval, then waits interruptibly until the steady-clock deadline or Stop (`src/storage/storage_manager.h:108-119,139-201`). | The previous 500 ms stop-check loop could wake twice per second. It is now a condition-variable deadline wait notified by Stop; the immediate first check, configured interval, threshold, callback, and re-entrant stop behavior are preserved. This removes avoidable periodic wakeups by construction, but no CPU or energy savings have been measured. |
+| Disk-space monitoring | A dedicated thread calls `GetDiskFreeSpaceExW` at the configured 10-second interval, then waits interruptibly until the steady-clock deadline or Stop (`src/storage/storage_manager.h:108-119,148-239`). | The previous 500 ms stop-check loop could wake twice per second. It is now a condition-variable deadline wait notified by Stop while synchronized with the wait mutex; a worker-publication gate prevents callbacks before its handle/state are published. Concurrent Stop serializes handle ownership and joins outside locks. The immediate first check, configured interval, threshold, callback, restart, and re-entrant stop behavior are preserved. This removes avoidable periodic wakeups by construction, but no CPU or energy savings have been measured. |
 | Finalization and timeout | Queue drain is bounded by a 15-second deadline. `WriteSample` is synchronous and not safely cancellable; after timeout, the implementation still waits for the active worker to finish. `Finalize` runs in worker teardown, and `finish()` joins that worker (`src/storage/async_media_writer.h:89-143,202-235`; `src/storage/mux_writer.cpp:204-217,408-439`). | The 15-second value is not a hard upper bound on Stop or teardown: a stuck vendor call or `Finalize` can extend it. Current successful finalization measurements are short. Cancellation, crash-safe recovery, and preserving recoverable partial media belong in M6; do not force-terminate the COM worker here. |
 
 ## Interpretation and decision
@@ -52,10 +52,11 @@ drain-timeout limitation and partial-file recovery requirements into M6.
 - Existing writer probes and accounting: `docs/M4_2_ADAPTIVE_CAPTURE_PLAN.md`,
   sections “M4.2.2 bounded interleave feasibility baseline” and “M4.2.2
   bounded coordinator and integrated live probe.”
-- Waiter regression: `DiskSpacePollingTest.UsesConfiguredPollingDeadline` in
-  `tests/unit/test_fault_tolerance.cpp`, plus
-  `DiskSpacePollingTest.CallbackCanStopItsOwnPoller`; the complete local Debug
-  and Release CTest suites passed 469/469 each after the change. No hardware
-  recording was run for this source-level waiter update.
+- Waiter regressions in `tests/unit/test_fault_tolerance.cpp` cover configured
+  deadlines, Stop during wait entry, prompt interruption of a long interval,
+  immediate callback-triggered Stop, concurrent Stop calls, restart, and
+  destruction. The complete local Debug and Release CTest suites passed
+  473/473 each after the synchronization fix. No hardware recording was run
+  for this source-level waiter update.
 - No additional benchmark command was run: no candidate writer change had a
   demonstrated bottleneck to target.

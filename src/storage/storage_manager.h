@@ -13,6 +13,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <memory>
+#include <mutex>
 #include "utils/logging.h"
 
 namespace sr {
@@ -151,16 +152,21 @@ public:
         stopDiskSpacePolling(); // stop any existing poll thread
         auto state = std::make_shared<DiskPollState>();
         state->callback = std::move(callback);
-        poll_state_ = state;
-        poll_thread_ = std::thread([this, state, interval, threshold_bytes]() {
+        state->worker = std::thread([this, state, interval, threshold_bytes]() {
+            {
+                std::unique_lock wait_lock(state->wait_mutex);
+                state->wait_cv.wait(wait_lock, [&state] {
+                    return state->worker_published ||
+                           !state->running.load(std::memory_order_acquire);
+                });
+            }
             while (state->running.load(std::memory_order_acquire)) {
                 if (state->callback && isDiskSpaceLow(threshold_bytes)) {
                     SR_LOG_WARN(L"Disk space low! Free: %llu MB",
                                 getFreeDiskSpace() / (1024 * 1024));
                     state->callback();
-                    // A low-disk callback may stop polling re-entrantly. The
-                    // shared state remains alive if this worker was detached.
-                    // Return before touching this again after that callback.
+                    // A low-disk callback may stop and detach this worker.
+                    // Do not access StorageManager again after that callback.
                     if (!state->running.load(std::memory_order_acquire)) return;
                 }
 
@@ -171,23 +177,50 @@ public:
                 });
             }
         });
+        {
+            std::lock_guard state_lock(poll_state_mutex_);
+            poll_state_ = state;
+        }
+        {
+            std::lock_guard wait_lock(state->wait_mutex);
+            state->worker_published = true;
+        }
+        state->wait_cv.notify_all();
     }
 
     void stopDiskSpacePolling() {
-        const auto state = poll_state_;
-        if (state) {
-            state->running.store(false, std::memory_order_release);
-            state->wait_cv.notify_all();
+        std::shared_ptr<DiskPollState> state;
+        {
+            std::lock_guard state_lock(poll_state_mutex_);
+            state = poll_state_;
         }
-        if (poll_thread_.joinable()) {
-            if (poll_thread_.get_id() == std::this_thread::get_id()) {
-                // Called re-entrantly from the poll thread (e.g. low-disk callback -> stop())
-                // Detach to avoid deadlock. The worker owns its shared poll state.
-                poll_thread_.detach();
-            } else {
-                poll_thread_.join();
+        if (!state) return;
+
+        {
+            // Pair the predicate update with the wait mutex so Stop cannot
+            // notify between the wait predicate check and blocking.
+            std::lock_guard wait_lock(state->wait_mutex);
+            state->running.store(false, std::memory_order_release);
+        }
+        state->wait_cv.notify_all();
+
+        std::thread worker_to_join;
+        {
+            std::lock_guard thread_lock(state->thread_mutex);
+            if (state->worker.joinable()) {
+                if (state->worker.get_id() == std::this_thread::get_id()) {
+                    // Re-entrant Stop runs on this worker. The shared state
+                    // remains alive until the callback returns and the worker
+                    // exits; the detached handle cannot race a concurrent join.
+                    state->worker.detach();
+                } else {
+                    worker_to_join = std::move(state->worker);
+                }
             }
         }
+        if (worker_to_join.joinable()) worker_to_join.join();
+
+        std::lock_guard state_lock(poll_state_mutex_);
         if (poll_state_ == state) poll_state_.reset();
     }
 
@@ -196,13 +229,16 @@ private:
         std::atomic<bool> running{true};
         std::mutex wait_mutex;
         std::condition_variable wait_cv;
+        std::mutex thread_mutex;
+        std::thread worker;
+        bool worker_published = false;
         DiskSpaceLowCallback callback;
     };
 
     std::wstring output_dir_;
 
     // T028 — polling state
-    std::thread              poll_thread_;
+    std::mutex poll_state_mutex_;
     std::shared_ptr<DiskPollState> poll_state_;
 };
 

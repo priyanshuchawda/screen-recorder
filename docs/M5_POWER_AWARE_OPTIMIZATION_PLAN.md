@@ -1039,9 +1039,12 @@ queues, default Sink Writer throttling, complete accounting, low observed
 recording. No application-level writer bottleneck is demonstrated, so the
 production writer, queue limits, throttling, and disk-space policy remain
 unchanged. The monitor's 500 ms Stop polling was replaced with an interruptible
-deadline wait while preserving the configured disk-check interval; Debug and
-Release suites pass 469/469 each. This removes periodic wakeups by construction,
-without a measured CPU or energy claim. See
+deadline wait while preserving the configured disk-check interval. Stop updates
+the predicate under the wait mutex; a worker-publication gate makes immediate
+callback-triggered Stop safe, and concurrent Stop calls serialize thread-handle
+ownership while joining outside locks. Debug and Release suites pass 473/473
+each. This removes periodic wakeups by construction, without a measured CPU or
+energy claim. See
 [M5_STORAGE_EFFICIENCY_AUDIT.md](M5_STORAGE_EFFICIENCY_AUDIT.md) for source
 references, metric interpretation, and limitations. In particular,
 the 15-second queue-drain timeout does not bound a stuck synchronous sink call

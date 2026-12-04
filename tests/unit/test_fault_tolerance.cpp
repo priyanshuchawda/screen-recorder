@@ -116,13 +116,64 @@ TEST(DiskSpacePollingTest, StopIsIdempotent) {
     EXPECT_NO_FATAL_FAILURE(sm.stopDiskSpacePolling()); // second stop — no-op
 }
 
+TEST(DiskSpacePollingTest, StopDuringWaitEntryDoesNotMissNotification) {
+    for (int attempt = 0; attempt < 20; ++attempt) {
+        sr::StorageManager sm;
+        sm.startDiskSpacePolling([]() {}, std::chrono::seconds(30), 0);
+        const auto stop_started = std::chrono::steady_clock::now();
+        sm.stopDiskSpacePolling();
+        EXPECT_LT(std::chrono::steady_clock::now() - stop_started,
+                  std::chrono::seconds(1)) << "attempt=" << attempt;
+    }
+}
+
+TEST(DiskSpacePollingTest, StopInterruptsLongPollingWaitPromptly) {
+    sr::StorageManager sm;
+    std::atomic<int> callbacks{0};
+    sm.startDiskSpacePolling([&]() {
+        callbacks.fetch_add(1, std::memory_order_release);
+    }, std::chrono::seconds(30), UINT64_MAX);
+
+    const auto callback_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (callbacks.load(std::memory_order_acquire) == 0 &&
+           std::chrono::steady_clock::now() < callback_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    ASSERT_GE(callbacks.load(std::memory_order_acquire), 1);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    const auto stop_started = std::chrono::steady_clock::now();
+    sm.stopDiskSpacePolling();
+    EXPECT_LT(std::chrono::steady_clock::now() - stop_started,
+              std::chrono::milliseconds(400));
+}
+
+TEST(DiskSpacePollingTest, DestructionInterruptsLongPollingWait) {
+    const auto stop_started = std::chrono::steady_clock::now();
+    {
+        sr::StorageManager sm;
+        sm.startDiskSpacePolling([]() {}, std::chrono::seconds(30), 0);
+    }
+    EXPECT_LT(std::chrono::steady_clock::now() - stop_started,
+              std::chrono::seconds(1));
+}
+
+TEST(DiskSpacePollingTest, ConcurrentStopCallsJoinWorkerAtMostOnce) {
+    sr::StorageManager sm;
+    sm.startDiskSpacePolling([]() {}, std::chrono::seconds(30), 0);
+
+    std::thread first_stop([&]() { sm.stopDiskSpacePolling(); });
+    std::thread second_stop([&]() { sm.stopDiskSpacePolling(); });
+    first_stop.join();
+    second_stop.join();
+
+    EXPECT_NO_FATAL_FAILURE(sm.stopDiskSpacePolling());
+}
+
 TEST(DiskSpacePollingTest, CallbackCanStopItsOwnPoller) {
     sr::StorageManager sm;
     std::atomic<bool> callback_returned{false};
     sm.startDiskSpacePolling([&]() {
-        // Let startDiskSpacePolling finish publishing the worker thread before
-        // exercising the documented re-entrant Stop path.
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
         sm.stopDiskSpacePolling();
         callback_returned.store(true, std::memory_order_release);
     }, std::chrono::seconds(10), UINT64_MAX);
