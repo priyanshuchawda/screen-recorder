@@ -12,7 +12,8 @@ namespace sr {
 inline bool failure_means_output_sink_unusable(std::wstring_view stage) noexcept {
     return stage == L"video_mux" || stage == L"audio_mux" ||
            stage == L"media_writer_worker" ||
-           stage == L"adaptive_video_mux" || stage == L"adaptive_writer_worker";
+           stage == L"adaptive_video_mux" || stage == L"adaptive_audio_mux" ||
+           stage == L"adaptive_writer_worker";
 }
 
 class RecordingDrainPolicy {

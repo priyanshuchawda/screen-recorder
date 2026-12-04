@@ -404,7 +404,12 @@ void SessionController::encode_adaptive_loop() {
         if (SUCCEEDED(hr)) hr = sample->SetSampleDuration(
             static_cast<int64_t>(block.frames) * kTicksPerSecond /
             AudioTimelineMixer::kOutputRate);
-        if (FAILED(hr) || !muxer_->write_audio(sample.Get())) {
+        if (FAILED(hr)) {
+            audio_write_failures_.fetch_add(1, std::memory_order_relaxed);
+            fail(L"adaptive_audio_sample_preparation");
+            return false;
+        }
+        if (!muxer_->write_audio(sample.Get())) {
             audio_write_failures_.fetch_add(1, std::memory_order_relaxed);
             fail(L"adaptive_audio_mux");
             return false;
