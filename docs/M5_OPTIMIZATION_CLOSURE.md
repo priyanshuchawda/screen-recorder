@@ -5,16 +5,20 @@ changes are the reusable audio mixer output buffer and interruptible
 disk-monitor stop waiting. The shared power observer and opt-in incident trace
 are reliability infrastructure, not demonstrated efficiency gains. The four
 M5.9 AC comparison recordings are complete as exploratory single-pair
-evidence. Decoded-content marker verification and the remaining battery and
-Windows Energy Saver cells are still outstanding. No energy-saving claim is
-made.
+evidence. A later 48m14s Normal/CFR run completed across battery, Windows
+Energy Saver, and AC transitions with zero missed CFR slots and full media
+accounting; it was 1080p30, lacked discrete A/V markers, and does not close the
+remaining M5.9 cells. See
+[`REAL_WORLD_POWER_TRANSITION_RECORDING_2026-12-04.md`](REAL_WORLD_POWER_TRANSITION_RECORDING_2026-12-04.md).
+Decoded-content marker verification and the remaining battery and Windows
+Energy Saver cells are still outstanding. No energy-saving claim is made.
 
 ## Consolidated M5 decisions
 
 | Phase | Implemented production change | Investigated and retained/rejected | Evidence and open limitation |
 | --- | --- | --- | --- |
 | M5.0 performance audit | None | Use measurements before optimization. | Matched exploratory motion profiling was completed; earlier adaptive CPU-overhead figures varied by run and are not treated as representative. |
-| M5.1 power observation | Shared read-only AC/DC, Energy Saver, scheme, notification, and reconciliation snapshots used by CFR and adaptive paths; no automatic runtime stream-format change. | Preserve user-selected quality and current startup behavior. Do not alter Windows power settings or apply blanket EcoQoS/affinity. | Normal/CFR AC-to-battery short check passed. Adaptive battery-to-AC notification arrived, but that workload missed 199/1,800 updates and included multiple transitions. One valid adaptive transition is still pending. |
+| M5.1 power observation | Shared read-only AC/DC, Energy Saver, scheme, notification, and reconciliation snapshots used by CFR and adaptive paths; no automatic runtime stream-format change. | Preserve user-selected quality and current startup behavior. Do not alter Windows power settings or apply blanket EcoQoS/affinity. | Normal/CFR short AC-to-battery check passed. The 48m14s Normal/CFR recording also completed battery-to-AC and Energy Saver transitions with six notifications, no stale/overflow notifications, and unchanged stream configuration. Its saved per-transition latency field was stale; source fix and deterministic regression are included in this checkpoint. Adaptive battery-to-AC notification arrived in the earlier trial, but that workload missed 199/1,800 updates and included multiple transitions; one valid adaptive transition is still pending. |
 | M5.2 scheduling | Opt-in bounded controller/audio incident histories and structured export. | No affinity, core unparking, priority escalation, or EcoQoS change. | The seven missed CFR deadlines in the 32m32s battery recording clustered in one incident; its cause remains unknown. The new desktop incident trace has not yet captured a recurrence. |
 | M5.3 GPU conversion | None. | Retain D3D11 WGC conversion, cached input views, and preallocated NV12 outputs. | `VideoProcessorBlt` API wall-time probe did not measure GPU execution. No production conversion waste was demonstrated in the tested motion run. |
 | M5.4 Quick Sync | None. | Keep Intel Quick Sync H.264 and low-latency mode enabled; no oneVPL, D3D12 Video, HEVC, or MFT-selection rewrite. | Low-latency-off had higher output latency and one 70 ms A/V marker outlier (14/15 passed); different build provenance prevents a causal efficiency comparison. |
@@ -22,7 +26,7 @@ made.
 | M5.6 audio | Reuse the mixer output vector after warm-up in CFR and adaptive modes. | Reject tracked Media Foundation sample pooling; keep fresh MF samples/buffers. | Mixer allocation churn fell from 360,000 output allocations/hour to zero after warm-up; no consistent processing-time speedup was demonstrated. The tracked pool used more measured cycles. |
 | M5.7 writer/storage | Disk monitor now waits interruptibly to its deadline and is notified on Stop. | Retain asynchronous writer, bounded queue limits, default Sink Writer throttling, disk-space threshold, and 10-second check interval. | Sustained recording had complete writer accounting and no writer failures. No physical disk I/O or energy attribution was collected. The 15-second drain deadline is not a hard upper bound on blocked vendor calls or `Finalize`; recovery remains M6. |
 | M5.8 compiler | None. | Retain standard MSVC Release; defer LTCG, PGO, global AVX2, and targeted SIMD. | LTCG mixer medians were about 7.5% slower in the isolated probe; the app binary was slightly smaller, but this did not establish a whole-recorder benefit. |
-| M5.9 integrated validation | Four AC comparison recordings completed. | Keep conclusions exploratory; do not infer causal build improvements from one pair. | See “M5.9 AC comparison results.” The planned decoded A/V marker workload was not present in these four runs; battery and Windows Energy Saver cells remain. |
+| M5.9 integrated validation | Four AC comparison recordings and one long Normal/CFR real-world power-transition recording completed. | Keep conclusions exploratory; do not infer causal build improvements from one pair. | See “M5.9 AC comparison results” and the 2026-12-04 real-world report. The long run had no missed CFR slots and balanced media accounting but lacked decoded-content markers; adaptive and remaining 720p60 battery/Energy Saver cells remain. |
 
 Production adaptive mode remains opt-in; Normal/CFR remains the default. The
 installed recorder, desktop shortcut, and `main` have not been changed by this
@@ -191,6 +195,11 @@ adaptive battery A/V, storage, compiler, or encoder experiments.
 - One 32m32s Normal/CFR battery recording that crossed Windows Energy Saver:
   playable and fully decoded, zero writer failures, but seven missed deadlines
   leave the session incomplete.
+- One 48m14s Normal/CFR 1080p30 recording crossing battery, Windows Energy
+  Saver on, AC connected, and Energy Saver off: full decode, zero missed CFR
+  slots, balanced encoder/writer accounting, and zero surfaces after teardown.
+  It had no decoded-content markers, loopback packets were not observed, and
+  the saved per-transition latency field was stale; see the linked report.
 - M5.7 writer audit and M5.8 compiler audit decisions in their linked reports.
 
 These are configuration-specific evidence, not a substitute for the four

@@ -159,6 +159,27 @@ TEST(M5PowerSnapshot, NotificationLatencyIsHistoricalAndReconciliationTimeAdvanc
     EXPECT_EQ(snapshot.last_reconciliation_qpc, 9000);
 }
 
+TEST(M5PowerSnapshot, TransitionHistoryUsesItsOwnNotificationAndCurrentObservationTime) {
+    sr::PowerStateSnapshot first_transition{};
+    first_transition.notification_qpc = 100;
+    first_transition.notification_to_observation_qpc = 7; // stale prior value
+
+    sr::PowerStateSnapshot observation{};
+    observation.observed_qpc = 160;
+    observation.last_valid_observation_qpc = 160;
+    observation.last_reconciliation_qpc = 160;
+    observation.reconciliation_provenance = sr::PowerObservationProvenance::Notification;
+    observation.api_sample_valid = true;
+
+    sr::PowerStateModel::apply_observation_timing(first_transition, observation);
+    EXPECT_EQ(first_transition.notification_to_observation_qpc, 60);
+    EXPECT_EQ(first_transition.observed_qpc, 160);
+    EXPECT_EQ(first_transition.last_valid_observation_qpc, 160);
+    EXPECT_EQ(first_transition.reconciliation_provenance,
+        sr::PowerObservationProvenance::Notification);
+    EXPECT_TRUE(first_transition.api_sample_valid);
+}
+
 TEST(M5PowerPolicy, CfrAndAdaptiveSharePreserveAndClampSemantics) {
     const auto requested = requested_profile();
     for (const auto source : {sr::PowerSource::Ac, sr::PowerSource::Unknown,

@@ -144,6 +144,23 @@ void PowerStateModel::apply_sample(PowerStateSnapshot& snapshot,
     ++snapshot.version;
 }
 
+void PowerStateModel::apply_observation_timing(PowerStateSnapshot& transition,
+                                               const PowerStateSnapshot& observation) {
+    transition.observed_qpc = observation.observed_qpc;
+    transition.last_valid_observation_qpc = observation.last_valid_observation_qpc;
+    transition.last_reconciliation_qpc = observation.last_reconciliation_qpc;
+    transition.reconciliation_provenance = observation.reconciliation_provenance;
+    transition.api_sample_valid = observation.api_sample_valid;
+    transition.api_error = observation.api_error;
+    transition.scheme_available = observation.scheme_available;
+    transition.scheme_error = observation.scheme_error;
+    transition.active_scheme_guid = observation.active_scheme_guid;
+    transition.notification_to_observation_qpc =
+        transition.notification_qpc > 0 &&
+        observation.observed_qpc >= transition.notification_qpc
+            ? observation.observed_qpc - transition.notification_qpc : -1;
+}
+
 const wchar_t* power_source_name(PowerSource source) {
     switch (source) {
         case PowerSource::Ac: return L"AC";
@@ -347,18 +364,19 @@ void PowerStateMonitor::set_registration_state(PowerNotificationKind kind,
     }
 }
 
-void PowerStateMonitor::remember_transition_locked(const PowerStateSnapshot& previous) {
+bool PowerStateMonitor::remember_transition_locked(const PowerStateSnapshot& previous) {
     const bool changed = previous.source != snapshot_.source ||
         previous.energy_saver != snapshot_.energy_saver ||
         previous.active_scheme_guid != snapshot_.active_scheme_guid ||
         previous.api_sample_valid != snapshot_.api_sample_valid ||
         previous.api_error != snapshot_.api_error;
-    if (!changed) return;
+    if (!changed) return false;
     if (transition_snapshots_.size() == 32) {
         transition_snapshots_.pop_front();
         ++snapshot_.transition_history_dropped_count;
     }
     transition_snapshots_.push_back(snapshot_);
+    return true;
 }
 
 void PowerStateMonitor::dispatch_pending_notification() {
@@ -386,6 +404,8 @@ void PowerStateMonitor::dispatch_pending_notification() {
     {
         std::lock_guard<std::mutex> lock(snapshot_mutex_);
         PowerStateSnapshot notification_metadata = snapshot_;
+        size_t notification_transition_count = 0;
+        bool sample_transition_recorded = false;
         if (pending_dropped == 0) {
             // Apply queued event payloads in their arrival order first. The
             // API sample below is newer and wins for values it can observe.
@@ -394,7 +414,8 @@ void PowerStateMonitor::dispatch_pending_notification() {
                 const auto before_notification = snapshot_;
                 PowerStateModel::apply_notification(snapshot_, pending[i].kind,
                     pending[i].value, pending[i].qpc);
-                remember_transition_locked(before_notification);
+                if (remember_transition_locked(before_notification))
+                    ++notification_transition_count;
             }
         } else {
             // We lost part of the event sequence. Keep the API sample as the
@@ -416,7 +437,16 @@ void PowerStateMonitor::dispatch_pending_notification() {
         PowerStateModel::apply_sample(snapshot_, sample, reason, observed);
         if (pending_dropped > 0)
             snapshot_.notification_to_observation_qpc = prior_notification_latency;
-        remember_transition_locked(before_sample);
+        sample_transition_recorded = remember_transition_locked(before_sample);
+        if (pending_dropped == 0 && notification_transition_count > 0) {
+            auto it = transition_snapshots_.end();
+            if (sample_transition_recorded) --it;
+            while (notification_transition_count > 0 && it != transition_snapshots_.begin()) {
+                --it;
+                PowerStateModel::apply_observation_timing(*it, snapshot_);
+                --notification_transition_count;
+            }
+        }
         generation = snapshot_.version;
     }
     publish_change(generation);

@@ -85,6 +85,8 @@ public:
                              const PowerApiSample& sample,
                              PowerObservationProvenance reason,
                              int64_t qpc);
+    static void apply_observation_timing(PowerStateSnapshot& transition,
+                                         const PowerStateSnapshot& observation);
 };
 
 const wchar_t* power_source_name(PowerSource source);
@@ -134,7 +136,7 @@ private:
     PowerStateSnapshot reconcile(PowerObservationProvenance reason);
     void publish_change(uint64_t generation);
     void set_registration_state(PowerNotificationKind kind, HPOWERNOTIFY handle, DWORD error);
-    void remember_transition_locked(const PowerStateSnapshot& previous);
+    bool remember_transition_locked(const PowerStateSnapshot& previous);
 
     mutable std::mutex snapshot_mutex_;
     PowerStateSnapshot snapshot_{};
