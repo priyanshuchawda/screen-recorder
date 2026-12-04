@@ -80,7 +80,7 @@ retention. `GetTickCount64` provides integer millisecond values but Windows
 clock resolution/coalescing can be coarser; that is adequate for the
 five-second loss policy and is not a 1 ms precision claim.
 
-The focused source corrections are covered by local Debug and Release CTest
+The focused source corrections at that checkpoint were covered by local Debug and Release CTest
 runs (**496/496 each**), and the Release desktop executable builds. The live
 playback-to-idle-to-playback loopback behavior remains a targeted hardware
 validation item; no ordinary or long recording is required.
@@ -134,3 +134,44 @@ loss or source stall recurs, preserve diagnostics and enable
 `SR_AUDIO_PATH_TRACE=1` for one short Normal/CFR run so startup and recent
 packet-arrival QPC and WASAPI device-timestamp records are available. Inspect
 that evidence before any extended campaign.
+
+## Final focused audio reliability checkpoint
+
+Source review after commit `a201f766` found three additional defects. The
+following corrections were implemented locally on the same feature branch:
+
+- A terminal `GetBuffer` result now exits the outer capture-event loop after
+  leaving the packet-drain loop. `ReleaseBuffer` HRESULTs are checked at all
+  successful-packet sites; a release error terminates the worker rather than
+  retrying an uncertain GetBuffer/ReleaseBuffer pair. Eight consecutive
+  recoverable `GetBuffer` errors escalate to worker failure, while packet
+  inactivity itself remains non-fatal for loopback.
+- Recording stop state is separated from output-sink health. Upstream audio
+  failures mark the recording incomplete and stop new admission, but CFR and
+  adaptive paths may drain already accepted encoder output while the writer
+  remains healthy. Actual mux or writer failures disable further drain writes.
+  In adaptive mode, audio worker/starvation and persistent mixer-loss stops do
+  not set the separate coordinator/timeline-integrity failure flag, allowing
+  the existing coordinated encoder drain to run. Final outcome remains
+  incomplete even if draining and MP4 finalization succeed.
+- Trace snapshots clamp the rolling range to the recorded count, so empty and
+  startup-only loopback histories export safely. Opt-in audio packet history
+  freezes on the first WASAPI discontinuity or source queue rejection, retaining
+  startup plus recent pre-incident context. Later packet records are counted
+  separately from ring overwrites; no PCM data is retained.
+
+Focused tests cover terminal worker loop-exit decisions, escalation after
+repeated recoverable GetBuffer errors, empty/short/exact-startup/rolling trace
+snapshots, first-incident freeze accounting, and shared CFR/adaptive failure
+drain-policy simulations. The drain tests use accepted sample IDs and a fake
+writer gate; they do not inject failures into the real Media Foundation writer
+or hardware encoder.
+
+The completed local Debug and Release CTest runs passed **504/504 each** after
+the final changes, and both Debug and Release desktop executables built. The
+only build warnings were the existing MSVC C4324 padding warnings from the
+aligned bounded-queue types. No ordinary recording was launched. The targeted
+45-second playback-idle-playback loopback hardware check remains for the user;
+this code review and software tests do not establish endpoint behavior on the
+machine. The cause of the earlier late microphone packet and startup mixer
+drop remains unresolved.
