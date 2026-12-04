@@ -37,6 +37,14 @@ class VideoEncoder {
 public:
     struct AsyncEncodedOutput;
 
+    struct H264OutputConfiguration {
+        uint32_t profile = 0;
+        uint32_t level = 0;
+        bool profile_available = false;
+        bool level_available = false;
+        std::vector<uint8_t> sequence_header;
+    };
+
     struct DiagnosticsSnapshot {
         uint64_t input_samples_offered = 0;
         uint64_t input_samples_accepted = 0;
@@ -120,6 +128,12 @@ public:
     // Request that the next encoded frame be a keyframe (IDR).
     // Call this immediately on resume from pause to ensure seekability.
     void request_keyframe() { force_keyframe_next_.store(true, std::memory_order_release); }
+
+    // Captured before the asynchronous MFT worker starts; safe to copy to the
+    // writer without querying an active transform from another thread.
+    H264OutputConfiguration h264_output_configuration() const {
+        return h264_output_configuration_;
+    }
 
     EncoderMode  mode()         const { return published_mode_.load(std::memory_order_acquire); }
     uint32_t     output_width() const { return published_width_.load(std::memory_order_acquire); }
@@ -233,6 +247,7 @@ private:
     void notify_pipeline(PipelineWakeSource source);
 
     ComPtr<IMFTransform>       mft_;
+    H264OutputConfiguration h264_output_configuration_{};
     ComPtr<IMFMediaEventGenerator> hw_events_;
     ComPtr<MftAsyncEventCallback<AsyncScheduler>> hw_event_callback_;
     ComPtr<IMFShutdown> hw_shutdown_;

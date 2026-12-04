@@ -143,8 +143,28 @@ public:
 
     std::optional<MediaPacket<Payload>> wait_pop() {
         std::unique_lock lock(mutex_);
-        cv_.wait(lock, [this] { return closed_ || !queue_.empty(); });
+        cv_.wait(lock, [this] { return closed_ || has_eligible_packet_locked(); });
         return pop_locked(true);
+    }
+
+    // A muxer may need one stream's first sample (for example, an H.264
+    // access unit carrying SPS/PPS) before it can initialize all tracks.
+    // Gating leaves samples in this same bounded queue and preserves its byte
+    // and duration accounting until the consumer explicitly opens the gate.
+    void block_stream(MediaStream stream) {
+        {
+            std::lock_guard lock(mutex_);
+            stream_blocked_[stream == MediaStream::Video ? 0 : 1] = true;
+        }
+        cv_.notify_all();
+    }
+
+    void unblock_stream(MediaStream stream) {
+        {
+            std::lock_guard lock(mutex_);
+            stream_blocked_[stream == MediaStream::Video ? 0 : 1] = false;
+        }
+        cv_.notify_all();
     }
 
     // Release the byte-budget reservation after the consumer no longer owns
@@ -205,6 +225,8 @@ public:
         discarded_bytes_ = 0;
         discarded_allocated_bytes_ = 0;
         stream_span_high_watermark_ = 0;
+        stream_blocked_[0] = false;
+        stream_blocked_[1] = false;
         closed_ = false;
     }
 
@@ -225,6 +247,16 @@ public:
 private:
     static bool is_stream(const MediaPacket<Payload>& packet, MediaStream stream) {
         return packet.stream == stream;
+    }
+
+    bool is_blocked_locked(MediaStream stream) const {
+        return stream_blocked_[stream == MediaStream::Video ? 0 : 1];
+    }
+
+    bool has_eligible_packet_locked() const {
+        return std::any_of(queue_.begin(), queue_.end(), [this](const auto& packet) {
+            return !is_blocked_locked(packet.stream);
+        });
     }
 
     int64_t span_locked(MediaStream stream) const {
@@ -255,9 +287,12 @@ private:
         // can stall one stream while waiting for the other; draining a burst of
         // audio by arrival order can leave earlier video samples behind it.
         auto earliest = queue_.begin();
+        while (earliest != queue_.end() && is_blocked_locked(earliest->stream)) ++earliest;
+        if (earliest == queue_.end()) return std::nullopt;
         bool saw_video = false;
         bool saw_audio = false;
         for (auto it = queue_.begin(); it != queue_.end(); ++it) {
+            if (is_blocked_locked(it->stream)) continue;
             bool& saw_stream = it->stream == MediaStream::Video ? saw_video : saw_audio;
             if (saw_stream) continue;
             saw_stream = true;
@@ -294,6 +329,7 @@ private:
     uint64_t discarded_bytes_ = 0;
     uint64_t discarded_allocated_bytes_ = 0;
     int64_t stream_span_high_watermark_ = 0;
+    bool stream_blocked_[2]{};
     bool closed_ = false;
 };
 

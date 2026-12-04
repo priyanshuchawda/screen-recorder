@@ -2,6 +2,7 @@
 // T015: Writes to .partial.mp4, renames to .mp4 on successful finalize
 
 #include "storage/mux_writer.h"
+#include "storage/h264_sequence_header.h"
 #include "storage/probe_fault_injection.h"
 #include "utils/logging.h"
 
@@ -38,7 +39,13 @@ bool MuxWriter::initialize(const std::wstring& partial_path,
     abort();
     partial_path_ = partial_path;
     final_path_   = final_path;
-    cfg_ = cfg;
+    try {
+        cfg_ = cfg;
+    } catch (...) {
+        last_error_.store(E_OUTOFMEMORY, std::memory_order_release);
+        SR_LOG_ERROR(L"Could not copy mux configuration");
+        return false;
+    }
     last_video_pts_.store(-1, std::memory_order_relaxed);
     last_audio_pts_.store(-1, std::memory_order_relaxed);
     bytes_written_.store(0, std::memory_order_relaxed);
@@ -62,18 +69,26 @@ bool MuxWriter::initialize(const std::wstring& partial_path,
     last_error_.store(S_OK, std::memory_order_relaxed);
     sink_finalize_result_.store(E_PENDING, std::memory_order_relaxed);
     finalize_requested_.store(false, std::memory_order_relaxed);
+    fragmented_video_accepted_.store(false, std::memory_order_relaxed);
     initialized_.store(true, std::memory_order_release);
     if (!initialize_writer_worker()) {
         initialized_.store(false, std::memory_order_release);
         SR_LOG_ERROR(L"Could not start independent media writer worker");
         return false;
     }
+    if (cfg_.container_format == MuxConfig::ContainerFormat::FragmentedMp4Experimental) {
+        writer_.block_stream(MediaStream::Audio);
+    }
     SR_LOG_INFO(L"MuxWriter: writing to '%s'", partial_path.c_str());
     return true;
 }
 
 bool MuxWriter::write_video(IMFSample* sample) {
-    return enqueue_sample(MediaStream::Video, sample);
+    const bool accepted = enqueue_sample(MediaStream::Video, sample);
+    if (accepted && cfg_.container_format == MuxConfig::ContainerFormat::FragmentedMp4Experimental) {
+        fragmented_video_accepted_.store(true, std::memory_order_release);
+    }
+    return accepted;
 }
 
 bool MuxWriter::write_audio(IMFSample* sample) {
@@ -112,6 +127,12 @@ bool MuxWriter::initialize_writer_worker() {
 }
 
 bool MuxWriter::create_sink_writer_on_worker() {
+    if (cfg_.container_format == MuxConfig::ContainerFormat::FragmentedMp4Experimental) {
+        // The native fragmented sink requires actual H.264 codec configuration.
+        // It is initialized lazily from negotiated metadata or the first sample.
+        return true;
+    }
+
     ComPtr<IMFAttributes> attrs;
     HRESULT hr = MFCreateAttributes(&attrs, 4);
     if (FAILED(hr)) {
@@ -201,6 +222,110 @@ bool MuxWriter::create_sink_writer_on_worker() {
     return true;
 }
 
+HRESULT MuxWriter::initialize_fragmented_writer_on_worker(IMFSample* first_video_sample) {
+    if (!first_video_sample) return E_POINTER;
+    if (worker_sink_writer_) return S_OK;
+
+    std::vector<BYTE> sequence_header;
+    try {
+        sequence_header = cfg_.h264_sequence_header;
+    } catch (...) {
+        return E_OUTOFMEMORY;
+    }
+    if (sequence_header.empty()) {
+        const HRESULT header_hr = extract_h264_sequence_header_from_sample(
+            first_video_sample, sequence_header);
+        if (FAILED(header_hr)) return header_hr;
+    }
+    if (sequence_header.size() > (std::numeric_limits<UINT32>::max)()) {
+        return HRESULT_FROM_WIN32(ERROR_FILE_TOO_LARGE);
+    }
+
+    ComPtr<IMFMediaType> video_out;
+    HRESULT hr = MFCreateMediaType(&video_out);
+    if (SUCCEEDED(hr)) hr = video_out->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+    if (SUCCEEDED(hr)) hr = video_out->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+    if (SUCCEEDED(hr)) hr = video_out->SetUINT32(MF_MT_AVG_BITRATE, cfg_.video_bitrate);
+    if (SUCCEEDED(hr)) hr = video_out->SetUINT32(MF_MT_INTERLACE_MODE,
+                                                  MFVideoInterlace_Progressive);
+    if (SUCCEEDED(hr)) hr = MFSetAttributeSize(video_out.Get(), MF_MT_FRAME_SIZE,
+                                                cfg_.video_width, cfg_.video_height);
+    if (SUCCEEDED(hr)) hr = MFSetAttributeRatio(video_out.Get(), MF_MT_FRAME_RATE,
+                                                 cfg_.video_fps_num, cfg_.video_fps_den);
+    if (SUCCEEDED(hr)) hr = MFSetAttributeRatio(video_out.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+    if (SUCCEEDED(hr) && cfg_.h264_profile_available) {
+        hr = video_out->SetUINT32(MF_MT_MPEG2_PROFILE, cfg_.h264_profile);
+    }
+    if (SUCCEEDED(hr) && cfg_.h264_level_available) {
+        hr = video_out->SetUINT32(MF_MT_MPEG2_LEVEL, cfg_.h264_level);
+    }
+    if (SUCCEEDED(hr)) hr = video_out->SetBlob(MF_MT_MPEG_SEQUENCE_HEADER,
+        sequence_header.data(), static_cast<UINT32>(sequence_header.size()));
+
+    ComPtr<IMFMediaType> audio_out;
+    if (SUCCEEDED(hr)) hr = MFCreateMediaType(&audio_out);
+    if (SUCCEEDED(hr)) hr = audio_out->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+    if (SUCCEEDED(hr)) hr = audio_out->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_AAC);
+    if (SUCCEEDED(hr)) hr = audio_out->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND,
+                                                  cfg_.audio_sample_rate);
+    if (SUCCEEDED(hr)) hr = audio_out->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS,
+                                                  cfg_.audio_channels);
+    if (SUCCEEDED(hr)) hr = audio_out->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
+                                                  cfg_.audio_bitrate / 8);
+    if (SUCCEEDED(hr)) hr = audio_out->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+    if (SUCCEEDED(hr)) hr = audio_out->SetUINT32(MF_MT_AAC_PAYLOAD_TYPE, 0);
+
+    if (SUCCEEDED(hr)) hr = MFCreateFile(MF_ACCESSMODE_READWRITE,
+        MF_OPENMODE_FAIL_IF_EXIST, MF_FILEFLAGS_NONE, partial_path_.c_str(),
+        &worker_byte_stream_);
+    if (SUCCEEDED(hr)) hr = MFCreateFMPEG4MediaSink(worker_byte_stream_.Get(),
+        video_out.Get(), audio_out.Get(), &worker_media_sink_);
+    if (SUCCEEDED(hr)) {
+        DWORD stream_count = 0;
+        hr = worker_media_sink_->GetStreamSinkCount(&stream_count);
+        if (SUCCEEDED(hr) && stream_count < 2) hr = MF_E_INVALIDSTREAMNUMBER;
+    }
+    if (SUCCEEDED(hr)) hr = MFCreateSinkWriterFromMediaSink(
+        worker_media_sink_.Get(), nullptr, &worker_sink_writer_);
+    // The native sink exposes the configured H.264 and AAC streams. Sink Writer
+    // passes H.264 through and encodes the existing float32/PCM audio input.
+    if (SUCCEEDED(hr)) hr = worker_sink_writer_->SetInputMediaType(
+        0, video_out.Get(), nullptr);
+
+    ComPtr<IMFMediaType> audio_in;
+    if (SUCCEEDED(hr)) hr = MFCreateMediaType(&audio_in);
+    if (SUCCEEDED(hr)) hr = audio_in->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+    if (SUCCEEDED(hr)) hr = audio_in->SetGUID(MF_MT_SUBTYPE,
+        cfg_.audio_is_float ? MFAudioFormat_Float : MFAudioFormat_PCM);
+    if (SUCCEEDED(hr)) hr = audio_in->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND,
+                                                 cfg_.audio_sample_rate);
+    if (SUCCEEDED(hr)) hr = audio_in->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS,
+                                                 cfg_.audio_channels);
+    if (SUCCEEDED(hr)) hr = audio_in->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE,
+                                                 cfg_.audio_bits_per_sample);
+    const uint32_t block_align = cfg_.audio_channels * (cfg_.audio_bits_per_sample / 8);
+    if (SUCCEEDED(hr)) hr = audio_in->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, block_align);
+    if (SUCCEEDED(hr)) hr = audio_in->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
+        cfg_.audio_sample_rate * block_align);
+    if (SUCCEEDED(hr)) hr = worker_sink_writer_->SetInputMediaType(
+        1, audio_in.Get(), nullptr);
+    if (SUCCEEDED(hr)) hr = worker_sink_writer_->BeginWriting();
+
+    if (FAILED(hr)) {
+        last_error_.store(hr, std::memory_order_release);
+        worker_sink_writer_.Reset();
+        if (worker_media_sink_) (void)worker_media_sink_->Shutdown();
+        worker_media_sink_.Reset();
+        worker_byte_stream_.Reset();
+        SR_LOG_ERROR(L"Fragmented MP4 writer initialization failed: 0x%08X", hr);
+        return hr;
+    }
+
+    SR_LOG_INFO(L"Fragmented MP4 experimental writer initialized from H.264 sequence header (%zu bytes)",
+                sequence_header.size());
+    return S_OK;
+}
+
 void MuxWriter::shutdown_sink_writer_on_worker() {
     if (worker_sink_writer_ &&
         (finalize_requested_.load(std::memory_order_acquire) || writer_.failed())) {
@@ -214,6 +339,17 @@ void MuxWriter::shutdown_sink_writer_on_worker() {
         }
     }
     worker_sink_writer_.Reset();
+    if (worker_media_sink_) {
+        const HRESULT shutdown_hr = worker_media_sink_->Shutdown();
+        if (FAILED(shutdown_hr) && shutdown_hr != MF_E_SHUTDOWN) {
+            SR_LOG_WARN(L"Fragmented media sink Shutdown failed: 0x%08X", shutdown_hr);
+            if (SUCCEEDED(last_error_.load(std::memory_order_acquire))) {
+                last_error_.store(shutdown_hr, std::memory_order_release);
+            }
+        }
+    }
+    worker_media_sink_.Reset();
+    worker_byte_stream_.Reset();
 }
 
 bool MuxWriter::enqueue_sample(MediaStream stream, IMFSample* sample) {
@@ -306,6 +442,20 @@ bool MuxWriter::enqueue_sample(MediaStream stream, IMFSample* sample) {
 }
 
 bool MuxWriter::write_sample(AsyncWriter::Packet& packet) {
+    if (cfg_.container_format == MuxConfig::ContainerFormat::FragmentedMp4Experimental &&
+        !worker_sink_writer_) {
+        if (packet.stream != MediaStream::Video) {
+            last_error_.store(MF_E_INVALIDREQUEST, std::memory_order_release);
+            return false;
+        }
+        const HRESULT init_hr = initialize_fragmented_writer_on_worker(
+            packet.payload.sample.Get());
+        if (FAILED(init_hr)) {
+            last_error_.store(init_hr, std::memory_order_release);
+            return false;
+        }
+    }
+
     const ULONGLONG active_started_ms = GetTickCount64();
     const auto started = std::chrono::steady_clock::now();
     const LONGLONG pts = packet.pts_100ns;
@@ -369,6 +519,9 @@ bool MuxWriter::write_sample(AsyncWriter::Packet& packet) {
     if (packet.stream == MediaStream::Video) {
         last_video_pts_.store(pts, std::memory_order_relaxed);
         video_samples_written_.fetch_add(1, std::memory_order_relaxed);
+        if (cfg_.container_format == MuxConfig::ContainerFormat::FragmentedMp4Experimental) {
+            writer_.unblock_stream(MediaStream::Audio);
+        }
     } else {
         last_audio_pts_.store(pts, std::memory_order_relaxed);
         audio_samples_written_.fetch_add(1, std::memory_order_relaxed);
@@ -409,6 +562,18 @@ bool MuxWriter::finalize() {
     if (!initialized_.load(std::memory_order_acquire)) return true;
     initialized_.store(false, std::memory_order_release);
     finalize_requested_.store(true, std::memory_order_release);
+
+    if (cfg_.container_format == MuxConfig::ContainerFormat::FragmentedMp4Experimental &&
+        !fragmented_video_accepted_.load(std::memory_order_acquire)) {
+        last_error_.store(MF_E_INVALIDMEDIATYPE, std::memory_order_release);
+        sink_finalize_result_.store(MF_E_INVALIDMEDIATYPE, std::memory_order_release);
+        // No video sample means no H.264 initialization metadata. Discard only
+        // the still-queued startup audio, retain any partial file, and never
+        // claim a finalized recording.
+        writer_.abort();
+        SR_LOG_ERROR(L"Fragmented MP4 session ended before its first encoded video sample; preserving partial artifact");
+        return false;
+    }
 
     const bool packets_drained = writer_.finish(std::chrono::seconds(15),
         [this](uint64_t written, uint64_t accepted) {
@@ -467,8 +632,11 @@ void MuxWriter::abort() {
     active_sample_bytes_.store(0, std::memory_order_release);
     active_sample_allocated_bytes_.store(0, std::memory_order_release);
     worker_sink_writer_.Reset();
+    worker_media_sink_.Reset();
+    worker_byte_stream_.Reset();
     sink_finalize_result_.store(E_PENDING, std::memory_order_relaxed);
     finalize_requested_.store(false, std::memory_order_relaxed);
+    fragmented_video_accepted_.store(false, std::memory_order_relaxed);
     video_stream_index_ = 0;
     audio_stream_index_ = 1;
     bytes_written_.store(0, std::memory_order_relaxed);

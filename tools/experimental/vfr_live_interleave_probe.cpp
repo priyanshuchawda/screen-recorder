@@ -90,7 +90,7 @@ HRESULT create_nv12_texture(ID3D11Device* device, ID3D11DeviceContext* context,
 }
 
 HRESULT create_silence_sample(int64_t pts, ComPtr<IMFSample>& sample) {
-    constexpr DWORD bytes = 480 * 2 * sizeof(int16_t);
+    constexpr DWORD bytes = 480 * 2 * sizeof(float);
     ComPtr<IMFMediaBuffer> buffer;
     HRESULT hr = MFCreateMemoryBuffer(bytes, &buffer);
     if (FAILED(hr)) return hr;
@@ -172,9 +172,27 @@ bool set_duration(IMFSample* sample, int64_t duration) {
 }
 
 int wmain(int argc, wchar_t** argv) {
-    if (argc != 5 || wcscmp(argv[1], L"--strategy") != 0) {
+    if (argc < 5 || argc > 8 || wcscmp(argv[1], L"--strategy") != 0) {
         std::wcerr << L"Usage: vfr_live_interleave_probe.exe --strategy raw|compressed "
-                      L"<heartbeat-ms:500|1000> <output.mp4>\n";
+                      L"<heartbeat-ms:500|1000> <output.mp4> [conventional|fragmented] "
+                      L"[--hold-after-writes <marker-file>]\n";
+        return 2;
+    }
+    std::wstring container = L"conventional";
+    std::wstring hold_marker_path;
+    for (int arg = 5; arg < argc; ++arg) {
+        const std::wstring option = argv[arg];
+        if (option == L"conventional" || option == L"fragmented") {
+            container = option;
+        } else if (option == L"--hold-after-writes" && arg + 1 < argc) {
+            hold_marker_path = argv[++arg];
+        } else {
+            std::wcerr << L"Invalid optional argument: " << option << L".\n";
+            return 2;
+        }
+    }
+    if (container != L"conventional" && container != L"fragmented") {
+        std::wcerr << L"Container must be conventional or fragmented.\n";
         return 2;
     }
     const std::wstring strategy = argv[2];
@@ -260,8 +278,19 @@ int wmain(int argc, wchar_t** argv) {
     mux_config.video_bitrate = kBitrate;
     mux_config.audio_sample_rate = kAudioRate;
     mux_config.audio_channels = 2;
-    mux_config.audio_bits_per_sample = 16;
-    mux_config.audio_is_float = false;
+    // Match the production mixer's canonical 48 kHz stereo float32 output.
+    mux_config.audio_bits_per_sample = 32;
+    mux_config.audio_is_float = true;
+    if (container == L"fragmented") {
+        mux_config.container_format =
+            sr::MuxConfig::ContainerFormat::FragmentedMp4Experimental;
+        const auto h264 = encoder.h264_output_configuration();
+        mux_config.h264_profile_available = h264.profile_available;
+        mux_config.h264_profile = h264.profile;
+        mux_config.h264_level_available = h264.level_available;
+        mux_config.h264_level = h264.level;
+        mux_config.h264_sequence_header = h264.sequence_header;
+    }
     sr::MuxWriter muxer;
     if (!muxer.initialize(partial_path_for(output_path), output_path, mux_config)) {
         encoder.shutdown();
@@ -335,6 +364,8 @@ int wmain(int argc, wchar_t** argv) {
     const int64_t last_audio_pts_before_video = before_first_video.last_audio_pts;
     const bool strict_reversal_observed = audio_written_before_video >= 2 &&
                                           last_audio_pts_before_video > 0;
+    const bool fragmented_audio_held_for_video = container == L"fragmented" &&
+                                                  audio_written_before_video == 0;
     DWORD first_compressed_bytes = 0;
     if (first.sample) first.sample->GetTotalLength(&first_compressed_bytes);
     if (ok) ok = muxer.write_video(first.sample.Get());
@@ -370,6 +401,33 @@ int wmain(int argc, wchar_t** argv) {
         // each output by PTS before submitting video to the writer.
         ok = false;
     }
+    if (!hold_marker_path.empty()) {
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::seconds(15);
+        sr::MuxWriter::StatsSnapshot stats{};
+        do {
+            stats = muxer.snapshot();
+            if (stats.failed) break;
+            if (stats.samples_written == stats.samples_enqueued) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        } while (std::chrono::steady_clock::now() < deadline);
+        if (stats.failed || stats.samples_written != stats.samples_enqueued) {
+            std::wcerr << L"Writer did not drain before the controlled hold checkpoint.\n";
+            return 9;
+        }
+        std::ofstream marker(hold_marker_path, std::ios::binary | std::ios::trunc);
+        if (!marker) return 10;
+        marker << "samples_enqueued=" << stats.samples_enqueued << "\n"
+               << "samples_written=" << stats.samples_written << "\n"
+               << "video_written=" << stats.video_samples_written << "\n"
+               << "audio_written=" << stats.audio_samples_written << "\n"
+               << "queue_packets=" << stats.queue.packet_count << "\n";
+        marker.flush();
+        if (!marker) return 10;
+        // The parent supervisor terminates this isolated process after observing
+        // the marker. No production thread or desktop recording is involved.
+        Sleep(INFINITE);
+    }
     const bool finalized = muxer.finalize();
     const auto stats = muxer.snapshot();
     const auto file_size = std::filesystem::exists(output_path, fs_error)
@@ -382,6 +440,7 @@ int wmain(int argc, wchar_t** argv) {
            << "  \"configuration\": \"" << narrow(SR_BUILD_CONFIGURATION) << "\",\n"
            << "  \"profile\": \"1280x720@60,5000000\",\n"
            << "  \"strategy\": \"" << narrow(strategy) << "\",\n"
+           << "  \"container\": \"" << narrow(container) << "\",\n"
            << "  \"heartbeat_ms\": " << heartbeat_ms << ",\n"
            << "  \"encoder_name\": \"" << narrow(mft_name) << "\",\n"
            << "  \"encoder_clsid\": \"" << narrow(mft_clsid) << "\",\n"
@@ -399,6 +458,8 @@ int wmain(int argc, wchar_t** argv) {
            << last_audio_pts_before_video << ",\n"
            << "  \"strict_audio_then_earlier_video_pts_observed\": "
            << (strict_reversal_observed ? "true" : "false") << ",\n"
+           << "  \"fragmented_audio_held_until_video\": "
+           << (fragmented_audio_held_for_video ? "true" : "false") << ",\n"
            << "  \"first_video_write_elapsed_ms_after_boundary\": "
            << first_video_write_elapsed_ms << ",\n"
            << "  \"pcm_samples_written_by_sink_writer\": " << stats.audio_samples_written << ",\n"
@@ -415,9 +476,11 @@ int wmain(int argc, wchar_t** argv) {
            << "  \"writer_finalized\": " << (finalized ? "true" : "false") << ",\n"
            << "  \"output_bytes\": " << (fs_error ? 0 : file_size) << "\n}\n";
 
+    const bool audio_order_valid = container == L"fragmented"
+        ? fragmented_audio_held_for_video : strict_reversal_observed;
     if (!report || !ok || audio_failed.load(std::memory_order_acquire) ||
         !encoder_drained || !finalized || stats.failed ||
-        !strict_reversal_observed ||
+        !audio_order_valid ||
         stats.video_samples_written != 2 ||
         stats.audio_samples_written != static_cast<uint64_t>(kTotalMs / 10) ||
         !unmatched_outputs.empty()) {
@@ -425,6 +488,7 @@ int wmain(int argc, wchar_t** argv) {
         return 8;
     }
     std::wcout << L"Live retention probe passed: strategy=" << strategy
+               << L" container=" << container
                << L" heartbeat_ms=" << heartbeat_ms
                << L" audio_before_video=" << audio_written_before_video
                << L" output=" << output_path << L"\n";

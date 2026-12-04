@@ -4,8 +4,48 @@
 #include <string>
 #include <windows.h>
 #include <mfapi.h>
+#include <vector>
 
 #include "storage/mux_writer.h"
+#include "storage/h264_sequence_header.h"
+
+TEST(MuxWriterConfigTest, KeepsConventionalMp4AsTheDefaultFormat) {
+    const sr::MuxConfig config;
+    EXPECT_EQ(config.container_format,
+              sr::MuxConfig::ContainerFormat::ConventionalMp4);
+}
+
+TEST(H264SequenceHeaderTest, ExtractsSpsAndPpsFromAnnexBAccessUnit) {
+    // Mix four-byte and three-byte Annex-B start codes and include a non-header
+    // IDR NAL to ensure only codec initialization data is copied.
+    const std::vector<BYTE> access_unit = {
+        0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1f,
+        0, 0, 1, 0x68, 0xce, 0x06, 0xe2,
+        0, 0, 0, 1, 0x65, 0x88, 0x84
+    };
+    const std::vector<BYTE> expected = {
+        0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1f,
+        0, 0, 1, 0x68, 0xce, 0x06, 0xe2
+    };
+    std::vector<BYTE> header;
+
+    ASSERT_TRUE(sr::extract_h264_sequence_header_from_annex_b(
+        access_unit.data(), access_unit.size(), header));
+    EXPECT_EQ(header, expected);
+}
+
+TEST(H264SequenceHeaderTest, RejectsMissingSpsOrPpsAndClearsOutput) {
+    const std::vector<BYTE> only_sps = {0, 0, 0, 1, 0x67, 0x42};
+    const std::vector<BYTE> only_pps = {0, 0, 1, 0x68, 0xce};
+    std::vector<BYTE> header = {0xff};
+
+    EXPECT_FALSE(sr::extract_h264_sequence_header_from_annex_b(
+        only_sps.data(), only_sps.size(), header));
+    EXPECT_TRUE(header.empty());
+    EXPECT_FALSE(sr::extract_h264_sequence_header_from_annex_b(
+        only_pps.data(), only_pps.size(), header));
+    EXPECT_TRUE(header.empty());
+}
 
 TEST(MuxWriterConfigTest, KeepsSinkWriterThrottlingEnabled) {
     Microsoft::WRL::ComPtr<IMFAttributes> attrs;

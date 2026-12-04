@@ -400,6 +400,34 @@ bool SessionController::start() {
     mux_cfg.audio_bits_per_sample  = 32;
     mux_cfg.audio_is_float         = true;
 
+    wchar_t fragmented_mp4_setting[8]{};
+    const DWORD fragmented_mp4_setting_length = GetEnvironmentVariableW(
+        L"SR_EXPERIMENTAL_FRAGMENTED_MP4", fragmented_mp4_setting,
+        static_cast<DWORD>(std::size(fragmented_mp4_setting)));
+    const bool use_experimental_fragmented_mp4 = fragmented_mp4_setting_length == 1 &&
+                                                  fragmented_mp4_setting[0] == L'1';
+    if (use_experimental_fragmented_mp4) {
+        if (encoder_->mode() != EncoderMode::HardwareMFT) {
+            notify_error(L"Experimental fragmented MP4 requires the asynchronous hardware H.264 encoder.");
+            rollback_startup(L"fragmented_mp4_hardware_encoder_required");
+            return false;
+        }
+        mux_cfg.container_format = MuxConfig::ContainerFormat::FragmentedMp4Experimental;
+        mux_cfg.video_bitrate = encoder_->output_bitrate();
+        try {
+            const auto h264_configuration = encoder_->h264_output_configuration();
+            mux_cfg.h264_profile_available = h264_configuration.profile_available;
+            mux_cfg.h264_profile = h264_configuration.profile;
+            mux_cfg.h264_level_available = h264_configuration.level_available;
+            mux_cfg.h264_level = h264_configuration.level;
+            mux_cfg.h264_sequence_header = h264_configuration.sequence_header;
+        } catch (...) {
+            notify_error(L"Could not retain negotiated H.264 initialization metadata.");
+            rollback_startup(L"fragmented_mp4_header_allocation_failed");
+            return false;
+        }
+    }
+
     if (!muxer_->initialize(current_partial_path_, current_output_path_, mux_cfg)) {
         notify_error(L"Mux writer initialization failed");
         rollback_startup(L"mux_writer_initialization_failed");
@@ -429,6 +457,9 @@ bool SessionController::start() {
         std::wstring(adaptive_recording_enabled_ ? L"adaptive_experimental" : L"fixed_fps") +
         L" adaptive_heartbeat_ms=" +
         std::to_wstring(adaptive_recording_enabled_ ? 500 : 0));
+    diagnostics_.write_event(use_experimental_fragmented_mp4
+        ? L"event=container_format name=fragmented_mp4_experimental production_default=0"
+        : L"event=container_format name=conventional_mp4 production_default=1");
 
     wchar_t build_line[1536]{};
     swprintf_s(build_line,

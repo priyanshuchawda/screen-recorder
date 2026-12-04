@@ -140,6 +140,41 @@ TEST(BoundedMediaQueueTest, DrainsAcceptedStreamsInPresentationTimestampOrder) {
     }
 }
 
+TEST(BoundedMediaQueueTest, BlockedAudioRetainsBoundedOwnershipUntilUnblocked) {
+    Queue queue({4, 100, 50'000'000, 100});
+    queue.block_stream(sr::MediaStream::Audio);
+    Packet audio = packet(sr::MediaStream::Audio, 1, 20, 0, 10'000'000);
+    audio.allocated_bytes = 80;
+    ASSERT_EQ(queue.try_push(std::move(audio)), sr::MediaQueueResult::Accepted);
+    ASSERT_EQ(queue.try_push(packet(sr::MediaStream::Video, 2, 10, 0, 10'000'000)),
+              sr::MediaQueueResult::Accepted);
+
+    auto video = queue.try_pop();
+    ASSERT_TRUE(video.has_value());
+    EXPECT_EQ(video->stream, sr::MediaStream::Video);
+    EXPECT_EQ(queue.snapshot().packet_count, 1u);
+    EXPECT_EQ(queue.snapshot().queued_allocated_bytes, 80u);
+
+    EXPECT_FALSE(queue.try_pop().has_value());
+    queue.unblock_stream(sr::MediaStream::Audio);
+    auto first_audio = queue.try_pop();
+    ASSERT_TRUE(first_audio.has_value());
+    EXPECT_EQ(first_audio->payload, 1);
+    EXPECT_EQ(queue.snapshot().packet_count, 0u);
+}
+
+TEST(BoundedMediaQueueTest, ClosingWithOnlyBlockedPacketsWakesWithoutConsumingThem) {
+    Queue queue({4, 100, 50'000'000});
+    queue.block_stream(sr::MediaStream::Audio);
+    ASSERT_EQ(queue.try_push(packet(sr::MediaStream::Audio, 1, 20, 0, 10'000'000)),
+              sr::MediaQueueResult::Accepted);
+    queue.close();
+    EXPECT_FALSE(queue.wait_pop().has_value());
+    EXPECT_EQ(queue.snapshot().packet_count, 1u);
+    queue.close_and_discard();
+    EXPECT_EQ(queue.snapshot().discarded_packets, 1u);
+}
+
 TEST(BoundedMediaQueueTest, CannotOrderAgainstVideoThatHasNotBeenSubmittedYet) {
     Queue queue({8, 100, 50'000'000});
     ASSERT_EQ(queue.try_push(packet(sr::MediaStream::Audio, 1, 10, 100'000, 100'000)),

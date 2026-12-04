@@ -458,6 +458,31 @@ bool VideoEncoder::try_init_hw(const EncoderProfile& profile,
             continue;
         }
 
+        H264OutputConfiguration negotiated_h264{};
+        ComPtr<IMFMediaType> negotiated_output_type;
+        const HRESULT output_type_hr = mft->GetOutputCurrentType(0, &negotiated_output_type);
+        if (SUCCEEDED(output_type_hr) && negotiated_output_type) {
+            negotiated_h264.profile_available = SUCCEEDED(
+                negotiated_output_type->GetUINT32(MF_MT_MPEG2_PROFILE,
+                                                   &negotiated_h264.profile));
+            negotiated_h264.level_available = SUCCEEDED(
+                negotiated_output_type->GetUINT32(MF_MT_MPEG2_LEVEL,
+                                                   &negotiated_h264.level));
+            UINT32 header_size = 0;
+            if (SUCCEEDED(negotiated_output_type->GetBlobSize(
+                    MF_MT_MPEG_SEQUENCE_HEADER, &header_size)) && header_size != 0) {
+                try {
+                    negotiated_h264.sequence_header.resize(header_size);
+                    const HRESULT header_hr = negotiated_output_type->GetBlob(
+                        MF_MT_MPEG_SEQUENCE_HEADER,
+                        negotiated_h264.sequence_header.data(), header_size, nullptr);
+                    if (FAILED(header_hr)) negotiated_h264.sequence_header.clear();
+                } catch (...) {
+                    negotiated_h264.sequence_header.clear();
+                }
+            }
+        }
+
         hr = ConfigureInputType(mft.Get(), profile.width, profile.height, profile.fps, 1);
         if (FAILED(hr)) {
             SR_LOG_WARN(L"HW MFT '%s': SetInputType failed (0x%08X)", name, hr);
@@ -519,6 +544,7 @@ bool VideoEncoder::try_init_hw(const EncoderProfile& profile,
         }
 
         mft_ = mft;
+        h264_output_configuration_ = std::move(negotiated_h264);
         hw_events_ = events;
         hw_shutdown_ = shutdown;
         hw_event_callback_ = callback;
@@ -1843,6 +1869,7 @@ void VideoEncoder::shutdown() {
     hw_event_callback_.Reset();
     hw_shutdown_.Reset();
     if (mft_) mft_.Reset();
+    h264_output_configuration_ = {};
     hw_events_.Reset();
     staging_tex_.Reset();
     staging_width_  = 0;

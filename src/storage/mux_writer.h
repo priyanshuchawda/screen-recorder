@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <atomic>
 #include <memory>
+#include <vector>
 #include "storage/async_media_writer.h"
 #include "utils/latency_histogram.h"
 
@@ -21,6 +22,18 @@ using Microsoft::WRL::ComPtr;
 HRESULT configure_mux_writer_attributes(IMFAttributes* attrs);
 
 struct MuxConfig {
+    enum class ContainerFormat : uint8_t {
+        ConventionalMp4,
+        FragmentedMp4Experimental,
+    };
+
+    ContainerFormat container_format = ContainerFormat::ConventionalMp4;
+    bool h264_profile_available = false;
+    uint32_t h264_profile = 0;
+    bool h264_level_available = false;
+    uint32_t h264_level = 0;
+    std::vector<BYTE> h264_sequence_header;
+
     // Video stream
     uint32_t video_width      = 1920;
     uint32_t video_height     = 1080;
@@ -111,10 +124,13 @@ private:
     bool write_sample(AsyncWriter::Packet& packet);
     bool initialize_writer_worker();
     bool create_sink_writer_on_worker();
+    HRESULT initialize_fragmented_writer_on_worker(IMFSample* first_video_sample);
     void shutdown_sink_writer_on_worker();
 
     // Created, used, finalized, and released only on the writer worker.
     ComPtr<IMFSinkWriter> worker_sink_writer_;
+    ComPtr<IMFMediaSink> worker_media_sink_;
+    ComPtr<IMFByteStream> worker_byte_stream_;
     MuxConfig             cfg_{};
     std::wstring          partial_path_;
     std::wstring          final_path_;
@@ -146,6 +162,7 @@ private:
     std::atomic<HRESULT> last_error_{S_OK};
     std::atomic<HRESULT> sink_finalize_result_{E_PENDING};
     std::atomic<bool> finalize_requested_{false};
+    std::atomic<bool> fragmented_video_accepted_{false};
     AsyncWriter writer_{MediaQueueLimits{1024, 16ull * 1024 * 1024,
                                           5ll * 10'000'000, 32ull * 1024 * 1024}};
 };

@@ -86,6 +86,9 @@ public:
         return result;
     }
 
+    void block_stream(MediaStream stream) { queue_.block_stream(stream); }
+    void unblock_stream(MediaStream stream) { queue_.unblock_stream(stream); }
+
     // Bound queued-media draining. A synchronous vendor WriteSample call is
     // not safely cancellable, so after the deadline the active call must still
     // return before worker-owned COM objects can be torn down.

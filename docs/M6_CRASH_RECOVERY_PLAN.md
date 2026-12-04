@@ -12,6 +12,14 @@ before the first complete fragment is not recoverable. This remains experimental
 and does not exercise production `MuxWriter`. Normal/CFR remains the default
 and adaptive recording remains opt-in.
 
+> **Update 2026-12-04:** M6.5 now has an environment-gated experimental option
+> wired into the production `SessionController` and `MuxWriter`. The isolated
+> Quick Sync plus shared `MuxWriter` component probe finalized and decoded both conventional
+> and fragmented output. A controlled pre-Finalize process kill exposed a large
+> audio persistence gap in the short sparse test, so fragmented output remains
+> unsuitable for normal use. Details and the exact next gates are in
+> [M6.5 integration results](M6_5_MUXWRITER_FRAGMENTED_INTEGRATION_2026-12-04.md).
+
 ## Goal
 
 Preserve as much playable media as safely possible when the recorder process,

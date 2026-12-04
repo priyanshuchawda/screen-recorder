@@ -39,6 +39,30 @@ TEST(AsyncMediaWriterTest, DrainsAllAcceptedPacketsBeforeFinishReturns) {
     for (int i = 0; i < 4; ++i) EXPECT_EQ(written[i], i);
 }
 
+TEST(AsyncMediaWriterTest, BlockedAudioStaysInBoundedQueueUntilVideoConfigurationIsWritten) {
+    Writer writer({4, 64, 50'000'000});
+    std::mutex mutex;
+    std::vector<sr::MediaStream> written;
+    std::promise<void> video_written;
+    ASSERT_TRUE(writer.start([&](Writer::Packet& item) {
+        std::lock_guard lock(mutex);
+        written.push_back(item.stream);
+        if (item.stream == sr::MediaStream::Video) video_written.set_value();
+        return true;
+    }));
+    writer.block_stream(sr::MediaStream::Audio);
+    ASSERT_EQ(writer.enqueue({sr::MediaStream::Audio, 1, 4, 0, 100'000}),
+              sr::MediaQueueResult::Accepted);
+    ASSERT_EQ(writer.enqueue({sr::MediaStream::Video, 2, 4, 0, 100'000}),
+              sr::MediaQueueResult::Accepted);
+    ASSERT_EQ(video_written.get_future().wait_for(2s), std::future_status::ready);
+    writer.unblock_stream(sr::MediaStream::Audio);
+    ASSERT_TRUE(writer.finish());
+    ASSERT_EQ(written.size(), 2u);
+    EXPECT_EQ(written[0], sr::MediaStream::Video);
+    EXPECT_EQ(written[1], sr::MediaStream::Audio);
+}
+
 TEST(AsyncMediaWriterTest, DelayedWriterAppliesByteAndPacketBackpressure) {
     Writer writer({2, 8, 50'000'000});
     std::promise<void> entered;
