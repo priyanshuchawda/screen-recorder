@@ -423,18 +423,73 @@ After the later audio Stop-boundary and trace follow-up, the full local project
 suite passed 507/507 in both Debug and Release; this does not add hardware
 fragmented-muxer validation.
 
-## M6.4.2 next bounded experiment — sparse media-time keyframes
+## M6.4.2 — sparse media-time keyframes — completed 2026-12-04
 
 The smallest unresolved M6 proof is keyframe spacing under sparse adaptive
 video. The existing probe reports observed keyframe gaps of about 3.9–4.9 s,
 despite a nominal frame-count GOP. Before production muxer integration, use the
-existing Quick Sync encoder and fragmented probe to request keyframes by
-elapsed media time, then verify emitted IDR positions rather than trusting the
-request result. Check pause/resume timestamp continuity, fragment boundaries,
-recovery-copy output, seek/decode at several points, and bounded writer queues.
-Keep the test synthetic and opt-in; do not alter production GOP behavior unless
-the probe demonstrates that the encoder honors the policy and the recovered
-prefix improves materially. Conventional MP4 remains the product default.
+An excluded Release probe compared the original GOP with 2-second and 1-second
+media-time force-keyframe requests, using existing sparse scheduled inputs.
+Quick Sync emitted the requested IDR NAL on the intended frame for all 5/5
+two-second and 11/11 one-second requests; CleanPoint was true on every observed
+IDR. Maximum consecutive IDR gaps were 4.867 s, 2.006 s and 1.003 s. The final
+IDR-to-12-second-end gaps were 3.235 s, 1.997 s and 0.994 s respectively. A
+pause did not advance media PTS. The encoded files had 141 video/563 AAC packets,
+decoded fully, passed all five audio/video markers and eight seek checks. Single
+synthetic runs showed 0.63–0.99% file-size increase for the forced-IDR cases;
+CPU timing was noisy and no efficiency benefit was established.
+
+Crash prefixes confirmed a startup window before initialization/first complete
+fragment. The 83-byte first-sample artifact was not recoverable. Later prefixes
+decoded, but the tested checkpoints do not establish an arbitrary-crash or
+maximum-tail guarantee. Full results and limitations are in the M6.4.2 report
+below. The production GOP and conventional MP4 defaults were not changed.
+
+## M6.4.3 — native fragment policy characterization — completed 2026-12-04
+
+The isolated sparse live probe now applies optional fragment attributes to the
+native `IMFMediaSink` before creating the Sink Writer, then records `QueryInterface`,
+Set, readback, writer accounting, resource samples and recovery-copy results.
+The Release binary was `vfr_feasibility_probe.exe`, SHA-256
+`00e82955aa3ea6c52870dc057e640709b44674eb2a161e3baf1c2b105c1b0a68`; all runs
+used the same 12-second synthetic sparse schedule, H.264 Quick Sync at 720p60 /
+5 Mbps, two-second media-time keyframes and audio markers. These are short
+feasibility runs, not steady-state performance comparisons.
+
+| Sink policy | Attribute set/readback | Orderly result | Crash evidence | Decision |
+| --- | --- | --- | --- | --- |
+| Native default | N/A | 31 complete fragments; 141 video / 563 AAC; 0 rejected; 2,323,977 B; full decode | At 8 written video samples / 3.502 s, all 8 video packets and 105 AAC packets recovered in 7 complete fragments; full decode | Keep as the experimental integration baseline |
+| Max one coded sequence / fragment | `QueryInterface`, SetUINT32, GetUINT32 all `S_OK`; value read back as 1 | 569 fragments; writer rejected one queued event and ended with 1,196/1,200 PCM blocks; probe returned failure even though resulting file decoded | No additional crash run; orderly bounded-writer failure is sufficient to reject | Do not use |
+| Minimum fragment duration 2 s | `QueryInterface`, SetUINT64, GetUINT64 all `S_OK`; 20,000,000 hns read back | 6 complete fragments; 141 video / 563 AAC; 0 rejected; 2,319,937 B; full decode | At 5 written video samples / 2.108 s, 83 bytes and no usable initialization/fragment. At 8 samples / 3.502 s, only 5 video packets / 95 AAC packets (one fragment, decode passed). At 10 samples around 4 s after a 1 s pause, the same 2.108 s video / 2.027 s audio prefix was recoverable. | Do not use for recovery; the minimum delays fragment availability and is not an upper-bound setting |
+
+The matched default and minimum-duration 8-sample checkpoint used identical
+probe code and media schedule. The default retained the full eight-sample video
+prefix; the minimum-duration configuration retained five samples. The pause
+checkpoint confirmed PTS pause exclusion but did not recover post-pause samples
+because the sink had not completed the next fragment. In the recovery copies,
+source SHA-256 matched the input partial file (original preserved); full FFmpeg
+decode passed for recoverable prefixes. The one-sequence orderly output's decode
+success does not override its explicit queue rejection and incomplete audio
+submission.
+
+The one-sequence and minimum-duration attributes are supported by this sink
+instance and can be set before Sink Writer creation. The minimum-duration setting
+reduces the number of orderly fragments but delays crash-prefix availability.
+The one-sequence setting generates extreme fragment churn and trips the bounded
+queue. Neither is appropriate for integration. Use the native default policy
+for the next M6.5 opt-in integration checkpoint. This is a go decision for
+isolated opt-in integration work, not for enabling fragmented MP4 by default or
+claiming recovery from the first frame. Keep conventional MP4 as the production
+default; preserve the startup-recovery limitation and test early-start behavior
+before any user-facing recovery claim. No `IMFByteStream` flush or filesystem
+durability guarantee was measured; process termination does not model OS crash
+or power loss. Windows-native player compatibility was not tested in this probe.
+
+All raw files, recovery copies, hashes, and per-run supervisor JSON remain
+outside Git in
+`C:\Users\Admin\Videos\Recordings\_diagnostics\M6.4.3-fragment-policy-20261204`.
+The bounded probe changes are excluded from the desktop application and do not
+change production muxing or the production keyframe policy.
 
 ### M6.4.2 sparse media-time keyframe experiment — 2026-12-04
 

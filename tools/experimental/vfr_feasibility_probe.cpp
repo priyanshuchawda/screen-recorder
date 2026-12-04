@@ -64,6 +64,8 @@ struct MuxEvent {
     uint64_t allocated_bytes = 0;
 };
 
+enum class FragmentPolicy { Default, OneCodedSequence, MinimumDuration2s };
+
 HRESULT create_silence_sample(int64_t pts, ComPtr<IMFSample>& sample);
 HRESULT create_marker_audio_sample(int64_t pts, ComPtr<IMFSample>& sample, bool float_audio = false);
 
@@ -543,10 +545,11 @@ public:
 
     AsyncFragmentedWriter(std::wstring path, IMFMediaType* video_type,
                            uint32_t checkpoint_frames, std::wstring checkpoint_marker,
-                           std::wstring checkpoint_status, bool float_audio)
+                           std::wstring checkpoint_status, bool float_audio,
+                           FragmentPolicy fragment_policy)
         : path_(std::move(path)), checkpoint_marker_(std::move(checkpoint_marker)),
           checkpoint_status_(std::move(checkpoint_status)), checkpoint_frames_(checkpoint_frames),
-          video_type_(video_type), float_audio_(float_audio),
+          video_type_(video_type), float_audio_(float_audio), fragment_policy_(fragment_policy),
           writer_(sr::MediaQueueLimits{96, 8ull * 1024 * 1024, 12'500'000,
                                        8ull * 1024 * 1024}) {}
 
@@ -652,6 +655,40 @@ private:
             MF_FILEFLAGS_NONE, path_.c_str(), &byte_stream_);
         if (SUCCEEDED(hr)) hr = MFCreateFMPEG4MediaSink(byte_stream_.Get(), video_out.Get(),
                                                         audio_out.Get(), &media_sink_);
+        if (SUCCEEDED(hr) && fragment_policy_ != FragmentPolicy::Default) {
+            ComPtr<IMFAttributes> attributes;
+            const HRESULT query_hr = media_sink_.As(&attributes);
+            HRESULT set_hr = query_hr;
+            HRESULT readback_hr = query_hr;
+            UINT32 sequence_value = 0;
+            UINT64 duration_value = 0;
+            if (SUCCEEDED(query_hr)) {
+                if (fragment_policy_ == FragmentPolicy::OneCodedSequence) {
+                    set_hr = attributes->SetUINT32(MF_MPEG4SINK_MAX_CODED_SEQUENCES_PER_FRAGMENT, 1);
+                    readback_hr = attributes->GetUINT32(MF_MPEG4SINK_MAX_CODED_SEQUENCES_PER_FRAGMENT,
+                                                        &sequence_value);
+                } else {
+                    constexpr UINT64 kMinFragmentDuration100ns = 2 * kTicksPerSecond;
+                    set_hr = attributes->SetUINT64(MF_MPEG4SINK_MIN_FRAGMENT_DURATION,
+                                                   kMinFragmentDuration100ns);
+                    readback_hr = attributes->GetUINT64(MF_MPEG4SINK_MIN_FRAGMENT_DURATION,
+                                                        &duration_value);
+                }
+            }
+            std::wcout << L"event=fragment_policy name="
+                       << (fragment_policy_ == FragmentPolicy::OneCodedSequence
+                               ? L"max_coded_sequences" : L"minimum_duration")
+                       << L" query_hr=0x" << std::hex << static_cast<uint32_t>(query_hr)
+                       << L" set_hr=0x" << static_cast<uint32_t>(set_hr)
+                       << L" readback_hr=0x" << static_cast<uint32_t>(readback_hr) << std::dec;
+            if (fragment_policy_ == FragmentPolicy::OneCodedSequence) {
+                std::wcout << L" requested=1 readback=" << sequence_value;
+            } else {
+                std::wcout << L" requested_100ns=20000000 readback_100ns=" << duration_value;
+            }
+            std::wcout << L"\n";
+            if (FAILED(query_hr) || FAILED(set_hr)) return FAILED(query_hr) ? query_hr : set_hr;
+        }
         DWORD stream_count = 0;
         if (SUCCEEDED(hr)) hr = media_sink_->GetStreamSinkCount(&stream_count);
         if (SUCCEEDED(hr) && stream_count < 2) hr = MF_E_INVALIDSTREAMNUMBER;
@@ -770,6 +807,7 @@ private:
     std::wstring checkpoint_status_;
     uint32_t checkpoint_frames_ = 0;
     bool float_audio_ = false;
+    FragmentPolicy fragment_policy_ = FragmentPolicy::Default;
     ComPtr<IMFMediaType> video_type_;
     ComPtr<IMFByteStream> byte_stream_;
     ComPtr<IMFMediaSink> media_sink_;
@@ -794,7 +832,8 @@ bool run_live_fragmented_probe(const std::wstring& output_path,
                                const std::wstring& checkpoint_status,
                                bool float_audio, int64_t pause_at_pts,
                                uint32_t pause_duration_ms,
-                               uint32_t keyframe_interval_ms) {
+                               uint32_t keyframe_interval_ms,
+                               FragmentPolicy fragment_policy) {
     ComPtr<IMFMediaType> output_type;
     HRESULT type_hr = encoder.output_media_type_for_probe(&output_type);
     if (FAILED(type_hr) || !output_type) {
@@ -802,7 +841,7 @@ bool run_live_fragmented_probe(const std::wstring& output_path,
         return false;
     }
     AsyncFragmentedWriter writer(output_path, output_type.Get(), checkpoint_frames,
-                                  checkpoint_marker, checkpoint_status, float_audio);
+                                  checkpoint_marker, checkpoint_status, float_audio, fragment_policy);
     if (!writer.start()) {
         std::wcerr << L"Live fragmented writer worker failed to start.\n";
         return false;
@@ -1097,6 +1136,7 @@ int wmain(int argc, wchar_t** argv) {
     bool fragmented_live_sparse = false;
     bool fragmented_live_float_audio = false;
     uint32_t keyframe_interval_ms = 0;
+    FragmentPolicy fragment_policy = FragmentPolicy::Default;
     int64_t pause_at_pts = -1;
     uint32_t pause_duration_ms = 0;
     bool use_existing_sink_stream = false;
@@ -1107,6 +1147,7 @@ int wmain(int argc, wchar_t** argv) {
                       L"[--fragmented-with-audio] [--fragmented-av-markers] [--fragmented-live] "
                       L"[--fragmented-live-sparse] [--fragmented-live-float32] "
                       L"[--keyframe-interval-ms 1000|2000] "
+                      L"[--fragment-policy default|one-sequence|min-duration-2s] "
                       L"[--pause-at-ms N --pause-duration-ms N]\n";
         return 2;
     }
@@ -1167,6 +1208,17 @@ int wmain(int argc, wchar_t** argv) {
             if (!end || *end || (parsed != 1000 && parsed != 2000)) return 2;
             keyframe_interval_ms = static_cast<uint32_t>(parsed);
             arg += 2;
+        } else if (wcscmp(argv[arg], L"--fragment-policy") == 0 && arg + 1 < argc) {
+            if (wcscmp(argv[arg + 1], L"default") == 0) {
+                fragment_policy = FragmentPolicy::Default;
+            } else if (wcscmp(argv[arg + 1], L"one-sequence") == 0) {
+                fragment_policy = FragmentPolicy::OneCodedSequence;
+            } else if (wcscmp(argv[arg + 1], L"min-duration-2s") == 0) {
+                fragment_policy = FragmentPolicy::MinimumDuration2s;
+            } else {
+                return 2;
+            }
+            arg += 2;
         } else if ((wcscmp(argv[arg], L"--pause-at-ms") == 0 ||
                     wcscmp(argv[arg], L"--pause-duration-ms") == 0) && arg + 1 < argc) {
             const bool is_at = wcscmp(argv[arg], L"--pause-at-ms") == 0;
@@ -1181,7 +1233,8 @@ int wmain(int argc, wchar_t** argv) {
     const bool has_checkpoint = checkpoint_after_video_written != 0;
     if (has_checkpoint != (!checkpoint_marker.empty() && !checkpoint_status.empty())) return 2;
     if (use_existing_sink_stream && !fragmented_video_only) return 2;
-    if (keyframe_interval_ms > 0 && (!fragmented_live || !fragmented_live_sparse)) return 2;
+    if ((keyframe_interval_ms > 0 || fragment_policy != FragmentPolicy::Default) &&
+        (!fragmented_live || !fragmented_live_sparse)) return 2;
     uint32_t refresh_ms = 0;
     if (!parse_refresh_ms(argv[2], refresh_ms)) {
         std::wcerr << L"Refresh interval must be 17, 250, 500, 1000, or 2000 ms.\n";
@@ -1245,12 +1298,13 @@ int wmain(int argc, wchar_t** argv) {
                    << L" audio_format=" << (fragmented_live_float_audio ? L"float32" : L"int16")
                    << L" input_frames=" << schedule.size() << L" pause_at_pts_100ns="
                    << pause_at_pts << L" pause_duration_ms=" << pause_duration_ms
-                   << L" keyframe_interval_ms=" << keyframe_interval_ms << L"\n";
+                   << L" keyframe_interval_ms=" << keyframe_interval_ms
+                   << L" fragment_policy=" << static_cast<unsigned>(fragment_policy) << L"\n";
         const bool ok = run_live_fragmented_probe(output_path, schedule, encoder,
             hardware.d3d_device.Get(), hardware.d3d_context.Get(),
             checkpoint_after_video_written, checkpoint_marker, checkpoint_status,
             fragmented_live_float_audio, pause_at_pts, pause_duration_ms,
-            keyframe_interval_ms);
+            keyframe_interval_ms, fragment_policy);
         if (!ok) {
             std::wcerr << L"Live incremental fragmented MP4 probe failed.\n";
             return 18;

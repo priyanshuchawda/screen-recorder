@@ -9,6 +9,8 @@ param(
     [switch] $SparseAdaptive,
     [switch] $FloatAudio32,
     [ValidateSet(0, 1000, 2000)] [int] $KeyframeIntervalMilliseconds = 0,
+    [ValidateSet('default', 'one-sequence', 'min-duration-2s')]
+    [string] $FragmentPolicy = 'default',
     [ValidateRange(0, 1000000)] [int] $PauseAtMilliseconds = 0,
     [ValidateRange(0, 1000000)] [int] $PauseDurationMilliseconds = 0,
     [switch] $ExpectNaturalExit,
@@ -18,6 +20,9 @@ param(
 $ErrorActionPreference = 'Stop'
 if ($KeyframeIntervalMilliseconds -gt 0 -and (-not $LiveIncremental -or -not $SparseAdaptive)) {
     throw 'Keyframe interval comparison is only valid for the live sparse probe.'
+}
+if ($FragmentPolicy -ne 'default' -and (-not $LiveIncremental -or -not $SparseAdaptive)) {
+    throw 'Fragment policy comparison is only valid for the live sparse probe.'
 }
 $probe = (Resolve-Path -LiteralPath $ProbePath).Path
 $outDir = [IO.Path]::GetFullPath($OutputDirectory)
@@ -52,6 +57,7 @@ if ($LiveIncremental) {
     if ($KeyframeIntervalMilliseconds -gt 0) {
         $probeArguments += @('--keyframe-interval-ms', [string]$KeyframeIntervalMilliseconds)
     }
+    $probeArguments += @('--fragment-policy', $FragmentPolicy)
     if ($PauseDurationMilliseconds -gt 0) {
         if ($PauseAtMilliseconds -le 0) { throw 'PauseDurationMilliseconds requires PauseAtMilliseconds.' }
         $probeArguments += @('--pause-at-ms', [string]$PauseAtMilliseconds,
@@ -257,7 +263,40 @@ if ($size -gt 0) {
 
 $keyframeRequests = @()
 $keyframeObservations = @()
+$fragmentPolicyResult = $null
+$writerSummary = $null
+$probeSummary = $null
 foreach ($line in ($stdout -split "`r?`n")) {
+    if ($line -match '^event=fragment_policy\s+') {
+        $record = [ordered]@{ event = 'fragment_policy' }
+        foreach ($match in [regex]::Matches($line, '(?<name>[A-Za-z0-9_]+)=(?<value>\S+)')) {
+            $name = $match.Groups['name'].Value
+            if ($record.Contains($name)) { continue }
+            $value = $match.Groups['value'].Value
+            if ($value -match '^0x[0-9A-Fa-f]+$') { $record[$name] = $value }
+            elseif ($value -match '^\d+$') { $record[$name] = [int64]$value }
+            else { $record[$name] = $value }
+        }
+        $fragmentPolicyResult = [pscustomobject]$record
+        continue
+    }
+    foreach ($summarySpec in @(
+        @{ Pattern = '^event=live_fragmented_writer_final\s+'; Name = 'writer' },
+        @{ Pattern = '^event=live_probe_summary\s+'; Name = 'probe' })) {
+        if ($line -match $summarySpec.Pattern) {
+            $record = [ordered]@{ event = $summarySpec.Name }
+            foreach ($match in [regex]::Matches($line, '(?<name>[A-Za-z0-9_]+)=(?<value>\S+)')) {
+                $name = $match.Groups['name'].Value
+                if ($record.Contains($name)) { continue }
+                $value = $match.Groups['value'].Value
+                if ($value -match '^0x[0-9A-Fa-f]+$') { $record[$name] = $value }
+                elseif ($value -match '^\d+$') { $record[$name] = [int64]$value }
+                else { $record[$name] = $value }
+            }
+            if ($summarySpec.Name -eq 'writer') { $writerSummary = [pscustomobject]$record }
+            else { $probeSummary = [pscustomobject]$record }
+        }
+    }
     if ($line -notmatch '^event=keyframe_(request|observation)\s+') { continue }
     $eventType = $Matches[1]
     $record = [ordered]@{ event = "keyframe_$eventType" }
@@ -282,8 +321,12 @@ $report = [ordered]@{
     live_incremental = [bool]$LiveIncremental
     sparse_adaptive = [bool]$SparseAdaptive
     keyframe_interval_milliseconds = $KeyframeIntervalMilliseconds
+    fragment_policy = $FragmentPolicy
     keyframe_requests = $keyframeRequests
     keyframe_observations = $keyframeObservations
+    fragment_policy_result = $fragmentPolicyResult
+    writer_summary = $writerSummary
+    probe_summary = $probeSummary
     float_audio_32 = [bool]$FloatAudio32
     pause_at_milliseconds = $PauseAtMilliseconds
     pause_duration_milliseconds = $PauseDurationMilliseconds
