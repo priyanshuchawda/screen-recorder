@@ -202,6 +202,19 @@ target_include_directories(vfr_feasibility_probe PRIVATE ${CMAKE_SOURCE_DIR}/src
 target_compile_definitions(vfr_feasibility_probe PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
 target_link_libraries(vfr_feasibility_probe PRIVATE screen_recorder_vfr_probe_core)
 
+# Isolated synthetic Media Foundation MP4 crash-baseline probe. A separate
+# supervisor terminates this child at explicit checkpoints; it never captures
+# the desktop and is excluded from normal builds and test automation.
+add_executable(crash_recovery_baseline_probe EXCLUDE_FROM_ALL
+    tools/experimental/crash_recovery_baseline_probe.cpp
+)
+target_compile_definitions(crash_recovery_baseline_probe PRIVATE
+    WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE
+)
+target_link_libraries(crash_recovery_baseline_probe PRIVATE
+    mfplat mfreadwrite mfuuid ole32
+)
+
 add_executable(vfr_live_interleave_probe EXCLUDE_FROM_ALL
     tools/experimental/vfr_live_interleave_probe.cpp
 )

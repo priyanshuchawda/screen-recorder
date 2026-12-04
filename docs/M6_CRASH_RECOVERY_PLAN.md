@@ -1,7 +1,10 @@
 # M6 Crash Recovery and Recording Durability Plan
 
-Status: M6.1 orphan handling is implemented and locally validated. Actual media
-repair and crash-survival behavior remain unimplemented and unproven. Normal/CFR
+Status: M6.1 orphan handling is implemented and locally validated. An excluded
+M6.2 conventional MP4 probe and supervisor are implemented and exercised. They
+show that the tested direct Sink Writer output is not recoverable by renaming
+after abrupt termination before finalization. Production-path crash behavior,
+media repair, fragmented MP4, and crash survival remain unproven. Normal/CFR
 remains the default and adaptive recording remains opt-in.
 
 ## Goal
@@ -94,10 +97,11 @@ journal writes and avoid storing private screen/audio content.
    process-killed `.partial.mp4`, truncated/corrupt MP4, and zero-byte output.
    Verify discovery never modifies input and the UI distinguishes validated
    playability from a plain rename.
-3. **Process-termination probe:** in a separate local probe, kill the process
-   at controlled points: before first sample, after initial samples, during
-   steady writes, and during finalization. Keep each original file and logs.
-   Do not use the installed application or a real user recording.
+3. **Production-path process-termination probe:** extend the current isolated
+   baseline to exercise the production encoder and `MuxWriter`, then terminate
+   at controlled points including a positively synchronized Finalize call.
+   Keep each original file and logs. Do not use the installed application or a
+   real user recording.
 4. **Fragmented MP4 probe:** test whether completed fragments survive those
    same process-termination points, and verify full decode, stream timing,
    audio/video continuity up to the last complete fragment, seeking, and
@@ -110,31 +114,44 @@ journal writes and avoid storing private screen/audio content.
    recovers more media than the current path without claiming untested
    durability. Add explicit regression tests before any UI or writer change.
 
-### Proposed M6.2 isolated crash-baseline probe
+### M6.2 isolated crash-baseline probe — initial result
 
-- Add an `EXCLUDE_FROM_ALL` local-only target, separate from `ScreenRecorder`
-  and the installed application. Reuse `EncoderProbe`, `VideoEncoder`, and
-  `MuxWriter` so the baseline covers the current hardware H.264 encoder and
-  Media Foundation Sink Writer path without capturing the desktop.
-- Feed deterministic synthetic NV12 frames (fixed pattern plus frame index)
-  and deterministic 48 kHz PCM blocks. Use a dedicated temporary output
-  directory and `.partial.mp4` output. Emit a JSONL status stream with build
-  hash, configuration, each submitted/written count, last PTS per stream,
-  byte size, and the checkpoint reached.
-- A separate supervisor process launches the child and waits on named events
-  or a private control pipe. At each selected checkpoint it terminates the
-  whole child process and records the exit code and elapsed time. Never kill
-  the COM writer thread by itself.
-- Checkpoints: after writer initialization but before the first media sample;
-  after a known initial set of samples is confirmed written; after a bounded
-  steady-state interval with writes continuing; and immediately around the
-  worker's `Finalize` call. Any hook needed inside `Finalize` must compile only
-  into this excluded probe core. If the supervisor cannot prove the call was
-  active at termination, label the result “around finalization,” not “during.”
-- Keep each original partial file. Run FFprobe/container inspection and a full
-  FFmpeg decode on a separate copy; record playable duration, final complete
-  packet, stream ordering, and estimated lost tail. A process-kill result says
-  nothing about sudden power loss or filesystem durability.
+- `crash_recovery_baseline_probe` is an `EXCLUDE_FROM_ALL` local target. It
+  writes deterministic synthetic 720p RGB32 video and 48 kHz stereo PCM through
+  a direct Media Foundation Sink Writer using H.264 Main at 5 Mbps and AAC.
+  `Invoke-CrashRecoveryBaseline.ps1` launches and terminates the whole child
+  process at named checkpoints, keeps original artifacts, hashes the probe,
+  writes a JSON report, and probes/fully decodes a separate copy when FFmpeg is
+  available. No desktop content or installed application is involved.
+- **Scope limitation:** this first probe uses Sink Writer's RGB32-to-H.264/AAC
+  transform path. It does not exercise the production Quick Sync `VideoEncoder`
+  plus `MuxWriter` composition, so it is a conventional MP4 container baseline,
+  not an end-to-end production pipeline result.
+- Evidence is stored outside Git at
+  `C:\Users\Admin\Videos\Recordings\_diagnostics\M6-crash-probe-20261204`.
+  The Release probe SHA-256 was
+  `d4a63537d39e6b4ac7f2194ee539d9687dac1b356e25a34769ef3a6e578b3844`.
+
+| Checkpoint | Submitted video/audio | Partial size | Container/decode result |
+| --- | ---: | ---: | --- |
+| Orderly finalize control | 120 / 201 | 675,075 B | ffprobe and full FFmpeg decode passed; 1.999983 s video, 2.026646 s audio |
+| Before first sample | 0 / 0 | 0 B | Empty; no media to recover |
+| After initial samples | 30 / 51 | 14,786 B | ffprobe failed; full decode rejected invalid data |
+| Steady-state checkpoint | 60 / 101 | 42,982 B | ffprobe failed; full decode rejected invalid data |
+| Finalize checkpoint | 120 / 201 | 675,075 B | Finalize returned `S_OK`; ffprobe and full decode passed |
+
+The finalization checkpoint reached the post-Finalize status before process
+termination. It therefore does **not** establish termination during an active
+Finalize call. The initial/steady abrupt-kill files were not recoverable by a
+simple rename in this experiment. These outcomes establish only behavior of
+this probe on this machine; they do not establish production MuxWriter behavior,
+fragmented MP4 recovery, or power-loss durability. Raw artifacts remain local
+and uncommitted.
+
+Next probe refinement should feed encoded H.264/AAC through the production
+`MuxWriter` composition, add a deterministic gate that proves the child is
+inside a Finalize call before supervisor termination, and record the encoder's
+actual hardware/software selection. Keep it excluded and isolated.
 
 ## M6.1 implementation status
 
@@ -154,10 +171,9 @@ journal writes and avoid storing private screen/audio content.
   Both CTest suites passed 479/479. Existing MSVC C4324 alignment-padding
   warnings appeared; no recovery-specific compiler warning was observed.
 
-This makes orphan handling safe, not crash recovery complete. The isolated
-M6.2 supervisor-driven synthetic MP4 crash probe is the next implementation
-step; the phases and measurements are specified above, but the executable has
-not yet been created or run.
+This makes orphan handling safe, not crash recovery complete. The initial
+isolated M6.2 probe has been built and run; production-path and fragmented MP4
+recovery remain future work.
 
 ## Acceptance requirements
 
