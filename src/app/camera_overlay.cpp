@@ -244,9 +244,7 @@ public:
                                             IMFSample* sample) override {
         std::lock_guard<std::mutex> owner_lock(owner_mutex_);
         if (FAILED(status)) {
-            if (owner_ && owner_->capture_generation_.load(std::memory_order_acquire) == generation_) {
-                owner_->capture_failed_.store(true, std::memory_order_release);
-                owner_->capture_requested_.store(false, std::memory_order_release);
+            if (owner_ && owner_->publish_capture_failure(generation_)) {
                 owner_->clear_latest_frame();
                 if (owner_->host_hwnd_) PostMessageW(owner_->host_hwnd_, WM_APP + 17, 0, 0);
             }
@@ -255,9 +253,7 @@ public:
             return S_OK;
         }
 
-        if (owner_ && sample && CameraOverlay::should_publish_sample(
-            owner_->capture_requested_.load(std::memory_order_acquire), generation_,
-            owner_->capture_generation_.load(std::memory_order_acquire))) {
+        if (owner_ && sample && owner_->capture_is_current(generation_)) {
             const ULONGLONG now = GetTickCount64();
             const int interval = owner_->capture_interval_ms_.load(std::memory_order_relaxed);
             if (CameraOverlay::should_process_preview_frame(now, last_processed_ms_, interval)) {
@@ -270,9 +266,7 @@ public:
         if ((flags & MF_SOURCE_READERF_ERROR) != 0) {
             const HRESULT error = MF_E_INVALIDREQUEST;
             terminal_status_.store(error, std::memory_order_release);
-            if (owner_ && owner_->capture_generation_.load(std::memory_order_acquire) == generation_) {
-                owner_->capture_failed_.store(true, std::memory_order_release);
-                owner_->capture_requested_.store(false, std::memory_order_release);
+            if (owner_ && owner_->publish_capture_failure(generation_)) {
                 owner_->clear_latest_frame();
                 if (owner_->host_hwnd_) PostMessageW(owner_->host_hwnd_, WM_APP + 17, 0, 0);
             }
@@ -282,9 +276,7 @@ public:
 
         std::lock_guard<std::mutex> lock(request_mutex_);
         if (stopping_ || !reader_ || !owner_ ||
-            !CameraOverlay::should_publish_sample(
-                owner_->capture_requested_.load(std::memory_order_acquire), generation_,
-                owner_->capture_generation_.load(std::memory_order_acquire))) {
+            !owner_->capture_is_current(generation_)) {
             return S_OK;
         }
 
@@ -293,10 +285,10 @@ public:
             nullptr, nullptr, nullptr, nullptr);
         if (FAILED(next)) {
             terminal_status_.store(next, std::memory_order_release);
-            owner_->capture_failed_.store(true, std::memory_order_release);
-            owner_->capture_requested_.store(false, std::memory_order_release);
-            owner_->clear_latest_frame();
-            if (owner_->host_hwnd_) PostMessageW(owner_->host_hwnd_, WM_APP + 17, 0, 0);
+            if (owner_->publish_capture_failure(generation_)) {
+                owner_->clear_latest_frame();
+                if (owner_->host_hwnd_) PostMessageW(owner_->host_hwnd_, WM_APP + 17, 0, 0);
+            }
             SetEvent(completion_event_);
         }
         return S_OK;
@@ -400,8 +392,8 @@ LRESULT CALLBACK CameraOverlay::HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPAR
     case WM_COMMAND:
         if (!self || HIWORD(wp) != BN_CLICKED) break;
         if (LOWORD(wp) == kOverlayToggleId) {
-            self->set_camera_enabled(self->capture_failed_.load(std::memory_order_acquire)
-                ? true : !self->camera_enabled_);
+            self->set_camera_enabled(self->capture_lifecycle_.snapshot().failed
+                ? true : !self->ui_state_.camera_enabled);
             return 0;
         }
         if (LOWORD(wp) == kOverlayMinimizeId) {
@@ -420,7 +412,7 @@ LRESULT CALLBACK CameraOverlay::HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPAR
         GetWindowTextW(draw->hwndItem, text, _countof(text));
         draw_overlay_control(draw->hDC, draw->rcItem, text,
             (draw->itemState & ODS_SELECTED) != 0,
-            draw->CtlID == kOverlayToggleId && self->camera_enabled_,
+            draw->CtlID == kOverlayToggleId && self->ui_state_.camera_enabled,
             (draw->itemState & ODS_HOTLIGHT) != 0,
             (draw->itemState & ODS_FOCUS) != 0);
         return TRUE;
@@ -428,9 +420,9 @@ LRESULT CALLBACK CameraOverlay::HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPAR
     case WM_APP + 17:
         if (self && self->toggle_button_) {
             SetWindowTextW(self->toggle_button_,
-                self->capture_failed_.load(std::memory_order_acquire)
+                self->capture_lifecycle_.snapshot().failed
                     ? L"Retry Camera"
-                    : (self->camera_enabled_ ? L"Camera Off" : L"Camera On"));
+                    : (self->ui_state_.camera_enabled ? L"Camera Off" : L"Camera On"));
             InvalidateRect(hwnd, nullptr, FALSE);
             if (self->overlay_tooltip_) {
                 TOOLINFOW tool{};
@@ -439,12 +431,17 @@ LRESULT CALLBACK CameraOverlay::HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPAR
                 tool.hwnd = hwnd;
                 tool.uId = reinterpret_cast<UINT_PTR>(self->toggle_button_);
                 tool.lpszText = const_cast<LPWSTR>(
-                    self->capture_failed_.load(std::memory_order_acquire)
+                    self->capture_lifecycle_.snapshot().failed
                         ? L"Retry camera access"
-                        : (self->camera_enabled_ ? L"Turn camera capture off"
+                        : (self->ui_state_.camera_enabled ? L"Turn camera capture off"
                                                  : L"Turn camera capture on"));
                 SendMessageW(self->overlay_tooltip_, TTM_UPDATETIPTEXTW, 0,
                              reinterpret_cast<LPARAM>(&tool));
+            }
+            if (wp != 0 && !self->capture_lifecycle_.snapshot().failed &&
+                self->ui_state_.visible && self->ui_state_.camera_enabled &&
+                !self->capture_lifecycle_.snapshot().worker_active) {
+                self->start_capture_worker();
             }
         }
         return 0;
@@ -516,7 +513,7 @@ LRESULT CALLBACK CameraOverlay::HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPAR
         RECT content_rc = rc;
         content_rc.top += ui::overlay_scale_for_dpi(kOverlayHeaderHeight, GetDpiForWindow(hwnd));
         const RECT action_rc = ui::overlay_camera_action_rect(content_rc);
-        if (self && self->camera_enabled_ && !self->has_latest_frame() &&
+        if (self && self->ui_state_.camera_enabled && !self->has_latest_frame() &&
             ui::point_in_rect(action_rc, x, y)) {
             self->open_camera_privacy_settings();
             return 0;
@@ -616,14 +613,14 @@ void CameraOverlay::draw_latest_frame(HDC hdc, const RECT& rc) {
         RECT txt = content_rc;
         const RECT action_rc = ui::overlay_camera_action_rect(content_rc);
         txt.bottom = content_rc.bottom;
-        const wchar_t* message = !camera_enabled_ ? L"Camera is off" :
-            (capture_failed_.load(std::memory_order_acquire)
+        const wchar_t* message = !ui_state_.camera_enabled ? L"Camera is off" :
+            (capture_lifecycle_.snapshot().failed
                 ? L"Camera unavailable" : L"Starting camera…");
         if (txt.bottom > txt.top) {
             DrawTextW(hdc, message, -1, &txt,
                       DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
-        if (camera_enabled_ && !capture_failed_.load(std::memory_order_acquire) &&
+        if (ui_state_.camera_enabled && !capture_lifecycle_.snapshot().failed &&
             action_rc.right > action_rc.left && action_rc.bottom > action_rc.top) {
             draw_camera_settings_action(hdc, action_rc);
         }
@@ -700,10 +697,7 @@ void CameraOverlay::open_camera_privacy_settings() {
 
 void CameraOverlay::capture_loop() {
     auto mark_failed = [this](uint64_t generation, HRESULT error, const wchar_t* stage) {
-        if (capture_generation_.load(std::memory_order_acquire) != generation ||
-            !capture_requested_.load(std::memory_order_acquire)) return;
-        capture_failed_.store(true, std::memory_order_release);
-        capture_requested_.store(false, std::memory_order_release);
+        if (!publish_capture_failure(generation)) return;
         clear_latest_frame();
         SR_LOG_WARN(L"CameraOverlay: %s failed: 0x%08X", stage, error);
         if (host_hwnd_) PostMessageW(host_hwnd_, WM_APP + 17, 0, 0);
@@ -754,8 +748,7 @@ void CameraOverlay::capture_loop() {
         CoTaskMemFree(devices);
         if (FAILED(hr) || !source) return FAILED(hr) ? hr : MF_E_NOT_FOUND;
 
-        if (!capture_requested_.load(std::memory_order_acquire) ||
-            capture_generation_.load(std::memory_order_acquire) != generation) {
+        if (!capture_is_current(generation)) {
             source->Shutdown();
             return S_FALSE;
         }
@@ -824,8 +817,7 @@ void CameraOverlay::capture_loop() {
         callback->set_format(width, height, stride);
         callback->set_reader(reader.Get());
 
-        if (!capture_requested_.load(std::memory_order_acquire) ||
-            capture_generation_.load(std::memory_order_acquire) != generation) {
+        if (!capture_is_current(generation)) {
             callback->set_reader(nullptr);
             reader.Reset();
             source->Shutdown();
@@ -839,8 +831,7 @@ void CameraOverlay::capture_loop() {
         }
         hr = callback->begin_read();
         if (FAILED(hr)) {
-            if (!capture_requested_.load(std::memory_order_acquire) ||
-                capture_generation_.load(std::memory_order_acquire) != generation) {
+            if (!capture_is_current(generation)) {
                 WaitForSingleObject(callback->completion_event(), INFINITE);
             }
             callback->detach_owner();
@@ -857,8 +848,7 @@ void CameraOverlay::capture_loop() {
 
         // A stop during initialization is remembered. Flush cancels the outstanding
         // asynchronous read and OnFlush is the ownership boundary before teardown.
-        if (!capture_requested_.load(std::memory_order_acquire) ||
-            capture_generation_.load(std::memory_order_acquire) != generation) {
+        if (!capture_is_current(generation)) {
             callback->request_stop();
         }
         WaitForSingleObject(callback->completion_event(), INFINITE);
@@ -878,24 +868,26 @@ void CameraOverlay::capture_loop() {
         return terminal;
     };
 
-    while (!shutting_down_.load(std::memory_order_acquire) &&
-           capture_requested_.load(std::memory_order_acquire)) {
-        const uint64_t generation = capture_generation_.load(std::memory_order_acquire);
+    for (;;) {
+        const auto before = capture_lifecycle_.snapshot();
+        if (before.shutting_down || !before.requested) break;
+        const uint64_t generation = before.generation;
         clear_latest_frame();
         const HRESULT hr = run_generation(generation);
-        const bool requested = capture_requested_.load(std::memory_order_acquire);
-        const uint64_t current_generation = capture_generation_.load(std::memory_order_acquire);
-        if (requested && current_generation != generation) {
+        const auto after = capture_lifecycle_.snapshot();
+        if (after.requested && after.generation != generation) {
             continue; // A rapid toggle or profile change requests a clean re-open.
         }
-        if (FAILED(hr) && requested) {
+        if (FAILED(hr) && after.requested) {
             mark_failed(generation, hr, L"camera capture");
         }
-        if (!requested || FAILED(hr) || hr == S_FALSE) break;
+        if (!after.requested || FAILED(hr) || hr == S_FALSE) break;
     }
 
-    capture_worker_active_.store(false, std::memory_order_release);
-    if (host_hwnd_) PostMessageW(host_hwnd_, WM_APP + 17, 0, 0);
+    const bool reconcile_requested_start = capture_lifecycle_.worker_finished();
+    // The UI thread reconciles a start request that raced with worker exit.
+    if (host_hwnd_) PostMessageW(host_hwnd_, WM_APP + 17,
+                                 reconcile_requested_start ? 1 : 0, 0);
 }
 
 void CameraOverlay::process_camera_sample(IMFSample* sample,
@@ -906,8 +898,7 @@ void CameraOverlay::process_camera_sample(IMFSample* sample,
                                           LONG default_stride,
                                           std::vector<uint8_t>& reusable_frame) {
     if (!sample || width == 0 || height == 0 || width > 4096 || height > 2160 ||
-        capture_generation_.load(std::memory_order_acquire) != generation ||
-        !capture_requested_.load(std::memory_order_acquire)) return;
+        !capture_is_current(generation)) return;
 
     const size_t row_bytes = static_cast<size_t>(width) * 4u;
     if (height > (SIZE_MAX / row_bytes)) return;
@@ -965,13 +956,11 @@ void CameraOverlay::process_camera_sample(IMFSample* sample,
         }
     }
 
-    if (!copied || capture_generation_.load(std::memory_order_acquire) != generation ||
-        !capture_requested_.load(std::memory_order_acquire)) return;
+    if (!copied || !capture_is_current(generation)) return;
 
     {
         std::lock_guard<std::mutex> lock(frame_mutex_);
-        if (capture_generation_.load(std::memory_order_acquire) != generation ||
-            !capture_requested_.load(std::memory_order_acquire)) return;
+        if (!capture_is_current(generation)) return;
         latest_frame_.swap(reusable_frame);
         frame_width_ = width;
         frame_height_ = height;
@@ -1099,7 +1088,7 @@ void CameraOverlay::ensure_overlay_window(HWND owner) {
 void CameraOverlay::show(HWND owner) {
     ensure_overlay_window(owner);
     if (!host_hwnd_) return;
-    overlay_visible_ = true;
+    ui_state_.shown();
     ShowWindow(host_hwnd_, SW_SHOWNOACTIVATE);
     SetWindowPos(host_hwnd_, HWND_TOPMOST, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
@@ -1107,35 +1096,31 @@ void CameraOverlay::show(HWND owner) {
     resize_capture_to_client();
     on_battery_.store(detect_on_battery(), std::memory_order_relaxed);
     apply_preview_tuning();
-    if (camera_enabled_) start_capture_worker();
+    if (ui_state_.camera_enabled) start_capture_worker();
     if (toggle_button_) SetWindowTextW(toggle_button_,
-        capture_failed_.load(std::memory_order_acquire) ? L"Retry Camera" :
-        (camera_enabled_ ? L"Camera Off" : L"Camera On"));
+        capture_lifecycle_.snapshot().failed ? L"Retry Camera" :
+        (ui_state_.camera_enabled ? L"Camera Off" : L"Camera On"));
 }
 
 void CameraOverlay::set_camera_enabled(bool enabled) {
     if (enabled) {
-        const bool retrying = capture_failed_.exchange(false, std::memory_order_acq_rel);
-        camera_enabled_ = true;
-        if (!overlay_visible_) show(owner_);
-        else if (retrying) {
-            capture_requested_.store(true, std::memory_order_release);
-            restart_capture_worker();
-        } else start_capture_worker();
+        ui_state_.camera_enabled = true;
+        if (!ui_state_.visible) show(owner_);
+        else start_capture_worker();
     } else {
-        camera_enabled_ = false;
+        ui_state_.camera_enabled = false;
         request_capture_stop(true);
     }
     if (toggle_button_) SetWindowTextW(toggle_button_,
-        capture_failed_.load(std::memory_order_acquire) ? L"Retry Camera" :
-        (camera_enabled_ ? L"Camera Off" : L"Camera On"));
+        capture_lifecycle_.snapshot().failed ? L"Retry Camera" :
+        (ui_state_.camera_enabled ? L"Camera Off" : L"Camera On"));
     if (overlay_tooltip_ && toggle_button_) {
         TOOLINFOW tool{};
         tool.cbSize = sizeof(tool);
         tool.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
         tool.hwnd = host_hwnd_;
         tool.uId = reinterpret_cast<UINT_PTR>(toggle_button_);
-        tool.lpszText = const_cast<LPWSTR>(camera_enabled_
+        tool.lpszText = const_cast<LPWSTR>(ui_state_.camera_enabled
             ? L"Turn camera capture off" : L"Turn camera capture on");
         SendMessageW(overlay_tooltip_, TTM_UPDATETIPTEXTW, 0,
                      reinterpret_cast<LPARAM>(&tool));
@@ -1143,17 +1128,32 @@ void CameraOverlay::set_camera_enabled(bool enabled) {
     if (host_hwnd_) InvalidateRect(host_hwnd_, nullptr, FALSE);
 }
 
+void CameraOverlay::handle_main_camera_button(HWND owner) {
+    switch (ui_state_.main_action()) {
+    case CameraOverlayUiState::MainAction::Restore:
+        show(owner); // Keep the previous On/Off preference after minimizing.
+        break;
+    case CameraOverlayUiState::MainAction::OpenAndEnable:
+        ensure_overlay_window(owner);
+        ui_state_.camera_enabled = true;
+        show(owner);
+        break;
+    case CameraOverlayUiState::MainAction::ToggleCamera:
+        set_camera_enabled(capture_failed() || !ui_state_.camera_enabled);
+        break;
+    }
+}
+
 void CameraOverlay::minimize_overlay() {
-    if (!host_hwnd_ || !overlay_visible_) return;
-    overlay_visible_ = false;
+    if (!host_hwnd_ || !ui_state_.visible) return;
+    ui_state_.minimize();
     ShowWindow(host_hwnd_, SW_HIDE);
     request_capture_stop(true); // Keep the camera preference; reacquire on restore.
     release_paint_buffer();
 }
 
 void CameraOverlay::close_overlay() {
-    camera_enabled_ = false;
-    overlay_visible_ = false;
+    ui_state_.close();
     request_capture_stop(true);
     if (host_hwnd_) ShowWindow(host_hwnd_, SW_HIDE);
     release_paint_buffer();
@@ -1210,8 +1210,7 @@ void CameraOverlay::clear_latest_frame() {
 }
 
 void CameraOverlay::request_capture_stop(bool clear_frame) {
-    capture_requested_.store(false, std::memory_order_release);
-    capture_generation_.fetch_add(1, std::memory_order_acq_rel);
+    capture_lifecycle_.request_stop();
     CameraReadCallback* callback = nullptr;
     {
         std::lock_guard<std::mutex> lock(reader_mutex_);
@@ -1228,27 +1227,30 @@ void CameraOverlay::request_capture_stop(bool clear_frame) {
 }
 
 void CameraOverlay::start_capture_worker() {
-    if (shutting_down_.load(std::memory_order_acquire) ||
-        !should_capture(overlay_visible_, camera_enabled_)) return;
-    capture_requested_.store(true, std::memory_order_release);
-    if (capture_worker_active_.load(std::memory_order_acquire)) return;
-    if (capture_thread_.joinable()) capture_thread_.join(); // Worker already published inactive.
-    capture_failed_.store(false, std::memory_order_release);
-    capture_generation_.fetch_add(1, std::memory_order_acq_rel);
-    capture_worker_active_.store(true, std::memory_order_release);
+    if (!should_capture(ui_state_.visible, ui_state_.camera_enabled) ||
+        !capture_lifecycle_.request_start()) return;
+    if (capture_thread_.joinable()) capture_thread_.join(); // Prior worker published inactive under the same state lock.
     try {
         capture_thread_ = std::thread(&CameraOverlay::capture_loop, this);
     } catch (...) {
-        capture_worker_active_.store(false, std::memory_order_release);
-        capture_requested_.store(false, std::memory_order_release);
-        capture_failed_.store(true, std::memory_order_release);
+        capture_lifecycle_.worker_launch_failed();
         SR_LOG_ERROR(L"CameraOverlay: could not start capture worker");
     }
 }
 
+bool CameraOverlay::publish_capture_failure(uint64_t generation) {
+    return capture_lifecycle_.publish_failure(generation);
+}
+
+bool CameraOverlay::capture_is_current(uint64_t generation) const {
+    const auto state = capture_lifecycle_.snapshot();
+    return should_publish_sample(state.requested, generation, state.generation);
+}
+
 void CameraOverlay::restart_capture_worker() {
-    if (!capture_requested_.load(std::memory_order_acquire)) return;
-    capture_generation_.fetch_add(1, std::memory_order_acq_rel);
+    const auto before = capture_lifecycle_.snapshot();
+    if (!before.requested) return;
+    capture_lifecycle_.restart_requested();
     clear_latest_frame();
     request_overlay_repaint();
     CameraReadCallback* callback = nullptr;
@@ -1261,7 +1263,7 @@ void CameraOverlay::restart_capture_worker() {
         const HRESULT hr = callback->request_stop();
         if (FAILED(hr)) SR_LOG_WARN(L"CameraOverlay: profile-change flush failed: 0x%08X", hr);
         callback->Release();
-    } else if (!capture_worker_active_.load(std::memory_order_acquire)) {
+    } else if (!capture_lifecycle_.snapshot().worker_active) {
         start_capture_worker();
     }
 }
@@ -1271,19 +1273,18 @@ void CameraOverlay::set_high_quality(bool enabled) {
     if (previous == enabled) return;
     preview_tuning_applied_ = false;
     apply_preview_tuning();
-    if (camera_enabled_ && overlay_visible_) restart_capture_worker();
+    if (ui_state_.camera_enabled && ui_state_.visible) restart_capture_worker();
 }
 
 void CameraOverlay::refresh_power_profile() {
-    if (!camera_enabled_ || !overlay_visible_) return;
+    if (!ui_state_.camera_enabled || !ui_state_.visible) return;
     on_battery_.store(detect_on_battery(), std::memory_order_relaxed);
     apply_preview_tuning();
 }
 
 void CameraOverlay::stop() {
-    shutting_down_.store(true, std::memory_order_release);
-    camera_enabled_ = false;
-    overlay_visible_ = false;
+    capture_lifecycle_.shutdown();
+    ui_state_.close();
     request_capture_stop(true);
     if (capture_thread_.joinable()) capture_thread_.join();
     {

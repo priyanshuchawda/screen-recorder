@@ -917,13 +917,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             break;
 
         case ID_BTN_CAMERA:
-            if (!g_camera_overlay.is_visible()) {
-                g_camera_overlay.set_camera_enabled(true);
-            } else if (g_camera_overlay.capture_failed()) {
-                g_camera_overlay.set_camera_enabled(true);
-            } else {
-                g_camera_overlay.set_camera_enabled(!g_camera_overlay.camera_enabled());
-            }
+            g_camera_overlay.handle_main_camera_button(hwnd);
             UpdateUI();
             break;
 

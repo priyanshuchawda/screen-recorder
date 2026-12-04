@@ -12,6 +12,91 @@ struct IMFSample;
 
 namespace sr {
 
+// UI intent is separate from the worker's actual capture lifecycle. This small
+// state machine is also exercised by tests so restoring a minimized overlay
+// cannot accidentally turn the camera on.
+struct CameraOverlayUiState {
+    enum class MainAction { ToggleCamera, Restore, OpenAndEnable };
+
+    bool visible = false;
+    bool camera_enabled = false;
+    bool minimized = false;
+
+    void shown() noexcept { visible = true; minimized = false; }
+    void minimize() noexcept { visible = false; minimized = true; }
+    void close() noexcept { visible = false; minimized = false; camera_enabled = false; }
+    MainAction main_action() const noexcept {
+        if (visible) return MainAction::ToggleCamera;
+        return minimized ? MainAction::Restore : MainAction::OpenAndEnable;
+    }
+};
+
+class CameraCaptureLifecycle {
+public:
+    struct Snapshot {
+        bool requested = false;
+        bool worker_active = false;
+        bool failed = false;
+        bool shutting_down = false;
+        uint64_t generation = 0;
+    };
+
+    Snapshot snapshot() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return state_;
+    }
+    bool request_start() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (state_.shutting_down) return false;
+        if (!state_.requested) {
+            state_.requested = true;
+            ++state_.generation;
+        }
+        state_.failed = false;
+        if (state_.worker_active) return false;
+        state_.worker_active = true;
+        return true;
+    }
+    void request_stop() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        state_.requested = false;
+        ++state_.generation;
+    }
+    void restart_requested() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (state_.requested && !state_.shutting_down) ++state_.generation;
+    }
+    bool publish_failure(uint64_t generation) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (state_.generation != generation || !state_.requested || state_.shutting_down)
+            return false;
+        state_.failed = true;
+        state_.requested = false;
+        return true;
+    }
+    void worker_launch_failed() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        state_.worker_active = false;
+        state_.requested = false;
+        state_.failed = true;
+    }
+    bool worker_finished() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        state_.worker_active = false;
+        return state_.requested && !state_.failed && !state_.shutting_down;
+    }
+    void shutdown() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        state_.shutting_down = true;
+        state_.requested = false;
+        ++state_.generation;
+    }
+
+private:
+    mutable std::mutex mutex_;
+    Snapshot state_;
+};
+
 class CameraOverlay {
 public:
     CameraOverlay() = default;
@@ -20,16 +105,17 @@ public:
     bool start(HWND owner);
     void show(HWND owner);
     void set_camera_enabled(bool enabled);
+    void handle_main_camera_button(HWND owner);
     void minimize_overlay();
     void close_overlay();
     void stop();
     void refresh_power_profile();
     void set_high_quality(bool enabled);
 
-    bool is_running() const { return camera_enabled_; }
-    bool is_visible() const { return overlay_visible_; }
-    bool camera_enabled() const { return camera_enabled_; }
-    bool capture_failed() const { return capture_failed_.load(std::memory_order_acquire); }
+    bool is_running() const { return ui_state_.camera_enabled; }
+    bool is_visible() const { return ui_state_.visible; }
+    bool camera_enabled() const { return ui_state_.camera_enabled; }
+    bool capture_failed() const { return capture_lifecycle_.snapshot().failed; }
     static constexpr bool should_capture(bool overlay_visible, bool camera_enabled) noexcept {
         return overlay_visible && camera_enabled;
     }
@@ -132,6 +218,8 @@ private:
     void request_capture_stop(bool clear_frame);
     void start_capture_worker();
     void restart_capture_worker();
+    bool publish_capture_failure(uint64_t generation);
+    bool capture_is_current(uint64_t generation) const;
     void clear_latest_frame();
     void request_overlay_repaint();
     void ensure_overlay_window(HWND owner);
@@ -146,12 +234,8 @@ private:
     HWND host_hwnd_ = nullptr;
 
     std::thread capture_thread_;
-    std::atomic<bool> capture_requested_{ false };
-    std::atomic<bool> capture_worker_active_{ false };
-    std::atomic<bool> capture_failed_{ false };
+    CameraCaptureLifecycle capture_lifecycle_;
     std::atomic<bool> repaint_pending_{ false };
-    std::atomic<bool> shutting_down_{ false };
-    std::atomic<uint64_t> capture_generation_{ 0 };
     std::atomic<int>  capture_interval_ms_{ 16 };
     std::atomic<bool> high_quality_{ false };
 
@@ -173,8 +257,7 @@ private:
     UINT32 frame_height_ = 0;
 
     bool running_   = false; // Overlay window exists and has been initialized.
-    bool overlay_visible_ = false;
-    bool camera_enabled_ = false; // Runtime preference, separate from startup settings.
+    CameraOverlayUiState ui_state_;
     std::atomic<bool> on_battery_{ false };
     bool preview_tuning_applied_ = false;
     bool preview_tuning_on_battery_ = false;
