@@ -6,6 +6,10 @@ param(
     [switch] $WithAudio,
     [switch] $WithMarkers,
     [switch] $LiveIncremental,
+    [switch] $SparseAdaptive,
+    [switch] $FloatAudio32,
+    [ValidateRange(0, 1000000)] [int] $PauseAtMilliseconds = 0,
+    [ValidateRange(0, 1000000)] [int] $PauseDurationMilliseconds = 0,
     [switch] $ExpectNaturalExit,
     [ValidateRange(1, 120)] [int] $CheckpointTimeoutSeconds = 30
 )
@@ -39,6 +43,13 @@ $start.RedirectStandardOutput = $true
 $start.RedirectStandardError = $true
 if ($LiveIncremental) {
     $probeArguments = @('--refresh-ms', '17', $partial, '--fragmented-live')
+    if ($SparseAdaptive) { $probeArguments += '--fragmented-live-sparse' }
+    if ($FloatAudio32) { $probeArguments += '--fragmented-live-float32' }
+    if ($PauseDurationMilliseconds -gt 0) {
+        if ($PauseAtMilliseconds -le 0) { throw 'PauseDurationMilliseconds requires PauseAtMilliseconds.' }
+        $probeArguments += @('--pause-at-ms', [string]$PauseAtMilliseconds,
+            '--pause-duration-ms', [string]$PauseDurationMilliseconds)
+    }
 } elseif ($WithMarkers) {
     $probeArguments = @('--refresh-ms', '17', $partial, '--fragmented-av-markers')
 } elseif ($WithAudio) {
@@ -203,6 +214,10 @@ $report = [ordered]@{
     audio_enabled = [bool]($WithAudio -or $WithMarkers -or $LiveIncremental)
     marker_mode = [bool]($WithMarkers -or $LiveIncremental)
     live_incremental = [bool]$LiveIncremental
+    sparse_adaptive = [bool]$SparseAdaptive
+    float_audio_32 = [bool]$FloatAudio32
+    pause_at_milliseconds = $PauseAtMilliseconds
+    pause_duration_milliseconds = $PauseDurationMilliseconds
     expected_natural_exit = [bool]$ExpectNaturalExit
     checkpoint_observed = $checkpointObserved
     checkpoint_timed_out = $checkpointTimedOut

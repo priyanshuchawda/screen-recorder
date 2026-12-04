@@ -394,3 +394,29 @@ behavior, or a worst-case lost-tail bound. Original crash artifacts and
 verification copies are preserved locally under
 `_diagnostics/M6-fragmented-live-20261204`. Debug and Release regression suites
 both passed 480/480 after the probe changes.
+
+### M6.4.1 integration-readiness update — 2026-12-04
+
+The probe has been refactored to use the production bounded queue and
+asynchronous writer templates. It now validates allocated buffer capacity as
+well as payload bytes, retains capacity until the worker releases its sample,
+and reports a synchronized accounting snapshot. Production float32 audio,
+sparse adaptive-like video, marker content, and pause/resume media-clock
+continuity passed focused synthetic checks. Sparse keyframe gaps of about
+3.9–4.9 seconds were observed and remain an open seekability issue.
+
+A read-only recovery-copy prototype accepts only a complete initialization
+section followed by contiguous `moof`/`mdat` pairs whose referenced sample
+ranges fit within each `mdat`. It writes a separate copy, preserves the source,
+and verifies the recovered copy with packet timestamp checks and full decode.
+The 660-frame crash artifact recovered as 34 complete fragments and decoded
+successfully. A 15-frame startup checkpoint was not recoverable; a 60-frame
+checkpoint was playable. These two checkpoints bracket this specific run only,
+not a general startup guarantee.
+
+The probe remains excluded from the desktop product. Conventional MP4 remains
+the production format until broader integration and crash-injection validation
+passes. See `M6_FRAGMENTED_VIDEO_CRASH_PROOF_2026-12-04.md` for measurements,
+artifact hashes, test details, and scope limitations. The prior 480/480 full
+suite results predate the latest refactor; record final rerun results after
+validation.

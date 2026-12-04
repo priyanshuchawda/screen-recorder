@@ -248,3 +248,67 @@ safety, a maximum lost-tail guarantee, pause/resume behavior, or production
 `MuxWriter` integration. Keep conventional MP4 in production pending separate
 integration and crash-injection validation. Local Debug and Release suites
 passed 480/480 each after the probe changes.
+
+## M6.4.1 integration-readiness addendum — 2026-12-04
+
+The live probe now routes encoded media through the production
+`AsyncMediaWriter` and `BoundedMediaQueue` templates. It accounts for both
+payload length and allocated media-buffer capacity, reports accepted/written/
+failed/rejected/discarded counts, and snapshots queue statistics after the
+producer/worker synchronization boundary. Reorder sorting uses a strict
+ordering for equal PTS values. A sample remains charged against queue capacity
+until the writer callback releases its sample reference. The production
+`MuxWriter` and default conventional MP4 path remain unchanged.
+
+The updated Release probe SHA-256 is
+`77063d7a5df65847c3444de8c2e165290fc32c0407a7e016687e49da2e364e57`.
+Synthetic checks used the production 48 kHz stereo float32 PCM subtype, dense
+and sparse adaptive-like frame schedules, five decoded visual/audio markers,
+and a 1.2-second wall-time pause at five seconds on the media timeline. The
+pause did not create a 1.2-second media timestamp gap. The orderly float32
+control fully decoded and reported 708 H.264 packets and 563 AAC packets. The
+pause/sparse output also fully decoded; its five marker onsets were present and
+the largest measured audio-minus-video offset was 16 ms. Since sparse video
+frame quantization makes the marker detector's uncertainty exceed 40 ms in
+that trial, treat this as feasibility evidence, not a formal 40 ms acceptance
+measurement.
+
+Sparse adaptive-like output had keyframes at approximately 0, 4.867, and
+8.765 seconds, giving observed gaps of 4.867 and 3.898 seconds. Thus the
+current frame-count GOP does not ensure short media-time keyframe spacing when
+few video samples are submitted. This remains a seekability/recovery concern;
+no keyframe policy was changed in this experiment.
+
+The read-only recovery-copy tool validates the initialization boxes and each
+fragment's `moof` track/run sample ranges against the following `mdat`, then
+copies only the contiguous complete prefix to a new path. It never modifies
+the partial source and refuses to overwrite an existing output. The 660-frame
+crash artifact retained all 34 complete fragments; the copied prefix contained
+1,159 packets and passed monotonic packet timestamp checks and full software
+decode (exit 0). The source SHA-256 before/after was
+`bc9c072a54b8690913352962e8af1de50a25037588ee3cf10209be2ac04b21b9`.
+Three parser regression tests cover in-range sample references, out-of-range
+references, and stopping at an incomplete trailing top-level box.
+
+Startup checkpoints with the same probe showed that 15 submitted video frames
+still left only an 83-byte non-playable prefix without `moov`, while at 60
+frames a 65,557-byte prefix already contained initialization metadata and 38
+decodable H.264 packets plus 30 AAC packets. The first recoverable point is
+therefore only bracketed between these checkpoints for this run; it is not a
+general startup guarantee. Full decode passed at frame 60.
+
+The updated probes, parser and tests do not enable fragmented MP4 in the
+desktop application. Raw recordings and JSON reports remain outside Git in
+`_diagnostics/M6-integration-readiness-20261204`. Production integration,
+arbitrary-time process-crash recovery, and power-loss durability remain
+unproven. The prior 480/480 full test result predates the latest probe refactor;
+the final local rerun passed 480/480 in both Debug and Release on 2026-12-04.
+The three recovery-parser unit tests also pass. Whole-project Release and Debug
+builds succeeded; the new probe target built in both configurations. MSVC
+reported existing C4324 alignment-padding warnings from `bounded_queue.h`.
+The Release desktop executable built from source checkpoint
+`6b8628e497a0231c9cb84e265ed6c94c2bcec4b6` has SHA-256
+`171ee3796a7955acfbf253c3ca652027170c3214891190fd5b6b145b5c8b012b`.
+The existing Desktop shortcut was verified against this executable; this
+build/shortcut step does not install the application or enable fragmented
+production muxing.
