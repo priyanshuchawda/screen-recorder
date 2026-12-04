@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -40,6 +41,7 @@ struct InputFrame {
     uint8_t luma = 64;
     std::string phase;
     uint32_t ordinal = 0;
+    bool av_marker = false;
 };
 
 struct EncodedFrame {
@@ -53,6 +55,7 @@ struct MuxEvent {
 };
 
 HRESULT create_silence_sample(int64_t pts, ComPtr<IMFSample>& sample);
+HRESULT create_marker_audio_sample(int64_t pts, ComPtr<IMFSample>& sample);
 
 bool extract_h264_sequence_header(IMFSample* sample, std::vector<BYTE>& header) {
     if (!sample) return false;
@@ -99,6 +102,7 @@ HRESULT write_fragmented_media(const std::wstring& path,
                                     const std::vector<EncodedFrame>& frames,
                                     bool use_existing_sink_stream,
                                     bool include_audio,
+                                    bool av_markers,
                                     uint32_t checkpoint_after_video_written,
                                     const std::wstring& checkpoint_marker,
                                     const std::wstring& checkpoint_status) {
@@ -167,7 +171,8 @@ HRESULT write_fragmented_media(const std::wstring& path,
     if (include_audio) {
         for (int64_t pts = 0; pts < kTotalDuration; pts += 100'000) {
             ComPtr<IMFSample> audio;
-            hr = create_silence_sample(pts, audio);
+            hr = av_markers ? create_marker_audio_sample(pts, audio)
+                            : create_silence_sample(pts, audio);
             if (FAILED(hr)) return hr;
             events.push_back({pts, false, std::move(audio)});
         }
@@ -289,6 +294,16 @@ std::vector<InputFrame> make_schedule(uint32_t refresh_ms) {
     append_rapid(8 * kTicksPerSecond, 9 * kTicksPerSecond, "rapid_b", 3);
     append_periodic(9 * kTicksPerSecond, kTotalDuration, 112, "static_c");
 
+    // Full-frame flash markers at 2, 4, 6, 8, and 10 seconds, each lasting
+    // 100 ms. Audio marker blocks use the same media intervals.
+    for (auto& frame : frames) {
+        const int64_t marker_index = frame.pts / (2 * kTicksPerSecond);
+        const int64_t marker_begin = marker_index * 2 * kTicksPerSecond;
+        frame.av_marker = marker_index >= 1 && marker_index <= 5 &&
+                          frame.pts >= marker_begin &&
+                          frame.pts < marker_begin + 1'000'000;
+    }
+
     std::sort(frames.begin(), frames.end(), [](const auto& lhs, const auto& rhs) {
         return lhs.pts < rhs.pts;
     });
@@ -340,6 +355,10 @@ HRESULT create_nv12_texture(ID3D11Device* device, ID3D11DeviceContext* context,
             }
         }
     }
+    if (frame.av_marker) {
+        std::fill(pixels.begin(), pixels.begin() + static_cast<ptrdiff_t>(y_bytes),
+                  static_cast<uint8_t>(235));
+    }
     context->UpdateSubresource(texture.Get(), 0, nullptr, pixels.data(), kWidth,
                                static_cast<UINT>(pixels.size()));
     return S_OK;
@@ -362,6 +381,38 @@ HRESULT create_silence_sample(int64_t pts, ComPtr<IMFSample>& sample) {
     if (SUCCEEDED(hr)) hr = sample->AddBuffer(buffer.Get());
     if (SUCCEEDED(hr)) hr = sample->SetSampleTime(pts);
     if (SUCCEEDED(hr)) hr = sample->SetSampleDuration(100'000); // 10 ms
+    return hr;
+}
+
+HRESULT create_marker_audio_sample(int64_t pts, ComPtr<IMFSample>& sample) {
+    constexpr DWORD bytes = kAudioBlockFrames * 2 * sizeof(int16_t);
+    constexpr int64_t marker_period = 2 * kTicksPerSecond;
+    const int64_t marker_index = pts / marker_period;
+    const bool tone = marker_index >= 1 && marker_index <= 5 &&
+                      pts >= marker_index * marker_period &&
+                      pts < marker_index * marker_period + 1'000'000;
+    ComPtr<IMFMediaBuffer> buffer;
+    HRESULT hr = MFCreateMemoryBuffer(bytes, &buffer);
+    if (FAILED(hr)) return hr;
+    BYTE* data = nullptr;
+    hr = buffer->Lock(&data, nullptr, nullptr);
+    if (FAILED(hr) || !data) return FAILED(hr) ? hr : E_POINTER;
+    auto* samples = reinterpret_cast<int16_t*>(data);
+    for (uint32_t i = 0; i < kAudioBlockFrames; ++i) {
+        const int64_t first_frame = pts * kAudioRate / kTicksPerSecond;
+        const double phase = 2.0 * 3.14159265358979323846 * 1000.0 *
+                             static_cast<double>(first_frame + i) / kAudioRate;
+        const int16_t value = tone ? static_cast<int16_t>(std::sin(phase) * 12000.0) : 0;
+        samples[2 * i] = value;
+        samples[2 * i + 1] = value;
+    }
+    const HRESULT unlock_hr = buffer->Unlock();
+    const HRESULT length_hr = SUCCEEDED(unlock_hr) ? buffer->SetCurrentLength(bytes) : unlock_hr;
+    if (FAILED(length_hr)) return length_hr;
+    hr = MFCreateSample(&sample);
+    if (SUCCEEDED(hr)) hr = sample->AddBuffer(buffer.Get());
+    if (SUCCEEDED(hr)) hr = sample->SetSampleTime(pts);
+    if (SUCCEEDED(hr)) hr = sample->SetSampleDuration(100'000);
     return hr;
 }
 
@@ -408,12 +459,13 @@ int wmain(int argc, wchar_t** argv) {
     std::wstring checkpoint_status;
     bool fragmented_video_only = false;
     bool fragmented_with_audio = false;
+    bool fragmented_av_markers = false;
     bool use_existing_sink_stream = false;
     if (argc < 4 || wcscmp(argv[1], L"--refresh-ms") != 0) {
         std::wcerr << L"Usage: vfr_feasibility_probe.exe --refresh-ms 17|250|500|1000|2000 <output.mp4> "
                       L"[--checkpoint-after-video-written N --checkpoint-marker PATH --checkpoint-status PATH] "
                       L"[--fragmented-video-only] [--fragmented-existing-track] "
-                      L"[--fragmented-with-audio]\n";
+                      L"[--fragmented-with-audio] [--fragmented-av-markers]\n";
         return 2;
     }
     for (int arg = 4; arg < argc;) {
@@ -438,6 +490,10 @@ int wmain(int argc, wchar_t** argv) {
         } else if (wcscmp(argv[arg], L"--fragmented-with-audio") == 0) {
             fragmented_video_only = true;
             fragmented_with_audio = true;
+        } else if (wcscmp(argv[arg], L"--fragmented-av-markers") == 0) {
+            fragmented_video_only = true;
+            fragmented_with_audio = true;
+            fragmented_av_markers = true;
             use_existing_sink_stream = true;
             ++arg;
         } else return 2;
@@ -646,7 +702,8 @@ int wmain(int argc, wchar_t** argv) {
                    << L" bytes=" << fragmented_sequence_header.size() << L"\n";
         const HRESULT fragment_hr = write_fragmented_media(
             output_path, negotiated_output_type.Get(), fragmented_sequence_header, encoded,
-            use_existing_sink_stream, fragmented_with_audio, checkpoint_after_video_written,
+            use_existing_sink_stream, fragmented_with_audio, fragmented_av_markers,
+            checkpoint_after_video_written,
             checkpoint_marker, checkpoint_status);
         if (FAILED(fragment_hr)) {
             std::wcerr << L"Fragmented media sink failed: 0x" << std::hex

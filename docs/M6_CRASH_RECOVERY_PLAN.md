@@ -1,14 +1,13 @@
 # M6 Crash Recovery and Recording Durability Plan
 
 Status: M6.1 orphan handling is implemented and locally validated. M6.2 direct
-Sink Writer and production Quick Sync plus MuxWriter conventional MP4 baselines
-are exercised. Both tested abrupt pre-finalization partials lack required MP4
-initialization metadata and are not playable by FFmpeg. The native fragmented
-sink now finalizes when supplied actual Quick Sync SPS/PPS extracted from its
-first encoded sample, but the Sink Writer adapter emits an extra empty video
-track and no pre-finalize byte-stream length was observed. Crash recovery and
-pre-finalize fragment availability remain unproven. Normal/CFR remains the
-default and adaptive recording remains opt-in.
+Sink Writer and production Quick Sync plus MuxWriter conventional MP4 crash
+baselines are established. The isolated native fragmented sink has since
+produced fully decodable H.264/AAC crash prefixes at four synthetic checkpoints,
+with five decoded A/V marker pairs under 40 ms in a separate marker-prefix run.
+This remains experimental and does not exercise production `MuxWriter` live
+incremental output. Normal/CFR remains the default and adaptive recording
+remains opt-in.
 
 ## Goal
 
@@ -322,3 +321,24 @@ been established by the M5.9 AC pair.
 - [`MFCreateFMPEG4MediaSink`](https://learn.microsoft.com/en-us/windows/win32/api/mfidl/nf-mfidl-mfcreatefmpeg4mediasink): creates a fragmented MP4 media sink; the provided byte stream must support writing and seeking.
 - [`IMFSinkWriter::Finalize`](https://learn.microsoft.com/en-us/windows/win32/api/mfreadwrite/nf-mfreadwrite-imfsinkwriter-finalize): completes Sink Writer operations; without finalization, required file headers may be missing.
 - [`MFCreateSinkWriterFromURL`](https://learn.microsoft.com/en-us/windows/win32/api/mfreadwrite/nf-mfreadwrite-mfcreatesinkwriterfromurl): documents file URL and byte-stream creation behavior for the existing writer family.
+
+## M6.3.2 bounded recovery characterization — 2026-12-04
+
+This result supersedes the earlier “no pre-finalize availability” conclusion
+for the corrected H.264/AAC probe. The probe uses the fragmented sink's
+already-created tracks (without adding a duplicate stream) and the
+Quick Sync encoder-provided SPS/PPS. At 120, 330, 420, and 660 submitted video
+frames, the supervisor observed the requested checkpoint and terminated the
+isolated child before `Finalize`. All four verification copies had `moov`,
+6/17/21/34 complete fragment pairs, monotonic packet timestamps, and full-decode
+exit 0. At the first 120-frame checkpoint, initialization and decodable media
+were already visible. This is specific to this probe configuration; it
+supersedes the earlier video-only/incorrect-stream result, not the need to
+measure durability, live incremental behavior, or arbitrary crash points.
+
+For per-checkpoint durations, lost-tail calculations, decoded A/V markers,
+keyframe/seek results, FFmpeg null-output timestamp conversion analysis, and
+the isolated live-incremental design, see
+`M6_FRAGMENTED_VIDEO_CRASH_PROOF_2026-12-04.md`. The current probe still
+pre-encodes and retains its complete input sequence, so these recovery results
+do not establish bounded production memory or real-time backpressure behavior.

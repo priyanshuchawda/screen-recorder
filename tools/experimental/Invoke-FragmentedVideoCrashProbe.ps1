@@ -4,6 +4,7 @@ param(
     [Parameter(Mandatory)] [string] $OutputDirectory,
     [ValidateRange(1, 700)] [int] $CheckpointFrames = 420,
     [switch] $WithAudio,
+    [switch] $WithMarkers,
     [ValidateRange(1, 120)] [int] $CheckpointTimeoutSeconds = 30
 )
 
@@ -12,7 +13,7 @@ $probe = (Resolve-Path -LiteralPath $ProbePath).Path
 $outDir = [IO.Path]::GetFullPath($OutputDirectory)
 [IO.Directory]::CreateDirectory($outDir) | Out-Null
 $id = [Guid]::NewGuid().ToString('N')
-$stem = if ($WithAudio) { "fragmented-av-crash-$id" } else { "fragmented-video-crash-$id" }
+$stem = if ($WithMarkers) { "fragmented-av-marker-crash-$id" } elseif ($WithAudio) { "fragmented-av-crash-$id" } else { "fragmented-video-crash-$id" }
 $partial = Join-Path $outDir "$stem.partial.mp4"
 $marker = Join-Path $outDir "$stem.checkpoint"
 $statusPath = Join-Path $outDir "$stem.child-status.json"
@@ -34,7 +35,9 @@ $start.UseShellExecute = $false
 $start.CreateNoWindow = $true
 $start.RedirectStandardOutput = $true
 $start.RedirectStandardError = $true
-if ($WithAudio) {
+if ($WithMarkers) {
+    $probeArguments = @('--refresh-ms', '17', $partial, '--fragmented-av-markers')
+} elseif ($WithAudio) {
     $probeArguments = @('--refresh-ms', '17', $partial, '--fragmented-with-audio')
 } else {
     $probeArguments = @('--refresh-ms', '17', $partial,
@@ -51,17 +54,26 @@ $stdoutTask = $child.StandardOutput.ReadToEndAsync()
 $stderrTask = $child.StandardError.ReadToEndAsync()
 $deadline = [DateTime]::UtcNow.AddSeconds($CheckpointTimeoutSeconds)
 $checkpointObserved = $false
+$checkpointTimedOut = $false
 while (-not $child.HasExited -and -not (Test-Path -LiteralPath $marker)) {
-    if ([DateTime]::UtcNow -ge $deadline) { break }
+    if ([DateTime]::UtcNow -ge $deadline) { $checkpointTimedOut = $true; break }
     Start-Sleep -Milliseconds 10
 }
 $checkpointObserved = Test-Path -LiteralPath $marker
+$checkpointDetectedUtc = if ($checkpointObserved) { [DateTime]::UtcNow } else { $null }
+$checkpointDetectedFileBytes = if ($checkpointObserved -and (Test-Path -LiteralPath $partial)) { (Get-Item -LiteralPath $partial).Length } else { 0 }
 $forcedTermination = $false
+$preTerminateUtc = $null
+$preTerminateFileBytes = $null
 if (-not $child.HasExited -and $checkpointObserved) {
+    $preTerminateUtc = [DateTime]::UtcNow
+    $preTerminateFileBytes = if (Test-Path -LiteralPath $partial) { (Get-Item -LiteralPath $partial).Length } else { 0 }
     $child.Kill($true)
     [void]$child.WaitForExit()
     $forcedTermination = $true
 } elseif (-not $child.HasExited) {
+    $preTerminateUtc = [DateTime]::UtcNow
+    $preTerminateFileBytes = if (Test-Path -LiteralPath $partial) { (Get-Item -LiteralPath $partial).Length } else { 0 }
     $child.Kill($true)
     [void]$child.WaitForExit()
     $forcedTermination = $true
@@ -83,16 +95,77 @@ if ($size -gt 0) {
     Copy-Item -LiteralPath $partial -Destination $verificationCopy
     $ffprobe = Get-Command ffprobe.exe -ErrorAction Stop
     $ffmpeg = Get-Command ffmpeg.exe -ErrorAction Stop
-    $ffprobeOutput = & $ffprobe.Source -v error -show_entries `
-        'format=duration:stream=index,codec_name,codec_type,duration,nb_read_packets' `
+    $ffprobeVersion = (& $ffprobe.Source -version | Select-Object -First 1)
+    $ffmpegVersion = (& $ffmpeg.Source -version | Select-Object -First 1)
+    $ffprobeOutput = & $ffprobe.Source -v error -count_packets -show_entries `
+        'format=duration:stream=index,codec_name,codec_type,duration,time_base,nb_read_packets' `
         -of json $verificationCopy 2>&1
     $ffprobeExit = $LASTEXITCODE
     $ffprobeResult = ($ffprobeOutput | Out-String).Trim()
+    $streamSummary = @()
+    if ($ffprobeExit -eq 0) {
+        $parsedStreams = $ffprobeResult | ConvertFrom-Json
+        $packetOutput = & $ffprobe.Source -v error -show_packets -show_entries `
+            'packet=stream_index,pts,dts,duration' -of json $verificationCopy 2>&1
+        $packetProbeExit = $LASTEXITCODE
+        if ($packetProbeExit -eq 0) {
+            $packetsJson = ($packetOutput | Out-String) | ConvertFrom-Json
+            foreach ($stream in $parsedStreams.streams) {
+                $packets = @($packetsJson.packets | Where-Object stream_index -eq $stream.index)
+                $nonIncreasingPts = 0
+                $nonIncreasingDts = 0
+                for ($i = 1; $i -lt $packets.Count; $i++) {
+                    if ([int64]$packets[$i].pts -le [int64]$packets[$i - 1].pts) { $nonIncreasingPts++ }
+                    if ([int64]$packets[$i].dts -le [int64]$packets[$i - 1].dts) { $nonIncreasingDts++ }
+                }
+                $streamSummary += [ordered]@{
+                    index = $stream.index
+                    codec = $stream.codec_name
+                    codec_type = $stream.codec_type
+                    time_base = $stream.time_base
+                    duration = $stream.duration
+                    packet_count = $packets.Count
+                    nb_read_packets = $stream.nb_read_packets
+                    non_increasing_pts = $nonIncreasingPts
+                    non_increasing_dts = $nonIncreasingDts
+                    first_pts = if ($packets.Count) { $packets[0].pts } else { $null }
+                    last_pts = if ($packets.Count) { $packets[-1].pts } else { $null }
+                    first_dts = if ($packets.Count) { $packets[0].dts } else { $null }
+                    last_dts = if ($packets.Count) { $packets[-1].dts } else { $null }
+                }
+            }
+        } else { $packetsJson = $null }
+    } else { $packetProbeExit = $null; $packetsJson = $null }
     $decodeOutput = & $ffmpeg.Source -hide_banner -v error -xerror `
         -i $verificationCopy -f null NUL 2>&1
     $decodeExitCode = $LASTEXITCODE
+    $frameOutput = & $ffprobe.Source -v error -select_streams v:0 -show_frames `
+        -show_entries 'frame=pts,pkt_dts,best_effort_timestamp,pkt_duration' `
+        -of json $verificationCopy 2>&1
+    $frameProbeExit = $LASTEXITCODE
+    $frameSummary = $null
+    if ($frameProbeExit -eq 0) {
+        $decodedFrames = ($frameOutput | Out-String) | ConvertFrom-Json
+        $bestEffort = @($decodedFrames.frames | ForEach-Object { [int64]$_.best_effort_timestamp })
+        $nonIncreasingBestEffort = 0
+        for ($i = 1; $i -lt $bestEffort.Count; $i++) {
+            if ($bestEffort[$i] -le $bestEffort[$i - 1]) { $nonIncreasingBestEffort++ }
+        }
+        $frameSummary = [ordered]@{
+            frame_count = $bestEffort.Count
+            non_increasing_best_effort_timestamp = $nonIncreasingBestEffort
+            first_best_effort_timestamp = if ($bestEffort.Count) { $bestEffort[0] } else { $null }
+            last_best_effort_timestamp = if ($bestEffort.Count) { $bestEffort[-1] } else { $null }
+        }
+    }
     [IO.File]::WriteAllText((Join-Path $copyDir "$stem.ffprobe.txt"),
         ($ffprobeOutput | Out-String), [Text.UTF8Encoding]::new($false))
+    if ($null -ne $packetsJson) {
+        $packetsJson | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $copyDir "$stem.packets.json") -Encoding utf8
+    }
+    if ($null -ne $decodedFrames) {
+        $decodedFrames | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $copyDir "$stem.frames.json") -Encoding utf8
+    }
     [IO.File]::WriteAllText((Join-Path $copyDir "$stem.ffmpeg.txt"),
         ($decodeOutput | Out-String), [Text.UTF8Encoding]::new($false))
 } else { $ffprobeExit = $null }
@@ -102,8 +175,15 @@ $report = [ordered]@{
     probe = $probe
     probe_sha256 = (Get-FileHash -LiteralPath $probe -Algorithm SHA256).Hash.ToLowerInvariant()
     checkpoint_frames_requested = $CheckpointFrames
-    audio_enabled = [bool]$WithAudio
+    audio_enabled = [bool]($WithAudio -or $WithMarkers)
+    marker_mode = [bool]$WithMarkers
     checkpoint_observed = $checkpointObserved
+    checkpoint_timed_out = $checkpointTimedOut
+    checkpoint_detected_utc = $checkpointDetectedUtc
+    checkpoint_detected_file_bytes = $checkpointDetectedFileBytes
+    pre_termination_utc = $preTerminateUtc
+    pre_termination_file_bytes = $preTerminateFileBytes
+    termination_reason = if ($checkpointObserved) { 'checkpoint' } elseif ($checkpointTimedOut) { 'checkpoint_timeout' } elseif ($child.HasExited) { 'natural_exit' } else { 'supervisor_cleanup' }
     child_exit_code = $child.ExitCode
     process_terminated_by_supervisor = $forcedTermination
     child_status = $childStatus
@@ -111,7 +191,13 @@ $report = [ordered]@{
     partial_bytes_after_termination = $size
     verification_copy = $verificationCopy
     ffprobe_exit_code = $ffprobeExit
+    ffprobe_version = $ffprobeVersion
+    packet_probe_exit_code = $packetProbeExit
+    stream_packet_summary = $streamSummary
     ffprobe_json = $ffprobeResult
+    frame_probe_exit_code = $frameProbeExit
+    decoded_frame_summary = $frameSummary
+    ffmpeg_version = $ffmpegVersion
     full_decode_exit_code = $decodeExitCode
     stdout_path = $stdoutPath
     stderr_path = $stderrPath
