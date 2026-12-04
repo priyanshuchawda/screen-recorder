@@ -7,6 +7,7 @@
 #include "capture/capture_engine.h"
 #include "audio/audio_engine.h"
 #include "audio/audio_mixer.h"
+#include "audio/audio_mixer_loss_policy.h"
 #include "encoder/video_encoder.h"
 #include "storage/mux_writer.h"
 #include "storage/storage_manager.h"
@@ -1056,6 +1057,7 @@ bool SessionController::stop() {
     diagnostics_stop.audio_source_start_failures = audio_source_start_failures_.load();
     diagnostics_stop.audio_mixer_dropped_packets = audio_mixer_stats_.dropped_packets;
     diagnostics_stop.audio_mixer_rejected_packets = audio_mixer_stats_.rejected_packets;
+    diagnostics_stop.audio_mixer_late_packet_frames = audio_mixer_stats_.late_packet_frames;
     diagnostics_stop.audio_mixer_high_water_packets = (std::max)(
         audio_mixer_stats_.microphone_high_water_packets,
         audio_mixer_stats_.loopback_high_water_packets);
@@ -1130,6 +1132,7 @@ bool SessionController::stop() {
     outcome_input.audio_source_start_failures = diagnostics_stop.audio_source_start_failures;
     outcome_input.audio_mixer_dropped_packets = diagnostics_stop.audio_mixer_dropped_packets;
     outcome_input.audio_mixer_rejected_packets = diagnostics_stop.audio_mixer_rejected_packets;
+    outcome_input.audio_mixer_late_packet_frames = diagnostics_stop.audio_mixer_late_packet_frames;
     outcome_input.encoder_inputs_not_accepted = diagnostics_stop.encoder_inputs_not_accepted;
     outcome_input.encoder_input_errors = diagnostics_stop.encoder_input_errors;
     outcome_input.encoder_inputs_deferred = diagnostics_stop.encoder_inputs_deferred;
@@ -1153,12 +1156,18 @@ bool SessionController::stop() {
                              : L" scheduled video frame deadlines were missed. ") +
                 L"File: " + current_output_path_ + L" Diagnostics: " + diagnostics_.path());
         }
+        else if (finalized && (diagnostics_stop.audio_mixer_dropped_packets != 0 ||
+                               diagnostics_stop.audio_mixer_rejected_packets != 0 ||
+                               diagnostics_stop.audio_mixer_late_packet_frames != 0)) {
+            notify_warning(L"Recording saved with audio packet loss; video recording continued. File: " +
+                current_output_path_ + L" Diagnostics: " + diagnostics_.path());
+        }
         else if (finalized) {
             notify_warning(L"Recording saved with media loss; review before relying on it. File: " +
                 current_output_path_ + L" Diagnostics: " + diagnostics_.path());
         }
     } else if (outcome == RecordingOutcome::FailedPartialKept) {
-        notify_error(L"Recording could not be fully finalized. Recoverable partial file: " +
+        notify_error(L"Recording could not be fully finalized. Partial file retained for inspection; it may be empty or unplayable: " +
             current_partial_path_ + L" Diagnostics: " + diagnostics_.path());
     }
 
@@ -1873,9 +1882,53 @@ void SessionController::encode_loop() {
     constexpr uint32_t kAudioOutputRate = 48'000;
 
     AudioTimelineMixer audio_mixer;
+    AudioMixerLossPolicy microphone_mixer_loss_policy;
+    AudioMixerLossPolicy loopback_mixer_loss_policy;
+    bool audio_loss_status_reported = false;
+    bool microphone_mixer_event_reported = false;
+    bool loopback_mixer_event_reported = false;
     // write_mixed_audio synchronously copies PCM into its own MF buffer.
     MixedAudioBlock mixed_audio_storage;
     audio_mixer.begin_timeline(0);
+    const auto handle_mixer_packet_result = [this, &audio_loss_status_reported](
+        const wchar_t* source, int64_t packet_pts, uint32_t packet_frames,
+        const AudioMixerPushResult& result, AudioMixerLossPolicy& policy,
+        bool& first_event_reported) {
+        if (result.accepted && result.dropped_packets == 0 && result.late_frames == 0 &&
+            !result.rejected) return true;
+
+        const uint64_t lost_frames = result.lost_frames != 0 ? result.lost_frames
+            : (packet_frames != 0 ? packet_frames : 1u);
+        const bool persistent_loss = policy.record(GetTickCount64(), lost_frames);
+        if (!first_event_reported || persistent_loss) {
+            diagnostics_.write_event(L"event=audio_mixer_degraded source=" + std::wstring(source) +
+                L" packet_pts_100ns=" + std::to_wstring(packet_pts) +
+                L" packet_frames=" + std::to_wstring(packet_frames) +
+                L" accepted=" + std::to_wstring(result.accepted ? 1 : 0) +
+                L" dropped_packets=" + std::to_wstring(result.dropped_packets) +
+                L" rejected=" + std::to_wstring(result.rejected ? 1 : 0) +
+                L" late_frames=" + std::to_wstring(result.late_frames) +
+                L" lost_frames=" + std::to_wstring(lost_frames) +
+                L" recent_lost_frames_5s=" + std::to_wstring(policy.recent_lost_frames()) +
+                L" queue_before_packets=" + std::to_wstring(result.queue_packets_before) +
+                L" queue_before_bytes=" + std::to_wstring(result.queue_bytes_before) +
+                L" queue_before_span_100ns=" + std::to_wstring(result.queue_duration_before_100ns) +
+                L" queue_after_packets=" + std::to_wstring(result.queue_packets_after) +
+                L" queue_after_bytes=" + std::to_wstring(result.queue_bytes_after) +
+                L" queue_after_span_100ns=" + std::to_wstring(result.queue_duration_after_100ns));
+            first_event_reported = true;
+        }
+        if (!audio_loss_status_reported) {
+            notify_status(L"Audio packet loss detected; recording continues with degraded audio.");
+            audio_loss_status_reported = true;
+        }
+        if (persistent_loss) {
+            report_recording_loss(L"audio_mixer_queue",
+                L"persistent_lost_frames_5s=" + std::to_wstring(policy.recent_lost_frames()));
+            return false;
+        }
+        return true;
+    };
 
     auto encode_frame_timed = [this
 #if defined(SR_LOCAL_RECORDING_PROBE)
@@ -2582,28 +2635,22 @@ void SessionController::encode_loop() {
                     if (!machine_.is_paused() &&
                         !stopping_from_pause_.load(std::memory_order_acquire)) {
                         if (!rebase_audio_packet(*packet, L"microphone")) continue;
+                        const int64_t packet_pts = packet->pts;
+                        const uint32_t packet_frames = packet->frame_count;
                         const auto result = audio_mixer.push(std::move(*packet), true);
-                        if (result.dropped_packets != 0 || result.late_frames != 0 || result.rejected) {
-                            diagnostics_.write_event(L"event=audio_mixer_overflow source=microphone dropped=" +
-                                std::to_wstring(result.dropped_packets) + L" rejected=" +
-                                std::to_wstring(result.rejected ? 1 : 0) + L" late_frames=" +
-                                std::to_wstring(result.late_frames));
-                            report_recording_loss(L"audio_mixer_queue");
-                        }
+                        (void)handle_mixer_packet_result(L"microphone", packet_pts, packet_frames,
+                            result, microphone_mixer_loss_policy, microphone_mixer_event_reported);
                     }
                 }
                 while (auto packet = loopback_queue_->try_pop()) {
                     if (!machine_.is_paused() &&
                         !stopping_from_pause_.load(std::memory_order_acquire)) {
                         if (!rebase_audio_packet(*packet, L"loopback")) continue;
+                        const int64_t packet_pts = packet->pts;
+                        const uint32_t packet_frames = packet->frame_count;
                         const auto result = audio_mixer.push(std::move(*packet), false);
-                        if (result.dropped_packets != 0 || result.late_frames != 0 || result.rejected) {
-                            diagnostics_.write_event(L"event=audio_mixer_overflow source=loopback dropped=" +
-                                std::to_wstring(result.dropped_packets) + L" rejected=" +
-                                std::to_wstring(result.rejected ? 1 : 0) + L" late_frames=" +
-                                std::to_wstring(result.late_frames));
-                            report_recording_loss(L"audio_mixer_queue");
-                        }
+                        (void)handle_mixer_packet_result(L"loopback", packet_pts, packet_frames,
+                            result, loopback_mixer_loss_policy, loopback_mixer_event_reported);
                     }
                 }
             }

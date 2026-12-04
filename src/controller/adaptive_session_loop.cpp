@@ -12,6 +12,7 @@
 
 #include "audio/audio_sample_factory.h"
 #include "audio/adaptive_audio_preroll.h"
+#include "audio/audio_mixer_loss_policy.h"
 #include "capture/capture_engine.h"
 #include "encoder/video_encoder.h"
 #include "storage/mux_writer.h"
@@ -80,6 +81,11 @@ void SessionController::encode_adaptive_loop() {
         .max_audio_lead_100ns = 15'000'000}); // 1.5 s, matching the live feasibility probe.
     AdaptiveAudioProgression audio_clock(kAudioReorder100ns);
     AudioTimelineMixer mixer;
+    AudioMixerLossPolicy microphone_mixer_loss_policy;
+    AudioMixerLossPolicy loopback_mixer_loss_policy;
+    bool audio_loss_status_reported = false;
+    bool microphone_mixer_event_reported = false;
+    bool loopback_mixer_event_reported = false;
     // write_audio copies samples into an owned Media Foundation buffer before
     // returning, so the mixer block's vector storage is safe to reuse.
     MixedAudioBlock mixed_audio_storage;
@@ -361,6 +367,9 @@ void SessionController::encode_adaptive_loop() {
     };
 
     const auto admit_audio = [this, &mixer, &origin_session_pts, &fail,
+                              &microphone_mixer_loss_policy, &loopback_mixer_loss_policy,
+                              &audio_loss_status_reported, &microphone_mixer_event_reported,
+                              &loopback_mixer_event_reported,
                               audio_path_trace_enabled, &audio_rebase_trace,
                               &audio_rebase_trace_count, &audio_rebase_trace_dropped](
                                  AudioPacket packet, bool microphone) {
@@ -379,9 +388,41 @@ void SessionController::encode_adaptive_loop() {
         }
         if (!rebased.retained) return true;
         const auto pushed = mixer.push(std::move(packet), microphone);
-        if (!pushed.accepted || pushed.rejected || pushed.dropped_packets || pushed.late_frames) {
-            fail(L"adaptive_audio_mixer_loss");
-            return false;
+        if (!pushed.accepted || pushed.dropped_packets != 0 || pushed.late_frames != 0 ||
+            pushed.rejected) {
+            const uint64_t lost_frames = pushed.lost_frames != 0 ? pushed.lost_frames
+                : (input_frames != 0 ? input_frames : 1u);
+            auto& policy = microphone ? microphone_mixer_loss_policy : loopback_mixer_loss_policy;
+            bool& first_event_reported = microphone ? microphone_mixer_event_reported
+                                                    : loopback_mixer_event_reported;
+            const bool persistent_loss = policy.record(GetTickCount64(), lost_frames);
+            if (!first_event_reported || persistent_loss) {
+                diagnostics_.write_event(L"event=audio_mixer_degraded source=" +
+                    std::wstring(microphone ? L"microphone" : L"loopback") +
+                    L" packet_pts_100ns=" + std::to_wstring(input_pts) +
+                    L" packet_frames=" + std::to_wstring(input_frames) +
+                    L" accepted=" + std::to_wstring(pushed.accepted ? 1 : 0) +
+                    L" dropped_packets=" + std::to_wstring(pushed.dropped_packets) +
+                    L" rejected=" + std::to_wstring(pushed.rejected ? 1 : 0) +
+                    L" late_frames=" + std::to_wstring(pushed.late_frames) +
+                    L" lost_frames=" + std::to_wstring(lost_frames) +
+                    L" recent_lost_frames_5s=" + std::to_wstring(policy.recent_lost_frames()) +
+                    L" queue_before_packets=" + std::to_wstring(pushed.queue_packets_before) +
+                    L" queue_before_bytes=" + std::to_wstring(pushed.queue_bytes_before) +
+                    L" queue_before_span_100ns=" + std::to_wstring(pushed.queue_duration_before_100ns) +
+                    L" queue_after_packets=" + std::to_wstring(pushed.queue_packets_after) +
+                    L" queue_after_bytes=" + std::to_wstring(pushed.queue_bytes_after) +
+                    L" queue_after_span_100ns=" + std::to_wstring(pushed.queue_duration_after_100ns));
+                first_event_reported = true;
+            }
+            if (!audio_loss_status_reported) {
+                notify_status(L"Audio packet loss detected; recording continues with degraded audio.");
+                audio_loss_status_reported = true;
+            }
+            if (persistent_loss) {
+                fail(L"adaptive_audio_mixer_loss_persistent");
+                return false;
+            }
         }
         return true;
     };
@@ -395,7 +436,7 @@ void SessionController::encode_adaptive_loop() {
                         fail(L"adaptive_audio_preroll_limit"); return;
                     }
                 } else {
-                    (void)admit_audio(std::move(*packet), microphone);
+                    if (!admit_audio(std::move(*packet), microphone)) return;
                 }
             }
         };

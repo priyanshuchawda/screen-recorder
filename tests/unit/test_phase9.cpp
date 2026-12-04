@@ -17,6 +17,7 @@
 #include "app/telemetry.h"
 #include "app/camera_overlay.h"
 #include "audio/audio_mixer.h"
+#include "audio/audio_mixer_loss_policy.h"
 #include "sync/frame_pacer.h"
 #include "encoder/power_mode.h"
 #include "utils/bounded_queue.h"
@@ -791,8 +792,38 @@ TEST(AudioMixerBoundsTest, DropsOldestPacketsAtDurationLimitAndReportsLoss) {
     EXPECT_EQ(stats.rejected_packets, 0u);
     EXPECT_EQ(stats.microphone_packets, 200u);
     EXPECT_LE(stats.microphone_bytes, sr::AudioTimelineMixer::kMaxBufferedBytes);
-    EXPECT_LE(stats.microphone_high_water_duration_100ns, 20'000'000);
-    EXPECT_EQ(stats.microphone_high_water_packets, 200u);
+    EXPECT_EQ(stats.microphone_high_water_duration_100ns, 20'100'000);
+    EXPECT_EQ(stats.microphone_high_water_packets, 201u);
+    const auto last = mixer.push(make_mixer_test_packet(25'000'000), true);
+    EXPECT_EQ(last.dropped_packets, 1u);
+    EXPECT_EQ(last.lost_frames, 480u);
+    EXPECT_EQ(last.queue_packets_before, 200u);
+    EXPECT_EQ(last.queue_packets_after, 200u);
+    EXPECT_EQ(last.queue_duration_before_100ns, 20'000'000);
+    EXPECT_EQ(last.queue_duration_after_100ns, 20'000'000);
+}
+
+TEST(AudioMixerLossPolicyTest, IsolatedPacketLossDoesNotRequireStop) {
+    sr::AudioMixerLossPolicy policy;
+    EXPECT_FALSE(policy.record(100, 480));
+    EXPECT_EQ(policy.recent_lost_frames(), 480u);
+    EXPECT_FALSE(policy.latched());
+}
+
+TEST(AudioMixerLossPolicyTest, PersistentLossWithinWindowRequiresStop) {
+    sr::AudioMixerLossPolicy policy;
+    for (uint64_t i = 0; i < 99; ++i) {
+        EXPECT_FALSE(policy.record(100 + i * 40, 480));
+    }
+    EXPECT_TRUE(policy.record(100 + 99 * 40, 480));
+    EXPECT_TRUE(policy.latched());
+}
+
+TEST(AudioMixerLossPolicyTest, LossWindowExpiresBeforeNewEvents) {
+    sr::AudioMixerLossPolicy policy;
+    EXPECT_FALSE(policy.record(100, 24'000));
+    EXPECT_FALSE(policy.record(5'100, 24'000));
+    EXPECT_EQ(policy.recent_lost_frames(), 24'000u);
 }
 
 TEST(AudioMixerBoundsTest, RejectsSingleOversizedPacket) {

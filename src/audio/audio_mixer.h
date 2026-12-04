@@ -90,7 +90,14 @@ struct AudioMixerPushResult {
     bool accepted = false;
     uint64_t dropped_packets = 0;
     uint64_t late_frames = 0;
+    uint64_t lost_frames = 0;
     bool rejected = false;
+    size_t queue_packets_before = 0;
+    size_t queue_bytes_before = 0;
+    int64_t queue_duration_before_100ns = 0;
+    size_t queue_packets_after = 0;
+    size_t queue_bytes_after = 0;
+    int64_t queue_duration_after_100ns = 0;
 };
 
 struct AudioPacketRebaseResult {
@@ -172,26 +179,38 @@ public:
 
     AudioMixerPushResult push(AudioPacket packet, bool microphone) {
         AudioMixerPushResult result;
+        PacketQueue& queue = microphone ? microphone_ : loopback_;
+        capture_queue_stats(queue, result.queue_packets_before, result.queue_bytes_before,
+                            result.queue_duration_before_100ns);
         if (!valid(packet) || packet.pts < 0 || packet.buffer.size() > kMaxBufferedBytes ||
             packet.frame_count > static_cast<uint32_t>(kMaxBufferedFrames)) {
             ++stats_.rejected_packets;
             result.rejected = true;
+            result.lost_frames = packet.frame_count;
+            capture_queue_stats(queue, result.queue_packets_after, result.queue_bytes_after,
+                                result.queue_duration_after_100ns);
             return result;
         }
         const int64_t start = to_frame(packet.pts);
         const int64_t end = start + duration_frames(packet);
         if (timeline_started_ && start < next_frame_) {
             result.late_frames = static_cast<uint64_t>((std::min)(end, next_frame_) - start);
+            result.lost_frames = result.late_frames;
             stats_.late_packet_frames += result.late_frames;
             if (end <= next_frame_) {
                 ++stats_.dropped_packets;
                 result.dropped_packets = 1;
+                capture_queue_stats(queue, result.queue_packets_after, result.queue_bytes_after,
+                                    result.queue_duration_after_100ns);
                 return result;
             }
         }
         if (end <= next_frame_) {
             ++stats_.dropped_packets;
             result.dropped_packets = 1;
+            result.lost_frames = packet.frame_count;
+            capture_queue_stats(queue, result.queue_packets_after, result.queue_bytes_after,
+                                result.queue_duration_after_100ns);
             return result;
         }
         if (!initialized_) {
@@ -206,7 +225,6 @@ public:
         } else if (!emitted_) {
             next_frame_ = (std::min)(next_frame_, (start / kBlockFrames) * kBlockFrames);
         }
-        PacketQueue& queue = microphone ? microphone_ : loopback_;
         const size_t packet_bytes = packet.buffer.size();
         const auto insert_at = std::upper_bound(queue.packets.begin(), queue.packets.end(), packet,
             [](const AudioPacket& incoming, const AudioPacket& queued) {
@@ -215,11 +233,15 @@ public:
         queue.packets.insert(insert_at, std::move(packet));
         queue.bytes += packet_bytes;
 
-        // Keep the most recent audio when a source falls behind. Any eviction
-        // is reported to the controller, which marks the recording incomplete
-        // and requests a safe stop rather than silently losing spoken content.
+        // Record the transient peak before trimming, so diagnostics expose a
+        // timestamp-span outlier even when the bounded queue evicts it at once.
+        update_high_water(queue, microphone);
+        // Keep the newest packet when an outlier temporarily exceeds the
+        // bounded queue's packet, byte, or media-span limit. Callers can keep
+        // the recording running and decide whether repeated loss is terminal.
         while (!within_limits(queue)) {
             if (queue.packets.empty()) break;
+            result.lost_frames += duration_frames(queue.packets.front());
             queue.bytes -= queue.packets.front().buffer.size();
             queue.packets.pop_front();
             ++stats_.dropped_packets;
@@ -231,7 +253,8 @@ public:
             result.rejected = true;
         }
         latest_end_ = (std::max)(latest_end_, end);
-        update_high_water(queue, microphone);
+        capture_queue_stats(queue, result.queue_packets_after, result.queue_bytes_after,
+                            result.queue_duration_after_100ns);
         if (result.dropped_packets != 0 && result.accepted) {
             // The newly inserted packet may itself have been the oldest when
             // timestamps arrived out of order. Confirm it remains queued.
@@ -483,9 +506,19 @@ private:
             queue.bytes <= kMaxBufferedBytes &&
             queued_duration_frames(queue) <= kMaxBufferedFrames;
     }
+    static int64_t queued_duration_100ns(const PacketQueue& queue) {
+        const int64_t frames = queued_duration_frames(queue);
+        return frames * 10'000'000LL / kOutputRate;
+    }
+    static void capture_queue_stats(const PacketQueue& queue, size_t& packets,
+                                    size_t& bytes, int64_t& duration_100ns) {
+        packets = queue.packets.size();
+        bytes = queue.bytes;
+        duration_100ns = queued_duration_100ns(queue);
+    }
     void update_high_water(const PacketQueue& queue, bool microphone) {
         const size_t packets = queue.packets.size();
-        const int64_t duration = queued_duration_frames(queue) * 10'000'000LL / kOutputRate;
+        const int64_t duration = queued_duration_100ns(queue);
         if (microphone) {
             stats_.microphone_high_water_packets = (std::max)(stats_.microphone_high_water_packets, packets);
             stats_.microphone_high_water_bytes = (std::max)(stats_.microphone_high_water_bytes, queue.bytes);
