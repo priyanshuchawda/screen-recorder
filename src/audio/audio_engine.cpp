@@ -557,6 +557,7 @@ void AudioEngine::capture_loop() {
             capture_packets_.fetch_add(1, std::memory_order_relaxed);
             last_packet_activity_tick_ms_.store(GetTickCount64(), std::memory_order_relaxed);
             AudioPathPacketTrace path_trace{};
+            bool freeze_trace_after_packet = false;
             LARGE_INTEGER packet_arrival_qpc{};
             const bool need_packet_qpc = audio_path_trace_enabled_ || incident_trace_.enabled();
             if (need_packet_qpc) QueryPerformanceCounter(&packet_arrival_qpc);
@@ -634,7 +635,11 @@ void AudioEngine::capture_loop() {
                     incident.thread_id = GetCurrentThreadId();
                     incident_trace_.record(incident);
                 }
-                if (audio_path_trace_enabled_) audio_path_trace_.freeze_first_incident();
+                // A zero-gap discontinuity is common during stream startup and
+                // should remain in the rolling history. Freeze only when the
+                // packet timestamps show a positive gap to investigate.
+                freeze_trace_after_packet =
+                    audio_discontinuity_has_traceable_gap(estimated_gap_100ns);
                 if (total == 1 || (total % 100) == 0) {
                     SR_LOG_WARN(L"[%s] WASAPI discontinuity count=%llu estimated_gap_ms=%lld",
                         mode_ == AudioCaptureMode::Loopback ? L"Loopback" : L"Microphone",
@@ -742,6 +747,7 @@ void AudioEngine::capture_loop() {
                 }
                 save_audio_trace(path_trace);
             }
+            if (freeze_trace_after_packet) freeze_audio_path_trace_on_incident();
 
             // A resampler can legitimately buffer its first input while its
             // filter warms up. Keep its timeline state and wait for real output
@@ -814,7 +820,7 @@ void AudioEngine::capture_loop() {
             if (queue_) {
                 if (!queue_->try_push(std::move(pkt))) {
                     const uint32_t drops = queue_drops_.fetch_add(1, std::memory_order_relaxed) + 1;
-                    if (audio_path_trace_enabled_) audio_path_trace_.freeze_first_incident();
+                    freeze_audio_path_trace_on_incident();
                     if (drops == 1 || (drops % 100) == 0) {
                         SR_LOG_WARN(L"[%s] Audio packet queue full; packets dropped=%u",
                                     mode_ == AudioCaptureMode::Loopback ? L"Loopback" : L"Microphone",

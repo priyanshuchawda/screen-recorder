@@ -1,7 +1,9 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <atomic>
 #include <cstdint>
+#include <thread>
 #include <vector>
 
 #include "audio/audio_path_trace.h"
@@ -137,4 +139,36 @@ TEST(AudioPathTraceBufferTest, FirstIncidentFreezesRecentHistoryAndCountsLaterRe
     EXPECT_EQ(snapshot[2].sequence, 4u);
     EXPECT_EQ(snapshot.back().sequence, 6u);
     EXPECT_EQ(trace.discarded_after_incident(), 5u);
+}
+
+TEST(AudioPathTraceBufferTest, ZeroGapStartupDiscontinuityKeepsRollingHistory) {
+    EXPECT_FALSE(sr::audio_discontinuity_has_traceable_gap(0));
+    EXPECT_FALSE(sr::audio_discontinuity_has_traceable_gap(-1));
+    EXPECT_TRUE(sr::audio_discontinuity_has_traceable_gap(1));
+
+    sr::AudioPathTraceBuffer trace;
+    ASSERT_TRUE(trace.configure(2, 2));
+    trace.append({}); // Startup evidence, including a zero-gap discontinuity.
+    if (sr::audio_discontinuity_has_traceable_gap(0)) trace.freeze_first_incident();
+    trace.append({});
+    trace.append({});
+    trace.append({});
+    EXPECT_EQ(trace.total(), 4u);
+    EXPECT_EQ(trace.discarded_after_incident(), 0u);
+}
+
+TEST(AudioPathTraceBufferTest, SnapshotIsSafeWhileCaptureAppends) {
+    sr::AudioPathTraceBuffer trace;
+    ASSERT_TRUE(trace.configure(8, 64));
+    std::atomic<bool> finished{false};
+    std::thread producer([&] {
+        for (int i = 0; i < 10'000; ++i) trace.append({});
+        finished.store(true, std::memory_order_release);
+    });
+    while (!finished.load(std::memory_order_acquire)) {
+        const auto snapshot = trace.snapshot();
+        EXPECT_LE(snapshot.size(), 72u);
+    }
+    producer.join();
+    EXPECT_EQ(trace.total(), 10'000u);
 }

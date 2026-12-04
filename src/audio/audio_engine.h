@@ -212,8 +212,12 @@ public:
         return info;
     }
     // Available only when SR_AUDIO_PATH_TRACE=1 was present before start().
-    // Read after stop() has joined the capture thread.
+    // Snapshot is synchronized with capture-thread appends and may be read
+    // during failure teardown without racing the active producer.
     std::vector<AudioPathPacketTrace> audio_path_trace_snapshot() const;
+    void freeze_audio_path_trace_on_incident() noexcept {
+        if (audio_path_trace_enabled_) audio_path_trace_.freeze_first_incident();
+    }
     bool audio_path_trace_enabled() const { return audio_path_trace_enabled_; }
     uint64_t audio_path_trace_dropped() const {
         return audio_path_trace_.overwritten();

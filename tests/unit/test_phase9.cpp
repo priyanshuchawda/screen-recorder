@@ -39,6 +39,29 @@ TEST(AudioWriteSchedule, CatchesUpBeyondFourBlocksWhenVideoIsAhead) {
     EXPECT_FALSE(sr::continue_audio_pass(40, 10'000'000, 10'000'000, true));
 }
 
+TEST(RecordingStopBoundary, DelayedStopDispatchKeepsFailureCutoffAndWaitsForProducers) {
+    sr::RecordingStopBoundary boundary;
+    boundary.reset();
+    ASSERT_TRUE(boundary.publish_cutoff_if_unset(4'200'000));
+    EXPECT_FALSE(boundary.producers_stopped());
+
+    std::atomic<bool> finalization_started{false};
+    std::thread adaptive_finalizer([&] {
+        boundary.wait_for_producers_stopped();
+        EXPECT_EQ(boundary.cutoff_pts(), 4'200'000);
+        finalization_started.store(true, std::memory_order_release);
+    });
+
+    // Model the asynchronous UI Stop dispatch delay: a later normal Stop
+    // cutoff cannot replace the failure-time media boundary or finalize while
+    // capture workers are still producing queue entries.
+    EXPECT_FALSE(boundary.publish_cutoff_if_unset(9'900'000));
+    EXPECT_FALSE(finalization_started.load(std::memory_order_acquire));
+    boundary.mark_producers_stopped();
+    adaptive_finalizer.join();
+    EXPECT_TRUE(finalization_started.load(std::memory_order_acquire));
+}
+
 TEST(AudioWriteSchedule, BoundsWorkAndHandlesMissingVideo) {
     EXPECT_FALSE(sr::continue_audio_pass(200, 0, 100'000'000, true));
     EXPECT_TRUE(sr::continue_audio_pass(3, 0, 0, false));

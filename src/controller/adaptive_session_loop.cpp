@@ -442,6 +442,8 @@ void SessionController::encode_adaptive_loop() {
         const auto pushed = mixer.push(std::move(packet), microphone);
         if (!pushed.accepted || pushed.dropped_packets != 0 || pushed.late_frames != 0 ||
             pushed.rejected) {
+            audio_->freeze_audio_path_trace_on_incident();
+            loopback_audio_->freeze_audio_path_trace_on_incident();
             const uint64_t lost_frames = pushed.lost_frames != 0 ? pushed.lost_frames
                 : (input_frames != 0 ? input_frames : 1u);
             auto& policy = microphone ? microphone_mixer_loss_policy : loopback_mixer_loss_policy;
@@ -725,7 +727,7 @@ void SessionController::encode_adaptive_loop() {
                 continue;
             }
             const int64_t session_pts = frame->pts;
-            const int64_t stop_cutoff = stop_cutoff_session_pts_.load(std::memory_order_acquire);
+            const int64_t stop_cutoff = recording_stop_boundary_.cutoff_pts();
             if (stop_cutoff >= 0 && session_pts > stop_cutoff) continue;
             auto source = std::make_shared<AdaptiveControllerSource>();
             source->id = ++capture_id;
@@ -1021,10 +1023,27 @@ void SessionController::encode_adaptive_loop() {
         }
     }
 
-    // All producers have been stopped before encode_running_ is cleared by stop().
-    // Freeze a single cutoff captured at Stop, before producer teardown latency.
+    // A recording failure stops admission before the UI's asynchronous Stop
+    // thread necessarily publishes its lifecycle boundary. Preserve the
+    // failure-time cutoff and wait until Stop has joined producers before
+    // snapshotting queues, advancing media timelines, or draining coordination.
+    if (!failure && recording_drain_policy_.incomplete() && origin_session_pts >= 0 &&
+        !recording_stop_boundary_.producers_stopped()) {
+        if (on_stop_requested_) {
+            diagnostics_.write_event(L"event=adaptive_failure_waiting_for_producer_stop");
+            recording_stop_boundary_.wait_for_producers_stopped();
+        } else {
+            diagnostics_.write_event(
+                L"event=adaptive_drain_skipped reason=stop_dispatcher_unavailable");
+            failure = true;
+        }
+    }
+
+    // All producers are now stopped. Failure keeps the cutoff published when
+    // the recording was marked incomplete; manual Stop publishes its cutoff
+    // at the state-machine transition.
     if (!failure && origin_session_pts >= 0) {
-        const int64_t stop_session = stop_cutoff_session_pts_.load(std::memory_order_acquire);
+        const int64_t stop_session = recording_stop_boundary_.cutoff_pts();
         const int64_t cutoff = stop_session >= origin_session_pts
             ? stop_session - origin_session_pts : 0;
         const auto stopped = pacer.stop(cutoff);
@@ -1244,7 +1263,7 @@ void SessionController::encode_adaptive_loop() {
     timing_info.clock_anchor_qpc = sync_.anchor_qpc();
     timing_info.clock_qpc_frequency = sync_.qpc_frequency();
     timing_info.media_origin_session_pts = origin_session_pts;
-    const int64_t stop_session_pts = stop_cutoff_session_pts_.load(std::memory_order_acquire);
+    const int64_t stop_session_pts = recording_stop_boundary_.cutoff_pts();
     timing_info.media_stop_cutoff_pts =
         origin_session_pts >= 0 && stop_session_pts >= origin_session_pts
             ? stop_session_pts - origin_session_pts : -1;

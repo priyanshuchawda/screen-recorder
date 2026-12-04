@@ -2,6 +2,7 @@
 
 #include <string_view>
 #include <atomic>
+#include <cstdint>
 
 namespace sr {
 
@@ -34,6 +35,49 @@ public:
 private:
     std::atomic<bool> incomplete_{false};
     std::atomic<bool> sink_unusable_{false};
+};
+
+// Coordinates failure-triggered finalization with the asynchronous Stop owner.
+// A failure can stop controller admission before the UI Stop thread has run;
+// therefore the cutoff is published at failure detection and final draining
+// waits until all capture producers have been joined.
+class RecordingStopBoundary {
+public:
+    void reset() noexcept {
+        cutoff_pts_.store(-1, std::memory_order_relaxed);
+        producers_stopped_.store(false, std::memory_order_relaxed);
+    }
+
+    bool publish_cutoff_if_unset(int64_t cutoff_pts) noexcept {
+        int64_t unset = -1;
+        return cutoff_pts_.compare_exchange_strong(
+            unset, cutoff_pts, std::memory_order_acq_rel, std::memory_order_acquire);
+    }
+
+    int64_t cutoff_pts() const noexcept {
+        return cutoff_pts_.load(std::memory_order_acquire);
+    }
+
+    void mark_producers_stopped() noexcept {
+        producers_stopped_.store(true, std::memory_order_release);
+        producers_stopped_.notify_all();
+    }
+
+    bool producers_stopped() const noexcept {
+        return producers_stopped_.load(std::memory_order_acquire);
+    }
+
+    void wait_for_producers_stopped() const noexcept {
+        bool stopped = producers_stopped_.load(std::memory_order_acquire);
+        while (!stopped) {
+            producers_stopped_.wait(false, std::memory_order_acquire);
+            stopped = producers_stopped_.load(std::memory_order_acquire);
+        }
+    }
+
+private:
+    std::atomic<int64_t> cutoff_pts_{-1};
+    std::atomic<bool> producers_stopped_{false};
 };
 
 } // namespace sr

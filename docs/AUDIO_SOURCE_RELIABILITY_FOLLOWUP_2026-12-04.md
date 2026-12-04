@@ -175,3 +175,31 @@ aligned bounded-queue types. No ordinary recording was launched. The targeted
 this code review and software tests do not establish endpoint behavior on the
 machine. The cause of the earlier late microphone packet and startup mixer
 drop remains unresolved.
+
+### Stop boundary and trace follow-up
+
+Review of the asynchronous failure Stop path found that controller admission
+could end before the UI-dispatched Stop thread published a cutoff and stopped
+capture producers. `RecordingStopBoundary` now publishes the first failure-time
+cutoff before recording incompleteness becomes visible, preserves that cutoff
+when Stop arrives later, and signals completion only after capture and audio
+producers have been joined. CFR final audio draining and adaptive coordinated
+finalization wait for that producer-stop signal when the writer is still
+healthy. If no Stop dispatcher exists, final draining is skipped with an
+explicit diagnostic instead of using an unset boundary.
+
+Opt-in packet-trace snapshots and counters are synchronized with the capture
+worker. A zero-gap startup discontinuity leaves the rolling history active;
+positive timestamp gaps, source queue rejection and downstream mixer loss
+freeze the recent histories. Mixer loss freezes both source traces to retain
+correlated context. The trace still uses bounded metadata only and stores no
+audio samples.
+
+The focused tests include delayed Stop-dispatch boundary ordering, failure-time
+cutoff preservation, concurrent trace append/snapshot, and zero-gap startup
+trace behavior. Full Debug and Release CTest totals are **507/507 each** after
+these changes; the Release application was rebuilt. The only build warnings
+were existing MSVC C4324 padding warnings from aligned bounded queues. No
+hardware recording was run. The targeted playback-idle-playback loopback check
+remains pending, and the earlier late microphone packet and startup mixer-drop
+root causes remain unresolved.

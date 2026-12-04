@@ -417,6 +417,21 @@ not a general startup guarantee.
 The probe remains excluded from the desktop product. Conventional MP4 remains
 the production format until broader integration and crash-injection validation
 passes. See `M6_FRAGMENTED_VIDEO_CRASH_PROOF_2026-12-04.md` for measurements,
-artifact hashes, test details, and scope limitations. The prior 480/480 full
-suite results predate the latest refactor; record final rerun results after
-validation.
+artifact hashes, test details, and scope limitations. The 480/480 results
+recorded in the M6.4.1 probe report are historical probe-checkpoint results.
+After the later audio Stop-boundary and trace follow-up, the full local project
+suite passed 507/507 in both Debug and Release; this does not add hardware
+fragmented-muxer validation.
+
+## M6.4.2 next bounded experiment — sparse media-time keyframes
+
+The smallest unresolved M6 proof is keyframe spacing under sparse adaptive
+video. The existing probe reports observed keyframe gaps of about 3.9–4.9 s,
+despite a nominal frame-count GOP. Before production muxer integration, use the
+existing Quick Sync encoder and fragmented probe to request keyframes by
+elapsed media time, then verify emitted IDR positions rather than trusting the
+request result. Check pause/resume timestamp continuity, fragment boundaries,
+recovery-copy output, seek/decode at several points, and bounded writer queues.
+Keep the test synthetic and opt-in; do not alter production GOP behavior unless
+the probe demonstrates that the encoder honors the policy and the recovered
+prefix improves materially. Conventional MP4 remains the product default.

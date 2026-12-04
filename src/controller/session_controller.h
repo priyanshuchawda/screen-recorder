@@ -215,7 +215,7 @@ private:
     bool            adaptive_recording_enabled_ = false;
     std::atomic<bool> adaptive_resume_requested_{ false };
     AdaptiveEncoderDrainState adaptive_encoder_drain_state_;
-    std::atomic<int64_t> stop_cutoff_session_pts_{ -1 };
+    RecordingStopBoundary recording_stop_boundary_;
 
     // Engines
     std::unique_ptr<CaptureEngine> capture_;

@@ -6,9 +6,14 @@
 #include <cstring>
 #include <algorithm>
 #include <limits>
+#include <mutex>
 #include <vector>
 
 namespace sr {
+
+inline bool audio_discontinuity_has_traceable_gap(int64_t estimated_gap_100ns) noexcept {
+    return estimated_gap_100ns > 0;
+}
 
 // Tone metrics used only by opt-in audio-path diagnosis.
 struct AudioToneMetrics {
@@ -81,6 +86,7 @@ struct AudioPathPacketTrace {
 class AudioPathTraceBuffer {
 public:
     bool configure(size_t startup_capacity, size_t rolling_capacity) {
+        std::lock_guard<std::mutex> lock(mutex_);
         if (rolling_capacity == 0 ||
             startup_capacity > (std::numeric_limits<size_t>::max)() - rolling_capacity) {
             return false;
@@ -101,6 +107,7 @@ public:
     }
 
     void reset() noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
         std::vector<AudioPathPacketTrace>().swap(records_);
         startup_capacity_ = rolling_capacity_ = count_ = 0;
         discarded_after_incident_ = 0;
@@ -108,6 +115,7 @@ public:
     }
 
     void append(AudioPathPacketTrace record) noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
         if (records_.empty()) return;
         if (first_incident_frozen_) {
             ++discarded_after_incident_;
@@ -123,6 +131,7 @@ public:
     }
 
     std::vector<AudioPathPacketTrace> snapshot() const {
+        std::lock_guard<std::mutex> lock(mutex_);
         const size_t startup_count = static_cast<size_t>((std::min<uint64_t>(
             count_, startup_capacity_)));
         const uint64_t retained_rolling_start = (std::max<uint64_t>(startup_capacity_,
@@ -141,19 +150,31 @@ public:
     }
 
     uint64_t overwritten() const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
         const uint64_t retained_capacity = startup_capacity_ + rolling_capacity_;
         return count_ > retained_capacity ? count_ - retained_capacity : 0;
     }
     bool freeze_first_incident() noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
         if (records_.empty() || first_incident_frozen_) return false;
         first_incident_frozen_ = true;
         return true;
     }
-    uint64_t discarded_after_incident() const noexcept { return discarded_after_incident_; }
-    uint64_t total() const noexcept { return count_; }
-    size_t storage_capacity() const noexcept { return records_.size(); }
+    uint64_t discarded_after_incident() const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return discarded_after_incident_;
+    }
+    uint64_t total() const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return count_;
+    }
+    size_t storage_capacity() const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return records_.size();
+    }
 
 private:
+    mutable std::mutex mutex_;
     size_t startup_capacity_ = 0;
     size_t rolling_capacity_ = 0;
     uint64_t count_ = 0;

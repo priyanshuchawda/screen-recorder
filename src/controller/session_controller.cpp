@@ -258,7 +258,7 @@ bool SessionController::start() {
     media_timeline_started_.store(false, std::memory_order_release);
     adaptive_resume_requested_.store(false, std::memory_order_release);
     adaptive_encoder_drain_state_.reset();
-    stop_cutoff_session_pts_.store(-1, std::memory_order_release);
+    recording_stop_boundary_.reset();
 
     diagnostics_stage_.store(DiagnosticsStage::Starting, std::memory_order_relaxed);
 
@@ -621,7 +621,7 @@ bool SessionController::stop() {
             // The stop cutoff and Stopping state share the admission
             // linearization point in both recording modes; teardown latency
             // cannot extend media or move the verification boundary.
-            stop_cutoff_session_pts_.store(sync_.now_pts(), std::memory_order_release);
+            recording_stop_boundary_.publish_cutoff_if_unset(sync_.now_pts());
             power_snapshot_at_stop_ = power_state_monitor_.snapshot();
             if (adaptive_recording_enabled_) {
                 adaptive_resume_requested_.store(false, std::memory_order_release);
@@ -688,6 +688,13 @@ bool SessionController::stop() {
     if (loopback_capture_enabled_) loopback_audio_->stop();
     write_audio_capture_health(L"loopback", *loopback_audio_);
     diagnostics_.write_event(L"event=stop_stage stage=stop_loopback state=complete");
+
+    // Failure paths can stop controller admission before this asynchronous
+    // Stop thread runs. Wake the controller only after every producer has
+    // stopped so its final audio watermark and adaptive coordinator snapshot
+    // cannot race live queue writes.
+    recording_stop_boundary_.mark_producers_stopped();
+    pipeline_wake_->notify(PipelineWakeSource::Lifecycle);
 
     // Stop encode loop (it drains remaining frames)
     diagnostics_stage_.store(DiagnosticsStage::JoiningEncodeThread, std::memory_order_relaxed);
@@ -1924,6 +1931,11 @@ void SessionController::encode_loop() {
         if (result.accepted && result.dropped_packets == 0 && result.late_frames == 0 &&
             !result.rejected) return true;
 
+        // Preserve recent WASAPI packet history from both sources when the
+        // downstream mixer identifies the first actual loss.
+        audio_->freeze_audio_path_trace_on_incident();
+        loopback_audio_->freeze_audio_path_trace_on_incident();
+
         const uint64_t lost_frames = result.lost_frames != 0 ? result.lost_frames
             : (packet_frames != 0 ? packet_frames : 1u);
         const bool persistent_loss = policy.record(GetTickCount64(), lost_frames);
@@ -2463,7 +2475,7 @@ void SessionController::encode_loop() {
 #endif
         const bool stopping_for_cfr = machine_.is_stopping();
         const int64_t stop_session_pts = stopping_for_cfr
-            ? stop_cutoff_session_pts_.load(std::memory_order_acquire) : -1;
+            ? recording_stop_boundary_.cutoff_pts() : -1;
         const int64_t stop_media_pts = stopping_for_cfr && media_origin_session_pts >= 0 &&
                     stop_session_pts >= media_origin_session_pts
                 ? stop_session_pts - media_origin_session_pts : -1;
@@ -3146,9 +3158,20 @@ void SessionController::encode_loop() {
     // Capture is stopped before this thread is joined. Close the audio stream
     // at the same output boundary as video, padding a final partial interval
     // with bounded silence rather than ending at the last WASAPI packet.
-    if (recording_drain_policy_.can_drain_accepted_output()) {
+    if (recording_drain_policy_.incomplete() &&
+        recording_drain_policy_.can_drain_accepted_output() &&
+        !recording_stop_boundary_.producers_stopped()) {
+        if (on_stop_requested_) {
+            recording_stop_boundary_.wait_for_producers_stopped();
+        } else {
+            diagnostics_.write_event(
+                L"event=recording_drain_skipped reason=stop_dispatcher_unavailable");
+        }
+    }
+    if (recording_drain_policy_.can_drain_accepted_output() &&
+        (!recording_drain_policy_.incomplete() || recording_stop_boundary_.producers_stopped())) {
         if (first_scheduled_pts >= 0) {
-            const int64_t stop_session_pts = stop_cutoff_session_pts_.load(std::memory_order_acquire);
+            const int64_t stop_session_pts = recording_stop_boundary_.cutoff_pts();
             const int64_t stop_media_pts = media_origin_session_pts >= 0 &&
                     stop_session_pts >= media_origin_session_pts
                 ? stop_session_pts - media_origin_session_pts : -1;
@@ -3173,7 +3196,7 @@ void SessionController::encode_loop() {
         timing_info.clock_anchor_qpc = sync_.anchor_qpc();
         timing_info.clock_qpc_frequency = sync_.qpc_frequency();
         timing_info.media_origin_session_pts = media_origin_session_pts;
-        const int64_t stop_session_pts = stop_cutoff_session_pts_.load(std::memory_order_acquire);
+        const int64_t stop_session_pts = recording_stop_boundary_.cutoff_pts();
         timing_info.media_stop_cutoff_pts = media_origin_session_pts >= 0 &&
                 stop_session_pts >= media_origin_session_pts
             ? stop_session_pts - media_origin_session_pts : -1;
@@ -3211,6 +3234,10 @@ void SessionController::notify_warning(const std::wstring& msg) {
 }
 
 void SessionController::report_recording_loss(const wchar_t* stage, const std::wstring& detail) {
+    // Freeze the media boundary before publishing incompleteness: the encode
+    // thread may observe that flag and leave its main loop before UI Stop is
+    // dispatched on another thread.
+    recording_stop_boundary_.publish_cutoff_if_unset(sync_.now_pts());
     if (!recording_drain_policy_.report_failure(stage)) return;
     diagnostics_.write_event(L"event=recording_loss stage=" + std::wstring(stage) +
                              (detail.empty() ? L"" : L" detail=" + detail));
