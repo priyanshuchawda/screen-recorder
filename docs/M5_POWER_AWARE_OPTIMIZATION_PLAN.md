@@ -972,3 +972,58 @@ does not justify changing the global MFT configuration based on this synthetic
 probe alone. Debug and Release regression suites passed 467/467 each. AC was
 connected during the run (battery level was 13%); no battery-only test or
 Windows power-setting change was made.
+
+### M5.4.2 initial integrated CFR attempt — incomplete comparison
+
+The local-only desktop comparison target was built from source commit
+`6135999` in Release. The same `ScreenRecorderEncoderPerfTest.exe` was used for
+both attempts (SHA-256
+`304E3200D156AC79ACF91AAA4546E842292AFB2D8133984952A26DAEB31A8A5C`). AC was
+connected, Balanced was active, and Windows Energy Saver was off. The focused
+profile was 1280x720, 60 FPS, 5 Mbps Quick Sync H.264 with loopback-only audio,
+continuous synthetic motion and 15 scheduled audio/visual markers. Raw evidence
+is retained outside Git under
+`%LOCALAPPDATA%\Temp\ScreenRecorder-M5-QSV-Integrated-20261204-103530`.
+
+The low-latency-off candidate completed a 30.083317 s MP4. The Intel Quick Sync
+MFT accepted `AVLowLatencyMode=false` (`SetValue=S_OK`, readback `false`). The
+file was fully decoded and passed independent media-integrity checks. All 15
+decoded audio/video marker pairs were associated; the maximum absolute content
+A/V offset was 33.333 ms against the unchanged 40 ms limit. The decoded video
+transition for marker 3 was 43.441 ms later than its GDI paint reference, while
+its decoded audio/video offset was -20 ms. This source-reference residual is
+recorded separately and is not evidence of an A/V threshold failure.
+
+| Low-latency-off candidate metric | Result |
+| --- | ---: |
+| Process CPU / measured wall interval | 11.719 s / 30.609 s |
+| Normalized process CPU | 3.190% |
+| Peak private / working-set memory | 198.3 / 195.8 MB |
+| Output size | 18,897,469 bytes |
+| Encoder accepted-to-output latency P95 | 32.768 ms |
+| CFR missed deadline slots | 0 |
+| Video samples scheduled / written | 1,805 / 1,805 |
+| Writer samples accepted / written | 4,812 / 4,812 |
+| Writer rejects, discards or write failures | 0 |
+| Surface leases at final teardown | 0; high-water mark 3 of 18 |
+| Decoded A/V marker pairs / maximum offset | 15 / 33.333 ms |
+
+The synthetic workload itself reported 1 missed update out of 1,800 requested
+(1,799 generated, 1 missed). The event accounting reconciled, all marker
+references were present, and the recorder reported zero missed CFR deadlines;
+however, the runner correctly rejected the workload as not fully matched. This
+candidate is therefore useful single-run media and latency evidence, not an
+accepted comparison result.
+
+The low-latency-on baseline attempt was stopped by the privacy coverage guard.
+At screen coordinate (960, 1077), the expected synthetic workload pixel was
+covered by a foreground `Chrome_WidgetWin_1` window. The runner stopped
+recording and preserved the attempt. Its partial media/workload data is not a
+baseline result. The guard remains enabled and was not weakened.
+
+**Status:** no eligible matched pair yet; retain the production low-latency
+setting. Once the foreground Chrome window no longer covers the synthetic
+workload, run only the baseline leg using the preserved candidate executable
+and identical profile. Keep the one missed candidate workload update visible
+in any comparison interpretation. No production encoder setting, installed
+application, shortcut or Windows power configuration was changed.
