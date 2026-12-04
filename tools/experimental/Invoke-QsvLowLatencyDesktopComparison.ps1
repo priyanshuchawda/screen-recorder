@@ -76,8 +76,9 @@ foreach ($run in $runs) {
     $powerBefore = Get-PowerSnapshot
     $runDir = Join-Path $output $run.name
     New-Item -ItemType Directory -Path $runDir | Out-Null
-    $stdout = Join-Path $runDir 'runner-stdout.txt'
-    $stderr = Join-Path $runDir 'runner-stderr.txt'
+    # The native runner requires its per-run output directory to start empty.
+    $stdout = Join-Path $output "$($run.name)-runner-stdout.txt"
+    $stderr = Join-Path $output "$($run.name)-runner-stderr.txt"
     $runnerArgs = @('"' + $app + '"','"' + $workload + '"','"' + $runDir + '"','loopback',
         '--performance-cfr-markers','--duration-seconds',[string]$DurationSeconds,$run.flag)
     $process = Start-Process -FilePath $runner -ArgumentList $runnerArgs -WorkingDirectory $repo `
