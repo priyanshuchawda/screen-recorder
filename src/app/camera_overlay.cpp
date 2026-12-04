@@ -244,7 +244,7 @@ public:
                 if (owner_->host_hwnd_) PostMessageW(owner_->host_hwnd_, WM_APP + 17, 0, 0);
             }
             terminal_status_.store(status, std::memory_order_release);
-            signals_.signal_completion();
+            signals_.signal_read_complete();
             return S_OK;
         }
 
@@ -254,7 +254,7 @@ public:
                 owner_->clear_latest_frame();
                 if (owner_->host_hwnd_) PostMessageW(owner_->host_hwnd_, WM_APP + 17, 0, 0);
             }
-            signals_.signal_completion();
+            signals_.signal_read_complete();
             return S_OK;
         }
 
@@ -266,7 +266,7 @@ public:
                     owner_->clear_latest_frame();
                     if (owner_->host_hwnd_) PostMessageW(owner_->host_hwnd_, WM_APP + 17, 0, 0);
                 }
-                signals_.signal_completion();
+                signals_.signal_read_complete();
                 return S_OK;
             }
         }
@@ -288,16 +288,18 @@ public:
                 owner_->clear_latest_frame();
                 if (owner_->host_hwnd_) PostMessageW(owner_->host_hwnd_, WM_APP + 17, 0, 0);
             }
-            signals_.signal_completion();
+            signals_.signal_read_complete();
             return S_OK;
         }
 
         std::lock_guard<std::mutex> lock(request_mutex_);
         if (stopping_.load(std::memory_order_acquire) || !reader_ || !owner_ ||
             !owner_->capture_is_current(generation_)) {
+            signals_.signal_read_complete();
             return S_OK;
         }
 
+        signals_.reset_read_complete();
         const HRESULT next = reader_->ReadSample(
             static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), 0,
             nullptr, nullptr, nullptr, nullptr);
@@ -307,7 +309,7 @@ public:
                 owner_->clear_latest_frame();
                 if (owner_->host_hwnd_) PostMessageW(owner_->host_hwnd_, WM_APP + 17, 0, 0);
             }
-            signals_.signal_completion();
+            signals_.signal_read_complete();
         }
         return S_OK;
     }
@@ -315,7 +317,8 @@ public:
     HRESULT STDMETHODCALLTYPE OnEvent(DWORD, IMFMediaEvent*) override { return S_OK; }
 
     HRESULT STDMETHODCALLTYPE OnFlush(DWORD) override {
-        signals_.signal_completion();
+        std::lock_guard<std::mutex> owner_lock(owner_mutex_);
+        signals_.signal_flush_complete();
         return S_OK;
     }
 
@@ -362,13 +365,12 @@ public:
             reader = reader_;
         }
         if (!reader) {
-            signals_.signal_completion();
-            return S_OK;
+            signals_.signal_read_complete();
+            return S_FALSE;
         }
         const HRESULT hr = reader->Flush(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS));
         if (FAILED(hr)) {
             terminal_status_.store(hr, std::memory_order_release);
-            signals_.signal_completion();
         }
         return hr;
     }
@@ -377,8 +379,12 @@ public:
         const auto first = signals_.wait_for_completion_or_stop(INFINITE);
         if (first == CameraCaptureWaitEvents::Result::StopRequested) {
             const HRESULT hr = flush_pending_read();
-            if (FAILED(hr)) SR_LOG_WARN(L"CameraOverlay: worker-side Source Reader flush failed: 0x%08X", hr);
-            const auto completed = signals_.wait_for_completion(INFINITE);
+            if (FAILED(hr)) {
+                SR_LOG_WARN(L"CameraOverlay: Source Reader Flush was rejected (0x%08X); waiting for the outstanding read callback", hr);
+            }
+            const auto completed = hr == S_OK
+                ? signals_.wait_for_flush(INFINITE)
+                : signals_.wait_for_completion(INFINITE);
             if (completed == CameraCaptureWaitEvents::Result::Complete) return;
         } else if (first == CameraCaptureWaitEvents::Result::Complete) {
             return;
@@ -394,7 +400,7 @@ public:
 
     void complete_initial_read_failure(HRESULT error) {
         terminal_status_.store(error, std::memory_order_release);
-        signals_.signal_completion();
+        signals_.signal_read_complete();
     }
 
     HRESULT refresh_current_format() {
@@ -861,12 +867,16 @@ void CameraOverlay::capture_loop() {
         }
 
         ComPtr<IMFAttributes> reader_attrs;
-        hr = MFCreateAttributes(&reader_attrs, 3);
+        hr = MFCreateAttributes(&reader_attrs, 4);
         if (FAILED(hr) || !reader_attrs) {
             return FAILED(hr) ? hr : E_OUTOFMEMORY;
         }
         hr = reader_attrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
         if (SUCCEEDED(hr)) hr = reader_attrs->SetUINT32(MF_LOW_LATENCY, TRUE);
+        // SourceRelease below is the single explicit owner of media-source
+        // shutdown. Prevent the Source Reader from shutting it down on release.
+        if (SUCCEEDED(hr)) hr = reader_attrs->SetUINT32(
+            MF_SOURCE_READER_DISCONNECT_MEDIASOURCE_ON_SHUTDOWN, TRUE);
         if (SUCCEEDED(hr)) hr = reader_attrs->SetUnknown(MF_SOURCE_READER_ASYNC_CALLBACK, callback.Get());
         if (FAILED(hr)) {
             return hr;

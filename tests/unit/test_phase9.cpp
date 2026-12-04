@@ -799,18 +799,24 @@ TEST(CameraCaptureWaitEvents, StopSignalWakesTheWorkerWithoutAComCall) {
               sr::CameraCaptureWaitEvents::Result::StopRequested);
 }
 
-TEST(CameraCaptureWaitEvents, DelayedOrMissingOnFlushDoesNotReportCompletion) {
+TEST(CameraCaptureWaitEvents, ReadCompletionIsNotFlushCompletion) {
     sr::CameraCaptureWaitEvents events;
     ASSERT_TRUE(events.valid());
     events.signal_stop();
     ASSERT_EQ(events.wait_for_completion_or_stop(100),
               sr::CameraCaptureWaitEvents::Result::StopRequested);
 
-    // A timeout represents a driver that has not delivered OnFlush yet. The
-    // caller must keep COM ownership and remain in Stopping.
+    // A failed/rejected Flush must not be represented as OnFlush completion.
+    // The outstanding read may still complete and safely end the worker.
     EXPECT_EQ(events.wait_for_completion(10), sr::CameraCaptureWaitEvents::Result::Timeout);
-    events.signal_completion(); // Deterministic delayed OnFlush injection.
+    EXPECT_EQ(events.wait_for_flush(10), sr::CameraCaptureWaitEvents::Result::Timeout);
+    events.signal_read_complete();
     EXPECT_EQ(events.wait_for_completion(100), sr::CameraCaptureWaitEvents::Result::Complete);
+    EXPECT_EQ(events.wait_for_flush(10), sr::CameraCaptureWaitEvents::Result::Timeout);
+
+    // A successful asynchronous Flush is only complete after OnFlush.
+    events.signal_flush_complete();
+    EXPECT_EQ(events.wait_for_flush(100), sr::CameraCaptureWaitEvents::Result::Complete);
 }
 
 TEST(CameraOverlayUiState, MinimizeRestorePreservesCameraPreference) {

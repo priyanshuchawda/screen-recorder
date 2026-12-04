@@ -113,35 +113,49 @@ public:
     enum class Result { Complete, StopRequested, Timeout, Failed };
 
     CameraCaptureWaitEvents()
-        : completion_(CreateEventW(nullptr, TRUE, FALSE, nullptr)),
+        : read_done_(CreateEventW(nullptr, TRUE, FALSE, nullptr)),
+          flush_done_(CreateEventW(nullptr, TRUE, FALSE, nullptr)),
           stop_(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
     ~CameraCaptureWaitEvents() {
-        if (completion_) CloseHandle(completion_);
+        if (read_done_) CloseHandle(read_done_);
+        if (flush_done_) CloseHandle(flush_done_);
         if (stop_) CloseHandle(stop_);
     }
     CameraCaptureWaitEvents(const CameraCaptureWaitEvents&) = delete;
     CameraCaptureWaitEvents& operator=(const CameraCaptureWaitEvents&) = delete;
 
-    bool valid() const noexcept { return completion_ && stop_; }
-    void signal_completion() const noexcept { if (completion_) SetEvent(completion_); }
+    bool valid() const noexcept { return read_done_ && flush_done_ && stop_; }
+    void signal_read_complete() const noexcept { if (read_done_) SetEvent(read_done_); }
+    void reset_read_complete() const noexcept { if (read_done_) ResetEvent(read_done_); }
+    void signal_flush_complete() const noexcept {
+        signal_read_complete();
+        if (flush_done_) SetEvent(flush_done_);
+    }
     void signal_stop() const noexcept { if (stop_) SetEvent(stop_); }
     Result wait_for_completion_or_stop(DWORD timeout_ms) const noexcept {
         if (!valid()) return Result::Failed;
-        HANDLE events[] = { completion_, stop_ };
+        HANDLE events[] = { read_done_, stop_ };
         const DWORD result = WaitForMultipleObjects(2, events, FALSE, timeout_ms);
         if (result == WAIT_OBJECT_0) return Result::Complete;
         if (result == WAIT_OBJECT_0 + 1) return Result::StopRequested;
         return result == WAIT_TIMEOUT ? Result::Timeout : Result::Failed;
     }
     Result wait_for_completion(DWORD timeout_ms) const noexcept {
-        if (!completion_) return Result::Failed;
-        const DWORD result = WaitForSingleObject(completion_, timeout_ms);
+        if (!read_done_) return Result::Failed;
+        const DWORD result = WaitForSingleObject(read_done_, timeout_ms);
+        return result == WAIT_OBJECT_0 ? Result::Complete :
+               result == WAIT_TIMEOUT ? Result::Timeout : Result::Failed;
+    }
+    Result wait_for_flush(DWORD timeout_ms) const noexcept {
+        if (!flush_done_) return Result::Failed;
+        const DWORD result = WaitForSingleObject(flush_done_, timeout_ms);
         return result == WAIT_OBJECT_0 ? Result::Complete :
                result == WAIT_TIMEOUT ? Result::Timeout : Result::Failed;
     }
 
 private:
-    HANDLE completion_ = nullptr;
+    HANDLE read_done_ = nullptr;
+    HANDLE flush_done_ = nullptr;
     HANDLE stop_ = nullptr;
 };
 
