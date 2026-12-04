@@ -2,7 +2,8 @@
 param(
     [Parameter(Mandatory = $true)] [string] $OutputRoot,
     [string] $BuildDirectory = 'build-m429-clean-vs18',
-    [ValidateRange(30,60)] [int] $DurationSeconds = 30
+    [ValidateRange(30,60)] [int] $DurationSeconds = 30,
+    [ValidateSet('low-latency-off','low-latency-on')] [string] $OnlyRun
 )
 
 $ErrorActionPreference = 'Stop'
@@ -63,7 +64,7 @@ $provenance = [ordered]@{
     experiment='desktop Normal/CFR Quick Sync AVLowLatencyMode comparison'
     duration_seconds=$DurationSeconds; workload='synthetic continuous motion at 60 updates/s with scheduled discrete A/V markers every 2 seconds'
     profile=[ordered]@{ width=1280; height=720; fps=60; bitrate_bps=5000000; codec='H.264 Quick Sync'; audio='loopback-only'; camera_overlay=$false; dirty_region_filtering='disabled' }
-    power_start=$powerStart; run_order=@('low_latency_off','low_latency_on')
+    power_start=$powerStart; run_order=if ($OnlyRun) { @($OnlyRun.Replace('-', '_')) } else { @('low_latency_off','low_latency_on') }
     executable_sha256=$appHash
     executables=[ordered]@{ runner=(Get-FileHash $runner -Algorithm SHA256).Hash.ToLowerInvariant(); workload=(Get-FileHash $workload -Algorithm SHA256).Hash.ToLowerInvariant() }
 }
@@ -71,6 +72,7 @@ $runs = @(
     [ordered]@{ name='low-latency-off'; flag='--low-latency-off'; expected=$false },
     [ordered]@{ name='low-latency-on'; flag='--low-latency-on'; expected=$true }
 )
+if ($OnlyRun) { $runs = @($runs | Where-Object { $_.name -eq $OnlyRun }) }
 $runResults = [Collections.Generic.List[object]]::new()
 foreach ($run in $runs) {
     $powerBefore = Get-PowerSnapshot

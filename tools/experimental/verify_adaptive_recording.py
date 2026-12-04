@@ -300,6 +300,14 @@ def _detect_visual_transitions(luma: list[float], frame_pts: list[Decimal]):
     if len(luma) != len(frame_pts):
         raise ValueError("decoded frame timestamps do not match decoded frame count")
     active = [value >= 100.0 for value in luma]
+    # A single decoded frame can dip below the threshold inside one sustained
+    # flash because of capture/codec artifacts. Bridge only a one-frame hole;
+    # longer inactive intervals still delimit distinct marker transitions.
+    active = [
+        is_active or (index > 0 and index + 1 < len(active) and
+                      active[index - 1] and active[index + 1])
+        for index, is_active in enumerate(active)
+    ]
     return [frame_pts[i] for i in range(1, len(active)) if active[i] and not active[i - 1]]
 
 
@@ -652,6 +660,11 @@ def run_self_tests() -> None:
     hits = _detect_visual_transitions([16.0, 200.0, 200.0, 16.0, 16.0, 200.0],
                                       [Decimal(i) / 60 for i in range(6)])
     assert hits == [Decimal(1) / 60, Decimal(5) / 60]
+    # A one-frame decoded luma dip within a single flash is not a second marker.
+    bridged_flash = _detect_visual_transitions(
+        [16.0, 200.0, 200.0, 200.0, 16.0, 200.0, 16.0, 16.0, 200.0],
+        [Decimal(i) / 60 for i in range(9)])
+    assert bridged_flash == [Decimal(1) / 60, Decimal(8) / 60]
     rate = 48000
     pcm = [0.04 * math.sin(2 * math.pi * 1000 * i / rate) if rate <= i < rate + rate // 10 else 0.0
            for i in range(rate * 2)]
