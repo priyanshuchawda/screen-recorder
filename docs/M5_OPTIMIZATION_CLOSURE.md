@@ -3,9 +3,11 @@
 Status: source investigations M5.0–M5.8 are closed. The adopted resource
 changes are the reusable audio mixer output buffer and interruptible
 disk-monitor stop waiting. The shared power observer and opt-in incident trace
-are reliability infrastructure, not demonstrated efficiency gains. M5.9
-integrated comparison and the listed power/scheduling follow-ups remain
-outstanding. No energy-saving claim is made.
+are reliability infrastructure, not demonstrated efficiency gains. The four
+M5.9 AC comparison recordings are complete as exploratory single-pair
+evidence. Decoded-content marker verification and the remaining battery and
+Windows Energy Saver cells are still outstanding. No energy-saving claim is
+made.
 
 ## Consolidated M5 decisions
 
@@ -20,7 +22,7 @@ outstanding. No energy-saving claim is made.
 | M5.6 audio | Reuse the mixer output vector after warm-up in CFR and adaptive modes. | Reject tracked Media Foundation sample pooling; keep fresh MF samples/buffers. | Mixer allocation churn fell from 360,000 output allocations/hour to zero after warm-up; no consistent processing-time speedup was demonstrated. The tracked pool used more measured cycles. |
 | M5.7 writer/storage | Disk monitor now waits interruptibly to its deadline and is notified on Stop. | Retain asynchronous writer, bounded queue limits, default Sink Writer throttling, disk-space threshold, and 10-second check interval. | Sustained recording had complete writer accounting and no writer failures. No physical disk I/O or energy attribution was collected. The 15-second drain deadline is not a hard upper bound on blocked vendor calls or `Finalize`; recovery remains M6. |
 | M5.8 compiler | None. | Retain standard MSVC Release; defer LTCG, PGO, global AVX2, and targeted SIMD. | LTCG mixer medians were about 7.5% slower in the isolated probe; the app binary was slightly smaller, but this did not establish a whole-recorder benefit. |
-| M5.9 integrated validation | Pending. | Compare earlier accepted baseline against latest clean Release, then fill only unresolved reliability cells. | Exact bounded matrix is below. |
+| M5.9 integrated validation | Four AC comparison recordings completed. | Keep conclusions exploratory; do not infer causal build improvements from one pair. | See “M5.9 AC comparison results.” The planned decoded A/V marker workload was not present in these four runs; battery and Windows Energy Saver cells remain. |
 
 Production adaptive mode remains opt-in; Normal/CFR remains the default. The
 installed recorder, desktop shortcut, and `main` have not been changed by this
@@ -71,25 +73,76 @@ to reuse” rather than repeating them.
 
 ### 1. Matched build comparison — AC/Balanced, Windows Energy Saver off
 
-Use the previously accepted clean Release baseline `75c271e` and one latest
-clean Release build from the final M5 source checkpoint. Build both locally;
-record commit, executable SHA-256, effective configuration, and runner hash.
-Use one frozen 60-second, 1280x720, 60-update/s continuous-motion workload,
-5 Mbps H.264 Quick Sync, loopback-only PCM, camera off, dirty-region filtering
-off, and the same 15 discrete audio/visual marker schedule. Run four recordings:
+The four planned recordings have been run using the previously accepted clean
+Release baseline `75c271e` and latest clean Release checkpoint `88fc162`.
+Both used 1280x720, 60 FPS, 5 Mbps H.264 Quick Sync, loopback-only 48 kHz PCM,
+camera off, dirty-region filtering off, and the same synthetic continuous
+motion workload. AC was connected, Balanced was active, and Windows Energy
+Saver was off at both boundaries of each run. The workload delivered 3,600 of
+3,600 updates in every run. However, the performance runner used continuous
+PCM and did not emit the 15 planned discrete audio/visual markers. Therefore
+these runs do not establish decoded-content A/V marker acceptance.
 
-| Build | Normal/CFR | App Power Saver/adaptive |
-| --- | --- | --- |
-| Baseline `75c271e` | 1 × 60 s | 1 × 60 s |
-| Latest clean Release | 1 × 60 s | 1 × 60 s |
+### M5.9 AC comparison results
 
-Minimize other applications before each desktop capture; keep the screen
-coverage guard enabled. Compare CPU seconds, normalized CPU, private bytes,
-working set, captures/conversions, encoder submissions, queue/surface peaks,
-writer latency, file size, workload accounting, and media correctness. This
-four-run single pair remains exploratory; repeat only an invalid leg or a
-material result that requires confirmation. It does not establish energy
-savings.
+Local raw evidence is preserved outside Git at
+`C:\Users\Admin\Videos\Recordings\M5.9-final-20261204`. Baseline executable
+hashes and run artifacts are in `baseline-75c271e`; latest artifacts are in
+`latest-88fc162`. Both binaries were x64 MSVC 19.52.37029 Release builds with
+Windows SDK 10.0.26100 and `/O2 /Ob2 /DNDEBUG`; source and executable hashes
+are recorded in the local `build-provenance.json` and per-pair manifests.
+
+| Build and mode | Recorder CPU | Wall interval | CPU utilization | Peak private | Peak working set | Video submitted/written | File size | Media check |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Baseline `75c271e`, Normal/CFR | 10.594 s | 60.765 s | 1.453% | 182.62 MiB | 183.83 MiB | 3,624 / 3,624 | 38.570 MB | Full decode, packet order, continuity, CFR stop boundary passed |
+| Baseline `75c271e`, Power Saver/adaptive | 16.125 s | 60.718 s | 2.213% | 182.73 MiB | 183.92 MiB | 3,490 / 3,490 | 37.178 MB | Manual strict packet/cutoff/full-decode verification passed; marker check absent |
+| Latest `88fc162`, Normal/CFR | 13.000 s | 60.563 s | 1.789% | 182.97 MiB | 185.16 MiB | 3,630 / 3,630 | 38.635 MB | Full decode, packet order, continuity, CFR stop boundary passed |
+| Latest `88fc162`, Power Saver/adaptive | 12.469 s | 60.719 s | 1.711% | 183.11 MiB | 184.47 MiB | 3,331 / 3,331 | 35.531 MB | Strict VFR packet/cutoff/full-decode verification passed; marker check absent |
+
+All four had complete workload accounting and zero workload missed updates.
+Encoder and writer accounting balanced, with zero reported writer losses.
+Surface lease high-water was 3/18 in the latest runs and no leases remained
+after teardown/finalization. Adaptive heartbeat reported one refresh deadline
+miss at 790.6 microseconds lateness in the latest run. Encoder output P95 was
+4.096 ms for both latest modes; writer latency P95 was 128 microseconds CFR
+and 256 microseconds adaptive. Adaptive packet-end A/V delta was 5.350 ms on
+the baseline and 8.466 ms on latest. These are stream-end timing checks, not
+decoded marker association.
+
+| Build and mode | WGC captures | Encoder inputs/outputs | Writer samples (video + mixed audio) | Encoder output P95 | Writer P95 | Queue high-water | Surface leases |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Baseline Normal/CFR | 3,428 | 3,624 / 3,624 | 9,662 (3,624 + 6,038) | 8.192 ms | 128 μs | 2 packets | 3/18 peak; 0 final |
+| Baseline Power Saver/adaptive | 3,492 | 3,490 / 3,490 | 9,528 (3,490 + 6,038) | 4.096 ms | 256 μs | 2 packets | 3/18 peak; 0 final |
+| Latest Normal/CFR | 3,483 | 3,630 / 3,630 | 9,678 (3,630 + 6,048) | 4.096 ms | 128 μs | 3 packets | 3/18 peak; 0 final |
+| Latest Power Saver/adaptive | 3,356 | 3,331 / 3,331 | 9,388 (3,331 + 6,057) | 4.096 ms | 256 μs | 3 packets | 3/18 peak; 0 final |
+
+The writer's audio count in this table is mixed PCM submissions, not encoded
+AAC packet count. Capture counts are WGC arrivals; adaptive coalescing was 2
+captures on baseline and 26 on latest. No per-run GPU execution time was
+collected.
+
+The baseline adaptive runner's first verifier invocation was incompatible
+with the current verifier's workload-event argument requirements and failed.
+The failure and logs are preserved. The recording was then checked separately
+with strict packet ordering, stop cutoff, and full decode; that verification
+passed. This does not retroactively validate visual/audio marker content.
+
+This remains an exploratory single pair: the baseline runs preceded the latest
+runs, so build and run-order effects are confounded. Cross-build CPU differences
+must not be attributed to the source changes. RAM was similar. No GPU engine,
+physical energy, or battery-energy measurement was made. The workload event
+logs contain no discrete marker events, so decoded-content A/V acceptance is
+pending for all four comparison recordings.
+
+The original planned 15-marker comparison is superseded for these preserved
+trials by the actual continuous-motion/continuous-PCM workload description
+above; do not describe the four runs as marker-verified. If marker validation
+is still required for M5.9 closure, run only the specifically missing bounded
+marker check rather than repeating these successful performance legs.
+
+All four runs minimized other applications and retained the screen-coverage
+guard. The comparison is exploratory and does not establish an energy saving
+or a causal build-to-build performance change.
 
 ### 2. Current-build reliability cells
 
@@ -141,9 +194,9 @@ adaptive battery A/V, storage, compiler, or encoder experiments.
 - M5.7 writer audit and M5.8 compiler audit decisions in their linked reports.
 
 These are configuration-specific evidence, not a substitute for the four
-M5.9 cells above. In particular, they do not resolve the earlier intermittent
-approximately 320 ms A/V displacement, sustained 720p60 battery motion, or
-the cause of the clustered seven-deadline incident.
+remaining power-condition M5.9 cells. In particular, they do not resolve the
+earlier intermittent approximately 320 ms A/V displacement, sustained 720p60
+battery motion, or the cause of the clustered seven-deadline incident.
 
 ## M6 handoff
 
