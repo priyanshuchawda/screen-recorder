@@ -52,6 +52,16 @@ checks that a 200 ms interval is honored rather than delayed to the former
 the wakeup behavior by source and test; CPU/energy benefit has not been
 measured. No other recurring wakeup change was justified by this audit.
 
+`StorageManager::stopDiskSpacePolling` prevents concurrent callers from
+joining the same `std::thread`, but it is not a completion barrier: a caller
+that finds another caller already owns the moved join handle can return while
+that other caller is still joining. Standalone callers must serialize restart
+and object destruction against completion of the joining Stop. The production
+`SessionController` lifecycle does this: `SessionMachine` permits only one
+Recording/Paused-to-Stopping transition, rejects Start while Stopping, and
+returns to Idle only after disk-monitor Stop has returned. Concurrent object
+destruction remains outside the supported `StorageManager` contract.
+
 ## M5.9 bounded final validation matrix
 
 The matrix separates a build-to-build comparison from current-build power

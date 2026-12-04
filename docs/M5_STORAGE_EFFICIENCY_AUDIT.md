@@ -42,6 +42,13 @@ wait rather than waking every 500 ms to check Stop; this is a source-level
 wakeup reduction, not a measured CPU or energy improvement. Carry the non-hard
 drain-timeout limitation and partial-file recovery requirements into M6.
 
+The `StorageManager` concurrent Stop contract protects thread-handle ownership,
+but a secondary Stop may return before the joining caller completes. Standalone
+callers must serialize restart and destruction until the joining Stop returns.
+The production `SessionController` state machine rejects Start while Stopping
+and reaches Idle only after the disk-monitor Stop call returns. Destruction
+concurrent with an active `StorageManager` operation is unsupported.
+
 ## Reproduction and evidence references
 
 - Source review: `src/storage/mux_writer.cpp`, `src/storage/mux_writer.h`,
