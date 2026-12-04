@@ -105,6 +105,11 @@ public:
     // through MFT acceptance and output instead of inferring it from counters.
     std::wstring active_mft_name_for_probe() const { return active_mft_name_; }
     std::wstring active_mft_clsid_for_probe() const { return active_mft_clsid_; }
+    HRESULT output_media_type_for_probe(IMFMediaType** type) const {
+        if (!type) return E_POINTER;
+        *type = nullptr;
+        return mft_ ? mft_->GetOutputCurrentType(0, type) : MF_E_TRANSFORM_TYPE_NOT_SET;
+    }
 #endif
 
     // Drain remaining frames from encoder

@@ -1,6 +1,7 @@
 #include <windows.h>
 #include <mfapi.h>
 #include <mfidl.h>
+#include <mfreadwrite.h>
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -9,6 +10,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -49,6 +51,100 @@ struct MuxEvent {
     bool video = false;
     ComPtr<IMFSample> sample;
 };
+
+bool extract_h264_sequence_header(IMFSample* sample, std::vector<BYTE>& header) {
+    if (!sample) return false;
+    ComPtr<IMFMediaBuffer> buffer;
+    HRESULT hr = sample->ConvertToContiguousBuffer(&buffer);
+    if (FAILED(hr)) return false;
+    BYTE* data = nullptr;
+    DWORD max_length = 0, current_length = 0;
+    hr = buffer->Lock(&data, &max_length, &current_length);
+    if (FAILED(hr)) return false;
+    struct StartCode { size_t offset; size_t length; };
+    std::vector<StartCode> starts;
+    for (size_t i = 0; i + 3 <= current_length;) {
+        if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1) {
+            starts.push_back({i, 3});
+            i += 3;
+        } else if (i + 4 <= current_length && data[i] == 0 && data[i + 1] == 0 &&
+                   data[i + 2] == 0 && data[i + 3] == 1) {
+            starts.push_back({i, 4});
+            i += 4;
+        } else {
+            ++i;
+        }
+    }
+    bool found_sps = false, found_pps = false;
+    for (size_t i = 0; i < starts.size(); ++i) {
+        const size_t nal = starts[i].offset + starts[i].length;
+        const size_t end = i + 1 < starts.size() ? starts[i + 1].offset : current_length;
+        if (nal >= end) continue;
+        const BYTE type = data[nal] & 0x1f;
+        if (type == 7 || type == 8) {
+            header.insert(header.end(), data + starts[i].offset, data + end);
+            found_sps = found_sps || type == 7;
+            found_pps = found_pps || type == 8;
+        }
+    }
+    buffer->Unlock();
+    return found_sps && found_pps;
+}
+
+HRESULT write_fragmented_video_only(const std::wstring& path,
+                                    IMFMediaType* encoder_output_type,
+                                    const std::vector<BYTE>& sequence_header,
+                                    const std::vector<EncodedFrame>& frames) {
+    if (!encoder_output_type || sequence_header.empty() || frames.empty()) return E_INVALIDARG;
+    ComPtr<IMFMediaType> video_type;
+    HRESULT hr = MFCreateMediaType(&video_type);
+    if (SUCCEEDED(hr)) hr = encoder_output_type->CopyAllItems(video_type.Get());
+    if (SUCCEEDED(hr)) hr = video_type->SetBlob(MF_MT_MPEG_SEQUENCE_HEADER,
+        sequence_header.data(), static_cast<UINT32>(sequence_header.size()));
+
+    ComPtr<IMFByteStream> byte_stream;
+    if (SUCCEEDED(hr)) hr = MFCreateFile(MF_ACCESSMODE_READWRITE, MF_OPENMODE_FAIL_IF_EXIST,
+        MF_FILEFLAGS_NONE, path.c_str(), &byte_stream);
+    ComPtr<IMFMediaSink> media_sink;
+    if (SUCCEEDED(hr)) hr = MFCreateFMPEG4MediaSink(byte_stream.Get(), video_type.Get(),
+                                                    nullptr, &media_sink);
+    ComPtr<IMFSinkWriter> writer;
+    if (SUCCEEDED(hr)) hr = MFCreateSinkWriterFromMediaSink(media_sink.Get(), nullptr, &writer);
+    DWORD stream_index = 0;
+    if (SUCCEEDED(hr)) hr = writer->AddStream(video_type.Get(), &stream_index);
+    // The initial type seeds the fragmented sink; Sink Writer accepts the
+    // already-compressed H.264 samples as input and performs no pixel encoding.
+    if (SUCCEEDED(hr)) hr = writer->SetInputMediaType(stream_index, video_type.Get(), nullptr);
+    if (SUCCEEDED(hr)) hr = writer->BeginWriting();
+    if (FAILED(hr)) return hr;
+
+    for (size_t i = 0; i < frames.size(); ++i) {
+        hr = writer->WriteSample(stream_index, frames[i].output.sample.Get());
+        if (FAILED(hr)) {
+            std::wcerr << L"Fragmented video WriteSample failed at " << i << L": 0x"
+                       << std::hex << static_cast<unsigned>(hr) << L"\n";
+            writer->Finalize();
+            writer.Reset();
+            media_sink->Shutdown();
+            return hr;
+        }
+        if (i == 0 || ((i + 1) % 60) == 0) {
+            QWORD bytes = 0;
+            const HRESULT length_hr = byte_stream->GetLength(&bytes);
+            std::wcout << L"event=fragmented_pre_finalize_progress frames=" << (i + 1)
+                       << L" byte_stream_length_hr=0x" << std::hex
+                       << static_cast<unsigned>(length_hr) << std::dec
+                       << L" byte_stream_length=" << bytes << L"\n";
+        }
+    }
+    hr = writer->Finalize();
+    writer.Reset();
+    const HRESULT shutdown_hr = media_sink->Shutdown();
+    media_sink.Reset();
+    byte_stream.Reset();
+    if (FAILED(hr)) return hr;
+    return shutdown_hr;
+}
 
 bool parse_refresh_ms(const wchar_t* value, uint32_t& refresh_ms) {
     if (!value || !*value) return false;
@@ -205,9 +301,11 @@ int wmain(int argc, wchar_t** argv) {
     uint32_t checkpoint_after_video_written = 0;
     std::wstring checkpoint_marker;
     std::wstring checkpoint_status;
+    bool fragmented_video_only = false;
     if (argc < 4 || wcscmp(argv[1], L"--refresh-ms") != 0) {
         std::wcerr << L"Usage: vfr_feasibility_probe.exe --refresh-ms 17|250|500|1000|2000 <output.mp4> "
-                      L"[--checkpoint-after-video-written N --checkpoint-marker PATH --checkpoint-status PATH]\n";
+                      L"[--checkpoint-after-video-written N --checkpoint-marker PATH --checkpoint-status PATH] "
+                      L"[--fragmented-video-only]\n";
         return 2;
     }
     for (int arg = 4; arg < argc;) {
@@ -223,10 +321,14 @@ int wmain(int argc, wchar_t** argv) {
         } else if (wcscmp(argv[arg], L"--checkpoint-status") == 0 && arg + 1 < argc) {
             checkpoint_status = argv[arg + 1];
             arg += 2;
+        } else if (wcscmp(argv[arg], L"--fragmented-video-only") == 0) {
+            fragmented_video_only = true;
+            ++arg;
         } else return 2;
     }
     const bool has_checkpoint = checkpoint_after_video_written != 0;
     if (has_checkpoint != (!checkpoint_marker.empty() && !checkpoint_status.empty())) return 2;
+    if (fragmented_video_only && has_checkpoint) return 2;
     uint32_t refresh_ms = 0;
     if (!parse_refresh_ms(argv[2], refresh_ms)) {
         std::wcerr << L"Refresh interval must be 17, 250, 500, 1000, or 2000 ms.\n";
@@ -355,6 +457,55 @@ int wmain(int argc, wchar_t** argv) {
 
     const std::wstring mft_name = encoder.active_mft_name_for_probe();
     const std::wstring mft_clsid = encoder.active_mft_clsid_for_probe();
+    ComPtr<IMFMediaType> negotiated_output_type;
+    const HRESULT output_type_hr = encoder.output_media_type_for_probe(&negotiated_output_type);
+    UINT32 sequence_header_bytes = 0;
+    HRESULT sequence_header_hr = output_type_hr;
+    std::vector<BYTE> sequence_header;
+    if (SUCCEEDED(output_type_hr) && negotiated_output_type) {
+        sequence_header_hr = negotiated_output_type->GetBlobSize(
+            MF_MT_MPEG_SEQUENCE_HEADER, &sequence_header_bytes);
+        if (SUCCEEDED(sequence_header_hr) && sequence_header_bytes > 0) {
+            sequence_header.resize(sequence_header_bytes);
+            sequence_header_hr = negotiated_output_type->GetBlob(
+                MF_MT_MPEG_SEQUENCE_HEADER, sequence_header.data(), sequence_header_bytes,
+                nullptr);
+        }
+    }
+    std::wcout << L"event=encoded_h264_metadata output_type_hr=0x" << std::hex
+               << static_cast<unsigned>(output_type_hr) << L" sequence_header_hr=0x"
+               << static_cast<unsigned>(sequence_header_hr) << std::dec
+               << L" sequence_header_bytes=" << sequence_header.size() << L" sample_count="
+               << encoded.size() << L"\n";
+    if (!sequence_header.empty()) {
+        std::wcout << L"event=h264_sequence_header_hex=";
+        const size_t count = std::min<size_t>(sequence_header.size(), 256);
+        for (size_t i = 0; i < count; ++i) {
+            std::wcout << std::hex << std::setw(2) << std::setfill(L'0')
+                       << static_cast<unsigned>(sequence_header[i]);
+        }
+        std::wcout << std::dec << L"\n";
+    }
+    if (!encoded.empty() && encoded.front().output.sample) {
+        ComPtr<IMFMediaBuffer> sample_buffer;
+        HRESULT sample_hr = encoded.front().output.sample->ConvertToContiguousBuffer(&sample_buffer);
+        BYTE* sample_data = nullptr;
+        DWORD max_length = 0, current_length = 0;
+        if (SUCCEEDED(sample_hr)) sample_hr = sample_buffer->Lock(&sample_data, &max_length, &current_length);
+        if (SUCCEEDED(sample_hr)) {
+            std::wcout << L"event=first_encoded_sample_bytes size=" << current_length << L" prefix_hex=";
+            const size_t count = std::min<size_t>(current_length, 64);
+            for (size_t i = 0; i < count; ++i) {
+                std::wcout << std::hex << std::setw(2) << std::setfill(L'0')
+                           << static_cast<unsigned>(sample_data[i]);
+            }
+            std::wcout << std::dec << L"\n";
+            sample_buffer->Unlock();
+        } else {
+            std::wcout << L"event=first_encoded_sample_read_failed hr=0x" << std::hex
+                       << static_cast<unsigned>(sample_hr) << std::dec << L"\n";
+        }
+    }
     const auto encoder_stats = encoder.diagnostics_snapshot();
     encoder.shutdown();
     if (encoded.size() != schedule.size()) {
@@ -366,6 +517,27 @@ int wmain(int argc, wchar_t** argv) {
     std::sort(encoded.begin(), encoded.end(), [](const auto& lhs, const auto& rhs) {
         return lhs.output.pts < rhs.output.pts;
     });
+    if (fragmented_video_only) {
+        std::vector<BYTE> fragmented_sequence_header = sequence_header;
+        if (fragmented_sequence_header.empty() &&
+            !extract_h264_sequence_header(encoded.front().output.sample.Get(),
+                                          fragmented_sequence_header)) {
+            std::wcerr << L"First encoded H.264 sample did not contain both Annex-B SPS and PPS.\n";
+            return 16;
+        }
+        std::wcout << L"event=fragmented_sequence_header_source="
+                   << (sequence_header.empty() ? L"first_encoded_sample_annex_b" : L"encoder_media_type")
+                   << L" bytes=" << fragmented_sequence_header.size() << L"\n";
+        const HRESULT fragment_hr = write_fragmented_video_only(
+            output_path, negotiated_output_type.Get(), fragmented_sequence_header, encoded);
+        if (FAILED(fragment_hr)) {
+            std::wcerr << L"Fragmented video-only sink failed: 0x" << std::hex
+                       << static_cast<unsigned>(fragment_hr) << L"\n";
+            return 17;
+        }
+        std::wcout << L"Fragmented video-only output finalized: " << output_path << L"\n";
+        return 0;
+    }
     std::vector<MuxEvent> events;
     events.reserve(encoded.size() + (kTotalDuration / 100'000));
     for (auto& frame : encoded) {

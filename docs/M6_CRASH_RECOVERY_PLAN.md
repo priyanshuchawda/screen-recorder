@@ -4,10 +4,11 @@ Status: M6.1 orphan handling is implemented and locally validated. M6.2 direct
 Sink Writer and production Quick Sync plus MuxWriter conventional MP4 baselines
 are exercised. Both tested abrupt pre-finalization partials lack required MP4
 initialization metadata and are not playable by FFmpeg. The native fragmented
-sink emitted moof/mdat boxes but Finalize failed because H.264 sequence headers
-were unavailable through the tested Sink Writer transform path. Production
-recovery, a usable fragmented file, repair, and power-loss durability remain
-unproven. Normal/CFR remains the default and adaptive recording remains opt-in.
+sink now finalizes when supplied actual Quick Sync SPS/PPS extracted from its
+first encoded sample, but the Sink Writer adapter emits an extra empty video
+track and no pre-finalize byte-stream length was observed. Crash recovery and
+pre-finalize fragment availability remain unproven. Normal/CFR remains the
+default and adaptive recording remains opt-in.
 
 ## Goal
 
@@ -104,11 +105,12 @@ journal writes and avoid storing private screen/audio content.
    existing Intel Quick Sync `VideoEncoder` and `MuxWriter`. The partial file
    was not playable before `Finalize`; details are below. A synchronized kill
    inside `Finalize` remains pending.
-4. **Fragmented MP4 probe:** initial native sink experiment completed. It wrote
-   complete `moof`/`mdat` box pairs, but did not produce an initialization
-   `moov`; Finalize failed with missing H.264 sequence headers. Next, feed the
-   production encoder encoded H.264 and SPS/PPS metadata through the writer
-   adapter, then repeat orderly and controlled pre-finalization checks.
+4. **Fragmented MP4 probe:** actual Quick Sync sequence headers were found in
+   the first encoded sample and used to finalize a video-only fragmented file.
+   The current Sink Writer composition produces an extra empty video track,
+   and availability of initialization/fragments before Finalize is unresolved.
+   Correct stream wiring and pre-finalize persistence are required before a
+   crash test can establish recovery.
 5. **Compare costs and limits:** measure startup, steady-state CPU, memory,
    output size, fragment duration, recovery time, and maximum media lost at
    termination. Distinguish process-kill evidence from power-loss durability.
@@ -207,14 +209,50 @@ It reports complete/incomplete top-level and nested boxes with byte offsets and
 limits on depth and count. Raw direct-sink experiments are preserved under
 `C:\Users\Admin\Videos\Recordings\_diagnostics\M6-fragmented-feasibility-20261204`.
 
-**Next implementation experiment:** obtain the H.264 output media type and
-Annex-B SPS/PPS from the production `VideoEncoder`; feed those already-encoded
-samples to the existing `MuxWriter` adapted only inside the excluded probe to
-use an explicitly created fragmented media sink. Keep PCM-to-AAC encoding in
-the Sink Writer. Verify exact stream type and sample ownership, sink-writer
-release before media-sink `Shutdown`, initialization `moov`, multiple fragments,
-packet timing and full decode. Do not change production muxing until this probe
-succeeds and recovery is demonstrated on a copy.
+**M6.3.1 encoder-header follow-up.** The production Quick Sync transform's
+`GetOutputCurrentType` succeeded after drain, but
+`MF_MT_MPEG_SEQUENCE_HEADER` returned `0xC00D36E6` (attribute not found). The
+first encoded H.264 sample was Annex-B and contained SPS (NAL type 7) and PPS
+(NAL type 8) preceded by four-byte start codes. The extracted, encoder-provided
+48-byte header was copied to a cloned output media type; no unrelated or
+hardcoded codec headers were used.
+
+With that media type, `MFCreateFMPEG4MediaSink` plus
+`MFCreateSinkWriterFromMediaSink` accepted all 708 already-encoded Quick Sync
+samples and finalized a 6,760,962-byte fragmented MP4. The bounded box inspector
+found a complete `ftyp`, `moov`, 38 `moof`/`mdat` pairs, and `mfra`. FFprobe
+reported two H.264 video tracks: the first is empty and the second contains all
+708 packets over 12 seconds. FFmpeg fully decoded the populated track (exit 0),
+but reported duplicate timestamps to its null output muxer at two boundaries;
+FFprobe packet PTS/DTS for the populated track were strictly increasing. This
+is a partial orderly-format proof, not acceptance: the redundant empty track
+must be removed, and the timestamp warnings need interpretation before claiming
+clean output.
+
+Before `Finalize`, `IMFByteStream::GetLength` reported zero after the first,
+60th, and subsequent submitted frames. The finalized file then contained the
+initialization box and fragments. This observation does not prove whether the
+sink buffers samples or whether the byte-stream length query fails to reflect
+pending writes; it provides no affirmative evidence that fragments are durable
+or readable before finalization. A direct `IMFStreamSink::ProcessSample`
+experiment crashed in the isolated child, and attempts to remove the sink's
+initial stream either stalled or returned `MF_E_INVALIDSTREAMNUMBER`; these
+failed artifacts are preserved locally. Do not use either route for production.
+
+The orderly proof is at
+`C:\Users\Admin\Videos\Recordings\_diagnostics\M6-fragmented-feasibility-20261204\production-encoded-video-only.mp4`;
+the encoder metadata trace and failed attempts are in the same directory. No
+process-kill recovery test was run on this candidate because track wiring and
+pre-finalize persistence have not passed.
+
+**Next implementation experiment:** resolve the Sink Writer/media-sink stream
+mapping so exactly one populated video track is authored, then determine why
+the byte stream reports length zero before Finalize. Verify initialization
+metadata and fragment bytes from a separate read-only handle while the writer
+is held at a controlled pre-finalize checkpoint. Only after a clean video-only
+file is independently decodable should AAC negotiation, A/V timing, and a
+controlled process-kill test begin. Do not change production muxing until those
+steps succeed and recovery is demonstrated on a copy.
 
 ## M6.1 implementation status
 
@@ -235,8 +273,9 @@ succeeds and recovery is demonstrated on a copy.
   warnings appeared; no recovery-specific compiler warning was observed.
 
 This makes orphan handling safe, not crash recovery complete. Both conventional
-MP4 baselines are now documented; native fragmented MP4 output still lacks the
-required initialization metadata in the tested configuration.
+MP4 baselines are now documented; an orderly fragmented output with actual
+encoder headers was produced, but its duplicate empty track and unverified
+pre-finalize persistence block crash-recovery claims.
 
 ## Acceptance requirements
 
