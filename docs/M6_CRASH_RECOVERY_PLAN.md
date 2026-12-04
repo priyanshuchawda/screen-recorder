@@ -5,9 +5,12 @@ Sink Writer and production Quick Sync plus MuxWriter conventional MP4 crash
 baselines are established. The isolated native fragmented sink has since
 produced fully decodable H.264/AAC crash prefixes at four synthetic checkpoints,
 with five decoded A/V marker pairs under 40 ms in a separate marker-prefix run.
-This remains experimental and does not exercise production `MuxWriter` live
-incremental output. Normal/CFR remains the default and adaptive recording
-remains opt-in.
+An excluded live incremental probe now streams Quick Sync H.264 outputs and
+generated PCM through bounded queues into the native fragmented sink. One
+orderly output and a later process-crash prefix fully decode; an early crash
+before the first complete fragment is not recoverable. This remains experimental
+and does not exercise production `MuxWriter`. Normal/CFR remains the default
+and adaptive recording remains opt-in.
 
 ## Goal
 
@@ -332,13 +335,62 @@ frames, the supervisor observed the requested checkpoint and terminated the
 isolated child before `Finalize`. All four verification copies had `moov`,
 6/17/21/34 complete fragment pairs, monotonic packet timestamps, and full-decode
 exit 0. At the first 120-frame checkpoint, initialization and decodable media
-were already visible. This is specific to this probe configuration; it
-supersedes the earlier video-only/incorrect-stream result, not the need to
-measure durability, live incremental behavior, or arbitrary crash points.
+were already visible. This is specific to the pre-encoded probe configuration;
+it supersedes the earlier video-only/incorrect-stream result. M6.4 below tests
+one live incremental orderly run and one later crash prefix, but not arbitrary
+crash points or durability.
 
 For per-checkpoint durations, lost-tail calculations, decoded A/V markers,
 keyframe/seek results, FFmpeg null-output timestamp conversion analysis, and
-the isolated live-incremental design, see
-`M6_FRAGMENTED_VIDEO_CRASH_PROOF_2026-12-04.md`. The current probe still
-pre-encodes and retains its complete input sequence, so these recovery results
-do not establish bounded production memory or real-time backpressure behavior.
+the isolated live-incremental experiment, see
+`M6_FRAGMENTED_VIDEO_CRASH_PROOF_2026-12-04.md`.
+
+## M6.4 live incremental fragmented MP4 probe — 2026-12-04
+
+An excluded Release probe uses the production Quick Sync `VideoEncoder` and
+creates the fragmented media sink from the encoder-provided SPS/PPS. It submits
+compressed video outputs incrementally and generates 10 ms PCM blocks on the
+same media timeline. A dedicated MTA writer thread owns the fragmented sink;
+bounded packet-count, payload-byte, and media-span limits apply to both the
+producer reorder buffer and writer queue. The production muxer remains
+conventional MP4.
+
+The orderly 12-second synthetic control wrote 708 H.264 samples and 1,200 PCM
+blocks; the finalized MP4 contains 708 video packets and 563 AAC packets, 38
+complete `moof`/`mdat` pairs, and fully decodes. The writer queue high-water was
+6 packets and 82,199 payload bytes; the reorder buffer high-water was 8 packets
+and 86,039 bytes. Sampled peak private memory was 126,660,608 bytes and peak
+working set 124,600,320 bytes. These are probe-process measurements, not
+production recorder or energy results.
+
+At the early checkpoint, after one video `WriteSample` returned and before any
+audio sample was accepted, the child reported zero byte-stream length. Following
+process termination the artifact was 83 bytes with `ftyp`, `uuid`, and `pdin`
+only: no initialization `moov`, no complete fragment, and no recoverable media.
+This demonstrates an early startup loss window for this configuration.
+
+At the later 660-video-sample checkpoint, 1,118 PCM samples had been accepted.
+The process was terminated by the supervisor before `Finalize`. Its 6,408,755
+byte partial file had `moov` and 34 complete fragment pairs. FFprobe found 646
+H.264 packets (10.955 s) and 513 AAC packets (10.944 s); PTS/DTS were strictly
+increasing, and full software decode succeeded. Relative to the submitted
+11.193-second media timeline, the observed missing tail was approximately 238 ms
+of video and 249 ms of audio. This is one steady-state observation, not a
+guaranteed upper bound.
+
+All five decoded visual/tone markers were present in both the orderly file and
+the playable crash prefix. Using FFprobe frame timestamps and decoded PCM, the
+maximum absolute content offset was 16 ms (40 ms limit). Five seek/decode checks
+at 1.5, 3.5, 5.5, 7.5, and 9.5 seconds passed. The 12-second orderly file had 38
+fragments; the crash prefix had 34. The writer queue high-water in the crash
+trial was 6 packets and 79,705 bytes, with a 33 ms media span. Sampled peak
+private memory was 125,763,584 bytes and working set 123,146,240 bytes.
+
+These results establish live incremental feasibility under this synthetic
+probe, including bounded in-process queues and one later crash prefix. They do
+not establish recovery before the first complete fragment, arbitrary crash
+durability, power-loss safety, production `MuxWriter` integration, pause/resume
+behavior, or a worst-case lost-tail bound. Original crash artifacts and
+verification copies are preserved locally under
+`_diagnostics/M6-fragmented-live-20261204`. Debug and Release regression suites
+both passed 480/480 after the probe changes.

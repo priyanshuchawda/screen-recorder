@@ -173,8 +173,8 @@ transcoding to the null muxer; do not suppress the warning globally.
 
 ### Live incremental probe design
 
-The current feasibility probe still pre-encodes video and builds an in-memory
-interleaved event vector. It therefore does not establish live memory bounds.
+This describes the M6.3.2 pre-encoded probe; it did not establish live memory
+bounds. The separate M6.4 incremental probe and results are documented below.
 The next excluded probe should run encoder and mux writer concurrently: send
 H.264 outputs incrementally as they emerge, generate PCM blocks on the same
 media clock, and interleave them by next PTS through bounded queues (proposed
@@ -194,3 +194,57 @@ revision only reflected `-WithAudio`; `marker_mode` in the invocation is the
 actual indication that this run had audio. The runner has been corrected for
 future runs. No original partial was modified during verification.
 
+
+
+## M6.4 live incremental fragmented MP4 results — 2026-12-04
+
+The Release probe streams Quick Sync H.264 outputs as they emerge and creates
+10 ms PCM blocks against the same media timeline. It does not retain the full
+encoded sequence. A bounded reorder buffer feeds a separate MTA writer thread;
+producer and writer queues each enforce sample-count, 8 MiB payload, and 1.25 s
+media-span bounds. The probe uses encoder-provided SPS/PPS and the existing two
+fragmented sink streams. The production muxer is unchanged.
+
+Probe executable SHA-256:
+`005dc57088505f40a8a95bfffe139fd8fd66956fd97cdac180404b7ffbf76094`.
+FFmpeg/FFprobe: 9.1-full_build-www.gyan.dev.
+Raw outputs, crash files, verification copies, marker reports and supervisor
+JSON are preserved locally under `_diagnostics/M6-fragmented-live-20261204`. The
+probe-side stdout/stderr and supervisor JSON carry each trial ID and termination
+reason; `orderly-marker-analysis.json` and `steady-crash-marker-analysis.json`
+contain the decoded-content marker results. `live-box-summary.json` contains the
+read-only top-level box inventories.
+
+| Trial | Outcome | Media and container | Verification |
+| --- | --- | --- | --- |
+| Orderly 12 s | Normal Finalize/Shutdown succeeded | 708 H.264 packets, 563 AAC packets, 38 complete `moof`/`mdat` pairs; 7,059,705 bytes | Full decode; strictly increasing packet timestamps; 5/5 decoded markers; max content offset 16 ms |
+| Early crash, after first video WriteSample | Supervisor terminated child before Finalize; audio count 0 | Child byte-stream length 0; post-kill file 83 bytes with only `ftyp`, `uuid`, `pdin`; no `moov` or `moof` | Not playable; no recoverable sample |
+| Steady crash, 660 video samples | Supervisor terminated child before Finalize; 1,118 PCM samples accepted | 646 H.264 packets (10.955 s), 513 AAC packets (10.944 s), 34 complete `moof`/`mdat` pairs; 6,408,755 bytes | Full decode; strictly increasing packet timestamps; 5/5 markers; max content offset 16 ms; five seek/decode checks passed |
+
+For the steady crash, the submitted video timeline reached 11.193 s. The
+observed missing tail was approximately 238 ms video and 249 ms audio. This is
+one observation and not a guaranteed bound. Decoded marker onsets were video
+2.006/4.000/6.003/8.000/10.003 s and audio 1.990/3.990/5.990/7.990/9.990 s.
+The marker analyser reports audio-minus-video offsets of -16/-10/-13/-10/-13
+ms. Its uncertainty estimate is about 18.5 ms because video is frame-quantized
+and the tone detector uses a 10 ms hop; offsets are synthetic content checks,
+not physical playback latency.
+
+The orderly trial reported 1,200 PCM blocks queued, but the AAC sink emitted
+563 AAC packets after encoder packetization. Writer queue high-water was 6
+packets / 82,199 bytes / 33 ms of media span; reorder-buffer high-water was 8
+packets / 86,039 bytes / 50 ms. Process CPU time was 4,969 ms for the orderly
+run and 4,344 ms for the crash trial. Sampled peaks were 126,660,608 and
+125,763,584 private bytes, and 124,600,320 and 123,146,240 working-set bytes,
+respectively. The supervisor samples resources every 50 ms, so brief peaks may
+be missed. These measurements characterize only this probe.
+
+The early trial is a concrete start-up recovery gap: before the first complete
+fragment and initialization metadata are flushed, abrupt process termination
+can leave no playable prefix. The steady-state trial proves one live incremental
+crash prefix survives with bounded queues and A/V marker alignment under 40 ms.
+It does not establish process-crash recovery for arbitrary timing, power-loss
+safety, a maximum lost-tail guarantee, pause/resume behavior, or production
+`MuxWriter` integration. Keep conventional MP4 in production pending separate
+integration and crash-injection validation. Local Debug and Release suites
+passed 480/480 each after the probe changes.

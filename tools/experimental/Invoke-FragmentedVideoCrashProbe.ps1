@@ -5,6 +5,8 @@ param(
     [ValidateRange(1, 700)] [int] $CheckpointFrames = 420,
     [switch] $WithAudio,
     [switch] $WithMarkers,
+    [switch] $LiveIncremental,
+    [switch] $ExpectNaturalExit,
     [ValidateRange(1, 120)] [int] $CheckpointTimeoutSeconds = 30
 )
 
@@ -13,7 +15,7 @@ $probe = (Resolve-Path -LiteralPath $ProbePath).Path
 $outDir = [IO.Path]::GetFullPath($OutputDirectory)
 [IO.Directory]::CreateDirectory($outDir) | Out-Null
 $id = [Guid]::NewGuid().ToString('N')
-$stem = if ($WithMarkers) { "fragmented-av-marker-crash-$id" } elseif ($WithAudio) { "fragmented-av-crash-$id" } else { "fragmented-video-crash-$id" }
+$stem = if ($LiveIncremental -and $ExpectNaturalExit) { "fragmented-live-orderly-$id" } elseif ($LiveIncremental) { "fragmented-live-crash-$id" } elseif ($WithMarkers) { "fragmented-av-marker-crash-$id" } elseif ($WithAudio) { "fragmented-av-crash-$id" } else { "fragmented-video-crash-$id" }
 $partial = Join-Path $outDir "$stem.partial.mp4"
 $marker = Join-Path $outDir "$stem.checkpoint"
 $statusPath = Join-Path $outDir "$stem.child-status.json"
@@ -35,7 +37,9 @@ $start.UseShellExecute = $false
 $start.CreateNoWindow = $true
 $start.RedirectStandardOutput = $true
 $start.RedirectStandardError = $true
-if ($WithMarkers) {
+if ($LiveIncremental) {
+    $probeArguments = @('--refresh-ms', '17', $partial, '--fragmented-live')
+} elseif ($WithMarkers) {
     $probeArguments = @('--refresh-ms', '17', $partial, '--fragmented-av-markers')
 } elseif ($WithAudio) {
     $probeArguments = @('--refresh-ms', '17', $partial, '--fragmented-with-audio')
@@ -43,20 +47,40 @@ if ($WithMarkers) {
     $probeArguments = @('--refresh-ms', '17', $partial,
         '--fragmented-video-only', '--fragmented-existing-track')
 }
-foreach ($argument in ($probeArguments + @(
-    '--checkpoint-after-video-written', [string]$CheckpointFrames,
-    '--checkpoint-marker', $marker, '--checkpoint-status', $statusPath))) {
+$checkpointArguments = @()
+if (-not $ExpectNaturalExit) {
+    $checkpointArguments = @('--checkpoint-after-video-written', [string]$CheckpointFrames,
+        '--checkpoint-marker', $marker, '--checkpoint-status', $statusPath)
+}
+foreach ($argument in ($probeArguments + $checkpointArguments)) {
     [void]$start.ArgumentList.Add($argument)
 }
 
 $child = [Diagnostics.Process]::Start($start)
 $stdoutTask = $child.StandardOutput.ReadToEndAsync()
 $stderrTask = $child.StandardError.ReadToEndAsync()
-$deadline = [DateTime]::UtcNow.AddSeconds($CheckpointTimeoutSeconds)
+$deadlineSeconds = if ($ExpectNaturalExit) { 60 } else { $CheckpointTimeoutSeconds }
+$deadline = [DateTime]::UtcNow.AddSeconds($deadlineSeconds)
 $checkpointObserved = $false
 $checkpointTimedOut = $false
-while (-not $child.HasExited -and -not (Test-Path -LiteralPath $marker)) {
+if ($ExpectNaturalExit) {
+    $waitForMarker = $false
+} else { $waitForMarker = $true }
+$peakPrivateBytes = 0L
+$peakWorkingSetBytes = 0L
+$resourceMonitorSamples = 0
+$nextResourceSample = [DateTime]::UtcNow
+while (-not $child.HasExited -and (($waitForMarker -and -not (Test-Path -LiteralPath $marker)) -or (-not $waitForMarker))) {
     if ([DateTime]::UtcNow -ge $deadline) { $checkpointTimedOut = $true; break }
+    if ([DateTime]::UtcNow -ge $nextResourceSample) {
+        try {
+            $child.Refresh()
+            $peakPrivateBytes = [Math]::Max($peakPrivateBytes, [long]$child.PrivateMemorySize64)
+            $peakWorkingSetBytes = [Math]::Max($peakWorkingSetBytes, [long]$child.WorkingSet64)
+            ++$resourceMonitorSamples
+        } catch { }
+        $nextResourceSample = [DateTime]::UtcNow.AddMilliseconds(50)
+    }
     Start-Sleep -Milliseconds 10
 }
 $checkpointObserved = Test-Path -LiteralPath $marker
@@ -81,6 +105,7 @@ if (-not $child.HasExited -and $checkpointObserved) {
 
 $stdout = $stdoutTask.GetAwaiter().GetResult()
 $stderr = $stderrTask.GetAwaiter().GetResult()
+$child.Refresh()
 [IO.File]::WriteAllText($stdoutPath, $stdout, [Text.UTF8Encoding]::new($false))
 [IO.File]::WriteAllText($stderrPath, $stderr, [Text.UTF8Encoding]::new($false))
 $size = if (Test-Path -LiteralPath $partial) { (Get-Item -LiteralPath $partial).Length } else { 0 }
@@ -175,8 +200,10 @@ $report = [ordered]@{
     probe = $probe
     probe_sha256 = (Get-FileHash -LiteralPath $probe -Algorithm SHA256).Hash.ToLowerInvariant()
     checkpoint_frames_requested = $CheckpointFrames
-    audio_enabled = [bool]($WithAudio -or $WithMarkers)
-    marker_mode = [bool]$WithMarkers
+    audio_enabled = [bool]($WithAudio -or $WithMarkers -or $LiveIncremental)
+    marker_mode = [bool]($WithMarkers -or $LiveIncremental)
+    live_incremental = [bool]$LiveIncremental
+    expected_natural_exit = [bool]$ExpectNaturalExit
     checkpoint_observed = $checkpointObserved
     checkpoint_timed_out = $checkpointTimedOut
     checkpoint_detected_utc = $checkpointDetectedUtc
@@ -186,6 +213,10 @@ $report = [ordered]@{
     termination_reason = if ($checkpointObserved) { 'checkpoint' } elseif ($checkpointTimedOut) { 'checkpoint_timeout' } elseif ($child.HasExited) { 'natural_exit' } else { 'supervisor_cleanup' }
     child_exit_code = $child.ExitCode
     process_terminated_by_supervisor = $forcedTermination
+    process_total_cpu_ms = if ($child.HasExited) { [long]$child.TotalProcessorTime.TotalMilliseconds } else { $null }
+    process_peak_private_bytes_sampled = $peakPrivateBytes
+    process_peak_working_set_bytes_sampled = $peakWorkingSetBytes
+    process_resource_monitor_samples = $resourceMonitorSamples
     child_status = $childStatus
     partial_path = $partial
     partial_bytes_after_termination = $size

@@ -7,14 +7,20 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "build_info.h"
@@ -52,6 +58,7 @@ struct MuxEvent {
     int64_t pts = 0;
     bool video = false;
     ComPtr<IMFSample> sample;
+    std::chrono::steady_clock::time_point enqueued_at{};
 };
 
 HRESULT create_silence_sample(int64_t pts, ComPtr<IMFSample>& sample);
@@ -416,6 +423,478 @@ HRESULT create_marker_audio_sample(int64_t pts, ComPtr<IMFSample>& sample) {
     return hr;
 }
 
+class AsyncFragmentedWriter {
+public:
+    AsyncFragmentedWriter(std::wstring path, IMFMediaType* video_type,
+                          uint32_t checkpoint_frames, std::wstring checkpoint_marker,
+                          std::wstring checkpoint_status)
+        : path_(std::move(path)), checkpoint_frames_(checkpoint_frames),
+          checkpoint_marker_(std::move(checkpoint_marker)),
+          checkpoint_status_(std::move(checkpoint_status)) {
+        if (video_type) video_type->AddRef();
+        video_type_.Attach(video_type);
+        worker_ = std::thread([this] { worker_main(); });
+        std::unique_lock lock(mutex_);
+        ready_cv_.wait(lock, [&] { return worker_ready_; });
+    }
+
+    ~AsyncFragmentedWriter() { (void)finish(); }
+
+    bool enqueue_video(const sr::VideoEncoder::AsyncEncodedOutput& output) {
+        if (!output.sample) return false;
+        return enqueue({output.pts, true, output.sample, std::chrono::steady_clock::now(), 0});
+    }
+
+    bool enqueue_media(int64_t pts, bool video, ComPtr<IMFSample> sample) {
+        if (!sample) return false;
+        return enqueue({pts, video, std::move(sample), std::chrono::steady_clock::now(), 0});
+    }
+
+    bool enqueue_audio(int64_t pts, ComPtr<IMFSample> sample) {
+        if (!sample) return false;
+        return enqueue({pts, false, std::move(sample), std::chrono::steady_clock::now(), 0});
+    }
+
+    bool healthy() const {
+        std::lock_guard lock(mutex_);
+        return !failed_;
+    }
+
+    bool finish() {
+        {
+            std::lock_guard lock(mutex_);
+            if (joined_) return !failed_ && finalize_hr_ == S_OK;
+            stopping_ = true;
+        }
+        work_cv_.notify_all();
+        space_cv_.notify_all();
+        if (worker_.joinable()) worker_.join();
+        std::lock_guard lock(mutex_);
+        joined_ = true;
+        print_summary_locked();
+        return !failed_ && finalize_hr_ == S_OK && shutdown_hr_ == S_OK;
+    }
+
+private:
+    struct Event {
+        int64_t pts = 0;
+        bool video = false;
+        ComPtr<IMFSample> sample;
+        std::chrono::steady_clock::time_point enqueued_at{};
+        size_t bytes = 0;
+    };
+    static constexpr size_t kVideoCapacity = 32;
+    static constexpr size_t kAudioCapacity = 64;
+    static constexpr size_t kPayloadCapacity = 8 * 1024 * 1024;
+    static constexpr int64_t kMediaSpanCapacity = 12'500'000; // 1.25 s
+
+    bool has_capacity_locked(const Event& event) const {
+        if (event.video ? outstanding_video_ >= kVideoCapacity
+                        : outstanding_audio_ >= kAudioCapacity) return false;
+        if (outstanding_bytes_ + event.bytes > kPayloadCapacity) return false;
+        int64_t min_pts = event.pts, max_pts = event.pts;
+        if (active_event_) {
+            min_pts = (std::min)(min_pts, active_event_->pts);
+            max_pts = (std::max)(max_pts, active_event_->pts);
+        }
+        for (const auto& queued : queue_) {
+            min_pts = (std::min)(min_pts, queued.pts);
+            max_pts = (std::max)(max_pts, queued.pts);
+        }
+        return max_pts - min_pts <= kMediaSpanCapacity;
+    }
+
+    bool enqueue(Event event) {
+        DWORD sample_bytes = 0;
+        if (!event.sample || FAILED(event.sample->GetTotalLength(&sample_bytes))) return false;
+        event.bytes = sample_bytes;
+        std::unique_lock lock(mutex_);
+        const bool room = space_cv_.wait_for(lock, std::chrono::seconds(5), [&] {
+            return failed_ || stopping_ || has_capacity_locked(event);
+        });
+        if (!room || failed_ || stopping_) return false;
+        if (event.video) ++outstanding_video_; else ++outstanding_audio_;
+        outstanding_bytes_ += event.bytes;
+        ++accepted_events_;
+        queue_.push_back(std::move(event));
+        const size_t count = queue_.size() + (active_event_ ? 1 : 0);
+        high_packets_ = (std::max)(high_packets_, count);
+        high_bytes_ = (std::max)(high_bytes_, outstanding_bytes_);
+        int64_t low = queue_.back().pts, high = queue_.back().pts;
+        for (const auto& item : queue_) {
+            low = (std::min)(low, item.pts);
+            high = (std::max)(high, item.pts);
+        }
+        if (active_event_) {
+            low = (std::min)(low, active_event_->pts);
+            high = (std::max)(high, active_event_->pts);
+        }
+        high_span_ = (std::max)(high_span_, high - low);
+        lock.unlock();
+        work_cv_.notify_one();
+        return true;
+    }
+
+    HRESULT initialize_from_first_video(IMFSample* first_video) {
+        if (!first_video || !video_type_) return E_POINTER;
+        std::vector<BYTE> sequence_header;
+        if (!extract_h264_sequence_header(first_video, sequence_header)) return MF_E_INVALIDMEDIATYPE;
+        ComPtr<IMFMediaType> video_out;
+        HRESULT hr = MFCreateMediaType(&video_out);
+        if (SUCCEEDED(hr)) hr = video_type_->CopyAllItems(video_out.Get());
+        if (SUCCEEDED(hr)) hr = video_out->SetBlob(MF_MT_MPEG_SEQUENCE_HEADER,
+            sequence_header.data(), static_cast<UINT32>(sequence_header.size()));
+
+        ComPtr<IMFMediaType> audio_out;
+        if (SUCCEEDED(hr)) hr = MFCreateMediaType(&audio_out);
+        if (SUCCEEDED(hr)) hr = audio_out->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+        if (SUCCEEDED(hr)) hr = audio_out->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_AAC);
+        if (SUCCEEDED(hr)) hr = audio_out->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, kAudioRate);
+        if (SUCCEEDED(hr)) hr = audio_out->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, 2);
+        if (SUCCEEDED(hr)) hr = audio_out->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24'000);
+        if (SUCCEEDED(hr)) hr = audio_out->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+        if (SUCCEEDED(hr)) hr = audio_out->SetUINT32(MF_MT_AAC_PAYLOAD_TYPE, 0);
+
+        if (SUCCEEDED(hr)) hr = MFCreateFile(MF_ACCESSMODE_READWRITE, MF_OPENMODE_FAIL_IF_EXIST,
+            MF_FILEFLAGS_NONE, path_.c_str(), &byte_stream_);
+        if (SUCCEEDED(hr)) hr = MFCreateFMPEG4MediaSink(byte_stream_.Get(), video_out.Get(),
+                                                        audio_out.Get(), &media_sink_);
+        DWORD stream_count = 0;
+        if (SUCCEEDED(hr)) hr = media_sink_->GetStreamSinkCount(&stream_count);
+        if (SUCCEEDED(hr) && stream_count < 2) hr = MF_E_INVALIDSTREAMNUMBER;
+        if (SUCCEEDED(hr)) hr = MFCreateSinkWriterFromMediaSink(media_sink_.Get(), nullptr, &writer_);
+        DWORD video_index = 0;
+        if (SUCCEEDED(hr)) hr = writer_->SetInputMediaType(video_index, video_out.Get(), nullptr);
+
+        ComPtr<IMFMediaType> audio_in;
+        if (SUCCEEDED(hr)) hr = MFCreateMediaType(&audio_in);
+        if (SUCCEEDED(hr)) hr = audio_in->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+        if (SUCCEEDED(hr)) hr = audio_in->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
+        if (SUCCEEDED(hr)) hr = audio_in->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, kAudioRate);
+        if (SUCCEEDED(hr)) hr = audio_in->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, 2);
+        if (SUCCEEDED(hr)) hr = audio_in->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+        if (SUCCEEDED(hr)) hr = audio_in->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, 4);
+        if (SUCCEEDED(hr)) hr = audio_in->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, kAudioRate * 4);
+        const DWORD audio_index = 1;
+        if (SUCCEEDED(hr)) hr = writer_->SetInputMediaType(audio_index, audio_in.Get(), nullptr);
+        if (SUCCEEDED(hr)) hr = writer_->BeginWriting();
+        if (SUCCEEDED(hr)) {
+            initialized_ = true;
+            std::wcout << L"event=live_fragmented_initialized sequence_header_bytes="
+                       << sequence_header.size() << L" sink_streams=" << stream_count << L"\n";
+        }
+        return hr;
+    }
+
+    void checkpoint_if_needed() {
+        if (checkpoint_frames_ == 0 || video_written_ < checkpoint_frames_) return;
+        QWORD bytes = 0;
+        if (byte_stream_) (void)byte_stream_->GetLength(&bytes);
+        std::ofstream status(checkpoint_status_, std::ios::binary | std::ios::trunc);
+        status << "{\"mode\":\"live_incremental\",\"video_samples_submitted\":"
+               << video_written_ << ",\"audio_samples_submitted\":" << audio_written_
+               << ",\"byte_stream_length\":" << bytes << ",\"queue_high_packets\":"
+               << high_packets_ << ",\"queue_high_payload_bytes\":" << high_bytes_
+               << ",\"queue_high_media_span_100ns\":" << high_span_
+               << ",\"finalize_called\":false}\n";
+        status.flush();
+        if (!status) { fail(E_FAIL); return; }
+        HANDLE marker = CreateFileW(checkpoint_marker_.c_str(), GENERIC_WRITE, 0, nullptr,
+            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (marker == INVALID_HANDLE_VALUE) { fail(HRESULT_FROM_WIN32(GetLastError())); return; }
+        const char text[] = "live-fragmented-checkpoint-before-finalize\n";
+        DWORD written = 0;
+        const BOOL ok = WriteFile(marker, text, static_cast<DWORD>(sizeof(text) - 1), &written, nullptr);
+        FlushFileBuffers(marker);
+        CloseHandle(marker);
+        if (!ok || written != sizeof(text) - 1) { fail(E_FAIL); return; }
+        std::wcout << L"event=live_fragmented_crash_checkpoint video_samples="
+                   << video_written_ << L" audio_samples=" << audio_written_
+                   << L" bytes=" << bytes << L" finalize_called=0\n";
+        Sleep(INFINITE);
+    }
+
+    void worker_main() {
+        const HRESULT com_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        {
+            std::lock_guard lock(mutex_);
+            if (FAILED(com_hr)) failed_ = true;
+            worker_ready_ = true;
+        }
+        ready_cv_.notify_all();
+        if (FAILED(com_hr)) return;
+
+        for (;;) {
+            Event current{};
+            {
+                std::unique_lock lock(mutex_);
+                work_cv_.wait(lock, [&] { return stopping_ || failed_ || !queue_.empty(); });
+                if ((stopping_ || failed_) && queue_.empty()) break;
+                current = std::move(queue_.front());
+                queue_.pop_front();
+                active_event_ = current;
+            }
+            HRESULT hr = S_OK;
+            if (!initialized_) {
+                if (!current.video) hr = MF_E_INVALIDREQUEST;
+                else hr = initialize_from_first_video(current.sample.Get());
+            }
+            const auto write_start = std::chrono::steady_clock::now();
+            const auto residence_us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                write_start - current.enqueued_at).count());
+            if (SUCCEEDED(hr)) hr = writer_->WriteSample(current.video ? 0 : 1, current.sample.Get());
+            const auto write_us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - write_start).count());
+            {
+                std::lock_guard lock(mutex_);
+                write_total_us_ += write_us;
+                write_max_us_ = (std::max)(write_max_us_, write_us);
+                residence_total_us_ += residence_us;
+                residence_max_us_ = (std::max)(residence_max_us_, residence_us);
+                if (SUCCEEDED(hr)) {
+                    if (current.video) ++video_written_; else ++audio_written_;
+                } else {
+                    failed_ = true;
+                    last_error_ = hr;
+                }
+                if (current.video) --outstanding_video_; else --outstanding_audio_;
+                outstanding_bytes_ -= current.bytes;
+                active_event_.reset();
+            }
+            space_cv_.notify_all();
+            if (FAILED(hr)) {
+                work_cv_.notify_all();
+                break;
+            }
+            if (current.video) checkpoint_if_needed();
+        }
+
+        if (initialized_ && !failed_) {
+            const auto finalize_start = std::chrono::steady_clock::now();
+            finalize_hr_ = writer_->Finalize();
+            finalize_ms_ = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - finalize_start).count());
+        }
+        writer_.Reset();
+        if (media_sink_) shutdown_hr_ = media_sink_->Shutdown();
+        media_sink_.Reset();
+        byte_stream_.Reset();
+        CoUninitialize();
+    }
+
+    void fail(HRESULT hr) {
+        std::lock_guard lock(mutex_);
+        failed_ = true;
+        last_error_ = hr;
+        stopping_ = true;
+        work_cv_.notify_all();
+        space_cv_.notify_all();
+    }
+
+    void print_summary_locked() const {
+        std::wcout << L"event=live_fragmented_writer_final initialized=" << (initialized_ ? 1 : 0)
+                   << L" video_written=" << video_written_ << L" audio_written=" << audio_written_
+                   << L" accepted_events=" << accepted_events_ << L" queue_high_packets=" << high_packets_
+                   << L" queue_high_payload_bytes=" << high_bytes_ << L" queue_high_media_span_100ns="
+                   << high_span_ << L" write_total_us=" << write_total_us_ << L" write_max_us="
+                   << write_max_us_ << L" residence_total_us=" << residence_total_us_
+                   << L" residence_max_us=" << residence_max_us_ << L" finalize_ms="
+                   << finalize_ms_ << L" finalize_hr=0x"
+                   << std::hex << static_cast<unsigned>(finalize_hr_) << L" shutdown_hr=0x"
+                   << static_cast<unsigned>(shutdown_hr_) << L" last_error=0x"
+                   << static_cast<unsigned>(last_error_) << std::dec << L"\n";
+    }
+
+    std::wstring path_;
+    std::wstring checkpoint_marker_;
+    std::wstring checkpoint_status_;
+    uint32_t checkpoint_frames_ = 0;
+    ComPtr<IMFMediaType> video_type_;
+    ComPtr<IMFByteStream> byte_stream_;
+    ComPtr<IMFMediaSink> media_sink_;
+    ComPtr<IMFSinkWriter> writer_;
+    std::thread worker_;
+    mutable std::mutex mutex_;
+    std::condition_variable ready_cv_, work_cv_, space_cv_;
+    std::deque<Event> queue_;
+    std::optional<Event> active_event_;
+    size_t outstanding_video_ = 0, outstanding_audio_ = 0, outstanding_bytes_ = 0;
+    size_t high_packets_ = 0, high_bytes_ = 0;
+    int64_t high_span_ = 0;
+    uint32_t video_written_ = 0, audio_written_ = 0, accepted_events_ = 0;
+    uint64_t write_total_us_ = 0, write_max_us_ = 0, finalize_ms_ = 0;
+    uint64_t residence_total_us_ = 0, residence_max_us_ = 0;
+    HRESULT last_error_ = S_OK, finalize_hr_ = S_OK, shutdown_hr_ = S_OK;
+    bool worker_ready_ = false, initialized_ = false, stopping_ = false;
+    bool failed_ = false, joined_ = false;
+};
+
+bool run_live_fragmented_probe(const std::wstring& output_path,
+                               const std::vector<InputFrame>& schedule,
+                               sr::VideoEncoder& encoder,
+                               ID3D11Device* device, ID3D11DeviceContext* context,
+                               uint32_t checkpoint_frames,
+                               const std::wstring& checkpoint_marker,
+                               const std::wstring& checkpoint_status) {
+    ComPtr<IMFMediaType> output_type;
+    HRESULT type_hr = encoder.output_media_type_for_probe(&output_type);
+    if (FAILED(type_hr) || !output_type) {
+        std::wcerr << L"Live fragmented probe could not query negotiated H.264 output type.\n";
+        return false;
+    }
+    AsyncFragmentedWriter writer(output_path, output_type.Get(), checkpoint_frames,
+                                  checkpoint_marker, checkpoint_status);
+    std::vector<MuxEvent> reorder;
+    reorder.reserve(96);
+    size_t reorder_bytes = 0, reorder_video = 0, reorder_audio = 0;
+    size_t reorder_high_packets = 0, reorder_high_bytes = 0;
+    int64_t reorder_high_span = 0;
+    int64_t last_video_output_pts = -1;
+    int64_t next_audio_pts = 0;
+    uint32_t video_outputs = 0, audio_inputs = 0, input_frames = 0;
+    uint64_t texture_time_us = 0, encoder_submit_time_us = 0, capacity_wait_time_us = 0;
+    auto fail_probe = [&](const wchar_t* message) {
+        std::wcerr << message << L"\n";
+        encoder.shutdown();
+        (void)writer.finish();
+        return false;
+    };
+    auto queue_reorder = [&](MuxEvent event) {
+        DWORD length = 0;
+        if (!event.sample || FAILED(event.sample->GetTotalLength(&length))) return false;
+        if ((event.video && reorder_video >= 32) || (!event.video && reorder_audio >= 64) ||
+            reorder_bytes + length > 8 * 1024 * 1024) return false;
+        int64_t low = event.pts, high = event.pts;
+        for (const auto& queued : reorder) {
+            low = (std::min)(low, queued.pts);
+            high = (std::max)(high, queued.pts);
+        }
+        if (high - low > 12'500'000) return false;
+        event.enqueued_at = std::chrono::steady_clock::now();
+        reorder_bytes += length;
+        if (event.video) ++reorder_video; else ++reorder_audio;
+        reorder.push_back(std::move(event));
+        reorder_high_packets = (std::max)(reorder_high_packets, reorder.size());
+        reorder_high_bytes = (std::max)(reorder_high_bytes, reorder_bytes);
+        reorder_high_span = (std::max)(reorder_high_span, high - low);
+        return true;
+    };
+    auto flush_reorder = [&](int64_t watermark) {
+        std::stable_sort(reorder.begin(), reorder.end(), [](const auto& a, const auto& b) {
+            if (a.pts != b.pts) return a.pts < b.pts;
+            return a.video; // Video first at the initial equal-time boundary.
+        });
+        while (!reorder.empty() && reorder.front().pts <= watermark) {
+            auto event = std::move(reorder.front());
+            DWORD length = 0;
+            if (!event.sample || FAILED(event.sample->GetTotalLength(&length))) return false;
+            const bool ok = writer.enqueue_media(event.pts, event.video, event.sample);
+            if (!ok) return false;
+            reorder_bytes -= length;
+            if (event.video) --reorder_video; else --reorder_audio;
+            reorder.erase(reorder.begin());
+        }
+        return writer.healthy();
+    };
+    auto queue_audio_through = [&](int64_t inclusive_pts) {
+        while (next_audio_pts <= inclusive_pts && next_audio_pts < kTotalDuration) {
+            ComPtr<IMFSample> audio;
+            const HRESULT hr = create_marker_audio_sample(next_audio_pts, audio);
+            if (FAILED(hr) || !queue_reorder({next_audio_pts, false, std::move(audio)})) return false;
+            next_audio_pts += 100'000;
+            ++audio_inputs;
+        }
+        return true;
+    };
+    auto accept_output = [&](sr::VideoEncoder::AsyncEncodedOutput output) {
+        if (!output.sample || output.pts <= last_video_output_pts) return false;
+        if (!queue_reorder({output.pts, true, std::move(output.sample)})) return false;
+        last_video_output_pts = output.pts;
+        ++video_outputs;
+        return true;
+    };
+    auto drain_outputs = [&]() {
+        sr::VideoEncoder::AsyncEncodedOutput output;
+        while (encoder.try_pop_async_output(output)) {
+            if (!accept_output(std::move(output))) return false;
+        }
+        return !encoder.async_worker_failed();
+    };
+
+    const auto media_clock_start = std::chrono::steady_clock::now();
+    for (const auto& frame : schedule) {
+        const auto deadline = media_clock_start + std::chrono::nanoseconds(frame.pts * 100);
+        std::this_thread::sleep_until(deadline);
+        const auto wait_begin = std::chrono::steady_clock::now();
+        while (!encoder.input_capacity_available()) {
+            if (!drain_outputs() || std::chrono::steady_clock::now() - wait_begin >
+                std::chrono::seconds(5)) {
+                return fail_probe(L"Live probe timed out waiting for encoder input capacity.");
+            }
+            Sleep(1);
+        }
+        capacity_wait_time_us += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - wait_begin).count());
+        ComPtr<ID3D11Texture2D> texture;
+        const auto texture_begin = std::chrono::steady_clock::now();
+        HRESULT hr = create_nv12_texture(device, context, frame, texture);
+        texture_time_us += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - texture_begin).count());
+        if (FAILED(hr)) return fail_probe(L"Live probe NV12 texture creation failed.");
+        auto slot = std::make_shared<sr::TextureSurfaceSlot>();
+        auto lease = std::make_shared<sr::TextureSurfaceLease>(slot);
+        ComPtr<IMFSample> synchronous_output;
+        const auto submit_begin = std::chrono::steady_clock::now();
+        if (!encoder.encode_frame_vfr_probe(texture.Get(), frame.pts, frame.duration,
+                                             synchronous_output, std::move(lease))) {
+            return fail_probe(L"Live probe hardware encoder rejected a video input.");
+        }
+        encoder_submit_time_us += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - submit_begin).count());
+        ++input_frames;
+        if (synchronous_output) {
+            sr::VideoEncoder::AsyncEncodedOutput output{};
+            output.sample = std::move(synchronous_output);
+            output.pts = frame.pts;
+            if (!accept_output(std::move(output))) return fail_probe(L"Live probe could not enqueue a synchronous encoder output.");
+        }
+        if (!drain_outputs()) return fail_probe(L"Live probe encoder output worker failed.");
+        if (!queue_audio_through(frame.pts)) return fail_probe(L"Live probe bounded audio/reorder queue limit was reached.");
+        if (last_video_output_pts >= 0 && !flush_reorder(last_video_output_pts))
+            return fail_probe(L"Live probe writer queue failed or exceeded its bounded capacity.");
+    }
+
+    std::vector<sr::VideoEncoder::AsyncEncodedOutput> drained;
+    if (!encoder.flush(drained)) return fail_probe(L"Live probe encoder drain failed.");
+    for (auto& output : drained) {
+        if (!accept_output(std::move(output))) return fail_probe(L"Live probe could not queue a drained output.");
+    }
+    if (!drain_outputs() || video_outputs != schedule.size())
+        return fail_probe(L"Live probe encoder output accounting did not match submitted inputs.");
+    while (next_audio_pts < kTotalDuration) {
+        ComPtr<IMFSample> audio;
+        const HRESULT hr = create_marker_audio_sample(next_audio_pts, audio);
+        if (FAILED(hr) || !queue_reorder({next_audio_pts, false, std::move(audio)}))
+            return fail_probe(L"Live probe could not generate bounded final audio samples.");
+        next_audio_pts += 100'000;
+        ++audio_inputs;
+    }
+    if (!flush_reorder((std::numeric_limits<int64_t>::max)()))
+        return fail_probe(L"Live probe failed to submit the final ordered media tail.");
+    encoder.shutdown();
+    const auto writer_ok = writer.finish();
+    std::wcout << L"event=live_fragmented_probe_summary input_frames=" << input_frames
+               << L" video_outputs=" << video_outputs << L" pcm_blocks=" << audio_inputs
+               << L" reorder_high_packets=" << reorder_high_packets
+               << L" reorder_high_payload_bytes=" << reorder_high_bytes
+               << L" reorder_high_span_100ns=" << reorder_high_span
+               << L" texture_create_update_total_us=" << texture_time_us
+               << L" encoder_submit_total_us=" << encoder_submit_time_us
+               << L" encoder_capacity_wait_total_us=" << capacity_wait_time_us
+               << L" writer_success=" << (writer_ok ? 1 : 0) << L"\n";
+    return writer_ok;
+}
+
 bool collect_async_outputs(sr::VideoEncoder& encoder,
                            std::vector<EncodedFrame>& outputs) {
     sr::VideoEncoder::AsyncEncodedOutput output;
@@ -460,12 +939,13 @@ int wmain(int argc, wchar_t** argv) {
     bool fragmented_video_only = false;
     bool fragmented_with_audio = false;
     bool fragmented_av_markers = false;
+    bool fragmented_live = false;
     bool use_existing_sink_stream = false;
     if (argc < 4 || wcscmp(argv[1], L"--refresh-ms") != 0) {
         std::wcerr << L"Usage: vfr_feasibility_probe.exe --refresh-ms 17|250|500|1000|2000 <output.mp4> "
                       L"[--checkpoint-after-video-written N --checkpoint-marker PATH --checkpoint-status PATH] "
                       L"[--fragmented-video-only] [--fragmented-existing-track] "
-                      L"[--fragmented-with-audio] [--fragmented-av-markers]\n";
+                      L"[--fragmented-with-audio] [--fragmented-av-markers] [--fragmented-live]\n";
         return 2;
     }
     for (int arg = 4; arg < argc;) {
@@ -491,6 +971,13 @@ int wmain(int argc, wchar_t** argv) {
             fragmented_video_only = true;
             fragmented_with_audio = true;
         } else if (wcscmp(argv[arg], L"--fragmented-av-markers") == 0) {
+            fragmented_video_only = true;
+            fragmented_with_audio = true;
+            fragmented_av_markers = true;
+            use_existing_sink_stream = true;
+            ++arg;
+        } else if (wcscmp(argv[arg], L"--fragmented-live") == 0) {
+            fragmented_live = true;
             fragmented_video_only = true;
             fragmented_with_audio = true;
             fragmented_av_markers = true;
@@ -556,6 +1043,16 @@ int wmain(int argc, wchar_t** argv) {
     }
 
     const auto schedule = make_schedule(refresh_ms);
+    if (fragmented_live) {
+        const bool ok = run_live_fragmented_probe(output_path, schedule, encoder,
+            hardware.d3d_device.Get(), hardware.d3d_context.Get(),
+            checkpoint_after_video_written, checkpoint_marker, checkpoint_status);
+        if (!ok) {
+            std::wcerr << L"Live incremental fragmented MP4 probe failed.\n";
+            return 18;
+        }
+        return 0;
+    }
     std::vector<EncodedFrame> encoded;
     encoded.reserve(schedule.size());
     uint64_t texture_create_update_us = 0;

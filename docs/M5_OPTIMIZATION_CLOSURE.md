@@ -10,8 +10,13 @@ Energy Saver, and AC transitions with zero missed CFR slots and full media
 accounting; it was 1080p30, lacked discrete A/V markers, and does not close the
 remaining M5.9 cells. See
 [`REAL_WORLD_POWER_TRANSITION_RECORDING_2026-12-04.md`](REAL_WORLD_POWER_TRANSITION_RECORDING_2026-12-04.md).
-Decoded-content marker verification and the remaining battery and Windows
-Energy Saver cells are still outstanding. No energy-saving claim is made.
+A later 16m40.5s clean Release Normal/CFR battery recording at the same 1080p30
+profile also had zero missed slots, a complete full decode, and strictly
+increasing packet timestamps; its decoded-content marker check and loopback
+activity are unverified. See
+[`REAL_WORLD_BATTERY_RECORDING_2026-12-04_16-50-59.md`](REAL_WORLD_BATTERY_RECORDING_2026-12-04_16-50-59.md).
+Remaining M5.9 transition/marker cells are still outstanding. No energy-saving
+claim is made.
 
 ## Consolidated M5 decisions
 
@@ -26,7 +31,7 @@ Energy Saver cells are still outstanding. No energy-saving claim is made.
 | M5.6 audio | Reuse the mixer output vector after warm-up in CFR and adaptive modes. | Reject tracked Media Foundation sample pooling; keep fresh MF samples/buffers. | Mixer allocation churn fell from 360,000 output allocations/hour to zero after warm-up; no consistent processing-time speedup was demonstrated. The tracked pool used more measured cycles. |
 | M5.7 writer/storage | Disk monitor now waits interruptibly to its deadline and is notified on Stop. | Retain asynchronous writer, bounded queue limits, default Sink Writer throttling, disk-space threshold, and 10-second check interval. | Sustained recording had complete writer accounting and no writer failures. No physical disk I/O or energy attribution was collected. The 15-second drain deadline is not a hard upper bound on blocked vendor calls or `Finalize`; recovery remains M6. |
 | M5.8 compiler | None. | Retain standard MSVC Release; defer LTCG, PGO, global AVX2, and targeted SIMD. | LTCG mixer medians were about 7.5% slower in the isolated probe; the app binary was slightly smaller, but this did not establish a whole-recorder benefit. |
-| M5.9 integrated validation | Four AC comparison recordings and one long Normal/CFR real-world power-transition recording completed. | Keep conclusions exploratory; do not infer causal build improvements from one pair. | See “M5.9 AC comparison results” and the 2026-12-04 real-world report. The long run had no missed CFR slots and balanced media accounting but lacked decoded-content markers; adaptive and remaining 720p60 battery/Energy Saver cells remain. |
+| M5.9 integrated validation | Four AC comparisons, one 48m14s transition recording, and one 16m40.5s clean Release battery recording completed. | Keep conclusions exploratory; do not infer causal build improvements from one pair. | The 16m40.5s actual MP4 was independently full-decoded; 30,015/30,015 video samples and 130,062/130,062 writer samples, zero missed slots, strictly increasing packet timestamps. No decoded-content markers. See the linked battery report. Remaining bounded marker/power-transition cells remain open. |
 
 Production adaptive mode remains opt-in; Normal/CFR remains the default. The
 installed recorder, desktop shortcut, and `main` have not been changed by this
@@ -200,6 +205,13 @@ adaptive battery A/V, storage, compiler, or encoder experiments.
   slots, balanced encoder/writer accounting, and zero surfaces after teardown.
   It had no decoded-content markers, loopback packets were not observed, and
   the saved per-transition latency field was stale; see the linked report.
+- One 16m40.5s clean Release Normal/CFR 1080p30 battery recording: actual MP4
+  independently decoded in full, with strictly increasing H.264/AAC packet
+  timestamps, zero missed CFR slots, balanced encoder/writer counts, and zero
+  surface leases at teardown. It had no controlled content markers; its
+  9.321 ms stream-end difference is not the decoded-content A/V acceptance
+  test. Loopback packets were zero and active system playback is unknown.
+  See `REAL_WORLD_BATTERY_RECORDING_2026-12-04_16-50-59.md`.
 - M5.7 writer audit and M5.8 compiler audit decisions in their linked reports.
 
 These are configuration-specific evidence, not a substitute for the four
