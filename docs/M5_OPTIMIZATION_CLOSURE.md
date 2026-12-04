@@ -200,8 +200,12 @@ battery motion, or the cause of the clustered seven-deadline incident.
 
 ## M6 handoff
 
-Once the bounded M5.9 cells pass or have explicit preserved, reviewed failure
-reports, begin M6 crash recovery. M6 should address process termination during
-MP4 writing, `.partial.mp4` discovery and recovery, durable finalization, device
-loss, and the fact that synchronous Sink Writer calls cannot safely be
-force-cancelled by the current 15-second queue-drain deadline.
+M6 architecture and isolated feasibility work can proceed while the remaining
+bounded M5.9 battery/Energy Saver cells and decoded-marker gap are tracked; do
+not repeat the four completed AC performance recordings. See
+[`M6_CRASH_RECOVERY_PLAN.md`](M6_CRASH_RECOVERY_PLAN.md). M6 should address
+process termination during MP4 writing, `.partial.mp4` discovery and recovery,
+durable finalization, device loss, and the fact that synchronous Sink Writer
+calls cannot safely be force-cancelled by the current 15-second queue-drain
+deadline. Close M5 only after its open validation items are passed or have
+explicitly preserved, reviewed outcomes.
