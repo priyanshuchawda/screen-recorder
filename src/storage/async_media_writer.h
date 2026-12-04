@@ -115,10 +115,14 @@ public:
                 const auto now = std::chrono::steady_clock::now();
                 if (now >= deadline) {
                     timed_out = true;
-                    drain_timed_out_.store(true, std::memory_order_release);
-                    failed_.store(true, std::memory_order_release);
+                    // Keep the public timeout state as a synchronization
+                    // barrier: observers may unblock an active WriteSample
+                    // as soon as they see it, so queued ownership must
+                    // already have been discarded before publishing it.
                     completion_lock.unlock();
                     queue_.close_and_discard();
+                    failed_.store(true, std::memory_order_release);
+                    drain_timed_out_.store(true, std::memory_order_release);
                     completion_lock.lock();
                     completion_cv_.wait(completion_lock, [this] { return worker_drain_complete_; });
                     break;

@@ -178,6 +178,10 @@ TEST(AsyncMediaWriterTest, DrainDeadlineDiscardsQueuedPacketsButWaitsForActiveWr
         std::this_thread::sleep_for(1ms);
     }
     ASSERT_TRUE(writer.snapshot().drain_timed_out);
+    const auto timed_out = writer.snapshot();
+    EXPECT_TRUE(timed_out.queue.closed);
+    EXPECT_EQ(timed_out.queue.packet_count, 0u);
+    EXPECT_EQ(timed_out.queue.discarded_packets, 2u);
     EXPECT_EQ(finish.wait_for(0ms), std::future_status::timeout);
 
     unblock.set_value();
