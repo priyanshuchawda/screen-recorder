@@ -9,6 +9,7 @@
 #include <shellapi.h>
 #include <dwmapi.h>
 #include <string>
+#include <algorithm>
 #include <cstdio>
 #include <iterator>
 #include <new>
@@ -44,6 +45,7 @@
 #define ID_BTN_SETTINGS  1010
 #define ID_LABEL_PROFILE 1011
 #define ID_BTN_RESOLUTION 1012
+#define ID_BTN_CAMERA 1013
 #define ID_TIMER_UPDATE  1
 #define ID_TIMER_WARNING 2
 static constexpr UINT kIdleUiRefreshMs = 2000;
@@ -70,6 +72,7 @@ static HWND g_btn_start     = nullptr;
 static HWND g_btn_stop      = nullptr;
 static HWND g_btn_pause     = nullptr;
 static HWND g_btn_mute      = nullptr;
+static HWND g_btn_camera    = nullptr;
 static HWND g_btn_settings  = nullptr;
 static HWND g_btn_resolution = nullptr;
 static HWND g_lbl_status    = nullptr;
@@ -95,6 +98,7 @@ static std::wstring g_saved_warning_message;
 static std::wstring g_saved_diagnostics_path;
 static std::wstring g_status_tooltip_text;
 static std::wstring g_path_tooltip_text;
+static std::wstring g_camera_tooltip_text;
 
 static void RemoveTooltipFor(HWND control) {
     if (!g_tooltip || !control || !g_hwnd) return;
@@ -248,6 +252,15 @@ static void LayoutMainWindow(HWND hwnd)
         SetWindowPos(g_lbl_path, nullptr, 12, 156, content_w, 20,
                      SWP_NOZORDER | SWP_NOACTIVATE);
     }
+    if (g_btn_camera) {
+        RECT client{};
+        GetClientRect(hwnd, &client);
+        const int x = 540;
+        const int available = static_cast<int>(client.right) - x - 12;
+        const int width = std::max(80, std::min(112, available));
+        SetWindowPos(g_btn_camera, nullptr, x, 194, width, 32,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+    }
     if (g_lbl_profile) {
         const int x = 262;
         const int w = rc.right > x + 24 ? rc.right - x - 24 : 120;
@@ -313,6 +326,23 @@ void UpdateUI()
     EnableWindow(g_btn_stop,  can_stop  ? TRUE : FALSE);
     EnableWindow(g_btn_pause, can_stop  ? TRUE : FALSE);
     EnableWindow(g_btn_mute,  can_stop  ? TRUE : FALSE);
+    EnableWindow(g_btn_camera, TRUE);
+    SetWindowTextW(g_btn_camera,
+        g_camera_overlay.is_visible() && g_camera_overlay.capture_failed()
+            ? L"Retry Cam"
+            : (!g_camera_overlay.is_visible() || !g_camera_overlay.camera_enabled()
+                ? L"Camera On" : L"Camera Off"));
+    const std::wstring camera_tooltip =
+        g_camera_overlay.is_visible() && g_camera_overlay.capture_failed()
+            ? L"Retry camera access"
+            : (!g_camera_overlay.is_visible()
+                ? L"Show the camera overlay and resume its previous camera preference"
+                : (g_camera_overlay.camera_enabled()
+                    ? L"Turn off camera capture without stopping the recording"
+                    : L"Turn on camera capture without stopping the recording"));
+    if (camera_tooltip != g_camera_tooltip_text) {
+        SetTooltipFor(g_btn_camera, g_camera_tooltip_text, camera_tooltip);
+    }
     EnableWindow(g_btn_resolution, can_start ? TRUE : FALSE);
 
     SetWindowTextW(g_btn_pause, (state == sr::SessionState::Paused) ? L"Resume" : L"Pause");
@@ -388,6 +418,7 @@ static void ApplyUIFont(HWND hwnd) {
     if (g_btn_stop)     SendMessageW(g_btn_stop,     WM_SETFONT, reinterpret_cast<WPARAM>(g_font_bold), TRUE);
     if (g_btn_pause)    SendMessageW(g_btn_pause,    WM_SETFONT, reinterpret_cast<WPARAM>(g_font_bold), TRUE);
     if (g_btn_mute)     SendMessageW(g_btn_mute,     WM_SETFONT, reinterpret_cast<WPARAM>(g_font_bold), TRUE);
+    if (g_btn_camera)   SendMessageW(g_btn_camera,   WM_SETFONT, reinterpret_cast<WPARAM>(g_font_bold), TRUE);
     if (g_btn_settings) SendMessageW(g_btn_settings, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
     if (g_btn_resolution) SendMessageW(g_btn_resolution, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
     if (g_lbl_status)   SendMessageW(g_lbl_status,   WM_SETFONT, reinterpret_cast<WPARAM>(g_font_bold), TRUE);
@@ -624,6 +655,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         g_btn_mute  = CreateWindowW(L"BUTTON", L"Mute",
                       WS_VISIBLE | WS_CHILD | BS_OWNERDRAW,
                       408, y, 120, 32, hwnd, (HMENU)ID_BTN_MUTE, nullptr, nullptr);
+        g_btn_camera = CreateWindowW(L"BUTTON", L"Camera On",
+                      WS_VISIBLE | WS_CHILD | BS_OWNERDRAW | WS_TABSTOP,
+                      540, y, 100, 32, hwnd, (HMENU)ID_BTN_CAMERA, nullptr, nullptr);
 
         y += 42;
         g_btn_settings = CreateWindowW(L"BUTTON", L"Settings",
@@ -637,6 +671,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         InstallButtonHover(g_btn_stop);
         InstallButtonHover(g_btn_pause);
         InstallButtonHover(g_btn_mute);
+        InstallButtonHover(g_btn_camera);
         InstallButtonHover(g_btn_settings);
         InstallButtonHover(g_btn_resolution);
 
@@ -881,6 +916,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             UpdateUI();
             break;
 
+        case ID_BTN_CAMERA:
+            if (!g_camera_overlay.is_visible()) {
+                g_camera_overlay.set_camera_enabled(true);
+            } else if (g_camera_overlay.capture_failed()) {
+                g_camera_overlay.set_camera_enabled(true);
+            } else {
+                g_camera_overlay.set_camera_enabled(!g_camera_overlay.camera_enabled());
+            }
+            UpdateUI();
+            break;
+
         case ID_BTN_SETTINGS:
             if (!g_controller.state_is_idle()) {
                 MessageBoxW(hwnd,
@@ -888,12 +934,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                     L"Settings", MB_ICONINFORMATION | MB_OK);
                 break;
             }
+            {
+            const bool previous_camera_startup_preference = g_settings.camera_overlay_enabled;
             if (sr::ShowSettingsDialog(hwnd, g_settings)) {
-                const bool camera_was_running = g_camera_overlay.is_running();
-                if (camera_was_running) {
-                    g_camera_overlay.stop();
-                }
-
                 // Apply output directory
                 if (!g_settings.output_dir.empty()) {
                     g_storage.setOutputDirectory(g_settings.output_dir);
@@ -906,8 +949,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 g_settings.save();
 
                 // Camera overlay
-                if (g_settings.camera_overlay_enabled) {
-                    g_camera_overlay.start(g_hwnd);
+                if (g_settings.camera_overlay_enabled != previous_camera_startup_preference) {
+                    if (g_settings.camera_overlay_enabled) g_camera_overlay.start(g_hwnd);
+                    else g_camera_overlay.close_overlay();
                 }
 
                 UpdateProfileLabel();
@@ -917,6 +961,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                             g_settings.fps,
                             g_settings.resolution_height,
                             g_settings.output_dir.empty() ? L"(default)" : g_settings.output_dir.c_str());
+            }
             }
             break;
 
@@ -939,13 +984,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 g_settings.set_resolution(next);
             }
             ApplyEncoderProfileFromSettings();
-            if (g_settings.camera_overlay_enabled && g_camera_overlay.is_running()) {
-                g_camera_overlay.stop();
-                ApplyCameraProfileFromSettings();
-                g_camera_overlay.start(g_hwnd);
-            } else {
-                ApplyCameraProfileFromSettings();
-            }
+            ApplyCameraProfileFromSettings();
             g_settings.save();
             UpdateProfileLabel();
             SR_LOG_INFO(L"Resolution changed: %up (%u bps)",
@@ -967,7 +1006,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         KillTimer(hwnd, ID_TIMER_UPDATE);
         JoinStopThreadIfFinished();
         if (!g_controller.state_is_idle()) g_controller.stop();
-        g_camera_overlay.stop();
         if (g_font_ui) {
             DeleteObject(g_font_ui);
             g_font_ui = nullptr;
@@ -1223,6 +1261,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow)
         DispatchMessageW(&msg_loop);
     }
 
+    g_camera_overlay.stop();
     CoUninitialize();
     if (g_brush_bg) {
         DeleteObject(g_brush_bg);

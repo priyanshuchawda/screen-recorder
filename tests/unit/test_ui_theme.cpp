@@ -53,13 +53,36 @@ TEST(UiThemeTest, OverlayCloseTargetIsInsetAndClickable) {
     const RECT host{0, 0, 280, 210};
     const RECT close = sr::ui::overlay_close_rect(host);
 
-    EXPECT_EQ(close.left, 248);
+    EXPECT_EQ(close.left, 228);
     EXPECT_EQ(close.top, 8);
     EXPECT_EQ(close.right, 272);
     EXPECT_EQ(close.bottom, 32);
     EXPECT_TRUE(sr::ui::point_in_rect(close, 260, 20));
-    EXPECT_FALSE(sr::ui::point_in_rect(close, 247, 20));
+    EXPECT_FALSE(sr::ui::point_in_rect(close, 227, 20));
     EXPECT_FALSE(sr::ui::point_in_rect(close, 260, 32));
+}
+
+TEST(UiThemeTest, CameraOverlayControlsAreAccessibleAndDoNotOverlap) {
+    const RECT host{0, 0, 280, 210};
+    const RECT toggle = sr::ui::overlay_camera_toggle_rect(host);
+    const RECT minimize = sr::ui::overlay_minimize_rect(host);
+    const RECT close = sr::ui::overlay_close_rect(host);
+
+    EXPECT_EQ(toggle.left, 94);
+    EXPECT_EQ(toggle.right, 182);
+    EXPECT_EQ(minimize.left, 186);
+    EXPECT_EQ(minimize.right, 224);
+    EXPECT_EQ(close.left, 228);
+    EXPECT_TRUE(toggle.right < minimize.left);
+    EXPECT_TRUE(minimize.right < close.left);
+
+    const RECT high_dpi_host{0, 0, 420, 315};
+    const RECT high_dpi_toggle = sr::ui::overlay_camera_toggle_rect(high_dpi_host, 144);
+    const RECT high_dpi_minimize = sr::ui::overlay_minimize_rect(high_dpi_host, 144);
+    const RECT high_dpi_close = sr::ui::overlay_close_rect(high_dpi_host, 144);
+    EXPECT_TRUE(high_dpi_toggle.right < high_dpi_minimize.left);
+    EXPECT_TRUE(high_dpi_minimize.right < high_dpi_close.left);
+    EXPECT_EQ(high_dpi_close.right, high_dpi_host.right - 12);
 }
 
 TEST(UiThemeTest, OverlayCameraActionIsCenteredUnderNoFrameText) {

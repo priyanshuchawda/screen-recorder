@@ -5,20 +5,39 @@
 #include <thread>
 #include <mutex>
 #include <vector>
+#include <cstdint>
+
+struct IMFSourceReader;
+struct IMFSample;
 
 namespace sr {
 
 class CameraOverlay {
 public:
     CameraOverlay() = default;
-    ~CameraOverlay() { stop(); }
+    ~CameraOverlay();
 
     bool start(HWND owner);
+    void show(HWND owner);
+    void set_camera_enabled(bool enabled);
+    void minimize_overlay();
+    void close_overlay();
     void stop();
     void refresh_power_profile();
     void set_high_quality(bool enabled);
 
-    bool is_running() const { return running_; }
+    bool is_running() const { return camera_enabled_; }
+    bool is_visible() const { return overlay_visible_; }
+    bool camera_enabled() const { return camera_enabled_; }
+    bool capture_failed() const { return capture_failed_.load(std::memory_order_acquire); }
+    static constexpr bool should_capture(bool overlay_visible, bool camera_enabled) noexcept {
+        return overlay_visible && camera_enabled;
+    }
+    static constexpr bool should_publish_sample(bool capture_requested,
+                                                uint64_t sample_generation,
+                                                uint64_t current_generation) noexcept {
+        return capture_requested && sample_generation == current_generation;
+    }
 
     static constexpr UINT32 kEfficiencyPreviewMaxWidth = 640;
     static constexpr UINT32 kEfficiencyPreviewMaxHeight = 480;
@@ -96,13 +115,29 @@ public:
     }
 
 private:
+    friend class CameraReadCallback;
     static LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     void capture_loop();
+    void process_camera_sample(IMFSample* sample,
+                               IMFSourceReader* reader,
+                               uint64_t generation,
+                               UINT32 width,
+                               UINT32 height,
+                               LONG default_stride,
+                               std::vector<uint8_t>& reusable_frame);
     void draw_latest_frame(HDC hdc, const RECT& rc);
     bool has_latest_frame();
     void open_camera_privacy_settings();
     void resize_capture_to_client();
-    void stop_capture_thread();
+    void request_capture_stop(bool clear_frame);
+    void start_capture_worker();
+    void restart_capture_worker();
+    void clear_latest_frame();
+    void request_overlay_repaint();
+    void ensure_overlay_window(HWND owner);
+    void layout_overlay_controls();
+    void release_paint_buffer();
+    bool ensure_paint_buffer(HDC reference, int width, int height);
 
     bool detect_on_battery() const;
     void apply_preview_tuning();
@@ -111,16 +146,35 @@ private:
     HWND host_hwnd_ = nullptr;
 
     std::thread capture_thread_;
-    std::atomic<bool> capture_running_{ false };
+    std::atomic<bool> capture_requested_{ false };
+    std::atomic<bool> capture_worker_active_{ false };
+    std::atomic<bool> capture_failed_{ false };
+    std::atomic<bool> repaint_pending_{ false };
+    std::atomic<bool> shutting_down_{ false };
+    std::atomic<uint64_t> capture_generation_{ 0 };
     std::atomic<int>  capture_interval_ms_{ 16 };
     std::atomic<bool> high_quality_{ false };
+
+    std::mutex reader_mutex_;
+    class CameraReadCallback* active_callback_ = nullptr;
+    HWND toggle_button_ = nullptr;
+    HWND minimize_button_ = nullptr;
+    HWND close_button_ = nullptr;
+    HWND overlay_tooltip_ = nullptr;
+    HDC paint_dc_ = nullptr;
+    HBITMAP paint_bitmap_ = nullptr;
+    int paint_width_ = 0;
+    int paint_height_ = 0;
+    HFONT overlay_font_ = nullptr;
 
     std::mutex frame_mutex_;
     std::vector<uint8_t> latest_frame_;
     UINT32 frame_width_  = 0;
     UINT32 frame_height_ = 0;
 
-    bool running_   = false;
+    bool running_   = false; // Overlay window exists and has been initialized.
+    bool overlay_visible_ = false;
+    bool camera_enabled_ = false; // Runtime preference, separate from startup settings.
     std::atomic<bool> on_battery_{ false };
     bool preview_tuning_applied_ = false;
     bool preview_tuning_on_battery_ = false;

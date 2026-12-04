@@ -689,6 +689,20 @@ TEST(T042_PowerMode, CameraReadFailureStopsAfterPersistentFailures) {
     EXPECT_TRUE(sr::CameraOverlay::should_stop_after_read_failures(50));
 }
 
+TEST(CameraOverlayRuntime, CaptureRequiresVisibleOverlayAndEnabledCamera) {
+    EXPECT_TRUE(sr::CameraOverlay::should_capture(true, true));
+    EXPECT_FALSE(sr::CameraOverlay::should_capture(false, true));
+    EXPECT_FALSE(sr::CameraOverlay::should_capture(true, false));
+    EXPECT_FALSE(sr::CameraOverlay::should_capture(false, false));
+}
+
+TEST(CameraOverlayRuntime, StaleGenerationCannotPublishAfterToggleOrRestart) {
+    EXPECT_TRUE(sr::CameraOverlay::should_publish_sample(true, 4, 4));
+    EXPECT_FALSE(sr::CameraOverlay::should_publish_sample(false, 4, 5));
+    EXPECT_FALSE(sr::CameraOverlay::should_publish_sample(true, 4, 5));
+    EXPECT_TRUE(sr::CameraOverlay::should_publish_sample(true, 6, 6));
+}
+
 // ============================================================
 // T043: WGC availability check
 // ============================================================

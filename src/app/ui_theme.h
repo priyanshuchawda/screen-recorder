@@ -33,6 +33,9 @@ inline constexpr int kButtonCornerRadius = 6;
 inline constexpr int kButtonFocusInset = 3;
 inline constexpr int kOverlayCloseInset = 8;
 inline constexpr int kOverlayCloseSize = 24;
+inline constexpr int kOverlayCloseWidth = 44;
+inline constexpr int kOverlayMinimizeWidth = 38;
+inline constexpr int kOverlayCameraToggleWidth = 88;
 inline constexpr int kOverlayCameraActionWidth = 196;
 inline constexpr int kOverlayCameraActionHeight = 30;
 inline constexpr int kOverlayCameraActionGap = 12;
@@ -136,13 +139,38 @@ constexpr COLORREF status_pulse_color(StatusTone tone,
     return visual.accent;
 }
 
-constexpr RECT overlay_close_rect(const RECT& bounds) noexcept {
+constexpr int overlay_scale_for_dpi(int value, UINT dpi) noexcept {
+    return static_cast<int>((static_cast<long long>(value) *
+                             static_cast<long long>(dpi ? dpi : 96) + 48) / 96);
+}
+
+constexpr RECT overlay_close_rect(const RECT& bounds, UINT dpi = 96) noexcept {
+    const int inset = overlay_scale_for_dpi(kOverlayCloseInset, dpi);
+    const int width = overlay_scale_for_dpi(kOverlayCloseWidth, dpi);
+    const int height = overlay_scale_for_dpi(kOverlayCloseSize, dpi);
     return {
-        bounds.right - kOverlayCloseInset - kOverlayCloseSize,
-        bounds.top + kOverlayCloseInset,
-        bounds.right - kOverlayCloseInset,
-        bounds.top + kOverlayCloseInset + kOverlayCloseSize
+        bounds.right - inset - width,
+        bounds.top + inset,
+        bounds.right - inset,
+        bounds.top + inset + height
     };
+}
+
+constexpr RECT overlay_minimize_rect(const RECT& bounds, UINT dpi = 96) noexcept {
+    const RECT close = overlay_close_rect(bounds, dpi);
+    const int width = overlay_scale_for_dpi(kOverlayMinimizeWidth, dpi);
+    const int height = overlay_scale_for_dpi(kOverlayCloseSize, dpi);
+    const int gap = overlay_scale_for_dpi(4, dpi);
+    return {close.left - gap - width, close.top, close.left - gap, close.top + height};
+}
+
+constexpr RECT overlay_camera_toggle_rect(const RECT& bounds, UINT dpi = 96) noexcept {
+    const RECT minimize = overlay_minimize_rect(bounds, dpi);
+    const int width = overlay_scale_for_dpi(kOverlayCameraToggleWidth, dpi);
+    const int height = overlay_scale_for_dpi(kOverlayCloseSize, dpi);
+    const int gap = overlay_scale_for_dpi(4, dpi);
+    return {minimize.left - gap - width, minimize.top,
+            minimize.left - gap, minimize.top + height};
 }
 
 constexpr int clamp_int(int value, int min_value, int max_value) noexcept {

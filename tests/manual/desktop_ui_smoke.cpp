@@ -14,6 +14,7 @@ constexpr wchar_t kRecorderClass[] = L"ScreenRecorderClass";
 constexpr int kStartId = 1001;
 constexpr int kStopId = 1002;
 constexpr int kPauseId = 1003;
+constexpr int kCameraId = 1013;
 constexpr COLORREF kCoverColor = RGB(48, 8, 80);
 
 LRESULT CALLBACK cover_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -262,10 +263,17 @@ int wmain(int argc, wchar_t** argv) {
 
     HWND main = wait_for_main_window(process.dwProcessId, 30000);
     std::wstring error;
-    bool success = main && wait_enabled(main, kStartId, true, 30000) &&
+    HWND camera_control = main ? GetDlgItem(main, kCameraId) : nullptr;
+    wchar_t camera_caption[64]{};
+    if (camera_control) GetWindowTextW(camera_control, camera_caption, _countof(camera_caption));
+    const bool camera_ui_present = camera_control && IsWindowEnabled(camera_control) &&
+                                   std::wstring(camera_caption) == L"Camera On";
+    bool success = main && camera_ui_present && wait_enabled(main, kStartId, true, 30000) &&
         raise_and_verify_cover(cover, x, y, width, height);
     if (!success && error.empty())
-        error = L"synthetic cover or recorder window failed validation before recording";
+        error = camera_ui_present
+            ? L"synthetic cover or recorder window failed validation before recording"
+            : L"permanent camera control was missing or had an unexpected initial state";
     std::vector<std::filesystem::path> first_files;
     std::vector<std::filesystem::path> second_files;
     if (success) success = run_recording(main, cover, x, y, width, height, true, error);
@@ -300,6 +308,7 @@ int wmain(int argc, wchar_t** argv) {
     std::wofstream report(output_dir / L"desktop-ui-smoke-report.txt", std::ios::trunc);
     report << L"result=" << (success ? L"passed" : L"failed") << L"\n"
            << L"synthetic_cover_verified=1\n"
+           << L"permanent_camera_control_present=" << (camera_ui_present ? 1 : 0) << L"\n"
            << L"camera_and_audio_capture=disabled_in_smoke_build\n"
            << L"start_pause_resume_stop=complete_first_session=" << (first_files.size() == 1) << L"\n"
            << L"second_recording_stop=complete_second_session=" << (second_files.size() == 2) << L"\n";
