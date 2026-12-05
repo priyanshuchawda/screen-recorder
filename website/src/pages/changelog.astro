@@ -1,0 +1,117 @@
+---
+import BaseLayout from "../layouts/BaseLayout.astro";
+import { releaseHistory } from "../data/site";
+
+const summaryLines = (body: string) => {
+  const highlightSection = body.match(
+    /(?:^|\n)#{1,4}\s*(?:Highlights|What's New|Key Changes)\s*\n([\s\S]*?)(?=\n#{1,4}\s|$)/i,
+  )?.[1];
+  const source = highlightSection || body;
+  const bullets = source
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => /^[-*]\s+/.test(line))
+    .map((line) => line.replace(/^[-*]\s+/, "").replace(/`([^`]+)`/g, "$1"));
+  if (bullets.length) return bullets.slice(0, 4);
+  return source
+    .split(/\r?\n\s*\r?\n/)
+    .map((paragraph) => paragraph.trim().replace(/^#+\s*/, ""))
+    .filter((paragraph) => paragraph && !/^install with:?$/i.test(paragraph))
+    .slice(0, 2);
+};
+
+const platforms = [
+  { title: "Windows", label: "WINDOWS · X64", entries: releaseHistory.windows },
+  {
+    title: "Fedora",
+    label: "FEDORA 44 · GNOME / WAYLAND",
+    entries: releaseHistory.fedora,
+  },
+];
+---
+
+<BaseLayout
+  title="Releases and changelog · ScreenRecorder"
+  description="Current ScreenRecorder versions and recent official release notes for Windows and Fedora."
+>
+  <section class="page-hero wrap">
+    <div class="eyebrow">RELEASE HISTORY · SYNCED FROM GITHUB</div>
+    <h1>
+      What’s shipped.<br /><span class="accent-word">What’s current.</span>
+    </h1>
+    <p>
+      Windows and Fedora are versioned independently. This page is refreshed
+      from the official GitHub Releases when the site is built.
+    </p>
+  </section>
+  <section class="wrap changelog-platforms">
+    {
+      platforms.map((platform) => (
+        <section
+          class="changelog-platform"
+          aria-label={`${platform.title} releases`}
+        >
+          <div class="changelog-platform-heading">
+            <>
+              <div>
+                <>
+                  <span class="release-platform">{platform.label}</span>
+                  <h2>{platform.title} releases</h2>
+                </>
+              </div>
+              <a
+                class="text-link"
+                href="https://github.com/priyanshuchawda/screen-recorder/releases"
+                target="_blank"
+                rel="noreferrer"
+              >
+                All releases ↗
+              </a>
+            </>
+          </div>
+          <div class="release-list">
+            {platform.entries.map((release, index) => (
+              <article class="release-entry">
+                <div class="release-entry-heading">
+                  <div>
+                    <span class="release-platform">
+                      {index === 0 ? "LATEST RELEASE" : release.tag}
+                    </span>
+                    <h3>{release.title}</h3>
+                    <time datetime={release.publishedAt}>
+                      {new Date(release.publishedAt).toLocaleDateString(
+                        "en-US",
+                        {
+                          year: "numeric",
+                          month: "long",
+                          day: "numeric",
+                          timeZone: "UTC",
+                        },
+                      )}
+                    </time>
+                  </div>
+                  <a class="button button-outline" href={release.url}>
+                    Download <span aria-hidden="true">↓</span>
+                  </a>
+                </div>
+                <ul class="release-notes">
+                  {summaryLines(release.body).map((line) => (
+                    <li>{line}</li>
+                  ))}
+                </ul>
+                <a
+                  class="release-notes-link"
+                  href={release.releaseUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  Full notes and checksums ↗
+                </a>
+              </article>
+            ))}
+          </div>
+        </section>
+      ))
+    }
+  </section>
+</BaseLayout>

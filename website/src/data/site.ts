@@ -1,24 +1,22 @@
+import releaseMetadata from "./releases.json";
+
 export const repository = "https://github.com/priyanshuchawda/screen-recorder";
 
 export const releases = {
   windows: {
-    version: "0.3.17",
-    name: "ScreenRecorder-0.3.17-windows-x64.zip",
-    url: `${repository}/releases/download/v0.3.17/ScreenRecorder-0.3.17-windows-x64.zip`,
-    size: "135,000 bytes",
-    sha256: "c45b707f2f5a3183cce01f7f2598ddd3a2c3f71787b6f4ab5e12dbd9325c8a46",
+    ...releaseMetadata.windows,
+    size: `${releaseMetadata.windows.sizeBytes.toLocaleString("en-US")} bytes`,
     platform: "Windows 10/11 · x64",
   },
   fedora: {
-    version: "0.1.5",
-    name: "fedora-screen-recorder-0.1.5-1.fc44.x86_64.rpm",
-    url: `${repository}/releases/download/fedora-v0.1.5/fedora-screen-recorder-0.1.5-1.fc44.x86_64.rpm`,
-    size: "120,775 bytes",
-    sha256: "d17819f2d01e5819802f524426145aaa8f605b83f10f5d902b3f0549d265c137",
+    ...releaseMetadata.fedora,
+    size: `${releaseMetadata.fedora.sizeBytes.toLocaleString("en-US")} bytes`,
     platform: "Fedora 44 · GNOME / Wayland",
     note: "x86_64 RPM · SHA-256 available below",
   },
 };
+
+export const releaseHistory = releaseMetadata.history;
 
 export const features = [
   {

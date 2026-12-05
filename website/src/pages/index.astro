@@ -2,6 +2,8 @@
 import BaseLayout from "../layouts/BaseLayout.astro";
 import DownloadCard from "../components/DownloadCard.astro";
 import { features, questions, releases, repository } from "../data/site";
+const packageKiB = (size: string) =>
+  (Number(size.match(/[\d,]+/)?.[0].replaceAll(",", "")) / 1024).toFixed(1);
 ---
 
 <BaseLayout
@@ -14,88 +16,108 @@ import { features, questions, releases, repository } from "../data/site";
         <span class="live-dot"></span> OPEN SOURCE · NATIVE · LOCAL
       </div>
       <h1>
-        Free, lightweight<br /><span class="accent-word">screen recorder.</span>
+        <span class="hero-line">Record your screen.</span><span
+          class="hero-line accent-word">Not your resources.</span
+        >
       </h1>
       <p>
-        Capture more. Use less. ScreenRecorder is a free, open-source native
-        recorder for Windows and Fedora, built for local recording and
-        hardware-first H.264 encoding.
+        A lightweight, hardware-first screen recorder for everyday work. Your
+        videos stay on your device, and recording stays straightforward.
       </p>
       <div class="hero-actions">
         <a class="button button-primary" href={releases.windows.url}
           >Download for Windows <span aria-hidden="true">↓</span></a
-        ><a class="text-link" href="/download/"
-          >Explore all downloads <span aria-hidden="true">→</span></a
+        ><a class="button button-outline" href="#product-demo"
+          >See the app <span aria-hidden="true">↓</span></a
         >
       </div>
       <div class="hero-facts">
-        <span><b>✳</b> Free &amp; open source</span><span
-          ><b>⌂</b> Saved locally</span
-        ><span><b>◈</b> Hardware first</span>
-      </div>
-    </div>
-    <div class="product-stage reveal" aria-hidden="true">
-      <div class="stage-orbit orbit-one"></div><div
-        class="stage-orbit orbit-two"
-      >
-      </div><div class="stage-glow"></div>
-      <div class="recorder-window">
-        <div class="window-top">
-          <div class="window-brand">
-            <span class="mini-mark">◉</span> ScreenRecorder
-          </div><div class="window-dots"><i></i><i></i><i></i></div>
-        </div>
-        <div class="recording-preview">
-          <div class="preview-sun"></div><div
-            class="preview-mountain mountain-a"
-          >
-          </div><div class="preview-mountain mountain-b"></div><div
-            class="preview-horizon"
-          >
-          </div><div class="preview-label">
-            <span class="live-dot"></span> PREVIEW
-          </div><div class="preview-time">00:14:32</div>
-        </div>
-        <div class="window-settings">
-          <div>
-            <small>CAPTURE</small><strong>Full screen <span>⌄</span></strong>
-          </div><div>
-            <small>QUALITY</small><strong>1080p · 30 FPS <span>⌄</span></strong>
-          </div>
-        </div>
-        <div class="window-controls">
-          <span class="pause-control">Ⅱ</span><span class="record-state"
-            ><i></i> Recording</span
-          ><span class="stop-button">■</span>
-        </div>
-        <div class="window-foot">
-          <span>◈ Intel hardware encoder</span><span>● 00:14:32</span>
-        </div>
-      </div>
-      <div class="float-chip chip-top">
-        <span class="chip-icon">⌁</span><span
-          ><small>ENCODING</small><b>Hardware accelerated</b></span
-        ><i class="chip-check">✓</i>
-      </div>
-      <div class="float-chip chip-bottom">
-        <span class="chip-icon audio-icon">〰</span><span
-          ><small>AUDIO</small><b>Desktop + microphone</b></span
-        ><span class="wave-bars"
-          ><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span
+        <span>Free forever</span><span>Windows &amp; Fedora</span><span
+          >No account</span
         >
       </div>
-      <div class="stage-caption">
-        <span class="caption-line"></span> CONCEPT ILLUSTRATION · NOT AN APP SCREENSHOT
-      </div>
     </div>
-    <div class="hero-scroll"><span></span> SCROLL TO EXPLORE</div>
+    <div class="product-stage reveal" id="product-demo">
+      <figure class="pipeline-showcase">
+        <div class="pipeline-windowbar">
+          <span class="brand-icon"><span></span></span><strong
+            >ScreenRecorder</strong
+          ><span class="pipeline-status"><i></i> Local recording</span>
+        </div>
+        <div class="pipeline-intro">
+          <span class="eyebrow">A SIMPLE RECORDING FLOW</span><p>
+            From your screen to a file on your device.
+          </p>
+        </div>
+        <div
+          class="pipeline-flow"
+          aria-label="Screen capture flows through a compatible video encoder to a local MP4 file"
+        >
+          <div class="pipeline-step">
+            <span class="pipeline-symbol">▤</span><strong>Screen capture</strong
+            ><small>Choose what to show</small>
+          </div><span class="pipeline-arrow" aria-hidden="true">→</span>
+          <div class="pipeline-step pipeline-step-active">
+            <span class="pipeline-symbol">ϟ</span><strong>Video encoder</strong
+            ><small>Hardware first, fallback ready</small>
+          </div><span class="pipeline-arrow" aria-hidden="true">→</span>
+          <div class="pipeline-step">
+            <span class="pipeline-symbol">▣</span><strong>Local MP4</strong
+            ><small>Saved to your folder</small>
+          </div>
+        </div>
+        <div class="pipeline-footer">
+          <span><i class="record-dot"></i> Desktop + microphone audio</span
+          ><span>Optional camera overlay</span>
+        </div>
+        <figcaption>
+          Illustrative recording pipeline · no application screenshot
+        </figcaption>
+      </figure>
+    </div>
   </section>
 
-  <section class="trust-strip">
-    <div class="wrap trust-inner">
-      <span>BUILT FOR REAL WORKFLOWS</span><i></i><span>Windows 10 / 11</span><i
-      ></i><span>Fedora 44 · GNOME</span><i></i><span>MIT licensed</span><i
-      ></i><span>No account required</span>
+  <section class="efficiency-section wrap" aria-labelledby="efficiency-title">
+    <div class="efficiency-panel">
+      <div class="efficiency-heading">
+        <div>
+          <div class="eyebrow">SMALL DOWNLOADS · NATIVE APPS</div><h2
+            id="efficiency-title"
+          >
+            Built to stay out of your way.
+          </h2>
+        </div>
+        <p>
+          Compressed release asset sizes, not installed size, dependencies, or
+          runtime memory.
+        </p>
+      </div>
+      <div class="package-stats">
+        <div>
+          <strong>{packageKiB(releases.windows.size)} <small>KiB</small></strong
+          ><span>Windows ZIP</span>
+        </div>
+        <div>
+          <strong>{packageKiB(releases.fedora.size)} <small>KiB</small></strong
+          ><span>Fedora RPM</span>
+        </div>
+      </div>
+      <div class="principles">
+        <div>
+          <span class="principle-icon">▦</span><strong>Native</strong><span
+            >Compiled desktop apps</span
+          >
+        </div>
+        <div>
+          <span class="principle-icon">ϟ</span><strong>Hardware first</strong
+          ><span>Compatible GPU encoders</span>
+        </div>
+        <div>
+          <span class="principle-icon">⌂</span><strong>Local</strong><span
+            >No video uploads</span
+          >
+        </div>
+      </div>
     </div>
   </section>
 
@@ -103,13 +125,13 @@ import { features, questions, releases, repository } from "../data/site";
     <div class="section-heading reveal">
       <div>
         <div class="eyebrow">LESS SETUP. MORE MAKING.</div><h2>
-          Everything you need.<br /><span class="muted-heading"
-            >Nothing in your way.</span
+          Made for the work<br /><span class="muted-heading"
+            >you want to show.</span
           >
         </h2>
       </div><p>
-        Thoughtful capture tools for demos, lessons, walkthroughs, and all the
-        things worth showing.
+        Hardware-first recording, synchronized audio, optional camera overlay,
+        and practical quality controls in focused native apps.
       </p>
     </div>
     <div class="feature-grid">
@@ -134,53 +156,132 @@ import { features, questions, releases, repository } from "../data/site";
   <section class="quality-section">
     <div class="wrap quality-layout">
       <div class="quality-copy reveal">
-        <div class="eyebrow">QUALITY THAT FITS</div><h2>
-          Dial in the<br />right <span class="accent-word">detail.</span>
+        <div class="eyebrow">PLAN YOUR RECORDING</div><h2>
+          Choose a profile.<br /><span class="accent-word"
+            >Know the tradeoff.</span
+          >
         </h2><p>
-          Go lightweight for a quick lecture or turn up the clarity for a
-          product demo. Your settings stay in your hands.
+          Estimate storage from ScreenRecorder’s configured Windows bitrate
+          targets. Real files vary with content and encoder behavior.
         </p><a class="text-link" href="/docs/recording-settings/"
-          >Explore recording settings <span aria-hidden="true">→</span></a
-        ><div class="quality-note">
-          <span>ⓘ</span> Higher resolution and frame rates can use more battery and
-          storage.
-        </div>
+          >How quality settings work <span aria-hidden="true">→</span></a
+        >
       </div><div class="quality-visual reveal">
-        <div class="quality-card">
-          <div class="quality-card-head">
-            <span>OUTPUT PROFILE</span><span class="quality-tag">CUSTOMIZE</span
-            >
-          </div><div class="quality-screen">
-            <div class="screen-grid"></div><div class="screen-center">
-              <span class="screen-rec-dot"></span><strong
-                >Ready when you are.</strong
-              ><small>Choose your capture quality</small>
-            </div><div class="screen-corner top-left"></div><div
-              class="screen-corner top-right"
-            >
-            </div><div class="screen-corner bottom-left"></div><div
-              class="screen-corner bottom-right"
-            >
-            </div>
-          </div><div class="resolution-row">
-            <span>360p</span><span>480p</span><span class="selected-resolution"
-              >720p <i>✓</i></span
-            ><span>1080p</span>
-          </div><div class="quality-sliders">
+        <div class="estimator-card" data-estimator>
+          <div class="estimator-title">
             <div>
-              <span>Frame rate</span><strong>30 <small>FPS</small></strong>
-            </div><div class="slider-track"><i></i><b></b></div><div
-              class="slider-labels"
-            >
-              <span>15 FPS</span><span>60 FPS</span>
-            </div>
-          </div><div class="quality-card-foot">
-            <span>◈ Hardware encode preferred</span><span class="power-label"
-              ><i></i> EFFICIENT</span
-            >
+              <strong>Recording size estimator</strong><span
+                >Windows configured bitrate targets</span
+              >
+            </div><span class="estimator-mark">⌁</span>
           </div>
-        </div><div class="quality-glow"></div>
+          <fieldset class="estimator-field">
+            <legend>Resolution</legend><div
+              class="choice-row resolution-choices"
+            >
+              <button type="button" data-resolution="360p" aria-pressed="false"
+                >360p</button
+              ><button type="button" data-resolution="480p" aria-pressed="false"
+                >480p</button
+              ><button type="button" data-resolution="720p" aria-pressed="true"
+                >720p</button
+              ><button
+                type="button"
+                data-resolution="1080p"
+                aria-pressed="false">1080p</button
+              >
+            </div>
+          </fieldset>
+          <fieldset class="estimator-field">
+            <legend>Frame rate</legend><div class="choice-row fps-choices">
+              <button type="button" data-fps="30" aria-pressed="true"
+                >30 FPS</button
+              ><button type="button" data-fps="60" aria-pressed="false"
+                >60 FPS</button
+              >
+            </div>
+          </fieldset>
+          <label class="duration-label" for="duration"
+            ><span>Recording duration</span><output
+              data-duration-output
+              for="duration">30 minutes</output
+            ></label
+          >
+          <input
+            id="duration"
+            data-duration
+            type="range"
+            min="5"
+            max="240"
+            step="5"
+            value="30"
+          />
+          <div class="estimate-results">
+            <div>
+              <span>Configured video bitrate</span><strong data-bitrate
+                >5 Mbps</strong
+              >
+            </div><div>
+              <span>Estimated video size</span><strong
+                class="estimate-size"
+                data-size>1.1 GB</strong
+              >
+            </div>
+          </div>
+          <p class="estimate-note">
+            Video estimate only. Audio, container overhead and actual variable
+            output are not included.
+          </p>
+        </div>
       </div>
+    </div>
+  </section>
+
+  <section class="use-cases-section wrap" aria-labelledby="use-cases-title">
+    <div class="section-heading reveal">
+      <div>
+        <div class="eyebrow">FOR THE THINGS WORTH SHARING</div><h2
+          id="use-cases-title"
+        >
+          One simple tool.<br /><span class="muted-heading"
+            >Many useful recordings.</span
+          >
+        </h2>
+      </div><p>
+        ScreenRecorder fits tutorials, walkthroughs and everyday captures
+        without adding a streaming studio to your workflow.
+      </p>
+    </div>
+    <div class="use-case-grid">
+      <article class="use-case-card use-case-wide">
+        <img
+          src="/app-preview.png"
+          alt="Desktop recording setup for a software walkthrough"
+          loading="lazy"
+        /><div>
+          <span>01 / BUILD</span><h3>Development &amp; demos</h3><p>
+            Capture a bug report, walkthrough or project demo.
+          </p>
+        </div>
+      </article>
+      <article class="use-case-card">
+        <div class="use-case-visual lecture-visual" aria-hidden="true">
+          <span>LESSON</span><i></i><b></b><em></em>
+        </div><div>
+          <span>02 / LEARN</span><h3>Lessons &amp; tutorials</h3><p>
+            Keep a local copy of a lesson or software guide.
+          </p>
+        </div>
+      </article>
+      <article class="use-case-card">
+        <div class="use-case-visual presentation-visual" aria-hidden="true">
+          <span>PROJECT REVIEW</span><i></i><b></b><em></em>
+        </div><div>
+          <span>03 / PRESENT</span><h3>Project presentations</h3><p>
+            Explain your work with desktop audio and optional camera.
+          </p>
+        </div>
+      </article>
     </div>
   </section>
 
@@ -269,16 +370,78 @@ import { features, questions, releases, repository } from "../data/site";
     </div>
   </section>
   <script>
-    const observer = new IntersectionObserver(
-      (entries) =>
-        entries.forEach((entry) => {
-          if (entry.isIntersecting) {
-            entry.target.classList.add("is-visible");
-            observer.unobserve(entry.target);
-          }
-        }),
-      { threshold: 0.12 },
-    );
-    document.querySelectorAll(".reveal").forEach((el) => observer.observe(el));
+    const estimator = document.querySelector<HTMLElement>("[data-estimator]");
+    if (estimator) {
+      const bitrates: Record<string, Record<string, number>> = {
+        "360p": { "30": 1.5, "60": 2.5 },
+        "480p": { "30": 4, "60": 6 },
+        "720p": { "30": 5, "60": 8 },
+        "1080p": { "30": 8, "60": 10 },
+      };
+      let resolution = "720p";
+      let fps = "30";
+      const duration =
+        estimator.querySelector<HTMLInputElement>("[data-duration]");
+      const render = () => {
+        const mbps = bitrates[resolution][fps];
+        const minutes = Number(duration?.value ?? 30);
+        const megabytes = (mbps * 1_000_000 * minutes * 60) / 8 / 1_000_000;
+        const size =
+          megabytes >= 1000
+            ? `${(megabytes / 1000).toFixed(1)} GB`
+            : `${Math.round(megabytes)} MB`;
+        estimator.querySelector("[data-bitrate]")!.textContent = `${mbps} Mbps`;
+        estimator.querySelector("[data-size]")!.textContent = size;
+        estimator.querySelector("[data-duration-output]")!.textContent =
+          `${minutes} minutes`;
+      };
+      estimator
+        .querySelectorAll<HTMLButtonElement>("[data-resolution]")
+        .forEach((button) =>
+          button.addEventListener("click", () => {
+            resolution = button.dataset.resolution!;
+            estimator
+              .querySelectorAll("[data-resolution]")
+              .forEach((item) =>
+                item.setAttribute("aria-pressed", String(item === button)),
+              );
+            render();
+          }),
+        );
+      estimator
+        .querySelectorAll<HTMLButtonElement>("[data-fps]")
+        .forEach((button) =>
+          button.addEventListener("click", () => {
+            fps = button.dataset.fps!;
+            estimator
+              .querySelectorAll("[data-fps]")
+              .forEach((item) =>
+                item.setAttribute("aria-pressed", String(item === button)),
+              );
+            render();
+          }),
+        );
+      duration?.addEventListener("input", render);
+      render();
+    }
+
+    if (
+      "IntersectionObserver" in window &&
+      !window.matchMedia("(prefers-reduced-motion: reduce)").matches
+    ) {
+      const observer = new IntersectionObserver(
+        (entries) =>
+          entries.forEach((entry) => {
+            if (entry.isIntersecting) {
+              entry.target.classList.add("is-visible");
+              observer.unobserve(entry.target);
+            }
+          }),
+        { threshold: 0.12 },
+      );
+      document
+        .querySelectorAll(".reveal")
+        .forEach((el) => observer.observe(el));
+    }
   </script>
 </BaseLayout>

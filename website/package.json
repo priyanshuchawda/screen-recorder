@@ -5,6 +5,9 @@
   "type": "module",
   "packageManager": "pnpm@10.28.2",
   "scripts": {
+    "sync:releases": "node scripts/sync-releases.mjs",
+    "prebuild": "pnpm sync:releases",
+    "predev": "pnpm sync:releases",
     "dev": "astro dev",
     "build": "astro check && astro build",
     "deploy:pages": "pnpm dlx wrangler@4.168.0 pages deploy dist --project-name screenrecording --branch main",

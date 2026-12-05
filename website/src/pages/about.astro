@@ -1,0 +1,51 @@
+---
+import BaseLayout from "../layouts/BaseLayout.astro";
+import { repository } from "../data/site";
+---
+
+<BaseLayout
+  title="About ScreenRecorder"
+  description="ScreenRecorder is a focused, open-source native screen recording project for Windows and Fedora."
+>
+  <section class="page-hero wrap">
+    <div class="eyebrow">A SMALL, FOCUSED DESKTOP TOOL</div>
+    <h1>
+      Record what matters.<br /><span class="accent-word">Keep it yours.</span>
+    </h1>
+    <p>
+      ScreenRecorder is a free, open-source project for everyday tutorials,
+      walkthroughs, lessons, and demos. It keeps recording local and focuses on
+      the capture workflow instead of streaming or editing.
+    </p>
+  </section>
+  <section class="wrap about-principles">
+    <article>
+      <span>01 / NATIVE</span><h2>Built for the desktop.</h2><p>
+        Windows and Fedora have separate native application implementations,
+        chosen for their platform capture, audio, and encoding capabilities.
+      </p>
+    </article>
+    <article>
+      <span>02 / LOCAL</span><h2>Your files stay on your device.</h2><p>
+        The recorder writes video to the output location you choose. There is no
+        account or project upload service in the recording path.
+      </p>
+    </article>
+    <article>
+      <span>03 / OPEN</span><h2>Inspect the project.</h2><p>
+        The source is available under the MIT License. Report problems, review
+        releases, or contribute through the public repository.
+      </p>
+    </article>
+  </section>
+  <section class="wrap about-actions">
+    <a class="button button-primary" href="/download/"
+      >Choose a download <span aria-hidden="true">→</span></a
+    ><a
+      class="button button-outline"
+      href={repository}
+      target="_blank"
+      rel="noreferrer">View source on GitHub ↗</a
+    >
+  </section>
+</BaseLayout>

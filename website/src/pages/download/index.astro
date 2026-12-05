@@ -16,11 +16,16 @@ import { releases, repository } from "../../data/site";
       stay on your device.
     </p>
   </section>
+  <p class="platform-detection wrap" data-platform-message role="status">
+    Choose a build for your operating system. You can always select either
+    platform manually.
+  </p>
   <section class="wrap download-page-grid">
     <DownloadCard
       platform="Windows"
       detail={releases.windows.platform}
       version={`v${releases.windows.version}`}
+      publishedAt={releases.windows.publishedAt}
       href={releases.windows.url}
       label="Download Windows ZIP"
       size={releases.windows.size}
@@ -30,6 +35,7 @@ import { releases, repository } from "../../data/site";
       platform="Fedora"
       detail={releases.fedora.platform}
       version={`v${releases.fedora.version}`}
+      publishedAt={releases.fedora.publishedAt}
       href={releases.fedora.url}
       label="Download Fedora RPM"
       note={releases.fedora.note}
@@ -73,4 +79,28 @@ import { releases, repository } from "../../data/site";
       >Browse all GitHub releases <span aria-hidden="true">→</span></a
     >
   </section>
+  <script>
+    const platform = navigator.userAgent || "";
+    const message = document.querySelector<HTMLElement>(
+      "[data-platform-message]",
+    );
+    let suggested = "";
+    if (/win/i.test(platform)) suggested = "windows";
+    else if (/linux/i.test(platform)) suggested = "fedora";
+    document
+      .querySelectorAll<HTMLElement>("[data-platform]")
+      .forEach((card) => {
+        if (card.dataset.platform === suggested) {
+          card.classList.add("platform-suggested");
+          const badge = card.querySelector<HTMLElement>("[data-recommended]");
+          if (badge) badge.hidden = false;
+        }
+      });
+    if (message && suggested === "fedora")
+      message.textContent =
+        "Fedora is the available Linux build (Fedora 44 · GNOME / Wayland). Other Linux distributions are not listed as supported.";
+    else if (message && !suggested)
+      message.textContent =
+        "No build is suggested for this operating system. Choose Windows or Fedora manually; other platforms are not currently listed as supported.";
+  </script>
 </BaseLayout>

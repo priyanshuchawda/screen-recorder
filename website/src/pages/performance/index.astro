@@ -1,0 +1,225 @@
+---
+import BaseLayout from "../../layouts/BaseLayout.astro";
+import { repository } from "../../data/site";
+const benchmarkNotes = `${repository}/blob/main/docs/M4_2_ADAPTIVE_CAPTURE_PLAN.md`;
+---
+
+<BaseLayout
+  title="Performance lab · ScreenRecorder"
+  description="How ScreenRecorder performance is measured and what evidence is ready to publish."
+>
+  <section class="page-hero wrap">
+    <div class="eyebrow">MEASURED, WITH CONTEXT</div>
+    <h1>
+      Performance lab.<br /><span class="accent-word">Evidence first.</span>
+    </h1>
+    <p>
+      Explore how we measure capture, encoding, frame delivery, memory, and
+      power. Results will include the machine, build, settings, and validation
+      method that produced them.
+    </p>
+  </section>
+  <section class="wrap performance-status">
+    <div class="status-mark">i</div><div>
+      <span class="eyebrow">EXPLORATORY RESULTS · 2 DEC 2026</span><h2>
+        Adaptive capture responds to what is on screen.
+      </h2><p>
+        One 60-second pilot pair per workload compared fixed-rate recording with
+        an opt-in adaptive path on the same machine and Release build. These
+        useful early measurements are not repeated benchmark averages or energy
+        measurements. Read the run conditions and limits before drawing a
+        conclusion.
+      </p>
+    </div>
+  </section>
+  <section class="wrap benchmark-results">
+    <div class="eyebrow">ONE DEVICE · ONE PAIR PER WORKLOAD</div>
+    <h2>Sample counts and CPU depend on the scene.</h2>
+    <p class="benchmark-intro">
+      Intel Core i7-1255U · Intel Iris Xe · Quick Sync H.264 · 1280 × 720 ·
+      maximum 60 FPS · 5 Mbps · 60 seconds · AC / Balanced. Adaptive used a 500
+      ms heartbeat. Both paths used loopback audio; dirty-region filtering was
+      off.
+    </p>
+    <div class="benchmark-table-wrap">
+      <table class="benchmark-table">
+        <thead
+          ><tr
+            ><th scope="col">Workload</th><th scope="col"
+              >Video samples<br />fixed → adaptive</th
+            ><th scope="col">Recorder CPU<br />fixed → adaptive</th><th
+              scope="col">File size<br />fixed → adaptive</th
+            ></tr
+          ></thead
+        >
+        <tbody>
+          <tr
+            ><th scope="row">Static screen</th><td
+              >3,600 → 378<br /><span>89.5% fewer</span></td
+            ><td>7.250 → 3.969 s<br /><span>45.2% lower</span></td><td
+              >38.91 → 5.71 MB<br /><span>85.3% smaller</span></td
+            ></tr
+          >
+          <tr
+            ><th scope="row">Scrolling</th><td
+              >3,601 → 2,388<br /><span>33.7% fewer</span></td
+            ><td>7.234 → 7.297 s<br /><span>+0.9%</span></td><td
+              >38.48 → 25.70 MB<br /><span>33.2% smaller</span></td
+            ></tr
+          >
+          <tr
+            ><th scope="row">Continuous motion</th><td
+              >3,600 → 3,506<br /><span>2.6% fewer</span></td
+            ><td>9.156 → 12.234 s<br /><span>+33.6%</span></td><td
+              >38.37 → 37.34 MB<br /><span>2.7% smaller</span></td
+            ></tr
+          >
+        </tbody>
+      </table>
+    </div>
+    <div class="benchmark-caveat">
+      <strong>How to read this:</strong> The scrolling and motion CFR and adaptive
+      runs use separate harness paths; each row is one exploratory pair, not a causal
+      estimate or repeatable average. A first motion adaptive run missed two workload
+      updates and is excluded; the valid repeat captured all 3,600. Peak private memory
+      and working set stayed within about 1% in the scrolling pair and were similar
+      in the other trials. GPU utilization, thermals, system energy, and battery life
+      were not measured. Adaptive remains opt-in.
+    </div>
+    <p class="performance-footnote">
+      <a
+        class="text-link"
+        href={benchmarkNotes}
+        target="_blank"
+        rel="noreferrer"
+        >Read full benchmark methodology, validation details, and limitations ↗</a
+      >
+    </p>
+  </section>
+  <section class="wrap performance-method">
+    <div>
+      <div class="eyebrow">WHAT EACH RESULT WILL INCLUDE</div><h2>
+        Enough detail to reproduce the run.
+      </h2><p>
+        Recordings vary by hardware, drivers, power mode, content, and encoder.
+        We will report those conditions with every published result.
+      </p><a
+        class="text-link"
+        href={benchmarkNotes}
+        target="_blank"
+        rel="noreferrer"
+        >Read the benchmark notes <span aria-hidden="true">↗</span></a
+      >
+    </div>
+    <dl class="measurement-list">
+      <div>
+        <dt>Hardware</dt><dd>
+          Processor, graphics adapter, memory, and driver
+        </dd>
+      </div>
+      <div>
+        <dt>Capture</dt><dd>
+          Operating system, resolution, frame rate, and duration
+        </dd>
+      </div>
+      <div>
+        <dt>Power</dt><dd>
+          Power source, saver state, and active profile when recorded
+        </dd>
+      </div>
+      <div>
+        <dt>Encoding</dt><dd>
+          Selected encoder and whether a real recording exercised it
+        </dd>
+      </div>
+      <div>
+        <dt>Validation</dt><dd>
+          Frame cadence, audio/video checks, run count, and known limits
+        </dd>
+      </div>
+    </dl>
+  </section>
+  <section class="wrap lab-observations">
+    <div class="eyebrow">VERIFIED ENGINEERING OBSERVATIONS · 29 NOV 2026</div>
+    <h2>Useful evidence, with limits attached.</h2>
+    <div class="observation-grid">
+      <article class="observation-card">
+        <span class="observation-kind">RUNTIME INVENTORY</span>
+        <h3>One observed development device</h3>
+        <dl>
+          <div>
+            <dt>Processor</dt><dd>
+              Intel Core i7-1255U · 10 cores / 12 threads
+            </dd>
+          </div><div>
+            <dt>Graphics</dt><dd>Intel Iris Xe · WDDM 3.2</dd>
+          </div><div><dt>Memory</dt><dd>16 GiB installed</dd></div><div>
+            <dt>Display</dt><dd>1920 × 1080 · about 60 Hz</dd>
+          </div>
+        </dl>
+        <p>
+          This is a point-in-time inventory of the test laptop. Encoder
+          candidates were enumerated; the snapshot does not prove a particular
+          profile was negotiated or exercised, and it is not a resource-usage
+          benchmark.
+        </p>
+      </article>
+      <article class="observation-card observation-probe">
+        <span class="observation-kind">EXPLORATORY MEDIA PROBE</span>
+        <h3>Two short 640 × 360 recordings</h3>
+        <div class="probe-metrics">
+          <div>
+            <strong>113 / 112</strong><span>video frames written</span>
+          </div><div>
+            <strong>0</strong><span>video timestamp gaps reported</span>
+          </div>
+        </div>
+        <p>
+          Both files decoded fully. The media verifier rejected them for
+          audio/video end-duration offsets of about 255 ms and 280 ms. The trial
+          used only a few conversion submissions and a static desktop, so it
+          cannot support an efficiency comparison.
+        </p>
+      </article>
+    </div>
+    <p class="performance-footnote">
+      Source and measurement boundaries: <a
+        href={`${repository}/blob/main/docs/M0_HARDWARE_LAB.md`}
+        target="_blank"
+        rel="noreferrer">M0 hardware lab notes ↗</a
+      >. These observations are not the pending integrated reference baseline.
+    </p>
+  </section>
+  <section class="wrap performance-scenarios">
+    <div class="eyebrow">TEST COVERAGE</div><h2>
+      Workloads we are building around.
+    </h2>
+    <div class="scenario-grid">
+      <article>
+        <span>01</span><h3>Static screen</h3><p>
+          Low motion, to establish a quiet capture baseline.
+        </p>
+      </article><article>
+        <span>02</span><h3>Fine text</h3><p>
+          Small interface text, where legibility matters.
+        </p>
+      </article><article>
+        <span>03</span><h3>Scrolling</h3><p>
+          Regular motion through documents and pages.
+        </p>
+      </article><article>
+        <span>04</span><h3>Fast motion</h3><p>
+          More demanding visual changes across frames.
+        </p>
+      </article>
+    </div>
+    <p class="performance-footnote">
+      Scenarios describe planned and exploratory workload types; they are not
+      performance results. <a
+        href={`${repository}/tree/main/tools/benchmark/scenarios`}
+        target="_blank"
+        rel="noreferrer">View scenario definitions ↗</a
+      >
+    </p>
+  </section>
+</BaseLayout>
