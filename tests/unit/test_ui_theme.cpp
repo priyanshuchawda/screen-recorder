@@ -53,12 +53,12 @@ TEST(UiThemeTest, OverlayCloseTargetIsInsetAndClickable) {
     const RECT host{0, 0, 280, 210};
     const RECT close = sr::ui::overlay_close_rect(host);
 
-    EXPECT_EQ(close.left, 228);
+    EXPECT_EQ(close.left, 244);
     EXPECT_EQ(close.top, 8);
     EXPECT_EQ(close.right, 272);
     EXPECT_EQ(close.bottom, 32);
     EXPECT_TRUE(sr::ui::point_in_rect(close, 260, 20));
-    EXPECT_FALSE(sr::ui::point_in_rect(close, 227, 20));
+    EXPECT_FALSE(sr::ui::point_in_rect(close, 243, 20));
     EXPECT_FALSE(sr::ui::point_in_rect(close, 260, 32));
 }
 
@@ -68,11 +68,11 @@ TEST(UiThemeTest, CameraOverlayControlsAreAccessibleAndDoNotOverlap) {
     const RECT minimize = sr::ui::overlay_minimize_rect(host);
     const RECT close = sr::ui::overlay_close_rect(host);
 
-    EXPECT_EQ(toggle.left, 94);
-    EXPECT_EQ(toggle.right, 182);
-    EXPECT_EQ(minimize.left, 186);
-    EXPECT_EQ(minimize.right, 224);
-    EXPECT_EQ(close.left, 228);
+    EXPECT_EQ(toggle.left, 180);
+    EXPECT_EQ(toggle.right, 208);
+    EXPECT_EQ(minimize.left, 212);
+    EXPECT_EQ(minimize.right, 240);
+    EXPECT_EQ(close.left, 244);
     EXPECT_TRUE(toggle.right < minimize.left);
     EXPECT_TRUE(minimize.right < close.left);
 

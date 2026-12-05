@@ -163,40 +163,41 @@ void draw_camera_settings_action(HDC hdc, const RECT& action_rc) {
               DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 }
 
-void draw_overlay_control(HDC hdc, const RECT& rc, const wchar_t* label,
-                          bool pressed, bool accent, bool hot, bool focused) {
-    const auto interaction = pressed ? ui::ButtonInteraction::Pressed :
-        (hot ? ui::ButtonInteraction::Hot : ui::ButtonInteraction::Normal);
-    const auto visual = ui::button_visual(accent ? ui::ButtonRole::Primary
-                                                  : ui::ButtonRole::Secondary,
-                                           interaction);
-    HBRUSH fill = CreateSolidBrush(visual.fill);
-    HPEN border = CreatePen(PS_SOLID, 1, visual.border);
-    const auto old_pen = SelectObject(hdc, border);
-    const auto old_brush = SelectObject(hdc, fill);
-    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom,
-              ui::kButtonCornerRadius * 2, ui::kButtonCornerRadius * 2);
-    SelectObject(hdc, old_brush);
-    SelectObject(hdc, old_pen);
-    DeleteObject(fill);
-    DeleteObject(border);
+void draw_overlay_control(HDC hdc, const RECT& rc, UINT control_id,
+                          bool camera_enabled, bool capture_failed,
+                          bool pressed, bool hot, bool focused) {
+    if (hot || pressed) {
+        const auto visual = ui::button_visual(ui::ButtonRole::Secondary,
+            pressed ? ui::ButtonInteraction::Pressed : ui::ButtonInteraction::Hot);
+        HBRUSH fill = CreateSolidBrush(visual.fill);
+        HPEN border = CreatePen(PS_SOLID, 1, visual.border);
+        const auto old_pen = SelectObject(hdc, border);
+        const auto old_brush = SelectObject(hdc, fill);
+        RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom,
+                  ui::kButtonCornerRadius * 2, ui::kButtonCornerRadius * 2);
+        SelectObject(hdc, old_brush);
+        SelectObject(hdc, old_pen);
+        DeleteObject(fill);
+        DeleteObject(border);
+    }
     if (focused) {
         RECT focus = rc;
         InflateRect(&focus, -ui::kButtonFocusInset, -ui::kButtonFocusInset);
         HPEN focus_pen = CreatePen(PS_SOLID, 1, ui::kFocusRing);
         const auto old_focus_pen = SelectObject(hdc, focus_pen);
         const auto old_focus_brush = SelectObject(hdc, GetStockObject(HOLLOW_BRUSH));
-        Rectangle(hdc, focus.left, focus.top, focus.right, focus.bottom);
+        RoundRect(hdc, focus.left, focus.top, focus.right, focus.bottom, 6, 6);
         SelectObject(hdc, old_focus_brush);
         SelectObject(hdc, old_focus_pen);
         DeleteObject(focus_pen);
     }
-    SetBkMode(hdc, TRANSPARENT);
-    SetTextColor(hdc, visual.text);
-    RECT text = rc;
-    InflateRect(&text, -3, -1);
-    DrawTextW(hdc, label, -1, &text,
-              DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    const COLORREF icon_color = hot || pressed ? ui::kTextStrong : ui::kTextMuted;
+    RECT glyph = rc;
+    InflateRect(&glyph, -4, -3);
+    const auto icon = control_id == kOverlayCloseId ? ui::IconGlyph::Close :
+        control_id == kOverlayMinimizeId ? ui::IconGlyph::Minimize : ui::IconGlyph::Camera;
+    ui::draw_icon(hdc, glyph, icon, icon_color,
+                  control_id == kOverlayToggleId && (!camera_enabled || capture_failed));
 }
 
 } // namespace
@@ -495,11 +496,10 @@ LRESULT CALLBACK CameraOverlay::HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPAR
     case WM_DRAWITEM: {
         const auto* draw = reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
         if (!self || !draw || draw->CtlType != ODT_BUTTON) break;
-        wchar_t text[32]{};
-        GetWindowTextW(draw->hwndItem, text, _countof(text));
-        draw_overlay_control(draw->hDC, draw->rcItem, text,
+        draw_overlay_control(draw->hDC, draw->rcItem, draw->CtlID,
+            self->ui_state_.camera_enabled,
+            self->capture_lifecycle_.snapshot().failed,
             (draw->itemState & ODS_SELECTED) != 0,
-            draw->CtlID == kOverlayToggleId && self->ui_state_.camera_enabled,
             (draw->itemState & ODS_HOTLIGHT) != 0,
             (draw->itemState & ODS_FOCUS) != 0);
         return TRUE;
@@ -508,8 +508,8 @@ LRESULT CALLBACK CameraOverlay::HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPAR
         if (self && self->toggle_button_) {
             SetWindowTextW(self->toggle_button_,
                 self->capture_lifecycle_.snapshot().failed
-                    ? L"Retry Camera"
-                    : (self->ui_state_.camera_enabled ? L"Camera Off" : L"Camera On"));
+                    ? L"Retry camera"
+                    : (self->ui_state_.camera_enabled ? L"Turn camera off" : L"Turn camera on"));
             InvalidateRect(hwnd, nullptr, FALSE);
             if (self->overlay_tooltip_) {
                 TOOLINFOW tool{};
@@ -700,11 +700,16 @@ void CameraOverlay::draw_latest_frame(HDC hdc, const RECT& rc) {
         RECT txt = content_rc;
         const RECT action_rc = ui::overlay_camera_action_rect(content_rc);
         txt.bottom = content_rc.bottom;
-        const wchar_t* message = !ui_state_.camera_enabled
-            ? (capture_stopping() ? L"Camera stopping…" : L"Camera is off") :
-            (capture_lifecycle_.snapshot().failed
-                ? L"Camera unavailable" : L"Starting camera…");
-        if (txt.bottom > txt.top) {
+        const bool stopping = capture_stopping();
+        const bool failed = capture_lifecycle_.snapshot().failed;
+        if (!ui_state_.camera_enabled && !stopping) {
+            RECT glyph = content_rc;
+            InflateRect(&glyph, -(content_rc.right - content_rc.left) / 3,
+                        -(content_rc.bottom - content_rc.top) / 3);
+            ui::draw_icon(hdc, glyph, ui::IconGlyph::Camera, ui::kTextDisabled, true);
+        } else {
+            const wchar_t* message = stopping ? L"Camera stopping…" :
+                (failed ? L"Camera unavailable" : L"Starting camera…");
             DrawTextW(hdc, message, -1, &txt,
                       DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
@@ -1133,13 +1138,13 @@ void CameraOverlay::ensure_overlay_window(HWND owner) {
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
         CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
     const DWORD button_style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW | BS_NOTIFY;
-    toggle_button_ = CreateWindowW(L"BUTTON", L"Camera Off", button_style,
+    toggle_button_ = CreateWindowW(L"BUTTON", L"Turn camera off", button_style,
         0, 0, 0, 0, host_hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kOverlayToggleId)),
         GetModuleHandleW(nullptr), nullptr);
-    minimize_button_ = CreateWindowW(L"BUTTON", L"Min", button_style,
+    minimize_button_ = CreateWindowW(L"BUTTON", L"Minimize camera preview", button_style,
         0, 0, 0, 0, host_hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kOverlayMinimizeId)),
         GetModuleHandleW(nullptr), nullptr);
-    close_button_ = CreateWindowW(L"BUTTON", L"Close", button_style,
+    close_button_ = CreateWindowW(L"BUTTON", L"Close camera preview", button_style,
         0, 0, 0, 0, host_hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kOverlayCloseId)),
         GetModuleHandleW(nullptr), nullptr);
     if (!toggle_button_ || !minimize_button_ || !close_button_) {
@@ -1198,8 +1203,8 @@ void CameraOverlay::show(HWND owner) {
     apply_preview_tuning();
     if (ui_state_.camera_enabled) start_capture_worker();
     if (toggle_button_) SetWindowTextW(toggle_button_,
-        capture_lifecycle_.snapshot().failed ? L"Retry Camera" :
-        (ui_state_.camera_enabled ? L"Camera Off" : L"Camera On"));
+        capture_lifecycle_.snapshot().failed ? L"Retry camera access" :
+        (ui_state_.camera_enabled ? L"Turn camera off" : L"Turn camera on"));
 }
 
 void CameraOverlay::set_camera_enabled(bool enabled) {
@@ -1212,8 +1217,8 @@ void CameraOverlay::set_camera_enabled(bool enabled) {
         request_capture_stop(true);
     }
     if (toggle_button_) SetWindowTextW(toggle_button_,
-        capture_lifecycle_.snapshot().failed ? L"Retry Camera" :
-        (ui_state_.camera_enabled ? L"Camera Off" : L"Camera On"));
+        capture_lifecycle_.snapshot().failed ? L"Retry camera access" :
+        (ui_state_.camera_enabled ? L"Turn camera off" : L"Turn camera on"));
     if (overlay_tooltip_ && toggle_button_) {
         TOOLINFOW tool{};
         tool.cbSize = sizeof(tool);

@@ -258,7 +258,7 @@ static void LayoutMainWindow(HWND hwnd)
         GetClientRect(hwnd, &client);
         const int x = 540;
         const int available = static_cast<int>(client.right) - x - 12;
-        const int width = std::max(80, std::min(112, available));
+        const int width = std::max(40, std::min(48, available));
         SetWindowPos(g_btn_camera, nullptr, x, 194, width, 32,
                      SWP_NOZORDER | SWP_NOACTIVATE);
     }
@@ -333,9 +333,11 @@ void UpdateUI()
     if (g_btn_settings) EnableWindow(g_btn_settings, g_camera_shutdown_pending ? FALSE : TRUE);
     SetWindowTextW(g_btn_camera,
         g_camera_overlay.is_visible() && g_camera_overlay.capture_failed()
-            ? L"Retry Cam"
-            : (!g_camera_overlay.is_visible() || !g_camera_overlay.camera_enabled()
-                ? L"Camera On" : L"Camera Off"));
+            ? L"Retry camera access"
+            : (!g_camera_overlay.is_visible()
+                ? L"Restore camera overlay"
+                : (g_camera_overlay.camera_enabled()
+                    ? L"Turn camera off" : L"Turn camera on")));
     const std::wstring camera_tooltip =
         g_camera_overlay.is_visible() && g_camera_overlay.capture_failed()
             ? L"Retry camera access"
@@ -538,6 +540,45 @@ static void DrawButton(HDC hdc, const RECT& rc, const std::wstring& text,
               DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 }
 
+static void DrawCameraButton(HDC hdc, const RECT& rc, bool enabled,
+                             bool pressed, bool hot, bool focused,
+                             bool camera_off)
+{
+    FillRect(hdc, &rc, g_brush_bg);
+    if (hot || pressed || !enabled) {
+        const auto interaction = !enabled ? sr::ui::ButtonInteraction::Disabled :
+            pressed ? sr::ui::ButtonInteraction::Pressed : sr::ui::ButtonInteraction::Hot;
+        const auto visual = sr::ui::button_visual(sr::ui::ButtonRole::Secondary, interaction);
+        HBRUSH fill = CreateSolidBrush(visual.fill);
+        HPEN border = CreatePen(PS_SOLID, 1, visual.border);
+        const auto old_pen = SelectObject(hdc, border);
+        const auto old_brush = SelectObject(hdc, fill);
+        RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom,
+                  sr::ui::kButtonCornerRadius * 2, sr::ui::kButtonCornerRadius * 2);
+        SelectObject(hdc, old_brush);
+        SelectObject(hdc, old_pen);
+        DeleteObject(fill);
+        DeleteObject(border);
+    }
+    if (focused && enabled) {
+        RECT focus = rc;
+        InflateRect(&focus, -sr::ui::kButtonFocusInset, -sr::ui::kButtonFocusInset);
+        HPEN pen = CreatePen(PS_SOLID, 1, sr::ui::kFocusRing);
+        const auto old_pen = SelectObject(hdc, pen);
+        const auto old_brush = SelectObject(hdc, GetStockObject(HOLLOW_BRUSH));
+        RoundRect(hdc, focus.left, focus.top, focus.right, focus.bottom,
+                  sr::ui::kButtonCornerRadius * 2, sr::ui::kButtonCornerRadius * 2);
+        SelectObject(hdc, old_brush);
+        SelectObject(hdc, old_pen);
+        DeleteObject(pen);
+    }
+    RECT glyph = rc;
+    InflateRect(&glyph, -12, -6);
+    const COLORREF color = !enabled ? sr::ui::kTextDisabled :
+        (hot || pressed ? sr::ui::kTextStrong : sr::ui::kTextMuted);
+    sr::ui::draw_icon(hdc, glyph, sr::ui::IconGlyph::Camera, color, camera_off);
+}
+
 static void DrawStatusPill(HDC hdc, const RECT& client_rc, sr::SessionState state)
 {
     const auto tone = StatusToneForState(state);
@@ -659,9 +700,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         g_btn_mute  = CreateWindowW(L"BUTTON", L"Mute",
                       WS_VISIBLE | WS_CHILD | BS_OWNERDRAW,
                       408, y, 120, 32, hwnd, (HMENU)ID_BTN_MUTE, nullptr, nullptr);
-        g_btn_camera = CreateWindowW(L"BUTTON", L"Camera On",
+        g_btn_camera = CreateWindowW(L"BUTTON", L"Turn camera on",
                       WS_VISIBLE | WS_CHILD | BS_OWNERDRAW | WS_TABSTOP,
-                      540, y, 100, 32, hwnd, (HMENU)ID_BTN_CAMERA, nullptr, nullptr);
+                      540, y, 48, 32, hwnd, (HMENU)ID_BTN_CAMERA, nullptr, nullptr);
 
         y += 42;
         g_btn_settings = CreateWindowW(L"BUTTON", L"Settings",
@@ -706,7 +747,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         const bool focused = (dis->itemState & ODS_FOCUS) != 0;
         const bool primary = (id == ID_BTN_START);
 
-        DrawButton(dis->hDC, dis->rcItem, text, enabled, pressed, hot, focused, primary);
+        if (id == ID_BTN_CAMERA) {
+            DrawCameraButton(dis->hDC, dis->rcItem, enabled, pressed, hot, focused,
+                             !g_camera_overlay.camera_enabled());
+        } else {
+            DrawButton(dis->hDC, dis->rcItem, text, enabled, pressed, hot, focused, primary);
+        }
         return TRUE;
     }
 

@@ -33,14 +33,79 @@ inline constexpr int kButtonCornerRadius = 6;
 inline constexpr int kButtonFocusInset = 3;
 inline constexpr int kOverlayCloseInset = 8;
 inline constexpr int kOverlayCloseSize = 24;
-inline constexpr int kOverlayCloseWidth = 44;
-inline constexpr int kOverlayMinimizeWidth = 38;
-inline constexpr int kOverlayCameraToggleWidth = 88;
+inline constexpr int kOverlayCloseWidth = 28;
+inline constexpr int kOverlayMinimizeWidth = 28;
+inline constexpr int kOverlayCameraToggleWidth = 28;
 inline constexpr int kOverlayCameraActionWidth = 196;
 inline constexpr int kOverlayCameraActionHeight = 30;
 inline constexpr int kOverlayCameraActionGap = 12;
 inline constexpr int kMainWindowMinWidth = 640;
 inline constexpr int kMainWindowMinHeight = 360;
+
+enum class IconGlyph { Camera, Minimize, Close };
+
+inline void draw_camera_icon(HDC hdc, const RECT& bounds, COLORREF color,
+                             bool camera_off) noexcept {
+    const int width = bounds.right - bounds.left;
+    const int height = bounds.bottom - bounds.top;
+    if (!hdc || width <= 0 || height <= 0) return;
+    const int cx = bounds.left + width / 2;
+    const int cy = bounds.top + height / 2;
+    const int pen_width = height >= 36 ? 3 : 2;
+    HPEN pen = CreatePen(PS_SOLID, pen_width, color);
+    if (!pen) return;
+    const HGDIOBJ old_pen = SelectObject(hdc, pen);
+    const HGDIOBJ old_brush = SelectObject(hdc, GetStockObject(HOLLOW_BRUSH));
+    const int body_left = cx - width / 4;
+    const int body_right = cx + width / 8;
+    const int body_top = cy - height / 5;
+    const int body_bottom = cy + height / 5;
+    RoundRect(hdc, body_left, body_top, body_right, body_bottom, pen_width * 2, pen_width * 2);
+    MoveToEx(hdc, body_right, cy - height / 9, nullptr);
+    LineTo(hdc, cx + width / 3, cy - height / 4);
+    LineTo(hdc, cx + width / 3, cy + height / 4);
+    LineTo(hdc, body_right, cy + height / 9);
+    MoveToEx(hdc, cx - width / 8, body_top, nullptr);
+    LineTo(hdc, cx - width / 12, cy - height / 3);
+    LineTo(hdc, cx + width / 16, cy - height / 3);
+    LineTo(hdc, cx + width / 12, body_top);
+    if (camera_off) {
+        MoveToEx(hdc, cx - width / 3, cy + height / 3, nullptr);
+        LineTo(hdc, cx + width / 3, cy - height / 3);
+    }
+    SelectObject(hdc, old_brush);
+    SelectObject(hdc, old_pen);
+    DeleteObject(pen);
+}
+
+inline void draw_icon(HDC hdc, const RECT& bounds, IconGlyph glyph,
+                      COLORREF color, bool camera_off = false) noexcept {
+    if (glyph == IconGlyph::Camera) {
+        draw_camera_icon(hdc, bounds, color, camera_off);
+        return;
+    }
+    const int width = bounds.right - bounds.left;
+    const int height = bounds.bottom - bounds.top;
+    if (!hdc || width <= 0 || height <= 0) return;
+    const int cx = bounds.left + width / 2;
+    const int cy = bounds.top + height / 2;
+    const int radius = (width < height ? width : height) / 4;
+    const int stroke = height >= 36 ? 3 : 2;
+    HPEN pen = CreatePen(PS_SOLID, stroke, color);
+    if (!pen) return;
+    const HGDIOBJ old_pen = SelectObject(hdc, pen);
+    if (glyph == IconGlyph::Minimize) {
+        MoveToEx(hdc, cx - radius, cy + radius / 2, nullptr);
+        LineTo(hdc, cx + radius, cy + radius / 2);
+    } else {
+        MoveToEx(hdc, cx - radius, cy - radius, nullptr);
+        LineTo(hdc, cx + radius, cy + radius);
+        MoveToEx(hdc, cx + radius, cy - radius, nullptr);
+        LineTo(hdc, cx - radius, cy + radius);
+    }
+    SelectObject(hdc, old_pen);
+    DeleteObject(pen);
+}
 
 enum class ButtonRole {
     Primary,

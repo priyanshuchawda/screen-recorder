@@ -266,8 +266,9 @@ int wmain(int argc, wchar_t** argv) {
     HWND camera_control = main ? GetDlgItem(main, kCameraId) : nullptr;
     wchar_t camera_caption[64]{};
     if (camera_control) GetWindowTextW(camera_control, camera_caption, _countof(camera_caption));
+    const std::wstring camera_name(camera_caption);
     const bool camera_ui_present = camera_control && IsWindowEnabled(camera_control) &&
-                                   std::wstring(camera_caption) == L"Camera On";
+        (camera_name == L"Turn camera on" || camera_name == L"Restore camera overlay");
     bool success = main && camera_ui_present && wait_enabled(main, kStartId, true, 30000) &&
         raise_and_verify_cover(cover, x, y, width, height);
     if (!success && error.empty())
