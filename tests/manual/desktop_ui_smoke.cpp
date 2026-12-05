@@ -15,6 +15,9 @@ constexpr int kStartId = 1001;
 constexpr int kStopId = 1002;
 constexpr int kPauseId = 1003;
 constexpr int kCameraId = 1013;
+constexpr int kDiagnosticsId = 1014;
+constexpr int kFpsId = 1007;
+constexpr int kDroppedId = 1009;
 constexpr COLORREF kCoverColor = RGB(48, 8, 80);
 
 LRESULT CALLBACK cover_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -268,13 +271,28 @@ int wmain(int argc, wchar_t** argv) {
     if (camera_control) GetWindowTextW(camera_control, camera_caption, _countof(camera_caption));
     const std::wstring camera_name(camera_caption);
     const bool camera_ui_present = camera_control && IsWindowEnabled(camera_control) &&
-        (camera_name == L"Turn camera on" || camera_name == L"Restore camera overlay");
+        (camera_name == L"Turn camera on" || camera_name == L"Turn camera off" ||
+         camera_name == L"Restore camera overlay" || camera_name == L"Retry camera access");
+    HWND diagnostics_control = main ? GetDlgItem(main, kDiagnosticsId) : nullptr;
+    HWND fps_control = main ? GetDlgItem(main, kFpsId) : nullptr;
+    HWND dropped_control = main ? GetDlgItem(main, kDroppedId) : nullptr;
+    bool diagnostics_toggle_ok = diagnostics_control && fps_control && dropped_control &&
+        IsWindowVisible(fps_control) == FALSE && IsWindowVisible(dropped_control) == FALSE;
+    if (diagnostics_toggle_ok) {
+        send_click(main, kDiagnosticsId);
+        diagnostics_toggle_ok = IsWindowVisible(fps_control) != FALSE &&
+                                IsWindowVisible(dropped_control) != FALSE;
+        send_click(main, kDiagnosticsId);
+        diagnostics_toggle_ok = diagnostics_toggle_ok &&
+            IsWindowVisible(fps_control) == FALSE && IsWindowVisible(dropped_control) == FALSE;
+    }
     bool success = main && camera_ui_present && wait_enabled(main, kStartId, true, 30000) &&
+        diagnostics_toggle_ok &&
         raise_and_verify_cover(cover, x, y, width, height);
     if (!success && error.empty())
-        error = camera_ui_present
+        error = camera_ui_present && diagnostics_toggle_ok
             ? L"synthetic cover or recorder window failed validation before recording"
-            : L"permanent camera control was missing or had an unexpected initial state";
+            : L"camera or diagnostics control was missing or in an unexpected state";
     std::vector<std::filesystem::path> first_files;
     std::vector<std::filesystem::path> second_files;
     if (success) success = run_recording(main, cover, x, y, width, height, true, error);

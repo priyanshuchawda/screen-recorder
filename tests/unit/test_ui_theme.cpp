@@ -139,6 +139,7 @@ TEST(UiThemeTest, StatusVisualAnimatesRecordingOnlyWhenMotionAllowed) {
         sr::ui::status_visual(sr::ui::StatusTone::Recording, false);
 
     EXPECT_EQ(motion.accent, sr::ui::kRecording);
+    EXPECT_EQ(motion.fill, RGB(68, 27, 31));
     EXPECT_TRUE(motion.animated);
     EXPECT_EQ(reduced_motion.accent, sr::ui::kRecording);
     EXPECT_FALSE(reduced_motion.animated);

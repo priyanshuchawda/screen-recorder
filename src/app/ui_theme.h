@@ -236,15 +236,15 @@ constexpr StatusVisual status_visual(StatusTone tone,
     case StatusTone::Recording:
         return {
             kRecording,
-            kSurface,
+            RGB(68, 27, 31),
             kRecording,
             kTextStrong,
             motion_enabled
         };
     case StatusTone::Paused:
-        return { kPaused, kSurface, kPaused, kTextStrong, false };
+        return { kPaused, RGB(61, 48, 27), kPaused, kTextStrong, false };
     case StatusTone::Stopping:
-        return { kStopping, kSurface, kStopping, kTextStrong, false };
+        return { kStopping, RGB(68, 27, 31), kStopping, kTextStrong, false };
     case StatusTone::Idle:
         break;
     }
