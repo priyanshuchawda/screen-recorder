@@ -25,6 +25,31 @@ constexpr int kOverlayHeaderHeight = 36;
 constexpr UINT kOverlayToggleId = 1;
 constexpr UINT kOverlayMinimizeId = 2;
 constexpr UINT kOverlayCloseId = 3;
+constexpr UINT kOverlayControlStateMessage = WM_APP + 20;
+
+LRESULT CALLBACK overlay_control_subclass(HWND hwnd, UINT message, WPARAM wparam,
+                                          LPARAM lparam, UINT_PTR subclass_id,
+                                          DWORD_PTR reference_data) {
+    auto* tracking_active = reinterpret_cast<bool*>(reference_data);
+    const HWND host = GetParent(hwnd);
+    if (message == WM_MOUSEMOVE) {
+        if (tracking_active && !*tracking_active) {
+            TRACKMOUSEEVENT tracking{};
+            tracking.cbSize = sizeof(tracking);
+            tracking.dwFlags = TME_LEAVE;
+            tracking.hwndTrack = hwnd;
+            *tracking_active = TrackMouseEvent(&tracking) != FALSE;
+        }
+        if (host) PostMessageW(host, kOverlayControlStateMessage, 0, 0);
+    } else if (message == WM_MOUSELEAVE) {
+        if (tracking_active) *tracking_active = false;
+        if (host) PostMessageW(host, kOverlayControlStateMessage, 0, 0);
+    } else if (message == WM_SETFOCUS || message == WM_KILLFOCUS) {
+        if (host) PostMessageW(host, kOverlayControlStateMessage, 0, 0);
+    }
+    if (message == WM_NCDESTROY) RemoveWindowSubclass(hwnd, overlay_control_subclass, subclass_id);
+    return DefSubclassProc(hwnd, message, wparam, lparam);
+}
 
 struct CameraFormatChoice {
     ComPtr<IMFMediaType> native_type;
@@ -165,19 +190,31 @@ void draw_camera_settings_action(HDC hdc, const RECT& action_rc) {
 
 void draw_overlay_control(HDC hdc, const RECT& rc, UINT control_id,
                           bool camera_enabled, bool capture_failed,
-                          bool pressed, bool hot, bool focused) {
+                          bool pressed, bool hot, bool focused, bool revealed) {
     const int width = rc.right - rc.left;
     const int height = rc.bottom - rc.top;
     const int cx = rc.left + width / 2;
     const int cy = rc.top + height / 2;
+    HBRUSH header_fill = CreateSolidBrush(ui::kHeaderBackground);
+    if (header_fill) {
+        FillRect(hdc, &rc, header_fill);
+        DeleteObject(header_fill);
+    }
     if (hot || pressed) {
         const COLORREF halo = pressed ? RGB(42, 49, 58) : RGB(31, 37, 44);
         HBRUSH fill = CreateSolidBrush(halo);
+        HPEN outline = CreatePen(PS_SOLID, 1, halo);
+        if (fill && outline) {
+            const HGDIOBJ old_brush = SelectObject(hdc, fill);
+            const HGDIOBJ old_pen = SelectObject(hdc, outline);
+            Ellipse(hdc, cx - 9, cy - 9, cx + 9, cy + 9);
+            SelectObject(hdc, old_pen);
+            SelectObject(hdc, old_brush);
+        }
         if (fill) {
-            RECT circle{cx - 9, cy - 9, cx + 9, cy + 9};
-            FillRect(hdc, &circle, fill);
             DeleteObject(fill);
         }
+        if (outline) DeleteObject(outline);
     }
     if (focused) {
         RECT focus = rc;
@@ -190,6 +227,7 @@ void draw_overlay_control(HDC hdc, const RECT& rc, UINT control_id,
         SelectObject(hdc, old_focus_pen);
         DeleteObject(focus_pen);
     }
+    if (!revealed && !focused && !hot && !pressed) return;
     const COLORREF icon_color = hot || pressed || focused ? ui::kText : RGB(135, 146, 160);
     RECT glyph = rc;
     InflateRect(&glyph, -4, -3);
@@ -500,9 +538,36 @@ LRESULT CALLBACK CameraOverlay::HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPAR
             self->capture_lifecycle_.snapshot().failed,
             (draw->itemState & ODS_SELECTED) != 0,
             (draw->itemState & ODS_HOTLIGHT) != 0,
-            (draw->itemState & ODS_FOCUS) != 0);
+            (draw->itemState & ODS_FOCUS) != 0,
+            self->controls_revealed_);
         return TRUE;
     }
+    case WM_MOUSEMOVE: {
+        if (self) {
+            if (!self->host_leave_tracking_) {
+                TRACKMOUSEEVENT tracking{};
+                tracking.cbSize = sizeof(tracking);
+                tracking.dwFlags = TME_LEAVE;
+                tracking.hwndTrack = hwnd;
+                self->host_leave_tracking_ = TrackMouseEvent(&tracking) != FALSE;
+            }
+            if (!self->controls_revealed_) {
+                self->controls_revealed_ = true;
+                for (HWND control : {self->toggle_button_, self->minimize_button_, self->close_button_})
+                    if (control) InvalidateRect(control, nullptr, FALSE);
+            }
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    case WM_MOUSELEAVE:
+        if (self) {
+            self->host_leave_tracking_ = false;
+            self->update_control_reveal();
+        }
+        return 0;
+    case kOverlayControlStateMessage:
+        if (self) self->update_control_reveal();
+        return 0;
     case WM_APP + 17:
         if (self && self->toggle_button_) {
             SetWindowTextW(self->toggle_button_,
@@ -1154,6 +1219,12 @@ void CameraOverlay::ensure_overlay_window(HWND owner) {
         }
         return;
     }
+    SetWindowSubclass(toggle_button_, overlay_control_subclass, 1,
+                      reinterpret_cast<DWORD_PTR>(&toggle_leave_tracking_));
+    SetWindowSubclass(minimize_button_, overlay_control_subclass, 1,
+                      reinterpret_cast<DWORD_PTR>(&minimize_leave_tracking_));
+    SetWindowSubclass(close_button_, overlay_control_subclass, 1,
+                      reinterpret_cast<DWORD_PTR>(&close_leave_tracking_));
     for (HWND button : {toggle_button_, minimize_button_, close_button_}) {
         if (button && overlay_font_) SendMessageW(button, WM_SETFONT,
             reinterpret_cast<WPARAM>(overlay_font_), TRUE);
@@ -1273,6 +1344,21 @@ void CameraOverlay::layout_overlay_controls() {
     place(toggle_button_, toggle);
     place(minimize_button_, minimize);
     place(close_button_, close);
+}
+
+void CameraOverlay::update_control_reveal() {
+    if (!host_hwnd_) return;
+    POINT cursor{};
+    RECT host_rect{};
+    const bool cursor_inside = GetCursorPos(&cursor) && GetWindowRect(host_hwnd_, &host_rect) &&
+        PtInRect(&host_rect, cursor) != FALSE;
+    const HWND focus = GetFocus();
+    const bool control_focused = focus && IsChild(host_hwnd_, focus);
+    const bool reveal = should_reveal_controls(cursor_inside, control_focused);
+    if (reveal == controls_revealed_) return;
+    controls_revealed_ = reveal;
+    for (HWND control : {toggle_button_, minimize_button_, close_button_})
+        if (control) InvalidateRect(control, nullptr, FALSE);
 }
 
 bool CameraOverlay::ensure_paint_buffer(HDC reference, int width, int height) {

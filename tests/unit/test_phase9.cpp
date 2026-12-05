@@ -836,6 +836,13 @@ TEST(CameraOverlayUiState, MinimizeRestorePreservesCameraPreference) {
     EXPECT_TRUE(state.camera_enabled);
 }
 
+TEST(CameraOverlayUiState, ControlsRevealForPointerOrKeyboardFocusOnly) {
+    EXPECT_FALSE(sr::CameraOverlay::should_reveal_controls(false, false));
+    EXPECT_TRUE(sr::CameraOverlay::should_reveal_controls(true, false));
+    EXPECT_TRUE(sr::CameraOverlay::should_reveal_controls(false, true));
+    EXPECT_TRUE(sr::CameraOverlay::should_reveal_controls(true, true));
+}
+
 // ============================================================
 // T043: WGC availability check
 // ============================================================

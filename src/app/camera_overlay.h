@@ -186,6 +186,10 @@ public:
     static constexpr bool should_capture(bool overlay_visible, bool camera_enabled) noexcept {
         return overlay_visible && camera_enabled;
     }
+    static constexpr bool should_reveal_controls(bool pointer_inside,
+                                                bool control_focused) noexcept {
+        return pointer_inside || control_focused;
+    }
     static constexpr bool should_publish_sample(bool capture_requested,
                                                 uint64_t sample_generation,
                                                 uint64_t current_generation) noexcept {
@@ -291,6 +295,7 @@ private:
     void request_overlay_repaint();
     void ensure_overlay_window(HWND owner);
     void layout_overlay_controls();
+    void update_control_reveal();
     void release_paint_buffer();
     bool ensure_paint_buffer(HDC reference, int width, int height);
 
@@ -325,6 +330,11 @@ private:
     UINT32 frame_height_ = 0;
 
     bool running_   = false; // Overlay window exists and has been initialized.
+    bool controls_revealed_ = false;
+    bool host_leave_tracking_ = false;
+    bool toggle_leave_tracking_ = false;
+    bool minimize_leave_tracking_ = false;
+    bool close_leave_tracking_ = false;
     CameraOverlayUiState ui_state_;
     std::atomic<bool> on_battery_{ false };
     bool preview_tuning_applied_ = false;
