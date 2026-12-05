@@ -223,6 +223,16 @@ target_include_directories(vfr_live_interleave_probe PRIVATE ${CMAKE_SOURCE_DIR}
 target_compile_definitions(vfr_live_interleave_probe PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
 target_link_libraries(vfr_live_interleave_probe PRIVATE screen_recorder_vfr_probe_core)
 
+# Local-only continuous CFR crash-persistence probe. Uses the production
+# Quick Sync encoder and MuxWriter with synthetic media; excluded from the app.
+add_executable(continuous_cfr_fragment_probe EXCLUDE_FROM_ALL
+    tools/experimental/continuous_cfr_fragment_probe.cpp
+)
+add_dependencies(continuous_cfr_fragment_probe refresh_build_info)
+target_include_directories(continuous_cfr_fragment_probe PRIVATE ${CMAKE_SOURCE_DIR}/src ${SCREEN_RECORDER_GENERATED_DIR})
+target_compile_definitions(continuous_cfr_fragment_probe PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
+target_link_libraries(continuous_cfr_fragment_probe PRIVATE screen_recorder_vfr_probe_core)
+
 add_executable(adaptive_live_coordinator_probe EXCLUDE_FROM_ALL
     tools/experimental/adaptive_live_coordinator_probe.cpp
 )
