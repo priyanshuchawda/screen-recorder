@@ -10,6 +10,7 @@
 #include <dwmapi.h>
 #include <string>
 #include <algorithm>
+#include <cwchar>
 #include <cstdio>
 #include <iterator>
 #include <new>
@@ -201,6 +202,24 @@ static void ApplyCameraProfileFromSettings()
     g_camera_overlay.set_high_quality(g_settings.is_high_quality());
 }
 
+static void SetWindowTextIfChanged(HWND hwnd, const wchar_t* text)
+{
+    if (!hwnd || !text) return;
+    const int current_length = GetWindowTextLengthW(hwnd);
+    if (current_length >= 0 && current_length < 512) {
+        wchar_t current[512]{};
+        const int copied = GetWindowTextW(hwnd, current, _countof(current));
+        if (copied == current_length && std::wcscmp(current, text) == 0) return;
+    }
+    SetWindowTextW(hwnd, text);
+}
+
+static void EnableWindowIfChanged(HWND hwnd, bool enabled)
+{
+    if (hwnd && (IsWindowEnabled(hwnd) != FALSE) != enabled)
+        EnableWindow(hwnd, enabled ? TRUE : FALSE);
+}
+
 static void UpdateProfileLabel()
 {
     if (!g_lbl_profile) return;
@@ -232,7 +251,7 @@ static void UpdateProfileLabel()
         active_profile.width, active_profile.height,
         bitrate_label.c_str(),
         suffix);
-    SetWindowTextW(g_lbl_profile, prof_buf);
+    SetWindowTextIfChanged(g_lbl_profile, prof_buf);
 }
 
 static void LayoutMainWindow(HWND hwnd)
@@ -311,27 +330,27 @@ void UpdateUI()
 
     switch (display_state) {
         case sr::SessionState::Idle:
-            SetWindowTextW(g_lbl_status, g_saved_with_warnings
+            SetWindowTextIfChanged(g_lbl_status, g_saved_with_warnings
                 ? L"Saved with warnings · click for details" : L"Idle");
             break;
-        case sr::SessionState::Recording: SetWindowTextW(g_lbl_status, L"Recording"); break;
-        case sr::SessionState::Paused:    SetWindowTextW(g_lbl_status, L"Paused");    break;
-        case sr::SessionState::Stopping:  SetWindowTextW(g_lbl_status, L"Stopping");  break;
+        case sr::SessionState::Recording: SetWindowTextIfChanged(g_lbl_status, L"Recording"); break;
+        case sr::SessionState::Paused:    SetWindowTextIfChanged(g_lbl_status, L"Paused");    break;
+        case sr::SessionState::Stopping:  SetWindowTextIfChanged(g_lbl_status, L"Stopping");  break;
     }
-    if (g_camera_shutdown_pending) SetWindowTextW(g_lbl_status, L"Closing camera…");
+    if (g_camera_shutdown_pending) SetWindowTextIfChanged(g_lbl_status, L"Closing camera…");
 
     bool can_start = (state == sr::SessionState::Idle) && !stop_in_progress &&
                      !g_camera_shutdown_pending;
     bool can_stop  = (state == sr::SessionState::Recording || state == sr::SessionState::Paused) &&
                      !stop_in_progress;
 
-    EnableWindow(g_btn_start, can_start ? TRUE : FALSE);
-    EnableWindow(g_btn_stop,  can_stop  ? TRUE : FALSE);
-    EnableWindow(g_btn_pause, can_stop  ? TRUE : FALSE);
-    EnableWindow(g_btn_mute,  can_stop  ? TRUE : FALSE);
-    EnableWindow(g_btn_camera, g_camera_shutdown_pending ? FALSE : TRUE);
-    if (g_btn_settings) EnableWindow(g_btn_settings, g_camera_shutdown_pending ? FALSE : TRUE);
-    SetWindowTextW(g_btn_camera,
+    EnableWindowIfChanged(g_btn_start, can_start);
+    EnableWindowIfChanged(g_btn_stop, can_stop);
+    EnableWindowIfChanged(g_btn_pause, can_stop);
+    EnableWindowIfChanged(g_btn_mute, can_stop);
+    EnableWindowIfChanged(g_btn_camera, !g_camera_shutdown_pending);
+    if (g_btn_settings) EnableWindowIfChanged(g_btn_settings, !g_camera_shutdown_pending);
+    SetWindowTextIfChanged(g_btn_camera,
         g_camera_overlay.is_visible() && g_camera_overlay.capture_failed()
             ? L"Retry camera access"
             : (!g_camera_overlay.is_visible()
@@ -349,14 +368,14 @@ void UpdateUI()
     if (camera_tooltip != g_camera_tooltip_text) {
         SetTooltipFor(g_btn_camera, g_camera_tooltip_text, camera_tooltip);
     }
-    EnableWindow(g_btn_resolution, can_start ? TRUE : FALSE);
+    EnableWindowIfChanged(g_btn_resolution, can_start);
 
-    SetWindowTextW(g_btn_pause, (state == sr::SessionState::Paused) ? L"Resume" : L"Pause");
-    SetWindowTextW(g_btn_mute,  g_controller.is_muted() ? L"Unmute" : L"Mute");
+    SetWindowTextIfChanged(g_btn_pause, (state == sr::SessionState::Paused) ? L"Resume" : L"Pause");
+    SetWindowTextIfChanged(g_btn_mute,  g_controller.is_muted() ? L"Unmute" : L"Mute");
     wchar_t resolution_label[16]{};
     _snwprintf_s(resolution_label, _countof(resolution_label), _TRUNCATE,
                  L"%up", g_settings.resolution_height);
-    SetWindowTextW(g_btn_resolution, resolution_label);
+    SetWindowTextIfChanged(g_btn_resolution, resolution_label);
 
     // Elapsed time
     if (display_state == sr::SessionState::Recording ||
@@ -373,9 +392,9 @@ void UpdateUI()
         int hrs  = mins / 60; mins %= 60;
         wchar_t tbuf[32];
         _snwprintf_s(tbuf, _countof(tbuf), _TRUNCATE, L"%02d:%02d:%02d", hrs, mins, secs);
-        SetWindowTextW(g_lbl_time, tbuf);
+        SetWindowTextIfChanged(g_lbl_time, tbuf);
     } else {
-        SetWindowTextW(g_lbl_time, L"00:00:00");
+        SetWindowTextIfChanged(g_lbl_time, L"00:00:00");
     }
 
     // Counters — T037: use the rich telemetry snapshot
@@ -391,21 +410,21 @@ void UpdateUI()
             ts.encoder_mode_label(),
             ts.power_source == sr::PowerSource::Battery ? L"  Battery" :
             (ts.power_source == sr::PowerSource::Unknown ? L"  Power unknown" : L""));
-        SetWindowTextW(g_lbl_fps, fps_buf);
+        SetWindowTextIfChanged(g_lbl_fps, fps_buf);
 
         wchar_t drp_buf[64];
         _snwprintf_s(drp_buf, _countof(drp_buf), _TRUNCATE,
             L"Dup:%u  AudioPkts:%u",
             ts.dup_frames, ts.audio_packets);
-        SetWindowTextW(g_lbl_dropped, drp_buf);
+        SetWindowTextIfChanged(g_lbl_dropped, drp_buf);
     } else {
-        SetWindowTextW(g_lbl_fps,     L"Cap:0  Enc:0  Drop:0  Queue:0");
-        SetWindowTextW(g_lbl_dropped, L"Dup:0  AudioPkts:0");
+        SetWindowTextIfChanged(g_lbl_fps,     L"Cap:0  Enc:0  Drop:0  Queue:0");
+        SetWindowTextIfChanged(g_lbl_dropped, L"Dup:0  AudioPkts:0");
     }
 
     // Output path
     const std::wstring& out_path = g_controller.output_path();
-    SetWindowTextW(g_lbl_path, out_path.empty()
+    SetWindowTextIfChanged(g_lbl_path, out_path.empty()
         ? g_storage.outputDirectory().c_str()
         : out_path.c_str());
 
