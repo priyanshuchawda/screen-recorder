@@ -1,6 +1,7 @@
 #pragma once
 
 #include <windows.h>
+#include <cmath>
 
 namespace sr::ui {
 
@@ -22,8 +23,8 @@ inline constexpr COLORREF kAccent = RGB(0, 136, 204);
 inline constexpr COLORREF kAccentHot = RGB(0, 158, 230);
 inline constexpr COLORREF kAccentPressed = RGB(0, 108, 176);
 inline constexpr COLORREF kAccentBorder = RGB(84, 191, 245);
-inline constexpr COLORREF kRecording = RGB(40, 210, 146);
-inline constexpr COLORREF kRecordingHot = RGB(82, 235, 180);
+inline constexpr COLORREF kRecording = RGB(239, 68, 68);
+inline constexpr COLORREF kRecordingHot = RGB(255, 100, 100);
 inline constexpr COLORREF kPaused = RGB(245, 179, 71);
 inline constexpr COLORREF kStopping = RGB(248, 113, 113);
 inline constexpr COLORREF kStatusIdle = RGB(86, 99, 116);
@@ -42,7 +43,7 @@ inline constexpr int kOverlayCameraActionGap = 12;
 inline constexpr int kMainWindowMinWidth = 640;
 inline constexpr int kMainWindowMinHeight = 360;
 
-enum class IconGlyph { Camera, Minimize, Close };
+enum class IconGlyph { Camera, Minimize, Close, Microphone, Pause, Play, Stop, Folder, Settings };
 
 inline void draw_camera_icon(HDC hdc, const RECT& bounds, COLORREF color,
                              bool camera_off) noexcept {
@@ -94,7 +95,63 @@ inline void draw_icon(HDC hdc, const RECT& bounds, IconGlyph glyph,
     HPEN pen = CreatePen(PS_SOLID, stroke, color);
     if (!pen) return;
     const HGDIOBJ old_pen = SelectObject(hdc, pen);
-    if (glyph == IconGlyph::Minimize) {
+    const HGDIOBJ old_brush = SelectObject(hdc, GetStockObject(HOLLOW_BRUSH));
+    if (glyph == IconGlyph::Microphone) {
+        const int mic_w = width / 5 > 4 ? width / 5 : 4;
+        const int mic_h = height / 3 > 7 ? height / 3 : 7;
+        RoundRect(hdc, cx - mic_w / 2, cy - mic_h, cx + mic_w / 2,
+                  cy + mic_h / 3, mic_w, mic_w);
+        MoveToEx(hdc, cx - width / 4, cy, nullptr);
+        LineTo(hdc, cx - width / 4, cy + height / 10);
+        LineTo(hdc, cx - width / 8, cy + height / 4);
+        LineTo(hdc, cx + width / 8, cy + height / 4);
+        LineTo(hdc, cx + width / 4, cy + height / 10);
+        LineTo(hdc, cx + width / 4, cy);
+        MoveToEx(hdc, cx, cy + height / 3, nullptr);
+        LineTo(hdc, cx, cy + height / 2);
+        MoveToEx(hdc, cx - width / 6, cy + height / 2, nullptr);
+        LineTo(hdc, cx + width / 6, cy + height / 2);
+        if (camera_off) {
+            MoveToEx(hdc, cx - width / 3, cy + height / 3, nullptr);
+            LineTo(hdc, cx + width / 3, cy - height / 3);
+        }
+    } else if (glyph == IconGlyph::Pause) {
+        const int bar = width / 8 > 2 ? width / 8 : 2;
+        const int top = cy - height / 4;
+        const int bottom = cy + height / 4;
+        MoveToEx(hdc, cx - bar, top, nullptr); LineTo(hdc, cx - bar, bottom);
+        MoveToEx(hdc, cx + bar, top, nullptr); LineTo(hdc, cx + bar, bottom);
+    } else if (glyph == IconGlyph::Play) {
+        POINT points[3]{{cx - radius / 2, cy - radius},
+                        {cx - radius / 2, cy + radius},
+                        {cx + radius, cy}};
+        Polygon(hdc, points, 3);
+    } else if (glyph == IconGlyph::Stop) {
+        Rectangle(hdc, cx - radius / 2, cy - radius / 2,
+                  cx + radius / 2, cy + radius / 2);
+    } else if (glyph == IconGlyph::Folder) {
+        MoveToEx(hdc, cx - width / 3, cy - height / 5, nullptr);
+        LineTo(hdc, cx - width / 3, cy + height / 4);
+        LineTo(hdc, cx + width / 3, cy + height / 4);
+        LineTo(hdc, cx + width / 3, cy - height / 6);
+        LineTo(hdc, cx - width / 20, cy - height / 6);
+        LineTo(hdc, cx - width / 8, cy - height / 5);
+        LineTo(hdc, cx - width / 3, cy - height / 5);
+    } else if (glyph == IconGlyph::Settings) {
+        const int gear = radius > 4 ? radius - 1 : 3;
+        Ellipse(hdc, cx - gear, cy - gear, cx + gear, cy + gear);
+        Ellipse(hdc, cx - gear / 3, cy - gear / 3,
+                cx + gear / 3, cy + gear / 3);
+        for (int i = 0; i < 8; ++i) {
+            const double angle = static_cast<double>(i) * 0.7853981633974483;
+            const int inner = gear;
+            const int outer = radius + (radius > 3 ? 2 : 1);
+            MoveToEx(hdc, cx + static_cast<int>(std::cos(angle) * inner),
+                     cy + static_cast<int>(std::sin(angle) * inner), nullptr);
+            LineTo(hdc, cx + static_cast<int>(std::cos(angle) * outer),
+                   cy + static_cast<int>(std::sin(angle) * outer));
+        }
+    } else if (glyph == IconGlyph::Minimize) {
         MoveToEx(hdc, cx - radius, cy + radius / 2, nullptr);
         LineTo(hdc, cx + radius, cy + radius / 2);
     } else {
@@ -103,6 +160,7 @@ inline void draw_icon(HDC hdc, const RECT& bounds, IconGlyph glyph,
         MoveToEx(hdc, cx + radius, cy - radius, nullptr);
         LineTo(hdc, cx - radius, cy + radius);
     }
+    SelectObject(hdc, old_brush);
     SelectObject(hdc, old_pen);
     DeleteObject(pen);
 }
