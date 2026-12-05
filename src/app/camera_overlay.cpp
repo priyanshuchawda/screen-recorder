@@ -166,19 +166,18 @@ void draw_camera_settings_action(HDC hdc, const RECT& action_rc) {
 void draw_overlay_control(HDC hdc, const RECT& rc, UINT control_id,
                           bool camera_enabled, bool capture_failed,
                           bool pressed, bool hot, bool focused) {
+    const int width = rc.right - rc.left;
+    const int height = rc.bottom - rc.top;
+    const int cx = rc.left + width / 2;
+    const int cy = rc.top + height / 2;
     if (hot || pressed) {
-        const auto visual = ui::button_visual(ui::ButtonRole::Secondary,
-            pressed ? ui::ButtonInteraction::Pressed : ui::ButtonInteraction::Hot);
-        HBRUSH fill = CreateSolidBrush(visual.fill);
-        HPEN border = CreatePen(PS_SOLID, 1, visual.border);
-        const auto old_pen = SelectObject(hdc, border);
-        const auto old_brush = SelectObject(hdc, fill);
-        RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom,
-                  ui::kButtonCornerRadius * 2, ui::kButtonCornerRadius * 2);
-        SelectObject(hdc, old_brush);
-        SelectObject(hdc, old_pen);
-        DeleteObject(fill);
-        DeleteObject(border);
+        const COLORREF halo = pressed ? RGB(42, 49, 58) : RGB(31, 37, 44);
+        HBRUSH fill = CreateSolidBrush(halo);
+        if (fill) {
+            RECT circle{cx - 9, cy - 9, cx + 9, cy + 9};
+            FillRect(hdc, &circle, fill);
+            DeleteObject(fill);
+        }
     }
     if (focused) {
         RECT focus = rc;
@@ -191,7 +190,7 @@ void draw_overlay_control(HDC hdc, const RECT& rc, UINT control_id,
         SelectObject(hdc, old_focus_pen);
         DeleteObject(focus_pen);
     }
-    const COLORREF icon_color = hot || pressed ? ui::kTextStrong : ui::kTextMuted;
+    const COLORREF icon_color = hot || pressed || focused ? ui::kText : RGB(135, 146, 160);
     RECT glyph = rc;
     InflateRect(&glyph, -4, -3);
     const auto icon = control_id == kOverlayCloseId ? ui::IconGlyph::Close :
@@ -682,11 +681,6 @@ void CameraOverlay::draw_latest_frame(HDC hdc, const RECT& rc) {
     FillRect(hdc, &header_rc, header_bg);
     DeleteObject(header_bg);
     SetBkMode(hdc, TRANSPARENT);
-    SetTextColor(hdc, ui::kTextStrong);
-    RECT title_rc{rc.left + 10, rc.top, rc.left + 92, header_rc.bottom};
-    DrawTextW(hdc, L"Camera", -1, &title_rc,
-              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-
     RECT content_rc = rc;
     content_rc.top = header_rc.bottom;
     if (content_rc.bottom <= content_rc.top) {

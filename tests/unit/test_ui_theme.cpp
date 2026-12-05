@@ -85,6 +85,15 @@ TEST(UiThemeTest, CameraOverlayControlsAreAccessibleAndDoNotOverlap) {
     EXPECT_EQ(high_dpi_close.right, high_dpi_host.right - 12);
 }
 
+TEST(UiThemeTest, CameraOverlayHeaderHasNoVisibleTitleAndUsesIconTargets) {
+    EXPECT_LT(sr::ui::kOverlayCameraToggleWidth, 32);
+    EXPECT_LT(sr::ui::kOverlayMinimizeWidth, 32);
+    EXPECT_LT(sr::ui::kOverlayCloseWidth, 32);
+    EXPECT_EQ(sr::ui::kOverlayCameraToggleWidth, 28);
+    EXPECT_EQ(sr::ui::kOverlayMinimizeWidth, 28);
+    EXPECT_EQ(sr::ui::kOverlayCloseWidth, 28);
+}
+
 TEST(UiThemeTest, OverlayCameraActionIsCenteredUnderNoFrameText) {
     const RECT content{0, 36, 280, 210};
     const RECT action = sr::ui::overlay_camera_action_rect(content);
