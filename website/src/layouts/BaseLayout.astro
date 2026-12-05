@@ -110,8 +110,8 @@ const structuredData =
       >
       <nav aria-label="Main navigation">
         <a href="/#features">Features</a><a href="/download/">Download</a><a
-          href="/docs/">Docs</a
-        ><a
+          href="/performance/">Performance</a
+        ><a href="/docs/">Docs</a><a
           class="github-link"
           href={repository}
           target="_blank"
@@ -134,9 +134,12 @@ const structuredData =
       >
       <p>Made for recording. Built to stay out of your way.</p>
       <div class="footer-links">
-        <a href="/download/">Downloads</a><a href="/docs/">Documentation</a><a
-          href={`${repository}/blob/main/LICENSE`}>MIT License</a
-        ><a href="/privacy/">Privacy</a><a href={repository}>GitHub ↗</a>
+        <a href="/download/">Downloads</a><a href="/performance/">Performance</a
+        ><a href="/changelog/">Changelog</a><a href="/about/">About</a><a
+          href="/docs/">Documentation</a
+        ><a href={`${repository}/blob/main/LICENSE`}>MIT License</a><a
+          href="/privacy/">Privacy</a
+        ><a href={repository}>GitHub ↗</a>
       </div>
       <small>© {new Date().getFullYear()} ScreenRecorder contributors</small>
     </footer>
@@ -148,6 +151,25 @@ const structuredData =
         toggle.setAttribute("aria-expanded", String(!open));
         nav?.classList.toggle("nav-open", !open);
       });
+      document
+        .querySelectorAll<HTMLButtonElement>("[data-copy-checksum]")
+        .forEach((button) => {
+          button.addEventListener("click", async () => {
+            const container = button.closest(".checksum-details");
+            const value = container?.querySelector("code")?.textContent?.trim();
+            const status = container?.querySelector<HTMLElement>(
+              ".checksum-copy-status",
+            );
+            if (!value || !status) return;
+            try {
+              await navigator.clipboard.writeText(value);
+              status.textContent = "Copied";
+            } catch {
+              status.textContent =
+                "Clipboard unavailable. Select and copy the checksum above.";
+            }
+          });
+        });
     </script>
   </body>
 </html>

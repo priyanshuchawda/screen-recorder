@@ -1,0 +1,157 @@
+---
+import BaseLayout from "./BaseLayout.astro";
+
+interface Props {
+  title: string;
+  description: string;
+}
+const { title, description } = Astro.props;
+const topics = [
+  { title: "Documentation home", href: "/docs/" },
+  { title: "Getting started", href: "/docs/getting-started/" },
+  { title: "Recording settings", href: "/docs/recording-settings/" },
+  { title: "Audio and camera", href: "/docs/audio-camera/" },
+  { title: "Troubleshooting", href: "/docs/troubleshooting/" },
+  { title: "Development", href: "/docs/development/" },
+  { title: "Privacy", href: "/privacy/" },
+];
+const currentPath = Astro.url.pathname;
+---
+
+<BaseLayout title={title} description={description}>
+  <div class="docs-shell wrap">
+    <aside class="docs-sidebar" aria-label="Documentation navigation">
+      <a class="docs-sidebar-title" href="/docs/">SCREENRECORDER DOCS</a>
+      <label class="docs-search-label" for="docs-search"
+        >Search documentation</label
+      >
+      <input
+        id="docs-search"
+        type="search"
+        placeholder="Words, settings, or issues…"
+        data-doc-search
+      />
+      <nav class="docs-topic-list" aria-label="Topics">
+        {
+          topics.map((topic) => (
+            <a
+              href={topic.href}
+              aria-current={currentPath === topic.href ? "page" : undefined}
+              data-doc-topic
+            >
+              {topic.title}
+            </a>
+          ))
+        }
+      </nav>
+      <p class="docs-search-empty" data-doc-status aria-live="polite">
+        Searches all documentation pages on this device.
+      </p>
+      <a class="docs-sidebar-download" href="/download/"
+        >Downloads <span aria-hidden="true">↗</span></a
+      >
+    </aside>
+    <div class="docs-content"><slot /></div>
+    <aside class="docs-toc" aria-label="On this page" data-doc-toc hidden>
+      <strong>ON THIS PAGE</strong>
+      <nav data-doc-toc-links></nav>
+    </aside>
+  </div>
+  <script>
+    const search =
+      document.querySelector<HTMLInputElement>("[data-doc-search]");
+    const topicLinks = [
+      ...document.querySelectorAll<HTMLAnchorElement>("[data-doc-topic]"),
+    ];
+    const searchStatus =
+      document.querySelector<HTMLElement>("[data-doc-status]");
+    let searchIndex:
+      Promise<Array<{ link: HTMLAnchorElement; content: string }>> | undefined;
+    const getSearchIndex = () => {
+      searchIndex ??= Promise.all(
+        topicLinks.map(async (link) => {
+          try {
+            const response = await fetch(link.href);
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            const markup = await response.text();
+            const parsed = new DOMParser().parseFromString(markup, "text/html");
+            const content =
+              parsed.querySelector(".guide, .docs-content")?.textContent ?? "";
+            return {
+              link,
+              content:
+                `${link.textContent ?? ""} ${content}`.toLocaleLowerCase(),
+            };
+          } catch {
+            return {
+              link,
+              content: (link.textContent ?? "").toLocaleLowerCase(),
+            };
+          }
+        }),
+      );
+      return searchIndex;
+    };
+    let visibleResults: HTMLAnchorElement[] = [];
+    search?.addEventListener("input", async () => {
+      const terms = search.value
+        .trim()
+        .toLocaleLowerCase()
+        .split(/\s+/)
+        .filter(Boolean);
+      if (!terms.length) {
+        topicLinks.forEach((link) => {
+          link.hidden = false;
+        });
+        visibleResults = topicLinks;
+        if (searchStatus)
+          searchStatus.textContent =
+            "Searches all documentation pages on this device.";
+        return;
+      }
+      const query = terms.join(" ");
+      if (searchStatus) searchStatus.textContent = "Searching documentation…";
+      const index = await getSearchIndex();
+      if (
+        search.value
+          .trim()
+          .toLocaleLowerCase()
+          .split(/\s+/)
+          .filter(Boolean)
+          .join(" ") !== query
+      )
+        return;
+      visibleResults = index
+        .filter(({ content }) => terms.every((term) => content.includes(term)))
+        .map(({ link }) => link);
+      topicLinks.forEach((link) => {
+        link.hidden = !visibleResults.includes(link);
+      });
+      if (searchStatus)
+        searchStatus.textContent = visibleResults.length
+          ? `${visibleResults.length} matching page${visibleResults.length === 1 ? "" : "s"}. Press Enter to open the first result.`
+          : "No matching pages. Try another term.";
+    });
+    search?.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && visibleResults[0])
+        window.location.href = visibleResults[0].href;
+    });
+
+    const headings = [...document.querySelectorAll<HTMLElement>(".guide h2")];
+    const toc = document.querySelector<HTMLElement>("[data-doc-toc]");
+    const tocLinks = document.querySelector<HTMLElement>(
+      "[data-doc-toc-links]",
+    );
+    if (headings.length && toc && tocLinks) {
+      headings.forEach((heading, index) => {
+        const id = heading.id || `section-${index + 1}`;
+        heading.id = id;
+        const link = document.createElement("a");
+        link.href = `#${id}`;
+        link.textContent = heading.textContent || "Section";
+        tocLinks.append(link);
+      });
+      toc.hidden = false;
+    }
+  </script>
+</BaseLayout>

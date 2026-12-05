@@ -3,6 +3,7 @@ interface Props {
   platform: string;
   detail: string;
   version: string;
+  publishedAt?: string;
   href: string;
   label: string;
   note?: string;
@@ -14,6 +15,7 @@ const {
   platform,
   detail,
   version,
+  publishedAt,
   href,
   label,
   note,
@@ -23,16 +25,35 @@ const {
 } = Astro.props;
 ---
 
-<article class:list={["download-card", { featured }]}>
+<article
+  class:list={["download-card", { featured }]}
+  data-platform={platform.toLowerCase()}
+>
   <div class="download-card-top">
     <span class="platform-symbol" aria-hidden="true"
       >{platform.startsWith("Windows") ? "⊞" : "◉"}</span
     ><span class="availability">AVAILABLE</span>
   </div>
+  <span class="platform-recommendation" data-recommended hidden
+    >Suggested for this device</span
+  >
   <h3>{platform}</h3><p>{detail}</p>
   <div class="download-version">
     <span>Current version</span><strong>{version}</strong>
   </div>
+  {
+    publishedAt && (
+      <p class="release-date">
+        Released{" "}
+        {new Date(publishedAt).toLocaleDateString("en-US", {
+          year: "numeric",
+          month: "long",
+          day: "numeric",
+          timeZone: "UTC",
+        })}
+      </p>
+    )
+  }
   {size && <p class="download-file-meta">Package size: {size}</p>}
   <a class="button download-button" href={href} target="_blank" rel="noreferrer"
     >{label}<span aria-hidden="true">↓</span></a
@@ -43,6 +64,10 @@ const {
       <details class="checksum-details">
         <summary>SHA-256 checksum</summary>
         <code>{sha256}</code>
+        <button class="checksum-copy" type="button" data-copy-checksum>
+          Copy checksum
+        </button>
+        <span class="checksum-copy-status" aria-live="polite" />
       </details>
     )
   }
