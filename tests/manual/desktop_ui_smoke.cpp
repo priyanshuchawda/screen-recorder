@@ -20,6 +20,7 @@ constexpr int kPathId = 1008;
 constexpr int kPathCaptionId = 1025;
 constexpr int kProfileId = 1011;
 constexpr int kResolutionId = 1012;
+constexpr int kSettingsId = 1010;
 constexpr int kCameraId = 1013;
 constexpr int kDiagnosticsId = 1014;
 constexpr int kDiagnosticLabelFirstId = 1015;
@@ -196,6 +197,105 @@ bool resolution_menu_selection_round_trips(HWND parent) {
     GetWindowTextW(profile, final_profile, _countof(final_profile));
     const bool profile_restored = wcsstr(final_profile, original) != nullptr;
     return changed_resolution && profile_updated && restored && profile_restored;
+}
+
+struct SettingsWindowSearch {
+    DWORD process_id = 0;
+    HWND found = nullptr;
+};
+
+BOOL CALLBACK find_settings_window(HWND window, LPARAM parameter) {
+    auto* search = reinterpret_cast<SettingsWindowSearch*>(parameter);
+    DWORD process_id = 0;
+    GetWindowThreadProcessId(window, &process_id);
+    wchar_t class_name[64]{};
+    if (process_id == search->process_id && IsWindowVisible(window) &&
+        GetClassNameW(window, class_name, _countof(class_name)) > 0 &&
+        wcscmp(class_name, L"SRSettingsDialog") == 0) {
+        search->found = window;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+HWND wait_for_settings_window(DWORD process_id, DWORD timeout_ms) {
+    const ULONGLONG end = GetTickCount64() + timeout_ms;
+    while (GetTickCount64() < end) {
+        SettingsWindowSearch search{process_id, nullptr};
+        EnumWindows(find_settings_window, reinterpret_cast<LPARAM>(&search));
+        if (search.found) return search.found;
+        Sleep(10);
+    }
+    return nullptr;
+}
+
+bool wait_for_window_destroyed(HWND window, DWORD timeout_ms) {
+    const ULONGLONG end = GetTickCount64() + timeout_ms;
+    while (GetTickCount64() < end) {
+        if (!IsWindow(window)) return true;
+        Sleep(10);
+    }
+    return !IsWindow(window);
+}
+
+bool settings_cancel_discards_draft(HWND main) {
+    if (!main) return false;
+    HWND profile = GetDlgItem(main, kProfileId);
+    HWND resolution = GetDlgItem(main, kResolutionId);
+    if (!profile || !resolution) return false;
+    wchar_t original_profile[128]{};
+    wchar_t original_resolution[64]{};
+    GetWindowTextW(profile, original_profile, _countof(original_profile));
+    GetWindowTextW(resolution, original_resolution, _countof(original_resolution));
+
+    DWORD process_id = 0;
+    GetWindowThreadProcessId(main, &process_id);
+    const HWND settings_button = GetDlgItem(main, kSettingsId);
+    if (!settings_button || !PostMessageW(main, WM_COMMAND,
+            MAKEWPARAM(kSettingsId, BN_CLICKED), reinterpret_cast<LPARAM>(settings_button)))
+        return false;
+    const HWND dialog = wait_for_settings_window(process_id, 5000);
+    if (!dialog) return false;
+
+    HWND resolution_choice = GetDlgItem(dialog, 2010);
+    wchar_t class_name[64]{};
+    wchar_t initial_choice[64]{};
+    if (resolution_choice) {
+        GetClassNameW(resolution_choice, class_name, _countof(class_name));
+        GetWindowTextW(resolution_choice, initial_choice, _countof(initial_choice));
+    }
+    const bool themed_resolution_control = resolution_choice &&
+        wcscmp(class_name, L"Button") == 0 && wcsstr(initial_choice, original_resolution);
+    HWND fps_60 = GetDlgItem(dialog, 2002);
+    HWND camera = GetDlgItem(dialog, 2009);
+    const bool draft_controls_present = fps_60 && camera;
+    if (draft_controls_present) {
+        SendMessageW(fps_60, BM_CLICK, 0, 0);
+        SendMessageW(camera, BM_CLICK, 0, 0);
+    }
+    HWND cancel = GetDlgItem(dialog, 2006);
+    DWORD_PTR ignored = 0;
+    bool cancel_sent = cancel && SendMessageTimeoutW(dialog, WM_COMMAND,
+        MAKEWPARAM(2006, BN_CLICKED), reinterpret_cast<LPARAM>(cancel),
+        SMTO_ABORTIFHUNG | SMTO_BLOCK, 3000, &ignored) != 0;
+    bool dialog_closed = wait_for_window_destroyed(dialog, 1000);
+    if (!dialog_closed) {
+        PostMessageW(dialog, WM_CLOSE, 0, 0);
+        dialog_closed = wait_for_window_destroyed(dialog, 2000);
+    }
+    if (!cancel_sent || !dialog_closed || !themed_resolution_control || !draft_controls_present) {
+        fwprintf(stderr,
+            L"settings cancel check: dialog=%p resolution=%d draft=%d cancel=%d closed=%d\n",
+            dialog, themed_resolution_control, draft_controls_present, cancel_sent, dialog_closed);
+    }
+    wchar_t final_profile[128]{};
+    wchar_t final_resolution[64]{};
+    GetWindowTextW(profile, final_profile, _countof(final_profile));
+    GetWindowTextW(resolution, final_resolution, _countof(final_resolution));
+    const bool unchanged = wcscmp(original_profile, final_profile) == 0 &&
+        wcscmp(original_resolution, final_resolution) == 0;
+    return themed_resolution_control && draft_controls_present && cancel_sent &&
+        dialog_closed && unchanged;
 }
 
 LRESULT CALLBACK cover_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -559,6 +659,7 @@ int wmain(int argc, wchar_t** argv) {
     const bool resolution_dropdown_verified = resolution_menu_cancels_without_change(main);
     const bool resolution_selection_verified =
         resolution_menu_selection_round_trips(main);
+    const bool settings_cancel_verified = settings_cancel_discards_draft(main);
     HWND diagnostics_control = main ? GetDlgItem(main, kDiagnosticsId) : nullptr;
     HWND fps_control = main ? GetDlgItem(main, kFpsId) : nullptr;
     HWND dropped_control = main ? GetDlgItem(main, kDroppedId) : nullptr;
@@ -616,7 +717,7 @@ int wmain(int argc, wchar_t** argv) {
     bool success = main && per_monitor_v2 && window_size_matches_dpi && camera_ui_present &&
         profile_format_verified && output_location_hierarchy_verified &&
         resolution_dropdown_verified &&
-        resolution_selection_verified &&
+        resolution_selection_verified && settings_cancel_verified &&
         wait_enabled(main, kStartId, true, 30000) &&
         diagnostics_toggle_ok &&
         raise_and_verify_cover(cover, x, y, width, height);
@@ -633,6 +734,8 @@ int wmain(int argc, wchar_t** argv) {
             error = L"resolution menu did not open and cancel without changing the selection";
         else if (!resolution_selection_verified)
             error = L"resolution menu selection did not update and restore the profile";
+        else if (!settings_cancel_verified)
+            error = L"settings draft did not cancel without changing the main profile";
         else error = L"synthetic cover or recorder window failed validation before recording";
     }
     std::vector<std::filesystem::path> first_files;
@@ -683,6 +786,7 @@ int wmain(int argc, wchar_t** argv) {
            << L"output_location_hierarchy_verified=" << (output_location_hierarchy_verified ? 1 : 0) << L"\n"
            << L"resolution_dropdown_verified=" << (resolution_dropdown_verified ? 1 : 0) << L"\n"
            << L"resolution_selection_verified=" << (resolution_selection_verified ? 1 : 0) << L"\n"
+           << L"settings_cancel_verified=" << (settings_cancel_verified ? 1 : 0) << L"\n"
            << L"diagnostics_tile_grid_verified=" << (diagnostics_toggle_ok ? 1 : 0) << L"\n"
            << L"camera_and_audio_capture=disabled_in_smoke_build\n"
            << L"start_pause_resume_stop=complete_first_session=" << (first_files.size() == 1) << L"\n"

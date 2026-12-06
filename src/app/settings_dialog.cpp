@@ -10,6 +10,7 @@
 #include <shlobj.h>
 #include <commctrl.h>
 #include <algorithm>
+#include <iterator>
 #include <string>
 
 #pragma comment(lib, "comctl32.lib")
@@ -36,6 +37,7 @@ constexpr int IDC_ADAPTIVE_HELP = 2017;
 constexpr int IDC_RESOLUTION_LABEL = 2018;
 constexpr int IDC_RESOLUTION_HELP = 2019;
 constexpr int IDC_OUTPUT_HELP = 2020;
+constexpr int IDM_RESOLUTION_FIRST = 2101;
 
 constexpr COLORREF kCard = RGB(19, 23, 28);
 constexpr COLORREF kCardBorder = RGB(45, 53, 63);
@@ -51,6 +53,7 @@ struct DlgState {
     HFONT heading_font = nullptr;
     HFONT title_font = nullptr;
     UINT dpi = USER_DEFAULT_SCREEN_DPI;
+    uint32_t resolution_height = 480;
 };
 
 [[nodiscard]] int px(HWND hwnd, int dip) noexcept {
@@ -112,7 +115,7 @@ void LayoutSettings(HWND hwnd) noexcept {
     place(IDC_RESOLUTION_LABEL, m + inner, video_y + px(hwnd, 121),
           px(hwnd, 95), px(hwnd, 30));
     place(IDC_COMBO_RES, m + inner + px(hwnd, 98), video_y + px(hwnd, 117),
-          px(hwnd, 220), px(hwnd, 160));
+          px(hwnd, 220), px(hwnd, 36));
     place(IDC_RESOLUTION_HELP, m + inner + px(hwnd, 335), video_y + px(hwnd, 121),
           std::max(px(hwnd, 120), card_w - inner * 2 - px(hwnd, 344)), px(hwnd, 34));
     place(IDC_CHK_ADAPTIVE, m + inner, video_y + px(hwnd, 164),
@@ -200,7 +203,28 @@ void DrawButton(const DRAWITEMSTRUCT& dis) noexcept {
     GetWindowTextW(dis.hwndItem, label, static_cast<int>(_countof(label)));
     SetBkMode(dis.hDC, TRANSPARENT);
     SetTextColor(dis.hDC, visual.text);
-    DrawTextW(dis.hDC, label, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    if (dis.CtlID == IDC_COMBO_RES) {
+        RECT text_rc = rc;
+        text_rc.left += px(dis.hwndItem, 10);
+        text_rc.right -= px(dis.hwndItem, 34);
+        DrawTextW(dis.hDC, label, -1, &text_rc,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        const int height = rc.bottom - rc.top;
+        const int half = std::max(2, height / 8);
+        const int cx = rc.right - px(dis.hwndItem, 17);
+        const int cy = rc.top + height / 2;
+        HPEN pen = CreatePen(PS_SOLID, std::max(1, px(dis.hwndItem, 1)), visual.text);
+        if (pen) {
+            const HGDIOBJ old = SelectObject(dis.hDC, pen);
+            MoveToEx(dis.hDC, cx - half, cy - half / 3, nullptr);
+            LineTo(dis.hDC, cx, cy + half / 3);
+            LineTo(dis.hDC, cx + half, cy - half / 3);
+            SelectObject(dis.hDC, old);
+            DeleteObject(pen);
+        }
+    } else {
+        DrawTextW(dis.hDC, label, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
     if (dis.itemState & ODS_FOCUS) {
         InflateRect(&rc, -px(dis.hwndItem, 4), -px(dis.hwndItem, 4));
         DrawFocusRect(dis.hDC, &rc);
@@ -281,22 +305,6 @@ LRESULT CALLBACK SettingsChoiceSubclassProc(HWND control, UINT message, WPARAM w
     return DefSubclassProc(control, message, wp, lp);
 }
 
-void DrawComboItem(const DRAWITEMSTRUCT& dis) noexcept {
-    if (dis.itemID == static_cast<UINT>(-1)) return;
-    const bool selected = (dis.itemState & ODS_SELECTED) != 0;
-    const COLORREF fill = selected ? ui::kSurfaceHot : ui::kSurface;
-    HBRUSH brush = CreateSolidBrush(fill);
-    FillRect(dis.hDC, &dis.rcItem, brush);
-    DeleteObject(brush);
-    wchar_t text[96]{};
-    SendMessageW(dis.hwndItem, CB_GETLBTEXT, dis.itemID, reinterpret_cast<LPARAM>(text));
-    RECT rc = dis.rcItem;
-    rc.left += px(dis.hwndItem, 9);
-    SetBkMode(dis.hDC, TRANSPARENT);
-    SetTextColor(dis.hDC, ui::kText);
-    DrawTextW(dis.hDC, text, -1, &rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-}
-
 void DestroyDialogTheme(DlgState* state) noexcept {
     if (!state) return;
     for (HBRUSH* brush : {&state->bg_brush, &state->card_brush, &state->edit_brush}) {
@@ -356,21 +364,16 @@ void CreateControls(HWND hwnd, DlgState* state) {
                      state->settings->fps == 60 ? IDC_RADIO_60 : IDC_RADIO_30);
 
     AddControl(hwnd, L"STATIC", L"Resolution", SS_LEFT | SS_CENTERIMAGE, IDC_RESOLUTION_LABEL);
-    HWND combo = AddControl(hwnd, WC_COMBOBOXW,
-        L"", CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL | WS_TABSTOP,
-        IDC_COMBO_RES);
-    constexpr uint32_t heights[] = {360, 480, 720, 1080};
-    for (const uint32_t height : heights) {
-        const auto res = recording_resolution_for_height(height);
-        wchar_t label[64]{};
-        _snwprintf_s(label, _countof(label), _TRUNCATE, L"%up  (%u × %u)",
-                     height, res.width, res.height);
-        const LRESULT index = SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label));
-        SendMessageW(combo, CB_SETITEMDATA, index, height);
-        if (height == state->settings->resolution_height)
-            SendMessageW(combo, CB_SETCURSEL, index, 0);
-    }
-    AddControl(hwnd, L"STATIC", L"Higher uses more power and disk.",
+    state->resolution_height = state->settings->resolution_height;
+    const auto selected_resolution =
+        recording_resolution_for_height(state->resolution_height);
+    wchar_t selected_label[64]{};
+    _snwprintf_s(selected_label, _countof(selected_label), _TRUNCATE,
+        L"%up  (%u × %u)", state->resolution_height,
+        selected_resolution.width, selected_resolution.height);
+    AddControl(hwnd, L"BUTTON", selected_label, BS_OWNERDRAW | WS_TABSTOP,
+               IDC_COMBO_RES);
+    AddControl(hwnd, L"STATIC", L"Higher quality, larger files.",
                SS_LEFT | SS_CENTERIMAGE, IDC_RESOLUTION_HELP);
 
     HWND adaptive = AddControl(hwnd, L"BUTTON", L"Adaptive cadence (experimental)",
@@ -470,17 +473,8 @@ LRESULT CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_DRAWITEM: {
         const auto& dis = *reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
-        if (dis.CtlType == ODT_COMBOBOX) DrawComboItem(dis);
-        else DrawButton(dis);
+        DrawButton(dis);
         return TRUE;
-    }
-    case WM_MEASUREITEM: {
-        auto* measure = reinterpret_cast<MEASUREITEMSTRUCT*>(lp);
-        if (measure->CtlType == ODT_COMBOBOX) {
-            measure->itemHeight = static_cast<UINT>(px(hwnd, 30));
-            return TRUE;
-        }
-        break;
     }
     case WM_DPICHANGED: {
         const UINT dpi = HIWORD(wp);
@@ -507,13 +501,7 @@ LRESULT CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (state && state->settings) {
                 state->settings->fps = IsDlgButtonChecked(hwnd, IDC_RADIO_60) == BST_CHECKED
                     ? 60u : 30u;
-                HWND combo = GetDlgItem(hwnd, IDC_COMBO_RES);
-                const LRESULT selected = SendMessageW(combo, CB_GETCURSEL, 0, 0);
-                if (selected != CB_ERR) {
-                    const auto height = static_cast<uint32_t>(SendMessageW(
-                        combo, CB_GETITEMDATA, selected, 0));
-                    state->settings->set_resolution(height);
-                }
+                state->settings->set_resolution(state->resolution_height);
                 state->settings->bitrate_bps = AppSettings::compute_bitrate(
                     state->settings->fps, state->settings->resolution_height);
                 wchar_t directory[MAX_PATH]{};
@@ -531,6 +519,45 @@ LRESULT CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case IDC_BTN_CANCEL:
             DestroyWindow(hwnd);
             return 0;
+        case IDC_COMBO_RES: {
+            if (!state) return 0;
+            HMENU menu = CreatePopupMenu();
+            if (!menu) return 0;
+            constexpr uint32_t heights[]{360, 480, 720, 1080};
+            UINT current_item = IDM_RESOLUTION_FIRST;
+            for (size_t i = 0; i < std::size(heights); ++i) {
+                const auto resolution = recording_resolution_for_height(heights[i]);
+                wchar_t label[64]{};
+                _snwprintf_s(label, _countof(label), _TRUNCATE,
+                    L"%up  (%u × %u)", heights[i], resolution.width, resolution.height);
+                const UINT id = IDM_RESOLUTION_FIRST + static_cast<UINT>(i);
+                AppendMenuW(menu, MF_STRING |
+                    (heights[i] == state->resolution_height ? MF_CHECKED : 0), id, label);
+                if (heights[i] == state->resolution_height) current_item = id;
+            }
+            SetMenuDefaultItem(menu, current_item, FALSE);
+            RECT button{};
+            UINT selected = 0;
+            if (GetWindowRect(GetDlgItem(hwnd, IDC_COMBO_RES), &button)) {
+                selected = TrackPopupMenu(menu,
+                    TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON,
+                    button.left, button.bottom, 0, hwnd, nullptr);
+            }
+            DestroyMenu(menu);
+            if (selected >= IDM_RESOLUTION_FIRST &&
+                selected < IDM_RESOLUTION_FIRST + std::size(heights)) {
+                state->resolution_height = heights[selected - IDM_RESOLUTION_FIRST];
+                const auto resolution =
+                    recording_resolution_for_height(state->resolution_height);
+                wchar_t label[64]{};
+                _snwprintf_s(label, _countof(label), _TRUNCATE,
+                    L"%up  (%u × %u)", state->resolution_height,
+                    resolution.width, resolution.height);
+                SetWindowTextW(GetDlgItem(hwnd, IDC_COMBO_RES), label);
+                InvalidateRect(GetDlgItem(hwnd, IDC_COMBO_RES), nullptr, TRUE);
+            }
+            return 0;
+        }
         }
         break;
     case WM_CLOSE:

@@ -182,3 +182,12 @@ The available display reports 120 DPI (125%) through the recorder HWND. The impl
 - Physical camera/audio remain disabled in this UI smoke. No camera hardware acceptance is claimed. No production rendering framework migration was made.
 - Added a muted `Save recordings to` caption above the existing clickable full path, preserving exact custom-folder visibility, path tooltips, click-to-open behavior, and the anchored layout when diagnostics expands. The desktop smoke checks the caption and verifies it stays aligned with the path row. A Per-Monitor V2 `PrintWindow` capture at 120 DPI (700x550) was visually inspected; the row fits without changing the window size.
 - Final Release smoke passed the profile-selection round trip, caption, diagnostics, and two synthetic recording sessions. Both MP4s decoded through FFmpeg framemd5 with no warnings; packet DTS was nondecreasing across 388 packets in the first file and 230 in the second. The default decode-to-null path emitted its known equal-DTS warning, so packet checks and passthrough framemd5 were used to validate these files. Camera/audio capture was disabled in the smoke build.
+
+### 2026-12-06 — dark staged resolution picker in Settings
+
+- Replaced the bright native resolution combo-box field in Settings with a dark, DPI-scaled owner-drawn button and a popup list of the same supported resolutions. The selected value remains in the settings draft and is committed only by the existing OK action; Cancel discards it.
+- Removed the obsolete combo-box owner-draw and measure-item handling. Shortened the resolution helper copy so it fits the available space at the tested 125% scale.
+- Added a desktop UI smoke check that opens Settings, changes draft controls, cancels, and verifies the main-window profile and resolution remain unchanged.
+- MSVC Debug and Release builds for the app and smoke targets succeeded. Full CTest passed 532/532 in Debug (48.20 s) and 532/532 in Release (49.73 s).
+- Release desktop UI smoke passed at Per-Monitor V2 120 DPI with Settings cancel, resolution selection round-trip, layout, and two synthetic start/pause/resume/stop sessions. Both generated H.264/AAC MP4s decoded through FFmpeg framemd5 without warnings. Physical camera/audio were disabled in the smoke build.
+- The production renderer remains Win32/GDI. The picker improves dark-theme consistency; it does not establish a need for Direct2D/DirectWrite or WinUI 3. Hardware camera/audio checks and other DPI/mixed-monitor configurations remain pending.
