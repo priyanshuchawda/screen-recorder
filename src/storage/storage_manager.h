@@ -3,8 +3,10 @@
 
 #include <windows.h>
 #include <shlobj.h>
+#include <expected>
 #include <string>
 #include <filesystem>
+#include <system_error>
 #include <ctime>
 #include <cstdio>
 #include <functional>
@@ -59,16 +61,23 @@ public:
     }
 
     // Set custom output directory (validates and creates if needed)
-    bool setOutputDirectory(const std::wstring& path) {
+    [[nodiscard]] std::expected<void, std::error_code> setOutputDirectory(
+        const std::wstring& path) {
+        if (path.empty()) {
+            const auto error = std::make_error_code(std::errc::invalid_argument);
+            SR_LOG_ERROR(L"Cannot set an empty output directory (error=%d)", error.value());
+            return std::unexpected(error);
+        }
+
         std::error_code ec;
         std::filesystem::create_directories(path, ec);
         if (ec) {
-            SR_LOG_ERROR(L"Cannot set output dir: %s", path.c_str());
-            return false;
+            SR_LOG_ERROR(L"Cannot set output dir: %s (error=%d)", path.c_str(), ec.value());
+            return std::unexpected(ec);
         }
         output_dir_ = path;
         SR_LOG_INFO(L"Output directory changed to: %s", output_dir_.c_str());
-        return true;
+        return {};
     }
 
     // Generate unique filename: ScreenRec_YYYY-MM-DD_HH-mm-ss[_NNN].partial.mp4

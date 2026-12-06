@@ -896,7 +896,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
                 // Apply output directory
                 if (!g_settings.output_dir.empty()) {
-                    g_storage.setOutputDirectory(g_settings.output_dir);
+                    if (auto result = g_storage.setOutputDirectory(g_settings.output_dir); !result) {
+                        MessageBoxW(hwnd,
+                            L"The selected recording folder could not be created. The previous folder will remain active.",
+                            L"Screen Recorder", MB_ICONWARNING | MB_OK);
+                        g_settings.output_dir = g_storage.outputDirectory();
+                    }
                 } else {
                     g_storage.resolveDefaultDirectory();
                 }
@@ -1047,7 +1052,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow)
     }
 #endif
     if (!g_settings.output_dir.empty()) {
-        g_storage.setOutputDirectory(g_settings.output_dir);
+        if (auto result = g_storage.setOutputDirectory(g_settings.output_dir); !result) {
+            SR_LOG_WARN(L"Configured recording folder could not be applied (error=%d); retaining the default folder",
+                        result.error().value());
+            g_settings.output_dir = g_storage.outputDirectory();
+        }
     }
     {
         ApplyEncoderProfileFromSettings();
