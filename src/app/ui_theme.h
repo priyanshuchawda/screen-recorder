@@ -1,6 +1,7 @@
 #pragma once
 
 #include <windows.h>
+#include <algorithm>
 #include <cmath>
 #include "controller/recording_outcome.h"
 
@@ -49,7 +50,86 @@ inline constexpr int kOverlayCameraActionGap = 12;
 inline constexpr int kMainWindowMinWidth = 640;
 inline constexpr int kMainWindowMinHeight = 360;
 
-enum class IconGlyph { Camera, Minimize, Close, Microphone, Pause, Play, Stop, Folder, Settings };
+struct MenuItemData {
+    const wchar_t* label = L"";
+};
+
+inline UINT menu_scale(UINT dpi, int dip) noexcept {
+    return static_cast<UINT>(MulDiv(dip, static_cast<int>(dpi ? dpi : 96), 96));
+}
+
+inline bool measure_dark_menu_item(MEASUREITEMSTRUCT& item, HFONT font,
+                                   UINT dpi) noexcept {
+    if (item.CtlType != ODT_MENU || !item.itemData) return false;
+    const auto* data = reinterpret_cast<const MenuItemData*>(item.itemData);
+    SIZE extent{};
+    HDC dc = GetDC(nullptr);
+    if (dc) {
+        const HGDIOBJ old_font = font ? SelectObject(dc, font) : nullptr;
+        GetTextExtentPoint32W(dc, data->label, lstrlenW(data->label), &extent);
+        if (old_font) SelectObject(dc, old_font);
+        ReleaseDC(nullptr, dc);
+    }
+    item.itemWidth = menu_scale(dpi, 54) + static_cast<UINT>(std::max<LONG>(0, extent.cx));
+    item.itemHeight = menu_scale(dpi, 36);
+    return true;
+}
+
+inline bool draw_dark_menu_item(const DRAWITEMSTRUCT& item, HFONT font,
+                                UINT dpi) noexcept {
+    if (item.CtlType != ODT_MENU || !item.itemData) return false;
+    const auto* data = reinterpret_cast<const MenuItemData*>(item.itemData);
+    RECT rc = item.rcItem;
+    const bool selected = (item.itemState & ODS_SELECTED) != 0;
+    const bool checked = (item.itemState & ODS_CHECKED) != 0;
+    const bool disabled = (item.itemState & ODS_DISABLED) != 0;
+    HBRUSH background = CreateSolidBrush(selected ? kSurfaceHot : kSurface);
+    if (background) {
+        FillRect(item.hDC, &rc, background);
+        DeleteObject(background);
+    }
+    if (checked) {
+        HPEN pen = CreatePen(PS_SOLID, static_cast<int>(menu_scale(dpi, 2)), kAccentHot);
+        if (pen) {
+            const HGDIOBJ old_pen = SelectObject(item.hDC, pen);
+            const int cx = rc.left + static_cast<int>(menu_scale(dpi, 17));
+            const int cy = (rc.top + rc.bottom) / 2;
+            MoveToEx(item.hDC, cx - static_cast<int>(menu_scale(dpi, 4)), cy, nullptr);
+            LineTo(item.hDC, cx - static_cast<int>(menu_scale(dpi, 1)),
+                   cy + static_cast<int>(menu_scale(dpi, 3)));
+            LineTo(item.hDC, cx + static_cast<int>(menu_scale(dpi, 5)),
+                   cy - static_cast<int>(menu_scale(dpi, 4)));
+            SelectObject(item.hDC, old_pen);
+            DeleteObject(pen);
+        }
+    }
+    SetBkMode(item.hDC, TRANSPARENT);
+    SetTextColor(item.hDC, disabled ? kTextDisabled : kTextStrong);
+    const HGDIOBJ old_font = font ? SelectObject(item.hDC, font) : nullptr;
+    RECT text{rc.left + static_cast<LONG>(menu_scale(dpi, 34)), rc.top,
+              rc.right - static_cast<LONG>(menu_scale(dpi, 10)), rc.bottom};
+    DrawTextW(item.hDC, data->label, -1, &text,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    if (old_font) SelectObject(item.hDC, old_font);
+    return true;
+}
+
+inline HBRUSH set_dark_menu_background(HMENU menu) noexcept {
+    if (!menu) return nullptr;
+    HBRUSH brush = CreateSolidBrush(kSurface);
+    if (!brush) return nullptr;
+    MENUINFO info{};
+    info.cbSize = sizeof(info);
+    info.fMask = MIM_BACKGROUND;
+    info.hbrBack = brush;
+    if (!SetMenuInfo(menu, &info)) {
+        DeleteObject(brush);
+        return nullptr;
+    }
+    return brush;
+}
+
+enum class IconGlyph { Camera, Minimize, Close, Microphone, Pause, Play, Stop, Folder, Settings, Display };
 
 inline void draw_camera_icon(HDC hdc, const RECT& bounds, COLORREF color,
                              bool camera_off) noexcept {
@@ -143,6 +223,13 @@ inline void draw_icon(HDC hdc, const RECT& bounds, IconGlyph glyph,
         LineTo(hdc, cx - width / 20, cy - height / 6);
         LineTo(hdc, cx - width / 8, cy - height / 5);
         LineTo(hdc, cx - width / 3, cy - height / 5);
+    } else if (glyph == IconGlyph::Display) {
+        Rectangle(hdc, cx - width / 3, cy - height / 4,
+                  cx + width / 3, cy + height / 6);
+        MoveToEx(hdc, cx, cy + height / 6, nullptr);
+        LineTo(hdc, cx, cy + height / 3);
+        MoveToEx(hdc, cx - width / 6, cy + height / 3, nullptr);
+        LineTo(hdc, cx + width / 6, cy + height / 3);
     } else if (glyph == IconGlyph::Settings) {
         const int gear = radius > 4 ? radius - 1 : 3;
         Ellipse(hdc, cx - gear, cy - gear, cx + gear, cy + gear);

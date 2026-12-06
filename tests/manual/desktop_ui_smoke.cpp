@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -18,6 +19,8 @@ constexpr int kPauseId = 1003;
 constexpr int kStatusId = 1005;
 constexpr int kPathId = 1008;
 constexpr int kPathCaptionId = 1025;
+constexpr int kPathPickerId = 1026;
+constexpr int kPathIconId = 1027;
 constexpr int kProfileId = 1011;
 constexpr int kResolutionId = 1012;
 constexpr int kSettingsId = 1010;
@@ -28,6 +31,9 @@ constexpr int kFpsId = 1007;
 constexpr int kDroppedId = 1009;
 constexpr int kDiagnosticValueIds[6]{kFpsId, 1021, kDroppedId, 1022, 1023, 1024};
 constexpr COLORREF kCoverColor = RGB(48, 8, 80);
+constexpr BYTE kCoverRed = 48;
+constexpr BYTE kCoverGreen = 8;
+constexpr BYTE kCoverBlue = 80;
 
 struct PopupMenuSearch {
     HWND found = nullptr;
@@ -128,7 +134,8 @@ bool select_resolution(HWND parent, unsigned item_index, const wchar_t* expected
     if (menu) {
         RECT menu_rect{};
         if (GetWindowRect(menu, &menu_rect) && item_index < 4) {
-            const int row_height = GetSystemMetrics(SM_CYMENU);
+            const int row_height = MulDiv(36,
+                static_cast<int>(GetDpiForWindow(parent)), USER_DEFAULT_SCREEN_DPI);
             const int screen_x = (menu_rect.left + menu_rect.right) / 2;
             const int screen_y = menu_rect.top + 2 +
                 row_height * static_cast<int>(item_index) + row_height / 2;
@@ -178,24 +185,27 @@ bool resolution_menu_selection_round_trips(HWND parent) {
     wchar_t original[64]{};
     GetWindowTextW(button, original, _countof(original));
     unsigned original_index = 0;
-    if (wcscmp(original, L"480p") == 0) original_index = 1;
-    else if (wcscmp(original, L"720p") == 0) original_index = 2;
-    else if (wcscmp(original, L"1080p") == 0) original_index = 3;
-    else if (wcscmp(original, L"360p") != 0) return false;
+    if (wcsncmp(original, L"480p", 4) == 0) original_index = 1;
+    else if (wcsncmp(original, L"720p", 4) == 0) original_index = 2;
+    else if (wcsncmp(original, L"1080p", 5) == 0) original_index = 3;
+    else if (wcsncmp(original, L"360p", 4) != 0) return false;
 
     const unsigned target_index = original_index == 0 ? 1 : 0;
-    const wchar_t* target_resolution = target_index == 0 ? L"360p" : L"480p";
+    const wchar_t* target_resolution = target_index == 0
+        ? L"360p  ·  30 fps" : L"480p  ·  30 fps";
+    const wchar_t* target_height = target_index == 0 ? L"360p" : L"480p";
     const bool changed_resolution = select_resolution(
         parent, target_index, target_resolution);
     wchar_t profile_after[128]{};
     GetWindowTextW(profile, profile_after, _countof(profile_after));
-    const bool profile_updated = wcsstr(profile_after, target_resolution) != nullptr &&
+    const bool profile_updated = wcsstr(profile_after, target_height) != nullptr &&
         wcsstr(profile_after, L" fps") != nullptr &&
         wcsstr(profile_after, L" Mbps") != nullptr;
     const bool restored = select_resolution(parent, original_index, original);
     wchar_t final_profile[128]{};
     GetWindowTextW(profile, final_profile, _countof(final_profile));
-    const bool profile_restored = wcsstr(final_profile, original) != nullptr;
+    const bool profile_restored = wcsncmp(final_profile, original, 4) == 0 ||
+        (original_index == 3 && wcsncmp(final_profile, original, 5) == 0);
     return changed_resolution && profile_updated && restored && profile_restored;
 }
 
@@ -238,6 +248,76 @@ bool wait_for_window_destroyed(HWND window, DWORD timeout_ms) {
     return !IsWindow(window);
 }
 
+struct FolderDialogSearch {
+    HWND owner = nullptr;
+    HWND found = nullptr;
+};
+
+BOOL CALLBACK find_folder_dialog(HWND window, LPARAM parameter) {
+    auto* search = reinterpret_cast<FolderDialogSearch*>(parameter);
+    wchar_t class_name[64]{};
+    if (IsWindowVisible(window) &&
+        GetClassNameW(window, class_name, _countof(class_name)) > 0 &&
+        wcscmp(class_name, L"#32770") == 0 &&
+        (GetWindow(window, GW_OWNER) == search->owner ||
+         GetParent(window) == search->owner)) {
+        search->found = window;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+HWND wait_for_folder_dialog(HWND owner, DWORD timeout_ms) {
+    const ULONGLONG end = GetTickCount64() + timeout_ms;
+    while (GetTickCount64() < end) {
+        FolderDialogSearch search{owner, nullptr};
+        EnumWindows(find_folder_dialog, reinterpret_cast<LPARAM>(&search));
+        if (search.found) return search.found;
+        Sleep(10);
+    }
+    return nullptr;
+}
+
+bool path_picker_cancels_without_change(HWND parent) {
+    HWND button = parent ? GetDlgItem(parent, kPathPickerId) : nullptr;
+    HWND path = parent ? GetDlgItem(parent, kPathId) : nullptr;
+    if (!button || !path || !IsWindowEnabled(button)) return false;
+    wchar_t before[512]{};
+    GetWindowTextW(path, before, _countof(before));
+    DWORD process_id = 0;
+    const DWORD owner_thread = GetWindowThreadProcessId(parent, &process_id);
+    bool click_completed = false;
+    std::thread click_thread([&]() {
+        DWORD_PTR ignored = 0;
+        click_completed = SendMessageTimeoutW(button, BM_CLICK, 0, 0,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK, 5000, &ignored) != 0;
+    });
+    const HWND dialog = wait_for_folder_dialog(parent, 3000);
+    bool cancelled = false;
+    if (dialog) {
+        HWND cancel_button = GetDlgItem(dialog, 2);
+        DWORD_PTR ignored = 0;
+        cancelled = cancel_button && SendMessageTimeoutW(cancel_button, BM_CLICK, 0, 0,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK, 3000, &ignored) != 0;
+        if (!cancelled) {
+            SendMessageTimeoutW(dialog, WM_COMMAND, MAKEWPARAM(2, BN_CLICKED), 0,
+                SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &ignored);
+            PostMessageW(dialog, WM_CLOSE, 0, 0);
+        }
+    } else {
+        PostThreadMessageW(owner_thread, WM_KEYDOWN, VK_ESCAPE, 0);
+    }
+    click_thread.join();
+    const bool closed = !dialog || wait_for_window_destroyed(dialog, 2000);
+    wchar_t after[512]{};
+    GetWindowTextW(path, after, _countof(after));
+    if (!dialog || !cancelled || !closed || !click_completed || wcscmp(before, after) != 0) {
+        fwprintf(stderr, L"folder picker check: dialog=%p cancelled=%d closed=%d click=%d before='%s' after='%s'\n",
+            dialog, cancelled, closed, click_completed, before, after);
+    }
+    return dialog && cancelled && closed && click_completed && wcscmp(before, after) == 0;
+}
+
 bool settings_cancel_discards_draft(HWND main) {
     if (!main) return false;
     HWND profile = GetDlgItem(main, kProfileId);
@@ -265,7 +345,7 @@ bool settings_cancel_discards_draft(HWND main) {
         GetWindowTextW(resolution_choice, initial_choice, _countof(initial_choice));
     }
     const bool themed_resolution_control = resolution_choice &&
-        wcscmp(class_name, L"Button") == 0 && wcsstr(initial_choice, original_resolution);
+        wcscmp(class_name, L"Button") == 0 && wcsncmp(initial_choice, original_resolution, 4) == 0;
     HWND fps_60 = GetDlgItem(dialog, 2002);
     HWND camera = GetDlgItem(dialog, 2009);
     const bool draft_controls_present = fps_60 && camera;
@@ -487,7 +567,19 @@ bool desktop_is_covered(HWND cover, int x, int y, int width, int height) {
             const int px = column == 0 ? x + 2 :
                 (column == 4 ? x + width - 3 : x + (column * width) / 4);
             const COLORREF pixel = GetPixel(screen, px, py);
-            if (pixel != kCoverColor) {
+            // DWM and display color management can transform captured screen pixels
+            // even when the opaque cover window is rendered correctly. Keep checking
+            // the full grid, but allow a small per-channel shift from the requested
+            // solid fill; an uncovered desktop pixel will still differ substantially.
+            constexpr int kColorTolerance = 32;
+            const auto channel_delta = [](BYTE lhs, BYTE rhs) {
+                return std::abs(static_cast<int>(lhs) - static_cast<int>(rhs));
+            };
+            const bool matches_cover =
+                channel_delta(GetRValue(pixel), kCoverRed) <= kColorTolerance &&
+                channel_delta(GetGValue(pixel), kCoverGreen) <= kColorTolerance &&
+                channel_delta(GetBValue(pixel), kCoverBlue) <= kColorTolerance;
+            if (!matches_cover) {
                 ok = false;
                 fwprintf(stderr, L"cover mismatch at (%d,%d): expected #%06lX got #%06lX\n",
                     px, py, static_cast<unsigned long>(kCoverColor),
@@ -598,12 +690,6 @@ int wmain(int argc, wchar_t** argv) {
     ShowWindow(cover, SW_SHOWNOACTIVATE);
     UpdateWindow(cover);
     DwmFlush();
-    Sleep(250);
-    if (!desktop_is_covered(cover, x, y, width, height)) {
-        fwprintf(stderr, L"synthetic cover did not verify across the virtual desktop; recording aborted\n");
-        DestroyWindow(cover);
-        return 5;
-    }
 
     SetEnvironmentVariableW(L"SCREEN_RECORDER_UI_SMOKE_OUTPUT_DIR", output_dir.c_str());
     std::wstring command = L"\"" + app_path.wstring() + L"\"";
@@ -650,16 +736,44 @@ int wmain(int argc, wchar_t** argv) {
         wcsstr(profile_caption, L" fps  ·  ") &&
         wcsstr(profile_caption, L" Mbps");
     HWND path_caption_control = main ? GetDlgItem(main, kPathCaptionId) : nullptr;
+    HWND path_icon_control = main ? GetDlgItem(main, kPathIconId) : nullptr;
+    HWND path_control = main ? GetDlgItem(main, kPathId) : nullptr;
+    HWND path_picker_control = main ? GetDlgItem(main, kPathPickerId) : nullptr;
     wchar_t path_caption[64]{};
+    wchar_t displayed_path[1024]{};
     if (path_caption_control)
         GetWindowTextW(path_caption_control, path_caption, _countof(path_caption));
-    const bool output_location_hierarchy_verified = path_caption_control &&
+    if (path_control)
+        GetWindowTextW(path_control, displayed_path, _countof(displayed_path));
+    RECT icon_rect{}, caption_rect{}, path_rect{}, picker_rect{};
+    if (path_icon_control) GetWindowRect(path_icon_control, &icon_rect);
+    if (path_caption_control) GetWindowRect(path_caption_control, &caption_rect);
+    if (path_control) GetWindowRect(path_control, &path_rect);
+    if (path_picker_control) GetWindowRect(path_picker_control, &picker_rect);
+    if (main) {
+        MapWindowPoints(HWND_DESKTOP, main, reinterpret_cast<POINT*>(&icon_rect), 2);
+        MapWindowPoints(HWND_DESKTOP, main, reinterpret_cast<POINT*>(&caption_rect), 2);
+        MapWindowPoints(HWND_DESKTOP, main, reinterpret_cast<POINT*>(&path_rect), 2);
+        MapWindowPoints(HWND_DESKTOP, main, reinterpret_cast<POINT*>(&picker_rect), 2);
+    }
+    const std::wstring expected_folder = output_dir.filename().wstring();
+    const std::wstring displayed_folder(displayed_path);
+    const bool compact_folder_verified = !expected_folder.empty() &&
+        displayed_folder.find(expected_folder) != std::wstring::npos &&
+        displayed_folder.find(L"…\\") == 0;
+    const bool path_row_geometry_verified = path_icon_control && path_caption_control &&
+        path_control && path_picker_control && icon_rect.right <= caption_rect.left &&
+        path_rect.left == caption_rect.left && path_rect.right <= picker_rect.left &&
+        path_rect.top < picker_rect.bottom && picker_rect.top < path_rect.bottom;
+    const bool output_location_hierarchy_verified = path_caption_control && path_picker_control &&
         IsWindowVisible(path_caption_control) &&
-        wcscmp(path_caption, L"Save recordings to") == 0;
+        wcscmp(path_caption, L"Save recordings to") == 0 &&
+        compact_folder_verified && path_row_geometry_verified;
     const bool resolution_dropdown_verified = resolution_menu_cancels_without_change(main);
     const bool resolution_selection_verified =
         resolution_menu_selection_round_trips(main);
     const bool settings_cancel_verified = settings_cancel_discards_draft(main);
+    const bool path_picker_verified = path_picker_cancels_without_change(main);
     HWND diagnostics_control = main ? GetDlgItem(main, kDiagnosticsId) : nullptr;
     HWND fps_control = main ? GetDlgItem(main, kFpsId) : nullptr;
     HWND dropped_control = main ? GetDlgItem(main, kDroppedId) : nullptr;
@@ -717,7 +831,7 @@ int wmain(int argc, wchar_t** argv) {
     bool success = main && per_monitor_v2 && window_size_matches_dpi && camera_ui_present &&
         profile_format_verified && output_location_hierarchy_verified &&
         resolution_dropdown_verified &&
-        resolution_selection_verified && settings_cancel_verified &&
+        resolution_selection_verified && settings_cancel_verified && path_picker_verified &&
         wait_enabled(main, kStartId, true, 30000) &&
         diagnostics_toggle_ok &&
         raise_and_verify_cover(cover, x, y, width, height);
@@ -736,6 +850,8 @@ int wmain(int argc, wchar_t** argv) {
             error = L"resolution menu selection did not update and restore the profile";
         else if (!settings_cancel_verified)
             error = L"settings draft did not cancel without changing the main profile";
+        else if (!path_picker_verified)
+            error = L"recording-folder picker did not open and cancel safely";
         else error = L"synthetic cover or recorder window failed validation before recording";
     }
     std::vector<std::filesystem::path> first_files;
@@ -784,9 +900,11 @@ int wmain(int argc, wchar_t** argv) {
            << L"permanent_camera_control_present=" << (camera_ui_present ? 1 : 0) << L"\n"
            << L"recording_profile_format_verified=" << (profile_format_verified ? 1 : 0) << L"\n"
            << L"output_location_hierarchy_verified=" << (output_location_hierarchy_verified ? 1 : 0) << L"\n"
+           << L"output_folder_compacted_and_row_aligned=" << (compact_folder_verified && path_row_geometry_verified ? 1 : 0) << L"\n"
            << L"resolution_dropdown_verified=" << (resolution_dropdown_verified ? 1 : 0) << L"\n"
            << L"resolution_selection_verified=" << (resolution_selection_verified ? 1 : 0) << L"\n"
            << L"settings_cancel_verified=" << (settings_cancel_verified ? 1 : 0) << L"\n"
+           << L"path_picker_cancel_verified=" << (path_picker_verified ? 1 : 0) << L"\n"
            << L"diagnostics_tile_grid_verified=" << (diagnostics_toggle_ok ? 1 : 0) << L"\n"
            << L"camera_and_audio_capture=disabled_in_smoke_build\n"
            << L"start_pause_resume_stop=complete_first_session=" << (first_files.size() == 1) << L"\n"

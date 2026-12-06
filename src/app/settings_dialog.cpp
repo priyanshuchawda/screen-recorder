@@ -10,8 +10,10 @@
 #include <shlobj.h>
 #include <commctrl.h>
 #include <algorithm>
+#include <array>
 #include <iterator>
 #include <string>
+#include <thread>
 
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "dwmapi.lib")
@@ -145,28 +147,93 @@ void LayoutSettings(HWND hwnd) noexcept {
     place(IDC_BTN_OK, buttons_x + px(hwnd, 108), footer_y, px(hwnd, 100), btn_h);
 }
 
-[[nodiscard]] std::wstring BrowseForFolder(HWND parent, const std::wstring& initial) {
-    wchar_t display_name[MAX_PATH]{};
-    BROWSEINFOW bi{};
-    bi.hwndOwner = parent;
-    bi.lpszTitle = L"Choose where recordings are saved";
-    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_USENEWUI;
-    bi.pszDisplayName = display_name;
-    std::wstring init = initial;
-    bi.lParam = reinterpret_cast<LPARAM>(init.c_str());
-    bi.lpfn = [](HWND dialog, UINT message, LPARAM, LPARAM data) -> int {
-        if (message == BFFM_INITIALIZED && data) {
-            SendMessageW(dialog, BFFM_SETSELECTIONW, TRUE, data);
+} // namespace
+
+std::wstring BrowseForOutputFolder(HWND parent, const std::wstring& initial) {
+    struct BrowseResult { std::wstring path; } result;
+    HANDLE completed = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!completed) return {};
+    const bool parent_was_enabled = parent && IsWindowEnabled(parent);
+    if (parent_was_enabled) EnableWindow(parent, FALSE);
+
+    std::thread dialog_thread;
+    try {
+        dialog_thread = std::thread([&result, completed, parent, initial]() {
+            struct SignalOnExit {
+                HANDLE event;
+                ~SignalOnExit() { SetEvent(event); }
+            } signal{completed};
+            const HRESULT apartment = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+            if (FAILED(apartment)) return;
+
+            IFileOpenDialog* dialog = nullptr;
+            HRESULT hr = CoCreateInstance(CLSID_FileOpenDialog, nullptr,
+                CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog));
+            if (SUCCEEDED(hr) && dialog) {
+                FILEOPENDIALOGOPTIONS options{};
+                hr = dialog->GetOptions(&options);
+                if (SUCCEEDED(hr)) {
+                    hr = dialog->SetOptions(options | FOS_PICKFOLDERS |
+                        FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR);
+                }
+                if (SUCCEEDED(hr)) hr = dialog->SetTitle(L"Choose where recordings are saved");
+                if (SUCCEEDED(hr)) hr = dialog->SetOkButtonLabel(L"Choose folder");
+                if (SUCCEEDED(hr) && !initial.empty()) {
+                    IShellItem* folder = nullptr;
+                    if (SUCCEEDED(SHCreateItemFromParsingName(
+                            initial.c_str(), nullptr, IID_PPV_ARGS(&folder)))) {
+                        dialog->SetFolder(folder);
+                        folder->Release();
+                    }
+                }
+                if (SUCCEEDED(hr)) hr = dialog->Show(parent);
+                if (SUCCEEDED(hr)) {
+                    IShellItem* selected = nullptr;
+                    if (SUCCEEDED(dialog->GetResult(&selected)) && selected) {
+                        PWSTR path = nullptr;
+                        if (SUCCEEDED(selected->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
+                            result.path = path;
+                            CoTaskMemFree(path);
+                        }
+                        selected->Release();
+                    }
+                }
+                dialog->Release();
+            }
+            CoUninitialize();
+        });
+    } catch (...) {
+        if (parent_was_enabled) EnableWindow(parent, TRUE);
+        CloseHandle(completed);
+        return {};
+    }
+
+    while (WaitForSingleObject(completed, 0) != WAIT_OBJECT_0) {
+        const DWORD wait = MsgWaitForMultipleObjectsEx(1, &completed, INFINITE,
+            QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        if (wait == WAIT_OBJECT_0) break;
+        if (wait == WAIT_OBJECT_0 + 1) {
+            MSG message{};
+            while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+                if (message.message == WM_CLOSE && message.hwnd == parent) {
+                    // Keep the modal owner alive until the folder dialog exits.
+                    continue;
+                }
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
         }
-        return 0;
-    };
-    PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
-    if (!pidl) return {};
-    wchar_t path[MAX_PATH]{};
-    SHGetPathFromIDListW(pidl, path);
-    CoTaskMemFree(pidl);
-    return path;
+    }
+    dialog_thread.join();
+    CloseHandle(completed);
+    if (parent_was_enabled) {
+        EnableWindow(parent, TRUE);
+        SetActiveWindow(parent);
+    }
+    return result.path;
 }
+
+namespace {
 
 void DrawRoundRect(HDC dc, const RECT& rc, COLORREF fill, COLORREF border,
                    int radius, int border_width = 1) noexcept {
@@ -473,8 +540,16 @@ LRESULT CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_DRAWITEM: {
         const auto& dis = *reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
+        if (ui::draw_dark_menu_item(dis, state ? state->ui_font : nullptr,
+                                    GetDpiForWindow(hwnd))) return TRUE;
         DrawButton(dis);
         return TRUE;
+    }
+    case WM_MEASUREITEM: {
+        auto& measure = *reinterpret_cast<MEASUREITEMSTRUCT*>(lp);
+        if (ui::measure_dark_menu_item(measure, state ? state->ui_font : nullptr,
+                                       GetDpiForWindow(hwnd))) return TRUE;
+        break;
     }
     case WM_DPICHANGED: {
         const UINT dpi = HIWORD(wp);
@@ -493,7 +568,7 @@ LRESULT CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case IDC_BTN_BROWSE: {
             wchar_t current[MAX_PATH]{};
             GetDlgItemTextW(hwnd, IDC_EDIT_DIR, current, MAX_PATH);
-            const auto selected = BrowseForFolder(hwnd, current);
+            const auto selected = BrowseForOutputFolder(hwnd, current);
             if (!selected.empty()) SetDlgItemTextW(hwnd, IDC_EDIT_DIR, selected.c_str());
             return 0;
         }
@@ -523,16 +598,22 @@ LRESULT CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (!state) return 0;
             HMENU menu = CreatePopupMenu();
             if (!menu) return 0;
+            const HBRUSH menu_background = ui::set_dark_menu_background(menu);
             constexpr uint32_t heights[]{360, 480, 720, 1080};
+            std::array<ui::MenuItemData, std::size(heights)> items{};
+            std::array<std::array<wchar_t, 64>, std::size(heights)> labels{};
             UINT current_item = IDM_RESOLUTION_FIRST;
             for (size_t i = 0; i < std::size(heights); ++i) {
                 const auto resolution = recording_resolution_for_height(heights[i]);
-                wchar_t label[64]{};
-                _snwprintf_s(label, _countof(label), _TRUNCATE,
+                auto& item = items[i];
+                auto& label = labels[i];
+                _snwprintf_s(label.data(), label.size(), _TRUNCATE,
                     L"%up  (%u × %u)", heights[i], resolution.width, resolution.height);
+                item.label = label.data();
                 const UINT id = IDM_RESOLUTION_FIRST + static_cast<UINT>(i);
-                AppendMenuW(menu, MF_STRING |
-                    (heights[i] == state->resolution_height ? MF_CHECKED : 0), id, label);
+                AppendMenuW(menu, MF_OWNERDRAW |
+                    (heights[i] == state->resolution_height ? MF_CHECKED : 0), id,
+                    reinterpret_cast<LPCWSTR>(&item));
                 if (heights[i] == state->resolution_height) current_item = id;
             }
             SetMenuDefaultItem(menu, current_item, FALSE);
@@ -544,6 +625,7 @@ LRESULT CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     button.left, button.bottom, 0, hwnd, nullptr);
             }
             DestroyMenu(menu);
+            if (menu_background) DeleteObject(menu_background);
             if (selected >= IDM_RESOLUTION_FIRST &&
                 selected < IDM_RESOLUTION_FIRST + std::size(heights)) {
                 state->resolution_height = heights[selected - IDM_RESOLUTION_FIRST];

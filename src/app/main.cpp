@@ -58,6 +58,8 @@
 #define ID_DIAG_VALUE_QUEUE 1023
 #define ID_DIAG_VALUE_ENCODER_AUDIO 1024
 #define ID_LABEL_PATH_CAPTION 1025
+#define ID_BTN_PATH_PICKER 1026
+#define ID_LABEL_PATH_ICON 1027
 #define ID_RESOLUTION_MENU_FIRST 1201
 #define ID_TIMER_UPDATE  1
 #define ID_TIMER_WARNING 2
@@ -95,10 +97,12 @@ static HWND g_btn_camera    = nullptr;
 static HWND g_btn_settings  = nullptr;
 static HWND g_btn_resolution = nullptr;
 static HWND g_btn_diagnostics = nullptr;
+static HWND g_btn_path_picker = nullptr;
 static HWND g_lbl_status    = nullptr;
 static HWND g_lbl_time      = nullptr;
 static HWND g_lbl_path_caption = nullptr;
 static HWND g_lbl_path      = nullptr;
+static HWND g_lbl_path_icon = nullptr;
 static HWND g_lbl_profile   = nullptr;
 static HWND g_lbl_title     = nullptr;
 static HWND g_tooltip       = nullptr;
@@ -126,6 +130,8 @@ static std::wstring g_path_tooltip_text;
 static std::wstring g_camera_tooltip_text;
 static std::wstring g_diagnostics_tooltip_text;
 static std::wstring g_resolution_tooltip_text;
+static std::wstring g_folder_tooltip_text;
+static std::wstring g_output_path_tooltip_source;
 static bool g_diagnostics_expanded = false;
 
 static void RemoveTooltipFor(HWND control) {
@@ -240,6 +246,31 @@ static void SetWindowTextIfChanged(HWND hwnd, const wchar_t* text)
     SetWindowTextW(hwnd, text);
 }
 
+static std::wstring CompactPathLabel(const std::wstring& full_path, bool is_file)
+{
+    if (full_path.empty()) return {};
+    const size_t leaf = full_path.find_last_of(L"\\/");
+    if (is_file) return leaf == std::wstring::npos ? full_path : full_path.substr(leaf + 1);
+    if (leaf == std::wstring::npos) return full_path;
+    const size_t previous = leaf == 0 ? std::wstring::npos
+        : full_path.find_last_of(L"\\/", leaf - 1);
+    if (previous == std::wstring::npos) return full_path;
+    return L"…\\" + full_path.substr(previous + 1);
+}
+
+static void SetOutputPathLabel(const std::wstring& full_path, bool is_file)
+{
+    const std::wstring compact = CompactPathLabel(full_path, is_file);
+    const bool path_changed = full_path != g_output_path_tooltip_source;
+    if (path_changed) {
+        g_output_path_tooltip_source = full_path;
+        SetWindowTextIfChanged(g_lbl_path, compact.c_str());
+    }
+    if (!full_path.empty() && (path_changed || g_path_tooltip_text.empty())) {
+        SetTooltipFor(g_lbl_path, g_path_tooltip_text, L"Full path: " + full_path);
+    }
+}
+
 static void EnableWindowIfChanged(HWND hwnd, bool enabled)
 {
     if (hwnd && (IsWindowEnabled(hwnd) != FALSE) != enabled)
@@ -287,16 +318,21 @@ static uint32_t ShowResolutionMenu(HWND owner)
 
     HMENU menu = CreatePopupMenu();
     if (!menu) return 0;
+    const HBRUSH menu_background = sr::ui::set_dark_menu_background(menu);
 
     UINT default_item = ID_RESOLUTION_MENU_FIRST;
+    std::array<sr::ui::MenuItemData, std::size(resolutions)> items{};
+    std::array<std::array<wchar_t, 64>, std::size(resolutions)> labels{};
     for (size_t i = 0; i < std::size(resolutions); ++i) {
-        wchar_t label[64]{};
-        _snwprintf_s(label, _countof(label), _TRUNCATE,
+        auto& label = labels[i];
+        _snwprintf_s(label.data(), label.size(), _TRUNCATE,
             L"%up  ·  %u fps", resolutions[i], g_settings.fps);
+        items[i].label = label.data();
         const UINT item_id = ID_RESOLUTION_MENU_FIRST + static_cast<UINT>(i);
-        const UINT flags = MF_STRING |
+        const UINT flags = MF_OWNERDRAW |
             (resolutions[i] == g_settings.resolution_height ? MF_CHECKED : 0);
-        AppendMenuW(menu, flags, item_id, label);
+        AppendMenuW(menu, flags, item_id,
+                    reinterpret_cast<LPCWSTR>(&items[i]));
         if (resolutions[i] == g_settings.resolution_height) default_item = item_id;
     }
     SetMenuDefaultItem(menu, default_item, FALSE);
@@ -311,6 +347,7 @@ static uint32_t ShowResolutionMenu(HWND owner)
             button.left, button.bottom, 0, owner, nullptr);
     }
     DestroyMenu(menu);
+    if (menu_background) DeleteObject(menu_background);
     if (selected < ID_RESOLUTION_MENU_FIRST ||
         selected >= ID_RESOLUTION_MENU_FIRST + std::size(resolutions)) {
         return 0;
@@ -369,10 +406,12 @@ static void LayoutMainWindow(HWND hwnd)
         ? kDiagnosticsExpandedFooterReserveDip : 135;
     const int footer_y = std::max(278,
         MulDiv(rc.bottom, 96, static_cast<int>(dpi ? dpi : 96)) - footer_reserve);
-    place(g_lbl_path_caption, 42, footer_y - 22, std::max(120, width - 104), 18);
-    place(g_lbl_path, 42, footer_y, std::max(120, width - 104), 24);
-    place(g_btn_settings, width - 58, footer_y - 2, 42, 32);
-    place(g_btn_resolution, 20, footer_y + 38, 152, 32);
+    place(g_lbl_path_icon, 20, footer_y - 20, 18, 18);
+    place(g_lbl_path_caption, 44, footer_y - 22, std::max(100, width - 116), 18);
+    place(g_lbl_path, 44, footer_y, std::max(100, width - 118), 24);
+    place(g_btn_path_picker, width - 58, footer_y - 2, 38, 32);
+    place(g_btn_resolution, 20, footer_y + 38, std::max(220, width - 90), 36);
+    place(g_btn_settings, width - 58, footer_y + 38, 38, 36);
     place(g_btn_diagnostics, 20, footer_y + 76, 150, 26);
     const int tile_gap = 8;
     const int tile_width = std::max(80, (width - 40 - tile_gap * 2) / 3);
@@ -471,6 +510,7 @@ void UpdateUI()
         SetTooltipFor(g_btn_camera, g_camera_tooltip_text, camera_tooltip);
     }
     EnableWindowIfChanged(g_btn_resolution, can_start);
+    EnableWindowIfChanged(g_btn_path_picker, can_start);
 
     if (state_changed) {
         ShowWindow(g_btn_start, can_start ? SW_SHOW : SW_HIDE);
@@ -481,9 +521,9 @@ void UpdateUI()
 
     SetWindowTextIfChanged(g_btn_pause, (state == sr::SessionState::Paused) ? L"Resume" : L"Pause");
     SetWindowTextIfChanged(g_btn_mute,  g_controller.is_muted() ? L"Unmute" : L"Mute");
-    wchar_t resolution_label[16]{};
+    wchar_t resolution_label[32]{};
     _snwprintf_s(resolution_label, _countof(resolution_label), _TRUNCATE,
-                 L"%up", g_settings.resolution_height);
+                 L"%up  ·  %u fps", g_settings.resolution_height, g_settings.fps);
     SetWindowTextIfChanged(g_btn_resolution, resolution_label);
 
     // Elapsed time
@@ -533,10 +573,7 @@ void UpdateUI()
     }
 
     // Output path
-    const std::wstring& out_path = g_controller.output_path();
-    SetWindowTextIfChanged(g_lbl_path, out_path.empty()
-        ? g_storage.outputDirectory().c_str()
-        : out_path.c_str());
+    SetOutputPathLabel(g_storage.outputDirectory(), false);
 
     const auto status_tone = StatusToneForState(display_state);
     const auto status = sr::ui::status_visual(status_tone, g_motion_enabled);
@@ -561,8 +598,8 @@ static void ApplyUIFont(HWND hwnd) {
     if (g_btn_diagnostics) SendMessageW(g_btn_diagnostics, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
     if (g_lbl_status)   SendMessageW(g_lbl_status,   WM_SETFONT, reinterpret_cast<WPARAM>(g_font_bold), TRUE);
     if (g_lbl_time)     SendMessageW(g_lbl_time,     WM_SETFONT, reinterpret_cast<WPARAM>(g_font_clock ? g_font_clock : metric_font), TRUE);
-    if (g_lbl_path_caption) SendMessageW(g_lbl_path_caption, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
-    if (g_lbl_path)     SendMessageW(g_lbl_path,     WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
+    if (g_lbl_path_caption) SendMessageW(g_lbl_path_caption, WM_SETFONT, reinterpret_cast<WPARAM>(metric_font), TRUE);
+    if (g_lbl_path)     SendMessageW(g_lbl_path,     WM_SETFONT, reinterpret_cast<WPARAM>(metric_font), TRUE);
     if (g_lbl_profile)  SendMessageW(g_lbl_profile,  WM_SETFONT, reinterpret_cast<WPARAM>(metric_font), TRUE);
     for (size_t i = 0; i < g_diag_labels.size(); ++i) {
         if (g_diag_labels[i])
@@ -716,9 +753,16 @@ static void DrawButton(HDC hdc, const RECT& rc, const std::wstring& text,
     SetTextColor(hdc, visual.text);
 
     RECT text_rc = rc;
-    if (dropdown) text_rc.right -= (rc.bottom - rc.top);
+    if (dropdown) {
+        const int height = rc.bottom - rc.top;
+        RECT display_icon{rc.left + height / 3, rc.top + height / 4,
+                          rc.left + height * 3 / 4, rc.bottom - height / 4};
+        sr::ui::draw_icon(hdc, display_icon, sr::ui::IconGlyph::Display, visual.text);
+        text_rc.left += height;
+        text_rc.right -= height;
+    }
     DrawTextW(hdc, text.c_str(), -1, &text_rc,
-              DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+              (dropdown ? DT_LEFT : DT_CENTER) | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     if (dropdown) {
         const int height = rc.bottom - rc.top;
@@ -819,11 +863,53 @@ static void DrawMainIconButton(HDC hdc, const RECT& rc, UINT id, bool enabled,
     } else {
         slash = !g_camera_overlay.camera_enabled() || !g_camera_overlay.is_visible();
     }
-    const int inset = id == ID_BTN_SETTINGS ? width / 8 : width / 4;
+    const int inset = width / 4;
     RECT glyph_rc{rc.left + inset, rc.top + inset, rc.right - inset, rc.bottom - inset};
     sr::ui::draw_icon(hdc, glyph_rc, glyph,
         !enabled ? sr::ui::kTextDisabled :
             ((hot || pressed || focused) ? sr::ui::kTextStrong : sr::ui::kText), slash);
+}
+
+static void DrawPathPickerButton(HDC hdc, const RECT& rc, bool enabled,
+                                 bool pressed, bool hot, bool focused)
+{
+    const int width = rc.right - rc.left;
+    const int height = rc.bottom - rc.top;
+    if (hot || pressed) {
+        HBRUSH brush = CreateSolidBrush(pressed ? sr::ui::kSurfacePressed : sr::ui::kSurfaceHot);
+        if (brush) {
+            RECT background = rc;
+            InflateRect(&background, -2, -2);
+            HPEN pen = CreatePen(PS_SOLID, 1, pressed ? sr::ui::kBorderStrong : sr::ui::kBorder);
+            const HGDIOBJ old_brush = SelectObject(hdc, brush);
+            const HGDIOBJ old_pen = pen ? SelectObject(hdc, pen) : nullptr;
+            RoundRect(hdc, background.left, background.top, background.right,
+                      background.bottom, 8, 8);
+            if (old_pen) SelectObject(hdc, old_pen);
+            SelectObject(hdc, old_brush);
+            if (pen) DeleteObject(pen);
+            DeleteObject(brush);
+        }
+    }
+
+    const int cx = (rc.left + rc.right) / 2;
+    const int cy = (rc.top + rc.bottom) / 2;
+    const int extent = std::max(3, std::min(width, height) / 7);
+    HPEN pen = CreatePen(PS_SOLID, 2, enabled ? sr::ui::kTextMuted : sr::ui::kTextDisabled);
+    if (pen) {
+        const HGDIOBJ old_pen = SelectObject(hdc, pen);
+        MoveToEx(hdc, cx - extent / 2, cy - extent, nullptr);
+        LineTo(hdc, cx + extent / 2, cy);
+        LineTo(hdc, cx - extent / 2, cy + extent);
+        SelectObject(hdc, old_pen);
+        DeleteObject(pen);
+    }
+
+    if (focused) {
+        RECT focus = rc;
+        InflateRect(&focus, -3, -3);
+        DrawFocusRect(hdc, &focus);
+    }
 }
 
 static void DrawDiagnosticsButton(HDC hdc, const RECT& rc, bool enabled,
@@ -1031,6 +1117,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 nullptr, nullptr);
         }
         y += 30;
+        g_lbl_path_icon = CreateWindowW(L"STATIC", L"",
+                     WS_VISIBLE | WS_CHILD | SS_OWNERDRAW,
+                     0, 0, 0, 0, hwnd,
+                     reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_LABEL_PATH_ICON)),
+                     nullptr, nullptr);
         g_lbl_path_caption = CreateWindowW(L"STATIC", L"Save recordings to",
                      WS_VISIBLE | WS_CHILD | SS_LEFT | SS_CENTERIMAGE,
                      42, y, 400, 18, hwnd,
@@ -1038,6 +1129,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         g_lbl_path = CreateWindowW(L"STATIC", g_storage.outputDirectory().c_str(),
                      WS_VISIBLE | WS_CHILD | SS_PATHELLIPSIS | SS_NOTIFY,
                      12, y, 700, 20, hwnd, (HMENU)ID_LABEL_PATH, nullptr, nullptr);
+        g_btn_path_picker = CreateWindowW(L"BUTTON", L"Change recording folder",
+                     WS_VISIBLE | WS_CHILD | BS_OWNERDRAW | WS_TABSTOP,
+                     0, 0, 0, 0, hwnd,
+                     reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_BTN_PATH_PICKER)),
+                     nullptr, nullptr);
 
         y += 38;
         g_btn_start = CreateWindowW(L"BUTTON", L"Start recording",
@@ -1076,6 +1172,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         InstallButtonHover(g_btn_settings);
         InstallButtonHover(g_btn_resolution);
         InstallButtonHover(g_btn_diagnostics);
+        InstallButtonHover(g_btn_path_picker);
+        SetTooltipFor(g_btn_path_picker, g_folder_tooltip_text,
+                      L"Choose where future recordings are saved");
         SetTooltipFor(g_btn_diagnostics, g_diagnostics_tooltip_text,
                       L"Show recording diagnostics");
         SetTooltipFor(g_btn_resolution, g_resolution_tooltip_text,
@@ -1100,6 +1199,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         auto* dis = reinterpret_cast<LPDRAWITEMSTRUCT>(lParam);
         if (!dis) break;
 
+        if (sr::ui::draw_dark_menu_item(
+                *dis, g_font_ui, GetDpiForWindow(hwnd))) return TRUE;
+
         if (dis->CtlType == ODT_STATIC && dis->CtlID == ID_LABEL_STATUS) {
             wchar_t status_text[128]{};
             GetWindowTextW(dis->hwndItem, status_text, _countof(status_text));
@@ -1107,6 +1209,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 ? sr::SessionState::Stopping : g_controller.state();
             DrawStatusPill(dis->hDC, dis->rcItem, display_state,
                            GetDpiForWindow(hwnd), status_text);
+            return TRUE;
+        }
+        if (dis->CtlType == ODT_STATIC && dis->CtlID == ID_LABEL_PATH_ICON) {
+            sr::ui::draw_icon(dis->hDC, dis->rcItem, sr::ui::IconGlyph::Folder,
+                              sr::ui::kTextMuted);
             return TRUE;
         }
         if (dis->CtlType != ODT_BUTTON) break;
@@ -1126,8 +1233,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 !g_camera_overlay.camera_enabled() || !g_camera_overlay.is_visible());
         } else if (id == ID_BTN_DIAGNOSTICS) {
             DrawDiagnosticsButton(dis->hDC, dis->rcItem, enabled, pressed, hot, focused);
-        } else if (id == ID_BTN_MUTE || id == ID_BTN_PAUSE || id == ID_BTN_SETTINGS) {
-            DrawMainIconButton(dis->hDC, dis->rcItem, id, enabled, pressed, hot, focused);
+        } else if (id == ID_BTN_MUTE || id == ID_BTN_PAUSE || id == ID_BTN_SETTINGS ||
+                   id == ID_BTN_PATH_PICKER) {
+            if (id == ID_BTN_PATH_PICKER)
+                DrawPathPickerButton(dis->hDC, dis->rcItem, enabled, pressed, hot, focused);
+            else
+                DrawMainIconButton(dis->hDC, dis->rcItem, id, enabled, pressed, hot, focused);
         } else if (id == ID_BTN_START || id == ID_BTN_STOP) {
             DrawRecordButton(dis->hDC, dis->rcItem, text, enabled, pressed, hot, focused);
         } else if (id == ID_BTN_RESOLUTION) {
@@ -1137,6 +1248,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             DrawButton(dis->hDC, dis->rcItem, text, enabled, pressed, hot, focused, primary);
         }
         return TRUE;
+    }
+
+    case WM_MEASUREITEM: {
+        auto* measure = reinterpret_cast<MEASUREITEMSTRUCT*>(lParam);
+        if (measure && sr::ui::measure_dark_menu_item(
+                *measure, g_font_ui, GetDpiForWindow(hwnd))) return TRUE;
+        break;
     }
 
     case WM_ERASEBKGND:
@@ -1164,11 +1282,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             ? kDiagnosticsExpandedFooterReserveDip : 135;
         const int footer_y = std::max(278,
             MulDiv(rc.bottom, 96, ui_scale) - footer_reserve);
-        RECT folder_icon{MulDiv(18, ui_scale, 96), MulDiv(footer_y + 2, ui_scale, 96),
-                         MulDiv(38, ui_scale, 96), MulDiv(footer_y + 22, ui_scale, 96)};
-        sr::ui::draw_icon(hdc, folder_icon, sr::ui::IconGlyph::Folder,
-                          sr::ui::kTextMuted, false);
-
         if (g_diagnostics_expanded && g_brush_diagnostics && g_pen_diagnostics) {
             const int width_dip = MulDiv(rc.right, 96, ui_scale);
             const int gap = 8;
@@ -1406,13 +1519,35 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
         case ID_LABEL_PATH:
             if (HIWORD(wParam) == STN_CLICKED && g_lbl_path) {
-                const int length = GetWindowTextLengthW(g_lbl_path);
-                if (length > 0) {
-                    std::wstring path(static_cast<size_t>(length) + 1, L'\0');
-                    GetWindowTextW(g_lbl_path, path.data(), length + 1);
-                    path.resize(static_cast<size_t>(length));
+                const std::wstring& recording = g_controller.output_path();
+                const std::wstring path = recording.empty()
+                    ? g_storage.outputDirectory() : recording;
+                if (!path.empty())
                     ShellExecuteW(hwnd, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            }
+            break;
+
+        case ID_BTN_PATH_PICKER:
+            if (!g_controller.state_is_idle()) {
+                MessageBoxW(hwnd,
+                    L"Stop the current recording before changing its save folder.",
+                    L"Recording folder", MB_ICONINFORMATION | MB_OK);
+                break;
+            }
+            {
+                const std::wstring selected = sr::BrowseForOutputFolder(
+                    hwnd, g_storage.outputDirectory());
+                if (selected.empty()) break;
+                if (auto result = g_storage.setOutputDirectory(selected); !result) {
+                    MessageBoxW(hwnd,
+                        L"That folder could not be used. The current save folder is unchanged.",
+                        L"Recording folder", MB_ICONWARNING | MB_OK);
+                    break;
                 }
+                g_settings.output_dir = selected;
+                g_settings.save();
+                SetOutputPathLabel(selected, false);
+                SR_LOG_INFO(L"Output folder changed from main window: %s", selected.c_str());
             }
             break;
 
@@ -1516,7 +1651,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
                 UpdateProfileLabel();
                 // Refresh path display
-                SetWindowTextW(g_lbl_path, g_storage.outputDirectory().c_str());
+                SetOutputPathLabel(g_storage.outputDirectory(), false);
                 SR_LOG_INFO(L"Settings applied: %u fps, resolution=%up, dir=%s",
                             g_settings.fps,
                             g_settings.resolution_height,
