@@ -4,13 +4,13 @@
 
 ScreenRecorder is a free, MIT-licensed screen recording application designed for low overhead and straightforward local recording. It prioritizes hardware H.264 encoding, including Intel Quick Sync on compatible Intel Iris Xe and integrated graphics, and records your screen, microphone, system audio and optional webcam overlay to MP4. It is a lightweight alternative to OBS Studio for everyday recording when you do not need a full streaming and scene-composition suite.
 
-The Windows application is built in native C++20 with Win32, Windows Graphics Capture (WGC), Direct3D 11 (D3D11), Media Foundation and WASAPI. The Fedora edition uses GTK4, libadwaita, PipeWire, GStreamer and hardware encoding through VA-API or Quick Sync where available.
+The Windows application is built in native C++23 with Win32, Windows Graphics Capture (WGC), Direct3D 11 (D3D11), Media Foundation and WASAPI. The separate Fedora edition remains on its existing C++20 toolchain and uses GTK4, libadwaita, PipeWire, GStreamer and hardware encoding through VA-API or Quick Sync where available.
 
 [![Download Windows](https://img.shields.io/badge/Download-Windows%20x64-0078D4?style=for-the-badge&logo=windows)](https://github.com/priyanshuchawda/screen-recorder/releases/download/v0.3.17/ScreenRecorder-0.3.17-windows-x64.zip)
 [![Download Fedora](https://img.shields.io/badge/Download-Fedora%2044-51A2DA?style=for-the-badge&logo=fedora&logoColor=white)](https://github.com/priyanshuchawda/screen-recorder/releases/download/fedora-v0.1.5/fedora-screen-recorder-0.1.5-1.fc44.x86_64.rpm)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-[![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus)](CMakeLists.txt)
+[![C++23 Windows](https://img.shields.io/badge/C%2B%2B-23%20Windows-00599C?logo=cplusplus)](CMakeLists.txt)
 [![GitHub stars](https://img.shields.io/github/stars/priyanshuchawda/screen-recorder?style=flat)](https://github.com/priyanshuchawda/screen-recorder/stargazers)
 [![GitHub downloads](https://img.shields.io/github/downloads/priyanshuchawda/screen-recorder/total)](https://github.com/priyanshuchawda/screen-recorder/releases)
 
@@ -36,6 +36,8 @@ Package sizes are compressed release asset sizes, not installed size, runtime RA
 5. Stop recording and allow the MP4 to finish finalizing before closing the app.
 
 No installer or cloud account is required for normal Windows recording. Recordings are saved locally.
+
+The Windows executable uses the dynamically linked Microsoft Visual C++ v14 runtime. If the required runtime is missing, install the latest [x64 Visual C++ Redistributable for Visual Studio 2017–2026](https://aka.ms/vc14/vc_redist.x64.exe). The portable ZIP does not bundle this Microsoft runtime.
 
 ### Fedora Linux quick start
 
@@ -274,26 +276,26 @@ The Fedora implementation uses C++20, GTK4/libadwaita, libportal, PipeWire DMA-B
 
 - Windows 10/11 x64
 - Visual Studio 2026 (Visual Studio 18) or Build Tools 18 with the C++ workload
-- Windows SDK 10.0.26100 or later
-- CMake 3.20+ (use a version that supports the Visual Studio 18 2026 generator)
+- CMake 4.2 or newer
+- MSVC Build Tools toolset 14.52.37025 (compiler 19.52) and Windows SDK 10.0.26100.0
 
 These are developer build requirements, not a statement that end users need Visual Studio to run the released package.
 
 ```powershell
 git clone https://github.com/priyanshuchawda/screen-recorder.git
 cd screen-recorder
-cmake -B build -G "Visual Studio 18 2026" -A x64
-cmake --build build --config Debug
-ctest --test-dir build -C Debug --output-on-failure
-.\build\Debug\ScreenRecorder.exe
+cmake --preset windows-vs2026
+cmake --build --preset windows-debug
+ctest --preset windows-debug
+.\build\cpp23-windows\Debug\ScreenRecorder.exe
 ```
 
 ### Package the Windows portable ZIP
 
 ```powershell
-cmake -B build -G "Visual Studio 18 2026" -A x64
-cmake --build build --config Release
-cpack --config build\CPackConfig.cmake -C Release
+cmake --preset windows-vs2026
+cmake --build --preset windows-release
+cpack --config build\cpp23-windows\CPackConfig.cmake -C Release
 ```
 
 The generated archive follows the naming convention `ScreenRecorder-<version>-windows-x64.zip` (currently `ScreenRecorder-0.3.17-windows-x64.zip`).

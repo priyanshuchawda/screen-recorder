@@ -1,0 +1,112 @@
+# Windows C++23 and Toolchain Modernization
+
+**Research and validation date:** 2026-12-06
+**Scope:** Windows native recorder only
+**Baseline:** `origin/main` at `aac16b486ebae4fa9a4270183dcc4596a486d8d5`
+**Branch:** `feat/cpp23-toolchain-modernization`
+
+## Decision
+
+Move the Windows target to stable C++23 with a pinned, supported MSVC toolset. Keep the recording pipeline and Windows APIs intact. Adopt C++23 `std::expected` at the filesystem configuration boundary, where it carries useful error details without putting work in frame, audio, GPU or encoder hot paths.
+
+This work makes no claim of improved recording speed, battery life or GPU utilization. The C++23 mode, compiler and test framework are build-quality changes; the only application behavior change reports an output-directory error and retains the previously active directory.
+
+The separate Fedora implementation remains C++20 and is outside this Windows migration.
+
+## Repository audit summary
+
+The root CMake project builds the Windows C++ recorder, tests and Windows probes. The Fedora app has its own CMake project, dependencies and release process. The website/package metadata are separate from the Windows C++ runtime. The application links Windows SDK APIs and the dynamically linked Microsoft v14 C/C++ runtime; it does not link a third-party C++ framework. GoogleTest is fetched only for test targets.
+
+Recording-critical code reviewed as protected scope includes Windows Graphics Capture, D3D11 conversion and NV12 surfaces, Media Foundation/Quick Sync encoding and muxing, WASAPI, the bounded queues, scheduling, audio mixing, pause/resume, storage finalization and camera lifecycle. No format, codec, queue capacity, thread priority, optimization flag or recording default was changed.
+
+| Classification | Decision |
+| --- | --- |
+| Required | Stable C++23 language mode on Windows; compiler/toolset guard; exact build preset; verify both configurations and all registered tests. |
+| High value | Typed filesystem failure with regression coverage; pin test framework; record C++ standard in build provenance; least-privilege Windows CI workflow. |
+| Optional | Consider additional C++23 APIs only when a concrete call site benefits and tests show unchanged behavior. |
+| Experimental | C++23 adoption on Fedora, Direct2D UI work, and compiler optimization experiments remain separate efforts. |
+| Not recommended now | Modules, broad coroutine conversion, `std::move_only_function` substitution without a move-only ownership need, changing D3D11/Media Foundation, blanket ranges rewrites, `/GL`/`/LTCG`, forced AVX2, or unsafe floating-point flags. |
+
+## Research and selected versions
+
+Research used official Microsoft, Kitware, GitHub and GoogleTest documentation and release pages. Microsoft states that MSVC Build Tools 14.52 is stable/LTS and that `/std:c++23` is production-ready. CMake added the Visual Studio 18 2026 generator in 4.2. GoogleTest 1.18.0 is the latest tagged stable release checked for this migration and requires C++17 or later.
+
+| Component | Before | Selected/validated | Reason and limits |
+| --- | --- | --- | --- |
+| Windows language mode | C++20 | C++23 (`/std:c++23`; generated project property `stdcpp23`) | Supported by stable MSVC 14.52; CMake requires the standard and disables extensions. No `latest`/preview mode. |
+| MSVC | Existing VS 2026 installation | Toolset directory 14.52.37025; compiler 19.52.37029.0 | Stable 14.52 LTS. Preset pins toolset version. |
+| Visual Studio generator | VS 18 / 2026 | `Visual Studio 18 2026`, x64 | Generator verified locally with pinned toolset. |
+| Windows SDK | Existing SDK | 10.0.26100.0 | Present and used locally. |
+| CMake | Installed versions varied | 4.5.1 locally and in CI; project minimum 4.2 | 4.2 is the first CMake version with this Visual Studio generator. CI downloads 4.5.1 and verifies the official archive SHA-256. |
+| GoogleTest | v1.15.2 | v1.18.0, commit `063de7e9578f82b369302001269680b4b1553359` | Test-only dependency, pinned immutably. License remains BSD-3-Clause; no runtime dependency added. |
+| GitHub checkout action | v4 tag | v7.0.1, commit `3d3c42e5aac5ba805825da76410c181273ba90b1` | Current stable action pinned to a commit. Workflow grants only `contents: read`. |
+| Runtime APIs | Win32, WGC, D3D11/DXGI, Media Foundation, WASAPI, COM/WRL, AVRT | Retained | Native interfaces are already appropriate for this Windows-only recorder; no replacement was justified. |
+
+The built Release executable imports `MSVCP140.dll`, `MSVCP140_ATOMIC_WAIT.dll`, `VCRUNTIME140.dll` and `VCRUNTIME140_1.dll`. The current CPack rules include the application executable, README and license, but do not bundle the Microsoft runtime. The portable ZIP therefore requires the latest x64 Visual C++ v14 Redistributable if an equal-or-newer runtime is not already installed. This prerequisite is now stated in the README and links to Microsoft's official current x64 download.
+
+Official references:
+
+- [MSVC Build Tools 14.52 and C++23 mode](https://learn.microsoft.com/en-us/cpp/overview/what-s-new-for-msvc?view=msvc-180)
+- [Visual Studio 2026 release notes](https://learn.microsoft.com/en-us/visualstudio/releases/2026/release-notes)
+- [CMake Visual Studio 18 2026 generator](https://cmake.org/cmake/help/v4.5/generator/Visual%20Studio%2018%202026.html)
+- [CMake CXX_STANDARD property](https://cmake.org/cmake/help/latest/prop_tgt/CXX_STANDARD.html)
+- [CMake 4.5.1 release](https://github.com/Kitware/CMake/releases/tag/v4.5.1)
+- [GoogleTest 1.18.0 release notes](https://github.com/google/googletest/releases/tag/v1.18.0)
+- [Latest supported Visual C++ Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist/)
+- [GitHub runner image labels and deprecation notices](https://github.com/actions/runner-images)
+
+### Build runner migration risk
+
+GitHub announced that Visual Studio 2027 images are available and Visual Studio 2026 runner labels begin deprecation in December 2026. The workflow therefore pins `windows-2025-vs2026` while this branch targets the VS 2026 generator and 14.52 LTS. Move to the VS 2027 generator/toolset only after CMake supports that generator and a local toolset build passes. The repository's Windows workflow is manually disabled in GitHub, so no hosted run is claimed by this report; the YAML is prepared for the pinned image but requires repository workflow re-enablement by an owner.
+
+## Implemented changes
+
+| File | Change |
+| --- | --- |
+| `CMakeLists.txt` | Require CMake 4.2 for the Visual Studio 2026 generator; set required C++23 with extensions off; reject MSVC older than 19.52; include the C++ standard in build provenance. |
+| `CMakePresets.json` | Add Windows x64 configure/build/test presets pinning VS 2026 v145 toolset 14.52.37025. |
+| `build.bat` | Route configure/build/test through presets and stop deleting the entire generated `build` directory during ordinary configuration. |
+| `.github/workflows/windows-ci.yml` | Pin Windows runner family, CMake 4.5.1 with SHA-256 verification, checkout action by commit, read-only permissions and shared presets. |
+| `tests/CMakeLists.txt` | Pin GoogleTest 1.18.0 to its exact commit. |
+| `src/storage/storage_manager.h` | Return `std::expected<void, std::error_code>`; reject empty paths and preserve the previous active path when filesystem creation fails. |
+| `src/app/main.cpp` | Report startup/settings folder errors and retain the active folder instead of silently ignoring a failed selection. |
+| `tests/unit/test_storage_manager.cpp` | Add a failure-path test verifying preserved filesystem error and unchanged active folder; assert success in existing storage tests. |
+| `tests/unit/test_fault_tolerance.cpp` | Assert test directory setup succeeded before evaluating orphan results. |
+| `README.md`, `BUILD_NOTES.md`, website development page | Document separate Windows C++23 and Fedora C++20 status, supported toolchain, presets, output paths and the executable's Visual C++ runtime prerequisite. |
+| `docs/CPP23_WINDOWS_TOOLCHAIN_MODERNIZATION.md` | Record scope, research, decisions, results and remaining limits. |
+
+The new storage test was run first against the old boolean interface and failed to compile when it tried to inspect `.error()`. After converting the API and call sites to `std::expected`, that test passed. This verifies the test was exercising the new error contract rather than only duplicating a success case.
+
+## Baseline and validation
+
+Baseline source: `aac16b486ebae4fa9a4270183dcc4596a486d8d5`, built before source changes with the installed VS 2026/MSVC 14.52/CMake 4.5.1 toolchain. The existing suite passed 509/509 in Debug and Release. A separate C++23-only checkpoint also passed 509/509 before adding the storage error regression.
+
+Final clean validation was performed after switching to GoogleTest 1.18.0. Build objects were cleaned first to avoid stale objects from the prior GoogleTest headers. The clean builds and CTest runs completed:
+
+| Configuration | Build | Tests | CTest duration |
+| --- | --- | ---: | ---: |
+| Debug | Passed | 510/510 | 53.57 s |
+| Release | Passed | 510/510 | 44.85 s |
+
+The generated projects were inspected and show `<LanguageStandard>stdcpp23</LanguageStandard>`. The CMake pin probe selected `C:/Program Files/Microsoft Visual Studio/18/Community/VC/Tools/MSVC/14.52.37025/.../cl.exe`, version 19.52.37029.0. The Windows SDK selected was 10.0.26100.0.
+
+The clean C++23 Debug and Release builds each reported 45 existing warning lines: 42 C4324 alignment-padding warnings from bounded queues plus C4189 and C4244 warnings in tests. These warning counts match the earlier C++23 checkpoint; no new warnings appeared from the migration changes. The queue padding is intentional for cache-line alignment; the test warnings are pre-existing and remain visible rather than suppressed.
+
+After the final code review, the checked-in presets were rebuilt and retested: Debug passed 510/510 (65.96 s) and Release passed 510/510 (49.88 s). An additional Release build with MSVC `/analyze` completed successfully. It reported existing source findings that were not suppressed or changed in this toolchain-only migration: C6262 large stack frames (up to 117,168 bytes in `SessionController`, 85,788 bytes in `adaptive_session_loop`, and about 53 KiB in bounded incident-history snapshots); C6385 possible camera RGB buffer over-read at `camera_overlay.cpp:654`; C6031 ignored API return values including `CoInitializeEx`; C6239 constant-expression condition in `pipeline_wake_signal.h`; and C28251 entry-point SAL annotation mismatch. The C6385 finding merits a focused camera-buffer bounds review: the current row-copy loop checks row bounds after forming the source pointer and marks the frame copied even if the loop breaks. This report does not establish an actual out-of-bounds read, but does identify a possible partial-frame/stale-data path. The stack and camera findings should receive separately scoped fixes and tests before treating `/analyze` as a clean gate.
+
+The Release executable sizes measured in the external build directories were 803,840 bytes for the C++20 baseline and 804,352 bytes for the C++23 build. This 512-byte difference is not treated as a language-mode effect: the builds came from different commits and embed build provenance. No CPU/GPU/power benchmark was run because recording hot paths were not changed. Hardware, webcam, audio, and long-duration validation remain separate acceptance work.
+
+Build/test logs are stored outside the repository under:
+`C:\Users\Admin\AppData\Local\ScreenRecorderBuilds\cpp23-postreview-logs`; analyzer build output is under `C:\Users\Admin\AppData\Local\ScreenRecorderBuilds\cpp23-msvc-analyze.log`.
+
+## C++23 adoption decisions
+
+- **Adopted:** `std::expected<void, std::error_code>` for storage directory configuration. It carries the native filesystem error through the return contract and is used only during setup/settings changes.
+- **Retained:** existing HRESULT/COM return conventions at Windows API boundaries; they remain the correct native contract.
+- **Not adopted:** `std::move_only_function` because the reviewed callbacks do not demonstrate a needed move-only callable ownership contract. Replacing `std::function` mechanically would increase review surface without improving hot-path performance.
+- **Not adopted:** modules, `mdspan`, ranges rewrites, `std::print`, stacktraces, coroutine conversions, and C++26/latest modes. No demonstrated local need compensates for compatibility and maintenance cost.
+- **Not changed:** compiler optimization flags. The project retains `/W4`, `/utf-8`, `/permissive-`, `/Zc:__cplusplus`, `/EHsc` and existing per-configuration optimization behavior. No LTCG, forced ISA or unsafe floating point options were added.
+
+## Rollback and next steps
+
+The standard/toolchain and typed-error changes are in separate logical commits. Revert the relevant migration commits to restore the C++20 Windows baseline; the independent Fedora project was not changed. Keep this branch unmerged until it is reviewed. Re-enable hosted CI separately if desired, then validate the pinned Windows image. Next, migrate the CI runner and generator when CMake supports Visual Studio 2027, and evaluate further C++23 APIs only at concrete non-hot-path sites with focused tests. Hardware performance measurements are still required before making any efficiency claim.

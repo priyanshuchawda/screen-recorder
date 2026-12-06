@@ -15,15 +15,17 @@ import { repository } from "../../data/site";
     </div><h1>
       Built in the open.<br /><span class="accent-word">Join in.</span>
     </h1><p class="guide-lead">
-      ScreenRecorder is a native C++20 project with separate Windows and Fedora
-      implementations. The static website lives in its own <code>website/</code> directory.
+      ScreenRecorder has separate native Windows and Fedora implementations.
+      The Windows recorder uses C++23; Fedora remains on C++20. The static website
+      lives in its own <code>website/</code> directory.
     </p><h2>Windows build</h2><ul class="guide-list">
       <li>Windows 10/11 x64</li><li>
         Visual Studio 2026 / Build Tools 18 with C++ workload
-      </li><li>Windows SDK 10.0.26100 or later</li><li>CMake 3.20 or later</li>
-    </ul><pre><code>cmake -B build -G "Visual Studio 18 2026" -A x64
-cmake --build build --config Debug
-ctest --test-dir build -C Debug --output-on-failure</code></pre><h2
+      </li><li>Windows SDK 10.0.26100 or later</li><li>MSVC Build Tools 14.52 or newer</li>
+      <li>CMake 4.2 or newer</li>
+    </ul><pre><code>cmake --preset windows-vs2026
+cmake --build --preset windows-debug
+ctest --preset windows-debug</code></pre><h2
     >
       Fedora build
     </h2><p>
