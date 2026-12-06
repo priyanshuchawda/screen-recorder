@@ -57,6 +57,7 @@
 #define ID_DIAG_VALUE_DUPLICATES 1022
 #define ID_DIAG_VALUE_QUEUE 1023
 #define ID_DIAG_VALUE_ENCODER_AUDIO 1024
+#define ID_RESOLUTION_MENU_FIRST 1201
 #define ID_TIMER_UPDATE  1
 #define ID_TIMER_WARNING 2
 static constexpr UINT kIdleUiRefreshMs = 2000;
@@ -122,6 +123,7 @@ static std::wstring g_status_tooltip_text;
 static std::wstring g_path_tooltip_text;
 static std::wstring g_camera_tooltip_text;
 static std::wstring g_diagnostics_tooltip_text;
+static std::wstring g_resolution_tooltip_text;
 static bool g_diagnostics_expanded = false;
 
 static void RemoveTooltipFor(HWND control) {
@@ -276,6 +278,44 @@ static void UpdateProfileLabel()
     SetWindowTextIfChanged(g_lbl_profile, prof_buf);
 }
 
+static uint32_t ShowResolutionMenu(HWND owner)
+{
+    constexpr uint32_t resolutions[]{360, 480, 720, 1080};
+    if (!owner || !g_btn_resolution) return 0;
+
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return 0;
+
+    UINT default_item = ID_RESOLUTION_MENU_FIRST;
+    for (size_t i = 0; i < std::size(resolutions); ++i) {
+        wchar_t label[64]{};
+        _snwprintf_s(label, _countof(label), _TRUNCATE,
+            L"%up  ·  %u fps", resolutions[i], g_settings.fps);
+        const UINT item_id = ID_RESOLUTION_MENU_FIRST + static_cast<UINT>(i);
+        const UINT flags = MF_STRING |
+            (resolutions[i] == g_settings.resolution_height ? MF_CHECKED : 0);
+        AppendMenuW(menu, flags, item_id, label);
+        if (resolutions[i] == g_settings.resolution_height) default_item = item_id;
+    }
+    SetMenuDefaultItem(menu, default_item, FALSE);
+
+    RECT button{};
+    const bool have_button_rect = GetWindowRect(g_btn_resolution, &button) != FALSE;
+    UINT selected = 0;
+    if (have_button_rect) {
+        SetForegroundWindow(owner);
+        selected = TrackPopupMenu(menu,
+            TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON,
+            button.left, button.bottom, 0, owner, nullptr);
+    }
+    DestroyMenu(menu);
+    if (selected < ID_RESOLUTION_MENU_FIRST ||
+        selected >= ID_RESOLUTION_MENU_FIRST + std::size(resolutions)) {
+        return 0;
+    }
+    return resolutions[selected - ID_RESOLUTION_MENU_FIRST];
+}
+
 static void LayoutMainWindow(HWND hwnd)
 {
     RECT rc{};
@@ -329,7 +369,7 @@ static void LayoutMainWindow(HWND hwnd)
         MulDiv(rc.bottom, 96, static_cast<int>(dpi ? dpi : 96)) - footer_reserve);
     place(g_lbl_path, 42, footer_y, std::max(120, width - 104), 28);
     place(g_btn_settings, width - 58, footer_y - 2, 42, 32);
-    place(g_btn_resolution, 20, footer_y + 38, 92, 32);
+    place(g_btn_resolution, 20, footer_y + 38, 152, 32);
     place(g_btn_diagnostics, 20, footer_y + 76, 150, 26);
     const int tile_gap = 8;
     const int tile_width = std::max(80, (width - 40 - tile_gap * 2) / 3);
@@ -629,7 +669,8 @@ static void InstallButtonHover(HWND hwnd) {
 }
 
 static void DrawButton(HDC hdc, const RECT& rc, const std::wstring& text,
-                       bool enabled, bool pressed, bool hot, bool focused, bool primary)
+                       bool enabled, bool pressed, bool hot, bool focused,
+                       bool primary, bool dropdown = false)
 {
     const auto role = primary ? sr::ui::ButtonRole::Primary : sr::ui::ButtonRole::Secondary;
     const auto interaction =
@@ -671,8 +712,25 @@ static void DrawButton(HDC hdc, const RECT& rc, const std::wstring& text,
     SetTextColor(hdc, visual.text);
 
     RECT text_rc = rc;
+    if (dropdown) text_rc.right -= (rc.bottom - rc.top);
     DrawTextW(hdc, text.c_str(), -1, &text_rc,
               DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+    if (dropdown) {
+        const int height = rc.bottom - rc.top;
+        const int half = std::max(2, height / 10);
+        const int cx = rc.right - height / 2;
+        const int cy = rc.top + height / 2;
+        HPEN chevron_pen = CreatePen(PS_SOLID, std::max(1, height / 24), visual.text);
+        if (chevron_pen) {
+            const HGDIOBJ old = SelectObject(hdc, chevron_pen);
+            MoveToEx(hdc, cx - half, cy - half / 3, nullptr);
+            LineTo(hdc, cx, cy + half / 3);
+            LineTo(hdc, cx + half, cy - half / 3);
+            SelectObject(hdc, old);
+            DeleteObject(chevron_pen);
+        }
+    }
 }
 
 static void DrawCameraButton(HDC hdc, const RECT& rc, bool enabled,
@@ -1012,6 +1070,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         InstallButtonHover(g_btn_diagnostics);
         SetTooltipFor(g_btn_diagnostics, g_diagnostics_tooltip_text,
                       L"Show recording diagnostics");
+        SetTooltipFor(g_btn_resolution, g_resolution_tooltip_text,
+                      L"Choose recording resolution and frame rate");
 
         // Profile label: e.g. "30fps | 848x480 | 4Mbps"
         g_lbl_profile = CreateWindowW(L"STATIC", L"30fps | 848x480 | 4Mbps",
@@ -1062,6 +1122,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             DrawMainIconButton(dis->hDC, dis->rcItem, id, enabled, pressed, hot, focused);
         } else if (id == ID_BTN_START || id == ID_BTN_STOP) {
             DrawRecordButton(dis->hDC, dis->rcItem, text, enabled, pressed, hot, focused);
+        } else if (id == ID_BTN_RESOLUTION) {
+            DrawButton(dis->hDC, dis->rcItem, text, enabled, pressed, hot,
+                       focused, false, true);
         } else {
             DrawButton(dis->hDC, dis->rcItem, text, enabled, pressed, hot, focused, primary);
         }
@@ -1461,17 +1524,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                     L"Resolution", MB_ICONINFORMATION | MB_OK);
                 break;
             }
-            constexpr uint32_t resolutions[] = {360, 480, 720, 1080};
-            uint32_t next = resolutions[0];
-            {
-                for (size_t i = 0; i < std::size(resolutions); ++i) {
-                    if (resolutions[i] == g_settings.resolution_height) {
-                        next = resolutions[(i + 1) % std::size(resolutions)];
-                        break;
-                    }
-                }
-                g_settings.set_resolution(next);
-            }
+            const uint32_t selected_resolution = ShowResolutionMenu(hwnd);
+            if (!selected_resolution || selected_resolution == g_settings.resolution_height) break;
+            g_settings.set_resolution(selected_resolution);
             ApplyEncoderProfileFromSettings();
             ApplyCameraProfileFromSettings();
             g_settings.save();

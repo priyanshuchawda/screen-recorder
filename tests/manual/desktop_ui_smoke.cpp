@@ -17,6 +17,7 @@ constexpr int kPauseId = 1003;
 constexpr int kStatusId = 1005;
 constexpr int kPathId = 1008;
 constexpr int kProfileId = 1011;
+constexpr int kResolutionId = 1012;
 constexpr int kCameraId = 1013;
 constexpr int kDiagnosticsId = 1014;
 constexpr int kDiagnosticLabelFirstId = 1015;
@@ -24,6 +25,84 @@ constexpr int kFpsId = 1007;
 constexpr int kDroppedId = 1009;
 constexpr int kDiagnosticValueIds[6]{kFpsId, 1021, kDroppedId, 1022, 1023, 1024};
 constexpr COLORREF kCoverColor = RGB(48, 8, 80);
+
+struct PopupMenuSearch {
+    HWND found = nullptr;
+};
+
+BOOL CALLBACK find_visible_popup_menu(HWND window, LPARAM parameter) {
+    auto* search = reinterpret_cast<PopupMenuSearch*>(parameter);
+    wchar_t class_name[64]{};
+    if (GetClassNameW(window, class_name, _countof(class_name)) > 0 &&
+        wcscmp(class_name, L"#32768") == 0 && IsWindowVisible(window)) {
+        search->found = window;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+HWND wait_for_popup_menu(DWORD thread_id, DWORD timeout_ms) {
+    const ULONGLONG end = GetTickCount64() + timeout_ms;
+    while (GetTickCount64() < end) {
+        PopupMenuSearch search{};
+        EnumThreadWindows(thread_id, find_visible_popup_menu,
+                          reinterpret_cast<LPARAM>(&search));
+        if (search.found) return search.found;
+        Sleep(10);
+    }
+    return nullptr;
+}
+
+bool wait_for_popup_menu_closed(DWORD thread_id, DWORD timeout_ms) {
+    const ULONGLONG end = GetTickCount64() + timeout_ms;
+    while (GetTickCount64() < end) {
+        PopupMenuSearch search{};
+        EnumThreadWindows(thread_id, find_visible_popup_menu,
+                          reinterpret_cast<LPARAM>(&search));
+        if (!search.found) return true;
+        Sleep(10);
+    }
+    return false;
+}
+
+bool resolution_menu_cancels_without_change(HWND parent) {
+    HWND button = parent ? GetDlgItem(parent, kResolutionId) : nullptr;
+    if (!button) return false;
+    wchar_t before[64]{};
+    GetWindowTextW(button, before, _countof(before));
+
+    const DWORD owner_thread = GetWindowThreadProcessId(parent, nullptr);
+    bool click_completed = false;
+    std::thread click_thread([&]() {
+        DWORD_PTR ignored = 0;
+        click_completed = SendMessageTimeoutW(button, BM_CLICK, 0, 0,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK, 3000, &ignored) != 0;
+    });
+
+    const HWND menu = wait_for_popup_menu(owner_thread, 1500);
+    bool menu_cancelled = false;
+    if (menu) {
+        // TrackPopupMenu runs a modal loop on the owner thread. Send Escape
+        // through that thread's input queue so USER32 handles it as a real key.
+        const bool escape_posted = PostThreadMessageW(owner_thread, WM_KEYDOWN, VK_ESCAPE, 0) != FALSE;
+        menu_cancelled = escape_posted && wait_for_popup_menu_closed(owner_thread, 1000);
+        if (!menu_cancelled && IsWindow(menu)) {
+            SendMessageW(menu, WM_KEYDOWN, VK_ESCAPE, 0);
+            menu_cancelled = wait_for_popup_menu_closed(owner_thread, 1000);
+        }
+    }
+    click_thread.join();
+
+    wchar_t after[64]{};
+    GetWindowTextW(button, after, _countof(after));
+    const bool unchanged = wcscmp(before, after) == 0;
+    if (!menu || !menu_cancelled || !click_completed || !unchanged) {
+        fwprintf(stderr,
+            L"resolution menu check: menu=%d cancel=%d click=%d unchanged=%d before='%s' after='%s'\n",
+            menu != nullptr, menu_cancelled, click_completed, unchanged, before, after);
+    }
+    return menu && menu_cancelled && click_completed && unchanged;
+}
 
 LRESULT CALLBACK cover_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_ERASEBKGND) return 1;
@@ -376,6 +455,7 @@ int wmain(int argc, wchar_t** argv) {
         wcsstr(profile_caption, L"p  ·  ") &&
         wcsstr(profile_caption, L" fps  ·  ") &&
         wcsstr(profile_caption, L" Mbps");
+    const bool resolution_dropdown_verified = resolution_menu_cancels_without_change(main);
     HWND diagnostics_control = main ? GetDlgItem(main, kDiagnosticsId) : nullptr;
     HWND fps_control = main ? GetDlgItem(main, kFpsId) : nullptr;
     HWND dropped_control = main ? GetDlgItem(main, kDroppedId) : nullptr;
@@ -422,7 +502,7 @@ int wmain(int argc, wchar_t** argv) {
         }
     }
     bool success = main && per_monitor_v2 && window_size_matches_dpi && camera_ui_present &&
-        profile_format_verified &&
+        profile_format_verified && resolution_dropdown_verified &&
         wait_enabled(main, kStartId, true, 30000) &&
         diagnostics_toggle_ok &&
         raise_and_verify_cover(cover, x, y, width, height);
@@ -433,6 +513,8 @@ int wmain(int argc, wchar_t** argv) {
             error = L"camera or diagnostics control was missing or in an unexpected state";
         else if (!profile_format_verified)
             error = L"recording profile text did not use the expected compact format";
+        else if (!resolution_dropdown_verified)
+            error = L"resolution menu did not open and cancel without changing the selection";
         else error = L"synthetic cover or recorder window failed validation before recording";
     }
     std::vector<std::filesystem::path> first_files;
@@ -480,6 +562,7 @@ int wmain(int argc, wchar_t** argv) {
            << L"recorder_controls_ready=" << (controls_ready ? 1 : 0) << L"\n"
            << L"permanent_camera_control_present=" << (camera_ui_present ? 1 : 0) << L"\n"
            << L"recording_profile_format_verified=" << (profile_format_verified ? 1 : 0) << L"\n"
+           << L"resolution_dropdown_verified=" << (resolution_dropdown_verified ? 1 : 0) << L"\n"
            << L"diagnostics_tile_grid_verified=" << (diagnostics_toggle_ok ? 1 : 0) << L"\n"
            << L"camera_and_audio_capture=disabled_in_smoke_build\n"
            << L"start_pause_resume_stop=complete_first_session=" << (first_files.size() == 1) << L"\n"
