@@ -9,6 +9,7 @@
 
 #include <windows.h>
 #include <atomic>
+#include <array>
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
@@ -39,6 +40,7 @@
 #include "capture/capture_engine.h"  // for FrameQueue typedef
 #include "audio/audio_engine.h"     // for AudioQueue typedef
 #include "audio/audio_mixer.h"
+#include "audio/audio_mixer_loss_policy.h"
 
 namespace sr {
 
@@ -258,6 +260,7 @@ private:
     std::atomic<uint32_t> audio_write_failures_{ 0 };
     std::atomic<uint32_t> audio_source_start_failures_{ 0 };
     AudioMixerStats audio_mixer_stats_{}; // written by encode worker; read after join
+    std::array<AudioMixerLossPolicy, 2> audio_mixer_loss_policies_{};
     RecordingDrainPolicy recording_drain_policy_;
     std::atomic<bool> stopping_from_pause_{ false };
     std::atomic<uint32_t> pipeline_stall_events_{ 0 };

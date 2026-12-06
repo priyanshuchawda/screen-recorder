@@ -1805,6 +1805,7 @@ void SessionController::apply_power_state_change() {
 // T038: FramePacer normalises jittery WGC timestamps
 // ---------------------------------------------------------------------------
 void SessionController::encode_loop() {
+    for (auto& loss_policy : audio_mixer_loss_policies_) loss_policy.reset();
     if (adaptive_recording_enabled_) {
         encode_adaptive_loop();
         return;
@@ -1918,8 +1919,8 @@ void SessionController::encode_loop() {
     constexpr uint32_t kAudioOutputRate = 48'000;
 
     AudioTimelineMixer audio_mixer;
-    AudioMixerLossPolicy microphone_mixer_loss_policy;
-    AudioMixerLossPolicy loopback_mixer_loss_policy;
+    auto& microphone_mixer_loss_policy = audio_mixer_loss_policies_[0];
+    auto& loopback_mixer_loss_policy = audio_mixer_loss_policies_[1];
     bool audio_loss_status_reported = false;
     bool microphone_mixer_event_reported = false;
     bool loopback_mixer_event_reported = false;

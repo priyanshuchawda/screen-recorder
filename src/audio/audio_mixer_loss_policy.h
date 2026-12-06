@@ -18,6 +18,15 @@ public:
     static constexpr size_t kBucketCount = kWindowMs + 1;
     static_assert(kStopLostFrames <= std::numeric_limits<uint16_t>::max());
 
+    void reset() noexcept {
+        buckets_.fill(0);
+        current_bucket_ = 0;
+        oldest_bucket_ = 0;
+        recent_lost_frames_ = 0;
+        initialized_ = false;
+        latched_ = false;
+    }
+
     bool record(uint64_t now_ms, uint64_t lost_frames) noexcept {
         if (latched_) return true;
         if (lost_frames == 0) return false;
