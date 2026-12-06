@@ -10,32 +10,30 @@ goto :do_all
 
 :do_configure
 echo === Configuring CMake (VS 2026, x64) ===
-if exist build rmdir /s /q build
-cmake -B build -G "Visual Studio 18 2026" -A x64
+cmake --preset windows-vs2026
 exit /b %ERRORLEVEL%
 
 :do_build
 echo === Building (Debug) ===
-cmake --build build --config Debug
+cmake --build --preset windows-debug
 exit /b %ERRORLEVEL%
 
 :do_test
 echo === Running Tests ===
-ctest --test-dir build -C Debug --output-on-failure
+ctest --preset windows-debug
 exit /b %ERRORLEVEL%
 
 :do_release
 echo === Release Build ===
-cmake --build build --config Release
+cmake --build --preset windows-release
 exit /b %ERRORLEVEL%
 
 :do_all
 echo === Full Build ===
-if exist build rmdir /s /q build
-cmake -B build -G "Visual Studio 18 2026" -A x64
+cmake --preset windows-vs2026
 if %ERRORLEVEL% neq 0 (
     echo CMake configure failed!
     exit /b 1
 )
-cmake --build build --config Debug
+cmake --build --preset windows-debug
 exit /b %ERRORLEVEL%

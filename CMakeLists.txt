@@ -1,5 +1,11 @@
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 4.2)
 project(ScreenRecorder VERSION 0.3.18 LANGUAGES CXX)
+
+if(MSVC AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 19.52)
+    message(FATAL_ERROR
+        "The Windows C++23 build requires MSVC 19.52 (Build Tools 14.52) or newer; "
+        "found ${CMAKE_CXX_COMPILER_VERSION}.")
+endif()
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -20,7 +26,7 @@ else()
     set(SCREEN_RECORDER_WINDOWS_SDK "unknown")
 endif()
 set(SCREEN_RECORDER_BUILD_FLAGS
-    "base:${CMAKE_CXX_FLAGS} | Debug:${CMAKE_CXX_FLAGS_DEBUG} | Release:${CMAKE_CXX_FLAGS_RELEASE} | RelWithDebInfo:${CMAKE_CXX_FLAGS_RELWITHDEBINFO} | MinSizeRel:${CMAKE_CXX_FLAGS_MINSIZEREL} | target:/W4 /utf-8 /permissive- /Zc:__cplusplus /EHsc")
+    "cxx_standard:${CMAKE_CXX_STANDARD} | base:${CMAKE_CXX_FLAGS} | Debug:${CMAKE_CXX_FLAGS_DEBUG} | Release:${CMAKE_CXX_FLAGS_RELEASE} | RelWithDebInfo:${CMAKE_CXX_FLAGS_RELWITHDEBINFO} | MinSizeRel:${CMAKE_CXX_FLAGS_MINSIZEREL} | target:/W4 /utf-8 /permissive- /Zc:__cplusplus /EHsc")
 add_custom_target(refresh_build_info ALL
     COMMAND ${CMAKE_COMMAND}
         "-DSOURCE_DIR=${CMAKE_SOURCE_DIR}"
