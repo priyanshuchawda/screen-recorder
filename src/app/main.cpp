@@ -1650,6 +1650,8 @@ int WINAPI wWinMain(
     }
 #endif
 
+    const UINT queried_initial_dpi = GetDpiForSystem();
+    const UINT initial_dpi = queried_initial_dpi ? queried_initial_dpi : 96;
     WNDCLASSEXW wc{};
     wc.cbSize        = sizeof(wc);
     wc.style         = CS_HREDRAW | CS_VREDRAW;
@@ -1660,8 +1662,8 @@ int WINAPI wWinMain(
     wc.lpszClassName = L"ScreenRecorderClass";
     wc.hIcon         = sr::load_app_icon(hInstance);
     wc.hIconSm       = sr::load_app_icon(hInstance,
-                                         GetSystemMetrics(SM_CXSMICON),
-                                         GetSystemMetrics(SM_CYSMICON));
+        GetSystemMetricsForDpi(SM_CXSMICON, initial_dpi),
+        GetSystemMetricsForDpi(SM_CYSMICON, initial_dpi));
     RegisterClassExW(&wc);
 
     g_hwnd = CreateWindowExW(
@@ -1670,6 +1672,17 @@ int WINAPI wWinMain(
         CW_USEDEFAULT, CW_USEDEFAULT, 560, 440,
         nullptr, nullptr, hInstance, nullptr
     );
+    if (g_hwnd) {
+        // CW_USEDEFAULT chooses the monitor, so size the hidden window from
+        // that HWND's actual DPI rather than assuming system DPI matches it.
+        const UINT window_dpi = GetDpiForWindow(g_hwnd);
+        if (window_dpi > 96) {
+            const int width = MulDiv(560, static_cast<int>(window_dpi), 96);
+            const int height = MulDiv(440, static_cast<int>(window_dpi), 96);
+            SetWindowPos(g_hwnd, nullptr, 0, 0, width, height,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
 
     SetTooltipFor(g_btn_diagnostics, g_diagnostics_tooltip_text,
                   L"Show recording diagnostics");

@@ -334,6 +334,22 @@ int wmain(int argc, wchar_t** argv) {
 
     HWND main = wait_for_main_window(process.dwProcessId, 30000);
     const bool controls_ready = main && wait_for_recorder_controls(main, 15000);
+    const DPI_AWARENESS_CONTEXT window_dpi_context = main
+        ? GetWindowDpiAwarenessContext(main) : nullptr;
+    const UINT window_dpi = main ? GetDpiForWindow(main) : 0;
+    RECT main_window_bounds{};
+    const bool main_window_bounds_read = main && GetWindowRect(main, &main_window_bounds);
+    const int expected_window_width = MulDiv(560, static_cast<int>(window_dpi ? window_dpi : 96), 96);
+    const int expected_window_height = MulDiv(440, static_cast<int>(window_dpi ? window_dpi : 96), 96);
+    const bool window_size_matches_dpi = main_window_bounds_read &&
+        main_window_bounds.right - main_window_bounds.left >= expected_window_width &&
+        main_window_bounds.bottom - main_window_bounds.top >= expected_window_height;
+    const DPI_AWARENESS window_dpi_awareness = window_dpi_context
+        ? GetAwarenessFromDpiAwarenessContext(window_dpi_context)
+        : DPI_AWARENESS_INVALID;
+    const bool per_monitor_v2 = window_dpi_context &&
+        AreDpiAwarenessContextsEqual(window_dpi_context,
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     std::wstring error;
     HWND camera_control = main ? GetDlgItem(main, kCameraId) : nullptr;
     wchar_t camera_caption[64]{};
@@ -375,13 +391,17 @@ int wmain(int argc, wchar_t** argv) {
                 IsWindowVisible(label) == FALSE && IsWindowVisible(value) == FALSE;
         }
     }
-    bool success = main && camera_ui_present && wait_enabled(main, kStartId, true, 30000) &&
+    bool success = main && per_monitor_v2 && window_size_matches_dpi && camera_ui_present &&
+        wait_enabled(main, kStartId, true, 30000) &&
         diagnostics_toggle_ok &&
         raise_and_verify_cover(cover, x, y, width, height);
-    if (!success && error.empty())
-        error = camera_ui_present && diagnostics_toggle_ok
-            ? L"synthetic cover or recorder window failed validation before recording"
-            : L"camera or diagnostics control was missing or in an unexpected state";
+    if (!success && error.empty()) {
+        if (!per_monitor_v2) error = L"recorder HWND is not Per-Monitor V2 DPI aware";
+        else if (!window_size_matches_dpi) error = L"recorder window outer size is not scaled for its monitor DPI";
+        else if (!camera_ui_present || !diagnostics_toggle_ok)
+            error = L"camera or diagnostics control was missing or in an unexpected state";
+        else error = L"synthetic cover or recorder window failed validation before recording";
+    }
     std::vector<std::filesystem::path> first_files;
     std::vector<std::filesystem::path> second_files;
     if (success) success = run_recording(main, cover, x, y, width, height, true, error);
@@ -415,6 +435,14 @@ int wmain(int argc, wchar_t** argv) {
 
     std::wofstream report(output_dir / L"desktop-ui-smoke-report.txt", std::ios::trunc);
     report << L"result=" << (success ? L"passed" : L"failed") << L"\n"
+           << L"window_dpi_awareness=" << static_cast<unsigned>(window_dpi_awareness) << L"\n"
+           << L"per_monitor_v2=" << (per_monitor_v2 ? 1 : 0) << L"\n"
+           << L"window_dpi=" << window_dpi << L"\n"
+           << L"window_size_matches_dpi=" << (window_size_matches_dpi ? 1 : 0) << L"\n"
+           << L"window_width=" << (main_window_bounds_read ? main_window_bounds.right - main_window_bounds.left : 0) << L"\n"
+           << L"window_height=" << (main_window_bounds_read ? main_window_bounds.bottom - main_window_bounds.top : 0) << L"\n"
+           << L"expected_window_width=" << expected_window_width << L"\n"
+           << L"expected_window_height=" << expected_window_height << L"\n"
            << L"synthetic_cover_verified=1\n"
            << L"recorder_controls_ready=" << (controls_ready ? 1 : 0) << L"\n"
            << L"permanent_camera_control_present=" << (camera_ui_present ? 1 : 0) << L"\n"

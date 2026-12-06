@@ -631,7 +631,7 @@ LRESULT CALLBACK CameraOverlay::HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPAR
 
         RECT rc{};
         GetWindowRect(hwnd, &rc);
-        const int border = 8;
+        const int border = ui::overlay_scale_for_dpi(8, GetDpiForWindow(hwnd));
         const int x = static_cast<int>(static_cast<short>(LOWORD(lp)));
         const int y = static_cast<int>(static_cast<short>(HIWORD(lp)));
 

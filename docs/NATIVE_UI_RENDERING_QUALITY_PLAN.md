@@ -1,33 +1,33 @@
 # Native UI Rendering Quality Plan
 
-- **Status:** research baseline and implementation plan
+- **Status:** DPI-awareness implementation in progress; GDI retained for measured comparison
 - **Audit date:** 2026-12-06
-- **Audited branch head:** `14ca49e` (`feat/native-ui-modernization`)
+- **Audited UI source:** `8c8b72d` (`feat/native-ui-modernization`), integrated on the C++23 baseline `43ae668`
 - **Scope:** Windows UI sharpness, DPI correctness, text and shape rendering. The recording pipeline is out of scope.
 
 ## Executive decision
 
-Keep the existing C++20 Win32 application and recording engine. Fix and verify DPI awareness first. Recheck the UI using GDI after that correction before deciding whether to migrate any drawing. If a visible rendering problem remains, prototype DirectWrite for text and Direct2D for owner-drawn surfaces in a small, reversible slice.
+Keep the existing C++23 Win32 application and recording engine. Fix and verify DPI awareness first. Recheck the UI using GDI after that correction before deciding whether to migrate any drawing. If a visible rendering problem remains on the target display, prototype DirectWrite for text and Direct2D for owner-drawn surfaces in a small, reversible slice.
 
 Do not migrate to WinUI 3, Qt, Skia, Electron, or a browser-based UI as part of this work. Do not assume that Direct2D will make the app sharper or more efficient by itself; compare actual screenshots and resource use before expanding its use.
 
 ## 1. Verified repository and executable baseline
 
-The Windows app is a C++20 Win32 program. The main window and camera overlay use HWNDs and native window messages. Several controls are owner-drawn. The current drawing implementation uses GDI, including `HDC`, brushes, pens, `DrawTextW`, `RoundRect`, and `CreateFontW`. Fonts include Segoe UI and Cascadia Mono with ClearType quality requested. The settings dialog also uses GDI. The camera preview has its own GDI drawing path.
+The Windows app now builds as C++23 on the merged toolchain baseline. The main window and camera overlay use HWNDs and native window messages. Several controls are owner-drawn. The current drawing implementation uses GDI, including `HDC`, brushes, pens, `DrawTextW`, `RoundRect`, and `CreateFontW`. Fonts include Segoe UI and Cascadia Mono with ClearType quality requested. The settings dialog also uses GDI. The camera preview has its own GDI drawing path.
 
 The app is **not currently using** WinUI/XAML, Qt, Direct2D, DirectWrite, or Skia for its UI. The existing D3D11, DXGI, Media Foundation, and WASAPI libraries belong to capture, encoding, and audio paths; they are not evidence of GPU-rendered UI.
 
 The source already contains `GetDpiForWindow()` calls and `WM_DPICHANGED` handlers in the main window, settings dialog, and camera overlay. Those handlers are useful, but do not by themselves make the process DPI-aware.
 
-The Release executable's embedded manifest was extracted with `mt.exe`. It contains an `asInvoker` execution level and **no DPI-awareness entry**. `SetProcessDpiAwarenessContext()` is used in selected test/benchmark tools, but not in the app startup path. A live `ScreenRecorderUiSmoke.exe` window reported DPI-awareness enum `0` (DPI-unaware) and 96 DPI.
+Before this change, the Release executable's embedded manifest was extracted with `mt.exe`. It contained an `asInvoker` execution level and **no DPI-awareness entry**. `SetProcessDpiAwarenessContext()` was used in selected test/benchmark tools, but not in the app startup path. A live pre-change `ScreenRecorderUiSmoke.exe` window reported DPI-awareness enum `0` (DPI-unaware) and 96 DPI.
 
-The current Windows session reports Windows 11 build 26300, a 1920×1080 display at 60 Hz, and system DPI 96 (100%). This describes the environment available for this audit. It does not establish the scaling used on another Dell display or prove the cause of every attached screenshot's softness.
+The Windows session is Windows 11 build 26300 at 1920×1080 and 60 Hz. An earlier shell query returned 96 DPI because that PowerShell process was DPI-unaware; the recorder HWND later reported 120 DPI (125%) under Per-Monitor V2. The HWND query is the relevant scale for the app. This does not establish behavior on other monitors or explain every rescaled chat screenshot.
 
 ### What the evidence means
 
-Microsoft documents that a DPI-unaware desktop app is treated as 96 DPI and bitmap-stretched on a display above 96 DPI. The embedded manifest and live smoke-window query confirm that this build is DPI-unaware, so high-DPI bitmap scaling is a concrete compatibility risk.
+Microsoft documents that a DPI-unaware desktop app is treated as 96 DPI and bitmap-stretched on a display above 96 DPI. The pre-change manifest and live smoke-window query confirmed that earlier build was DPI-unaware, so high-DPI bitmap scaling was a concrete compatibility risk.
 
-The provided screenshot may also be softened by capture, upload, or display resizing. Since this audit environment reports 96 DPI, missing DPI awareness alone does not explain blur observed here at 100% scaling. We need a pixel-for-pixel capture from the actual Release executable at the target display scaling before attributing that screenshot's blur to DPI virtualization.
+The provided screenshot may also be softened by capture, upload, or display resizing. A native-pixel PrintWindow capture of the Release smoke app at the actual 120-DPI/125% monitor scale is clear, so there is no remaining measured GDI sharpness problem in this tested case.
 
 GDI with ClearType can render crisp text. Direct2D and DirectWrite provide modern geometry and text APIs, but they do not correct a missing DPI contract by themselves. Direct2D can use hardware acceleration, but actual hardware use and any CPU, GPU, battery, or latency effect must be measured on the target machine.
 
@@ -35,10 +35,10 @@ GDI with ClearType can render crisp text. Direct2D and DirectWrite provide moder
 
 | Layer | Current implementation | Plan |
 | --- | --- | --- |
-| Application/windowing | C++20, Win32 HWNDs and messages | Keep |
+| Application/windowing | C++23, Win32 HWNDs and messages | Keep |
 | Controls | Native child HWNDs, several owner-drawn | Keep initially; preserve keyboard and accessibility behavior |
 | Main/settings/overlay drawing | GDI and custom draw helpers | Keep as the DPI-corrected comparison baseline |
-| Fonts | Segoe UI and Cascadia Mono via `CreateFontW` | Measure at the correct DPI; consider DirectWrite only if it improves the verified target case |
+| Fonts | Segoe UI and Cascadia Mono via `CreateFontW` | GDI is sharp in the current native 125% capture; consider DirectWrite only if a later target case shows a concrete defect |
 | Optional 2D rendering | Not currently used by the UI | Small Direct2D pilot for selected owner-drawn surfaces if GDI remains a demonstrated limitation |
 | Recording | Existing WGC, D3D11, Quick Sync/Media Foundation, WASAPI | No changes in this plan |
 
@@ -60,11 +60,11 @@ Capture at 100%, 125%, and 150% when those display settings are available. Inclu
 4. Revisit the main window, settings dialog, and camera overlay during initial creation and `WM_DPICHANGED`. Recreate DPI-dependent fonts, icon assets, geometry, and cached resources; honor the suggested window rectangle.
 5. Test at 100%, 125%, 150%, 175%, and 200%, and move windows between monitors with different scale factors. Check clipping, hit targets, window bounds, drag/resize, and saved/restored geometry.
 
-Do not switch on Per-Monitor V2 before the coordinate/API audit. The app currently runs as DPI-unaware, so API values and layout behavior may be virtualized. Enabling awareness changes those coordinate assumptions and can expose clipping or input regressions even though the source already contains DPI helpers.
+The source-level layout audit is complete for the main window, settings dialog, and camera overlay. The app now declares Per-Monitor V2 in its embedded manifest, and the smoke driver asserts the actual HWND context. The main window is sized from its own HWND DPI after creation; the camera overlay resize hit area also scales with DPI. Validation passed on this machine's 120-DPI/125% monitor. Other scale factors and mixed-DPI monitor movement remain pending.
 
 ### UI-R2 — Corrected GDI comparison
 
-Rebuild and repeat UI-R0 after the DPI migration while retaining the current GDI renderer. This isolates the effect of correct DPI rendering from a graphics-API rewrite. Review font size/weight, ClearType on opaque surfaces, control bounds, and icon dimensions. If the UI is sharp at the target scale, retain GDI for that surface.
+Rebuild and repeat UI-R0 after the DPI migration while retaining the current GDI renderer. This isolates the effect of correct DPI rendering from a graphics-API rewrite. Review font size/weight, ClearType on opaque surfaces, control bounds, and icon dimensions. The current native-pixel capture at 125% is sharp; retain GDI for that surface unless another target display shows a remaining defect.
 
 ### UI-R3 — DirectWrite text prototype
 
@@ -92,9 +92,11 @@ Keep a renderer only when it visibly improves the same target scenario and passe
 - **Resource impact:** compare CPU, private memory, GDI object count, UI GPU activity, startup, and idle behavior before/after. Proposed budgets such as +0.5 percentage points CPU and +10 MiB UI-only memory are starting targets, not measured facts or pass criteria until a repeatable baseline and noise range are recorded.
 - **Recording regression:** after the UI-only checks pass, run matched short recording checks and compare frame deadlines, encoder/writer results, decode, and A/V behavior. Do not use a UI rendering change to alter recorder scheduling or power policy.
 
-## 5. Next smallest engineering task
+## 5. Current status and next smallest task
 
-Complete UI-R0's executable and monitor-scale evidence, then create a source-level DPI inventory for `main.cpp`, `settings_dialog.cpp`, and `camera_overlay.cpp`. The first implementation change should be the manifest and layout correction only after that inventory identifies the coordinate assumptions to fix and the smoke test can validate them. Keep the GDI renderer unchanged in that change so DPI correctness can be measured independently.
+The app and smoke executable embed the DPI manifest. Debug and Release regression suites passed at 531/531 each; the Release desktop UI smoke passed, verified the main HWND as Per-Monitor V2, and completed two synthetic start/pause/resume/stop sessions. Both generated MP4s passed FFmpeg full decode. The test helper also needs Per-Monitor V2 so its virtual-desktop cover uses physical coordinates.
+
+The available display reports 120 DPI (125%) through the recorder HWND. The next useful UI check is a native-resolution capture at another scale or across mixed-DPI monitors, including move-between-monitor behavior. Do not change display settings remotely. If the UI remains crisp at those scales, keep GDI. If text or geometry shows a measured problem, run the small DirectWrite or Direct2D A/B prototype described above. No renderer migration or graphics dependency has been added.
 
 ## 6. Official references
 
@@ -113,6 +115,18 @@ Complete UI-R0's executable and monitor-scale evidence, then create a source-lev
 - Confirmed GDI-based owner drawing and no Direct2D/DirectWrite UI implementation in the audited branch.
 - Extracted the Release app manifest; no DPI-awareness declaration was present.
 - Queried a live UI smoke window: awareness `DPI_AWARENESS_UNAWARE`, window DPI 96.
-- Queried current environment: Windows 11 build 26300, 1920×1080 at 60 Hz, system DPI 96.
-- Conclusion: high-DPI environments are at risk of OS bitmap stretching. The current 96-DPI session does not establish that this alone caused softness in the submitted screenshot.
+- Queried environment from an unaware PowerShell process: Windows 11 build 26300, 1920×1080 at 60 Hz, and virtualized DPI 96. This did not represent the target app's monitor DPI.
+- Conclusion at the time: high-DPI environments were at risk of OS bitmap stretching. The app's later per-monitor-aware smoke query measured 120 DPI (125%).
 - No production renderer, DPI settings, Windows display settings, or recording code were changed for this audit.
+
+### 2026-12-06 — Per-Monitor V2 DPI implementation and smoke validation
+
+- Added `src/app/app-dpi.manifest` and embedded it into the production app, desktop UI smoke app, performance app, and smoke driver using the MSVC linker manifest-input option.
+- Scaled the initial main-window dimensions from `GetDpiForWindow()` after creation; DPI-dependent layout and fonts are refreshed in the existing main, settings, and overlay `WM_DPICHANGED` paths. Small window icons use `GetSystemMetricsForDpi()`.
+- The live smoke report returned `window_dpi_awareness=2`, `per_monitor_v2=1`, and `window_dpi=120` for the recorder HWND. The earlier shell's 96-DPI value was virtualized because that querying process was DPI-unaware.
+- Debug CTest: 531/531 passed. Release CTest: 531/531 passed.
+- Release UI smoke: passed, including synthetic cover, camera and diagnostics controls, and two recording sessions with pause/resume. Camera and audio hardware were disabled in this smoke build.
+- Both smoke MP4 files fully decoded with FFmpeg 9.1 (1280x720 H.264 plus AAC, about 3.0s and 5.0s); these are UI smoke artifacts, not camera or hardware acceptance evidence.
+- The first 125% smoke exposed that the initial 560x440 physical size was too small; the fix sizes the window to 700x550 physical pixels from the actual 120-DPI HWND. The final smoke verifies both dimensions.
+- A native-pixel PrintWindow capture in a Per-Monitor V2 thread at 125% showed clear GDI text and controls. Other display scales and mixed-DPI moves remain untested. No Direct2D/DirectWrite renderer changes were made.
+- The smoke's default FFmpeg null-output decode emitted one equal-DTS warning. Source video packet DTS and decoded best-effort PTS were strictly increasing (153 packets/frames); stream-copy to null and `-fps_mode passthrough -f framemd5` completed without warnings. The warning was isolated to FFmpeg's default null-output frame-sync path, not the MP4's packet timeline.

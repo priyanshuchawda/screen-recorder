@@ -76,6 +76,14 @@ set(WIN_LIBS
     PowrProf
 )
 
+set(SCREEN_RECORDER_DPI_MANIFEST "${CMAKE_SOURCE_DIR}/src/app-dpi.manifest")
+function(screen_recorder_embed_dpi_manifest target_name)
+    target_link_options(${target_name} PRIVATE
+        "/MANIFESTINPUT:${SCREEN_RECORDER_DPI_MANIFEST}")
+    set_property(TARGET ${target_name} APPEND PROPERTY LINK_DEPENDS
+        "${SCREEN_RECORDER_DPI_MANIFEST}")
+endfunction()
+
 # Collect all source files by module
 file(GLOB_RECURSE UTIL_SRC    CONFIGURE_DEPENDS src/utils/*.cpp src/utils/*.h)
 file(GLOB_RECURSE CTRL_SRC    CONFIGURE_DEPENDS src/controller/*.cpp src/controller/*.h)
@@ -115,6 +123,7 @@ add_executable(ScreenRecorder WIN32
 
 target_include_directories(ScreenRecorder PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(ScreenRecorder PRIVATE screen_recorder_core)
+screen_recorder_embed_dpi_manifest(ScreenRecorder)
 
 # Local-only desktop UI smoke target. It exercises the real Win32 controls and
 # recording controller while overriding camera/audio/output settings only in
@@ -125,6 +134,7 @@ add_executable(ScreenRecorderUiSmoke WIN32 EXCLUDE_FROM_ALL
 target_include_directories(ScreenRecorderUiSmoke PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_compile_definitions(ScreenRecorderUiSmoke PRIVATE SR_LOCAL_DESKTOP_UI_SMOKE)
 target_link_libraries(ScreenRecorderUiSmoke PRIVATE screen_recorder_core)
+screen_recorder_embed_dpi_manifest(ScreenRecorderUiSmoke)
 
 # Local-only performance runner build. It is the full desktop app and core,
 # with a test-only settings-file override so matched runs never edit user INI.
@@ -134,6 +144,7 @@ add_executable(ScreenRecorderPerfTest WIN32 EXCLUDE_FROM_ALL
 target_include_directories(ScreenRecorderPerfTest PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_compile_definitions(ScreenRecorderPerfTest PRIVATE SR_LOCAL_DESKTOP_PERF_TEST)
 target_link_libraries(ScreenRecorderPerfTest PRIVATE screen_recorder_core)
+screen_recorder_embed_dpi_manifest(ScreenRecorderPerfTest)
 
 # Native Win32 driver for the isolated desktop UI smoke. It covers every
 # display with a synthetic topmost surface before launching the smoke target.
@@ -142,6 +153,7 @@ add_executable(desktop_ui_smoke EXCLUDE_FROM_ALL
 )
 target_compile_definitions(desktop_ui_smoke PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
 target_link_libraries(desktop_ui_smoke PRIVATE user32 gdi32 dwmapi)
+screen_recorder_embed_dpi_manifest(desktop_ui_smoke)
 
 # Local-only desktop runner for bounded adaptive A/V diagnostics and matched
 # motion profiling. It preserves the synthetic privacy cover and is excluded

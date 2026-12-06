@@ -559,7 +559,8 @@ bool ShowSettingsDialog(HWND parent, AppSettings& settings) {
         wc.lpszClassName = L"SRSettingsDialog";
         wc.hIcon = load_app_icon(wc.hInstance);
         wc.hIconSm = load_app_icon(wc.hInstance,
-            GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON));
+            GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem()),
+            GetSystemMetricsForDpi(SM_CYSMICON, GetDpiForSystem()));
         if (!RegisterClassExW(&wc)) {
             SR_LOG_ERROR(L"RegisterClassEx for SettingsDialog failed: %u", GetLastError());
             return false;
