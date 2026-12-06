@@ -313,7 +313,7 @@ TEST(OrphanDetectionTest, FindsOrphanedFilesInDirectory) {
     }
 
     sr::StorageManager sm;
-    sm.setOutputDirectory(tmp_dir);
+    ASSERT_TRUE(sm.setOutputDirectory(tmp_dir));
 
     auto orphans = sm.findOrphanedFiles();
     EXPECT_EQ(orphans.size(), 2u) << "Should find exactly 2 orphaned partial files";
@@ -330,7 +330,7 @@ TEST(OrphanDetectionTest, NoOrphansInCleanDirectory) {
     if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
 
     sr::StorageManager sm;
-    sm.setOutputDirectory(tmp_dir);
+    ASSERT_TRUE(sm.setOutputDirectory(tmp_dir));
 
     auto orphans = sm.findOrphanedFiles();
     EXPECT_EQ(orphans.size(), 0u) << "No orphans should be found in a clean directory";

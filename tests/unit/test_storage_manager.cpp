@@ -36,9 +36,30 @@ TEST_F(StorageManagerTest, SetCustomDirectory) {
     EXPECT_EQ(mgr.outputDirectory(), temp_dir);
 }
 
+TEST_F(StorageManagerTest, SetCustomDirectoryPreservesFilesystemErrorAndCurrentPath) {
+    StorageManager mgr;
+    const auto original_directory = mgr.outputDirectory();
+    const auto blocker_path = temp_dir + L"\\not_a_directory";
+    HANDLE blocker = CreateFileW(blocker_path.c_str(), GENERIC_WRITE, 0, nullptr,
+                                 CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    ASSERT_NE(blocker, INVALID_HANDLE_VALUE);
+    CloseHandle(blocker);
+
+    const auto result = mgr.setOutputDirectory(blocker_path + L"\\child");
+
+    ASSERT_FALSE(result);
+    EXPECT_NE(result.error().value(), 0);
+    EXPECT_EQ(mgr.outputDirectory(), original_directory);
+
+    const auto empty_path_result = mgr.setOutputDirectory(L"");
+    ASSERT_FALSE(empty_path_result);
+    EXPECT_EQ(empty_path_result.error(), std::make_error_code(std::errc::invalid_argument));
+    EXPECT_EQ(mgr.outputDirectory(), original_directory);
+}
+
 TEST_F(StorageManagerTest, GenerateUniqueFilenames) {
     StorageManager mgr;
-    mgr.setOutputDirectory(temp_dir);
+    ASSERT_TRUE(mgr.setOutputDirectory(temp_dir));
 
     std::set<std::wstring> names;
     for (int i = 0; i < 3; i++) {
@@ -59,7 +80,7 @@ TEST_F(StorageManagerTest, GenerateUniqueFilenames) {
 
 TEST_F(StorageManagerTest, FilenameFormat) {
     StorageManager mgr;
-    mgr.setOutputDirectory(temp_dir);
+    ASSERT_TRUE(mgr.setOutputDirectory(temp_dir));
     auto name = mgr.generateFilename();
 
     // Should contain ScreenRec_
@@ -93,7 +114,7 @@ TEST_F(StorageManagerTest, DiskSpaceCheck) {
 
 TEST_F(StorageManagerTest, FindOrphanedFiles) {
     StorageManager mgr;
-    mgr.setOutputDirectory(temp_dir);
+    ASSERT_TRUE(mgr.setOutputDirectory(temp_dir));
 
     // Create a dummy orphan
     auto orphan = temp_dir + L"\\test.partial.mp4";

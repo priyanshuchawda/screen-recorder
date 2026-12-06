@@ -896,7 +896,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
                 // Apply output directory
                 if (!g_settings.output_dir.empty()) {
-                    g_storage.setOutputDirectory(g_settings.output_dir);
+                    if (auto result = g_storage.setOutputDirectory(g_settings.output_dir); !result) {
+                        MessageBoxW(hwnd,
+                            L"The selected recording folder could not be created. The previous folder will remain active.",
+                            L"Screen Recorder", MB_ICONWARNING | MB_OK);
+                        g_settings.output_dir = g_storage.outputDirectory();
+                    }
                 } else {
                     g_storage.resolveDefaultDirectory();
                 }
@@ -1002,14 +1007,27 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 }
 
 // ----------------------------------------------------------------------------
-int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow)
+int WINAPI wWinMain(
+    _In_ HINSTANCE hInstance,
+    _In_opt_ HINSTANCE,
+    _In_ LPWSTR,
+    _In_ int nCmdShow)
 {
     INITCOMMONCONTROLSEX common_controls{};
     common_controls.dwSize = sizeof(common_controls);
     common_controls.dwICC = ICC_WIN95_CLASSES;
     InitCommonControlsEx(&common_controls);
 
-    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const HRESULT com_init_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (FAILED(com_init_hr)) {
+        wchar_t error_message[160]{};
+        _snwprintf_s(error_message, _countof(error_message), _TRUNCATE,
+                     L"Windows COM initialization failed (HRESULT 0x%08X).",
+                     static_cast<unsigned int>(com_init_hr));
+        MessageBoxW(nullptr, error_message, L"Screen Recorder Startup Failed",
+                    MB_OK | MB_ICONERROR);
+        return 1;
+    }
 
     if (!g_brush_bg) {
         g_brush_bg = CreateSolidBrush(kBgColor);
@@ -1047,7 +1065,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow)
     }
 #endif
     if (!g_settings.output_dir.empty()) {
-        g_storage.setOutputDirectory(g_settings.output_dir);
+        if (auto result = g_storage.setOutputDirectory(g_settings.output_dir); !result) {
+            SR_LOG_WARN(L"Configured recording folder could not be applied (error=%d); retaining the default folder",
+                        result.error().value());
+            g_settings.output_dir = g_storage.outputDirectory();
+        }
     }
     {
         ApplyEncoderProfileFromSettings();

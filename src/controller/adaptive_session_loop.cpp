@@ -82,8 +82,8 @@ void SessionController::encode_adaptive_loop() {
         .max_audio_lead_100ns = 15'000'000}); // 1.5 s, matching the live feasibility probe.
     AdaptiveAudioProgression audio_clock(kAudioReorder100ns);
     AudioTimelineMixer mixer;
-    AudioMixerLossPolicy microphone_mixer_loss_policy;
-    AudioMixerLossPolicy loopback_mixer_loss_policy;
+    auto& microphone_mixer_loss_policy = audio_mixer_loss_policies_[0];
+    auto& loopback_mixer_loss_policy = audio_mixer_loss_policies_[1];
     bool audio_loss_status_reported = false;
     bool microphone_mixer_event_reported = false;
     bool loopback_mixer_event_reported = false;

@@ -1,4 +1,5 @@
 #include "app/camera_overlay.h"
+#include "app/camera_frame_copy.h"
 #include "app/ui_theme.h"
 #include "utils/logging.h"
 
@@ -13,6 +14,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 
 namespace sr {
 
@@ -611,7 +613,13 @@ void CameraOverlay::capture_loop() {
                     continue;
                 }
 
+                if (static_cast<size_t>(w) > std::numeric_limits<size_t>::max() / 4) {
+                    continue;
+                }
                 const size_t row_bytes = static_cast<size_t>(w) * 4;
+                if (static_cast<size_t>(h) > std::numeric_limits<size_t>::max() / row_bytes) {
+                    continue;
+                }
                 const size_t tight_size = row_bytes * static_cast<size_t>(h);
                 bool copied = false;
 
@@ -621,17 +629,27 @@ void CameraOverlay::capture_loop() {
                 if (SUCCEEDED(buf.As(&buf2d)) && buf2d) {
                     BYTE* scan0 = nullptr;
                     LONG stride = 0;
-                    if (SUCCEEDED(buf2d->Lock2D(&scan0, &stride)) && scan0 && tight_size > 0) {
-                        tight_rgba.resize(tight_size);
-                        // Lock2D contract: scan0 = pointer to first scanline (top row).
-                        // stride may be negative for bottom-up DIBs — use it directly,
-                        // as scan0 + row*stride correctly walks through the image.
-                        for (UINT32 row = 0; row < h; ++row) {
-                            const BYTE* src_row = scan0 + static_cast<ptrdiff_t>(row) * static_cast<ptrdiff_t>(stride);
-                            std::memcpy(tight_rgba.data() + static_cast<size_t>(row) * row_bytes, src_row, row_bytes);
+                    if (SUCCEEDED(buf2d->Lock2D(&scan0, &stride))) {
+                        const int64_t pitch_magnitude = stride < 0
+                            ? -static_cast<int64_t>(stride)
+                            : static_cast<int64_t>(stride);
+                        const bool pitch_valid = pitch_magnitude >= static_cast<int64_t>(row_bytes) &&
+                            static_cast<size_t>(h - 1) <=
+                                static_cast<size_t>(std::numeric_limits<ptrdiff_t>::max()) /
+                                    static_cast<size_t>(pitch_magnitude);
+                        if (scan0 && tight_size > 0 && pitch_valid) {
+                            tight_rgba.resize(tight_size);
+                            // Lock2D returns the first displayed row; signed pitch
+                            // walks to each following displayed row.
+                            for (UINT32 row = 0; row < h; ++row) {
+                                const BYTE* src_row = scan0 + static_cast<ptrdiff_t>(row) *
+                                    static_cast<ptrdiff_t>(stride);
+                                std::memcpy(tight_rgba.data() + static_cast<size_t>(row) * row_bytes,
+                                            src_row, row_bytes);
+                            }
+                            copied = true;
                         }
                         buf2d->Unlock2D();
-                        copied = true;
                     }
                 }
 
@@ -640,21 +658,13 @@ void CameraOverlay::capture_loop() {
                     BYTE* data = nullptr;
                     DWORD max_len = 0, cur_len = 0;
                     if (SUCCEEDED(buf->Lock(&data, &max_len, &cur_len)) && data && cur_len > 0) {
-                        const LONG stride = (default_stride != 0) ? default_stride : static_cast<LONG>(row_bytes);
-                        const LONG abs_stride = stride < 0 ? -stride : stride;
-                        // For bottom-up (negative stride), the first byte in 'data'
-                        // is the bottom row. We need to read rows in reverse.
-                        const bool bottom_up = stride < 0;
-
-                        tight_rgba.resize(tight_size);
-                        for (UINT32 row = 0; row < h; ++row) {
-                            const UINT32 src_row_idx = bottom_up ? (h - 1 - row) : row;
-                            const BYTE* src_row = data + static_cast<size_t>(src_row_idx) * static_cast<size_t>(abs_stride);
-                            if (static_cast<DWORD>(src_row - data + row_bytes) > cur_len) break;
-                            std::memcpy(tight_rgba.data() + static_cast<size_t>(row) * row_bytes, src_row, row_bytes);
-                        }
+                        const int64_t stride = (default_stride != 0)
+                            ? static_cast<int64_t>(default_stride)
+                            : (row_bytes <= static_cast<size_t>(std::numeric_limits<LONG>::max())
+                                ? static_cast<int64_t>(row_bytes)
+                                : 0);
+                        copied = copy_camera_rgba_rows(data, cur_len, stride, w, h, tight_rgba);
                         buf->Unlock();
-                        copied = true;
                     }
                 }
 

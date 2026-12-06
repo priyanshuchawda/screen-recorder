@@ -40,7 +40,12 @@ public:
         count_ = 0;
         overwritten_ = 0;
         discarded_after_incident_ = 0;
-        first_incident_ = {};
+        first_incident_.event = {};
+        first_incident_.preceding.entries.fill(Entry{});
+        first_incident_.preceding.count = 0;
+        first_incident_.preceding.overwritten = 0;
+        first_incident_.preceding.discarded_after_incident = 0;
+        first_incident_.captured = false;
     }
 
     void record(const Entry& entry) noexcept {
@@ -57,24 +62,29 @@ public:
 
     Snapshot snapshot() const noexcept {
         Snapshot result{};
+        snapshot_into(result);
+        return result;
+    }
+
+    void snapshot_into(Snapshot& result) const noexcept {
+        result.entries.fill(Entry{});
         result.count = count_;
         result.overwritten = overwritten_;
         result.discarded_after_incident = discarded_after_incident_;
         const std::size_t first = count_ == Capacity ? next_ : 0;
         for (std::size_t i = 0; i < count_; ++i)
             result.entries[i] = entries_[(first + i) % Capacity];
-        return result;
     }
 
     bool capture_first_incident(const Entry& event) noexcept {
         if (!enabled_ || first_incident_.captured) return false;
         first_incident_.event = event;
-        first_incident_.preceding = snapshot();
+        snapshot_into(first_incident_.preceding);
         first_incident_.captured = true;
         return true;
     }
 
-    FirstIncident first_incident() const noexcept { return first_incident_; }
+    const FirstIncident& first_incident() const noexcept { return first_incident_; }
 
 private:
     std::array<Entry, Capacity> entries_{};

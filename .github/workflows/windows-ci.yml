@@ -8,22 +8,48 @@ on:
 
 jobs:
   build-and-test:
-    runs-on: windows-latest
+    # Pin the Visual Studio 2026 image while its generator and MSVC 14.52 toolset
+    # are the validated target. GitHub announced this label's deprecation in Dec 2026;
+    # migrate together with CMake's Visual Studio 2027 generator support.
+    runs-on: windows-2025-vs2026
     timeout-minutes: 20
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
-        configuration: [Debug, Release]
+        include:
+          - configuration: Debug
+            preset: windows-debug
+          - configuration: Release
+            preset: windows-release
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned CMake 4.5.1
+        shell: pwsh
+        run: |
+          $version = '4.5.1'
+          $archive = Join-Path $env:RUNNER_TEMP "cmake-$version-windows-x86_64.zip"
+          $uri = "https://github.com/Kitware/CMake/releases/download/v$version/cmake-$version-windows-x86_64.zip"
+          Invoke-WebRequest -Uri $uri -OutFile $archive
+          $actual = (Get-FileHash -Path $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          $expected = 'bfe6eadb245dc8213e0d3feea316b520cb2aae92f5667ffd76059ba6b05c430c'
+          if ($actual -ne $expected) { throw "CMake archive SHA256 mismatch: $actual" }
+          $destination = Join-Path $env:RUNNER_TEMP "cmake-$version"
+          Expand-Archive -Path $archive -DestinationPath $destination
+          "$destination\cmake-$version-windows-x86_64\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+          cmake --version
 
       - name: Configure
-        run: cmake -S . -B build -G "Visual Studio 18 2026" -A x64
+        run: cmake --preset windows-vs2026
 
       - name: Build ${{ matrix.configuration }}
-        run: cmake --build build --config ${{ matrix.configuration }} --parallel
+        run: cmake --build --preset ${{ matrix.preset }} --parallel
 
       - name: Test ${{ matrix.configuration }}
-        run: ctest --test-dir build -C ${{ matrix.configuration }} --output-on-failure -E integration_tests_NOT_BUILT
+        run: ctest --preset ${{ matrix.preset }}

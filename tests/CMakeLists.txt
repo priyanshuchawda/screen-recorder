@@ -3,7 +3,7 @@ include(FetchContent)
 FetchContent_Declare(
     googletest
     GIT_REPOSITORY https://github.com/google/googletest.git
-    GIT_TAG        v1.15.2
+    GIT_TAG        063de7e9578f82b369302001269680b4b1553359 # GoogleTest v1.18.0
 )
 
 # Prevent overriding the parent project's compiler/linker settings on Windows

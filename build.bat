@@ -1,6 +1,16 @@
 @echo off
 REM build.bat — Configure and build ScreenRecorder
-REM Uses Visual Studio 2026 generator (handles SDK paths automatically)
+REM Uses pinned CMake 4.5.1 and Visual Studio 2026 (handles SDK paths automatically)
+
+set "CMAKE_EXE=cmake"
+set "CTEST_EXE=ctest"
+if defined LOCALAPPDATA if exist "%LOCALAPPDATA%\Programs\CMake\4.5.1\bin\cmake.exe" set "CMAKE_EXE=%LOCALAPPDATA%\Programs\CMake\4.5.1\bin\cmake.exe"
+if defined LOCALAPPDATA if exist "%LOCALAPPDATA%\Programs\CMake\4.5.1\bin\ctest.exe" set "CTEST_EXE=%LOCALAPPDATA%\Programs\CMake\4.5.1\bin\ctest.exe"
+echo Using CMake: %CMAKE_EXE%
+echo Using CTest: %CTEST_EXE%
+"%CMAKE_EXE%" --version
+"%CTEST_EXE%" --version
+if errorlevel 1 exit /b 1
 
 if "%1"=="configure" goto :do_configure
 if "%1"=="build" goto :do_build
@@ -10,32 +20,30 @@ goto :do_all
 
 :do_configure
 echo === Configuring CMake (VS 2026, x64) ===
-if exist build rmdir /s /q build
-cmake -B build -G "Visual Studio 18 2026" -A x64
+"%CMAKE_EXE%" --preset windows-vs2026
 exit /b %ERRORLEVEL%
 
 :do_build
 echo === Building (Debug) ===
-cmake --build build --config Debug
+"%CMAKE_EXE%" --build --preset windows-debug
 exit /b %ERRORLEVEL%
 
 :do_test
 echo === Running Tests ===
-ctest --test-dir build -C Debug --output-on-failure
+"%CTEST_EXE%" --preset windows-debug
 exit /b %ERRORLEVEL%
 
 :do_release
 echo === Release Build ===
-cmake --build build --config Release
+"%CMAKE_EXE%" --build --preset windows-release
 exit /b %ERRORLEVEL%
 
 :do_all
 echo === Full Build ===
-if exist build rmdir /s /q build
-cmake -B build -G "Visual Studio 18 2026" -A x64
+"%CMAKE_EXE%" --preset windows-vs2026
 if %ERRORLEVEL% neq 0 (
     echo CMake configure failed!
     exit /b 1
 )
-cmake --build build --config Debug
+"%CMAKE_EXE%" --build --preset windows-debug
 exit /b %ERRORLEVEL%

@@ -1,11 +1,11 @@
 # Windows Build Notes
 
-The supported Windows build uses the Visual Studio 18 2026 x64 generator and CMake. See the [README build section](README.md#build--run) for prerequisites and the full build/package workflow.
+The supported Windows build uses C++23 with MSVC Build Tools 14.52 (compiler 19.52) and CMake 4.2 or newer. The checked-in configure preset pins the Visual Studio 2026 v145 toolset to 14.52.37025. Install the Visual Studio 2026 C++ workload and Windows 11 SDK 10.0.26100 or newer, then use the preset below. See the [README build section](README.md#build--run) for the full workflow.
 
 ```powershell
-cmake -B build -G "Visual Studio 18 2026" -A x64
-cmake --build build --config Release --target ScreenRecorder
-cpack --config build\CPackConfig.cmake -C Release
+cmake --preset windows-vs2026
+cmake --build --preset windows-release --target ScreenRecorder
+cpack --config build\cpp23-windows\CPackConfig.cmake -C Release
 ```
 
 The ZIP is generated in the repository root as `ScreenRecorder-<version>-windows-x64.zip`.
@@ -14,14 +14,14 @@ The ZIP is generated in the repository root as `ScreenRecorder-<version>-windows
 
 | Artifact | Path |
 |---|---|
-| App (Debug) | `build\Debug\ScreenRecorder.exe` |
-| App (Release) | `build\Release\ScreenRecorder.exe` |
-| Unit tests | `build\tests\Debug\unit_tests.exe` |
+| App (Debug) | `build\cpp23-windows\Debug\ScreenRecorder.exe` |
+| App (Release) | `build\cpp23-windows\Release\ScreenRecorder.exe` |
+| Unit tests | `build\cpp23-windows\tests\Debug\unit_tests.exe` |
 
 Run unit and integration tests with:
 
 ```powershell
-ctest --test-dir build -C Debug --output-on-failure
+ctest --preset windows-debug
 ```
 
 Google Test is fetched by CMake `FetchContent` during configuration.
