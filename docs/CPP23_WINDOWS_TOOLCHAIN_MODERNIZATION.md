@@ -37,7 +37,7 @@ Research used official Microsoft, Kitware, GitHub and GoogleTest documentation a
 | MSVC | Existing VS 2026 installation | Toolset directory 14.52.37025; compiler 19.52.37029.0 | Stable 14.52 LTS. Preset pins toolset version. |
 | Visual Studio generator | VS 18 / 2026 | `Visual Studio 18 2026`, x64 | Generator verified locally with pinned toolset. |
 | Windows SDK | Existing SDK | 10.0.26100.0 | Present and used locally. |
-| CMake | Installed versions varied | 4.5.1 locally and in CI; project minimum 4.2 | 4.2 is the first CMake version with this Visual Studio generator. CI downloads 4.5.1 and verifies the official archive SHA-256. |
+| CMake | Installed versions varied | 4.5.1 required by project, preset, and CI | CI downloads 4.5.1 and verifies the official archive SHA-256; the local wrapper prefers the standard per-user 4.5.1 install and selects the matching CTest. |
 | GoogleTest | v1.15.2 | v1.18.0, commit `063de7e9578f82b369302001269680b4b1553359` | Test-only dependency, pinned immutably. License remains BSD-3-Clause; no runtime dependency added. |
 | GitHub checkout action | v4 tag | v7.0.1, commit `3d3c42e5aac5ba805825da76410c181273ba90b1` | Current stable action pinned to a commit. Workflow grants only `contents: read`. |
 | Runtime APIs | Win32, WGC, D3D11/DXGI, Media Foundation, WASAPI, COM/WRL, AVRT | Retained | Native interfaces are already appropriate for this Windows-only recorder; no replacement was justified. |
@@ -63,7 +63,7 @@ GitHub announced that Visual Studio 2027 images are available and Visual Studio 
 
 | File | Change |
 | --- | --- |
-| `CMakeLists.txt` | Require CMake 4.2 for the Visual Studio 2026 generator; set required C++23 with extensions off; reject MSVC older than 19.52; include the C++ standard in build provenance. |
+| `CMakeLists.txt` | Require the validated CMake 4.5.1 toolchain; set required C++23 with extensions off; reject MSVC older than 19.52; include the C++ standard in build provenance. |
 | `CMakePresets.json` | Add Windows x64 configure/build/test presets pinning VS 2026 v145 toolset 14.52.37025. |
 | `build.bat` | Route configure/build/test through presets and stop deleting the entire generated `build` directory during ordinary configuration. |
 | `.github/workflows/windows-ci.yml` | Pin Windows runner family, CMake 4.5.1 with SHA-256 verification, checkout action by commit, read-only permissions and shared presets. |
@@ -121,6 +121,12 @@ The Release CPack ZIP was generated and inspected. It contains only `ScreenRecor
 The two remaining C6262 encode-loop warnings came from the microphone and loopback `AudioMixerLossPolicy` objects. Their bounded 5-second rings now live in `SessionController` storage, are reset at the start of each encode-thread run, and are reused by CFR or adaptive encoding. This avoids a per-recording heap allocation and removes the policy arrays from both worker stack frames without changing the loss threshold or rolling-window semantics. A regression test verifies that reset clears a latched policy and starts a fresh window.
 
 After this change, full C++23 preset builds and CTest passed Debug 517/517 (60.04 s) and Release 517/517 (45.13 s). The production-target MSVC `/analyze` Release build completed with no C6262 findings in either encode loop. Intentional bounded-queue alignment C4324 warnings remain. Analyzer output is preserved at `C:\Users\Admin\AppData\Local\ScreenRecorderBuilds\cpp23-msvc-analyze-policyheap.log`.
+
+### Follow-up: enforce the validated local CMake version
+
+A fresh shell resolved CMake 4.4.4 from PATH even though the validated 4.5.1 installation and generated build cache were present. CI already downloads CMake 4.5.1 and verifies its SHA-256; the local preset and top-level minimum previously allowed the older executable to be selected. The preset and project now require 4.5.1, and `build.bat` prefers the standard per-user 4.5.1 CMake/CTest pair. README requirements and this file's source inventory now match the enforced version. Configure and test presets reject older CMake/CTest versions instead of silently using a different toolchain.
+
+The local wrapper selected CMake 4.5.1 and CTest 4.5.1, and configure completed with Visual Studio 2026, MSVC 14.52 and Windows SDK 10.0.26100.0. Full preset builds and CTest passed Debug 517/517 (156.13 s) and Release 517/517 (52.40 s). The separate build/analyzer warnings remain the intentional bounded-queue alignment C4324 diagnostics; no C6262 encode-loop warning is present.
 
 Build/test logs are stored outside the repository under:
 `C:\Users\Admin\AppData\Local\ScreenRecorderBuilds\cpp23-postreview-logs`; analyzer build output is under `C:\Users\Admin\AppData\Local\ScreenRecorderBuilds\cpp23-msvc-analyze.log`.

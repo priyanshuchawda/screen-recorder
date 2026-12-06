@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 4.2)
+cmake_minimum_required(VERSION 4.5.1)
 project(ScreenRecorder VERSION 0.3.18 LANGUAGES CXX)
 
 if(MSVC AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 19.52)

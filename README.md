@@ -276,7 +276,7 @@ The Fedora implementation uses C++20, GTK4/libadwaita, libportal, PipeWire DMA-B
 
 - Windows 10/11 x64
 - Visual Studio 2026 (Visual Studio 18) or Build Tools 18 with the C++ workload
-- CMake 4.2 or newer
+- CMake 4.5.1 (the configure presets reject older versions)
 - MSVC Build Tools toolset 14.52.37025 (compiler 19.52) and Windows SDK 10.0.26100.0
 
 These are developer build requirements, not a statement that end users need Visual Studio to run the released package.
