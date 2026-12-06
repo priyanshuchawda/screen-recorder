@@ -550,7 +550,11 @@ bool VideoEncoder::try_init_hw(const EncoderProfile& profile,
         GUID selected_clsid{};
         WCHAR selected_clsid_text[40]{};
         const HRESULT selected_clsid_hr = activates[i]->GetGUID(MFT_TRANSFORM_CLSID_Attribute, &selected_clsid);
-        if (SUCCEEDED(selected_clsid_hr)) StringFromGUID2(selected_clsid, selected_clsid_text, _countof(selected_clsid_text));
+        if (SUCCEEDED(selected_clsid_hr)) {
+            const int selected_clsid_chars = StringFromGUID2(
+                selected_clsid, selected_clsid_text, _countof(selected_clsid_text));
+            if (selected_clsid_chars == 0) selected_clsid_text[0] = L'\0';
+        }
 #ifdef SR_LOCAL_VFR_PROBE
         active_mft_name_ = name;
         active_mft_clsid_ = selected_clsid_text;

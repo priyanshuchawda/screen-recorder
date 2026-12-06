@@ -239,13 +239,18 @@ public:
                             due.QuadPart = -static_cast<LONGLONG>((std::max)(1.0L, std::ceil(due_100ns)));
 #if defined(SR_PIPELINE_WAKE_TEST_HOOKS)
                             const bool inject_arm_failure = probe_fail_next_timer_arm_.exchange(false);
-#else
-                            constexpr bool inject_arm_failure = false;
-#endif
                             const BOOL armed = !inject_arm_failure && SetWaitableTimerEx(
                                 high_resolution_timer_, &due, 0, nullptr, nullptr, nullptr, 0);
+#else
+                            const BOOL armed = SetWaitableTimerEx(
+                                high_resolution_timer_, &due, 0, nullptr, nullptr, nullptr, 0);
+#endif
                             if (!armed) {
+#if defined(SR_PIPELINE_WAKE_TEST_HOOKS)
                                 result.wait_error = inject_arm_failure ? ERROR_INVALID_FUNCTION : GetLastError();
+#else
+                                result.wait_error = GetLastError();
+#endif
                                 high_resolution_available_ = false;
                                 high_resolution_waiter_active_ = false;
                                 result.fallback_used = true;

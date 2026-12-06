@@ -1007,14 +1007,27 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 }
 
 // ----------------------------------------------------------------------------
-int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow)
+int WINAPI wWinMain(
+    _In_ HINSTANCE hInstance,
+    _In_opt_ HINSTANCE,
+    _In_ LPWSTR,
+    _In_ int nCmdShow)
 {
     INITCOMMONCONTROLSEX common_controls{};
     common_controls.dwSize = sizeof(common_controls);
     common_controls.dwICC = ICC_WIN95_CLASSES;
     InitCommonControlsEx(&common_controls);
 
-    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const HRESULT com_init_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (FAILED(com_init_hr)) {
+        wchar_t error_message[160]{};
+        _snwprintf_s(error_message, _countof(error_message), _TRUNCATE,
+                     L"Windows COM initialization failed (HRESULT 0x%08X).",
+                     static_cast<unsigned int>(com_init_hr));
+        MessageBoxW(nullptr, error_message, L"Screen Recorder Startup Failed",
+                    MB_OK | MB_ICONERROR);
+        return 1;
+    }
 
     if (!g_brush_bg) {
         g_brush_bg = CreateSolidBrush(kBgColor);
