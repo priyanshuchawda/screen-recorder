@@ -8,6 +8,7 @@
 #include <commctrl.h>
 #include <shellapi.h>
 #include <dwmapi.h>
+#include <array>
 #include <string>
 #include <algorithm>
 #include <cwchar>
@@ -48,11 +49,19 @@
 #define ID_BTN_RESOLUTION 1012
 #define ID_BTN_CAMERA 1013
 #define ID_BTN_DIAGNOSTICS 1014
+#define ID_DIAG_LABEL_FIRST 1015
+#define ID_DIAG_VALUE_ENCODED 1021
+#define ID_DIAG_VALUE_DUPLICATES 1022
+#define ID_DIAG_VALUE_QUEUE 1023
+#define ID_DIAG_VALUE_ENCODER_AUDIO 1024
 #define ID_TIMER_UPDATE  1
 #define ID_TIMER_WARNING 2
 static constexpr UINT kIdleUiRefreshMs = 2000;
 static constexpr UINT kActiveUiRefreshMs = 500;
 static constexpr ULONGLONG kPowerProfileRefreshMs = 5000;
+static constexpr int kDiagnosticsExpandedHeightDip = 180;
+static constexpr int kDiagnosticsExpandedFooterReserveDip = 260;
+static constexpr int kDiagnosticsTileCount = 6;
 
 // Custom messages for marshalling background thread callbacks to UI thread
 #define WM_SR_STATUS  (WM_USER + 1)
@@ -80,19 +89,22 @@ static HWND g_btn_resolution = nullptr;
 static HWND g_btn_diagnostics = nullptr;
 static HWND g_lbl_status    = nullptr;
 static HWND g_lbl_time      = nullptr;
-static HWND g_lbl_fps       = nullptr;
 static HWND g_lbl_path      = nullptr;
-static HWND g_lbl_dropped   = nullptr;
 static HWND g_lbl_profile   = nullptr;
 static HWND g_lbl_title     = nullptr;
 static HWND g_tooltip       = nullptr;
+static std::array<HWND, kDiagnosticsTileCount> g_diag_labels{};
+static std::array<HWND, kDiagnosticsTileCount> g_diag_values{};
 
 static HBRUSH g_brush_bg    = nullptr;
 static HBRUSH g_brush_header = nullptr;
+static HBRUSH g_brush_diagnostics = nullptr;
+static HPEN g_pen_diagnostics = nullptr;
 static HFONT  g_font_ui     = nullptr;
 static HFONT  g_font_bold   = nullptr;
 static HFONT  g_font_title  = nullptr;
 static HFONT  g_font_metric = nullptr;
+static HFONT  g_font_diagnostic_value = nullptr;
 static HFONT  g_font_clock  = nullptr;
 static HWND   g_hot_button  = nullptr;
 static bool   g_motion_enabled = true;
@@ -305,17 +317,29 @@ static void LayoutMainWindow(HWND hwnd)
         place(g_btn_pause, x + icon_size + gap + record_width + gap, action_y, icon_size, icon_size);
     }
 
-    const int footer_reserve = g_diagnostics_expanded ? 190 : 135;
+    const int footer_reserve = g_diagnostics_expanded
+        ? kDiagnosticsExpandedFooterReserveDip : 135;
     const int footer_y = std::max(278,
         MulDiv(rc.bottom, 96, static_cast<int>(dpi ? dpi : 96)) - footer_reserve);
     place(g_lbl_path, 42, footer_y, std::max(120, width - 104), 28);
     place(g_btn_settings, width - 58, footer_y - 2, 42, 32);
     place(g_btn_resolution, 20, footer_y + 38, 92, 32);
     place(g_btn_diagnostics, 20, footer_y + 76, 150, 26);
-    place(g_lbl_fps, 20, footer_y + 106, std::max(160, width - 40), 22);
-    place(g_lbl_dropped, 20, footer_y + 132, std::max(160, width - 40), 22);
-    ShowWindow(g_lbl_fps, g_diagnostics_expanded ? SW_SHOW : SW_HIDE);
-    ShowWindow(g_lbl_dropped, g_diagnostics_expanded ? SW_SHOW : SW_HIDE);
+    const int tile_gap = 8;
+    const int tile_width = std::max(80, (width - 40 - tile_gap * 2) / 3);
+    for (int i = 0; i < kDiagnosticsTileCount; ++i) {
+        const int column = i % 3;
+        const int row = i / 3;
+        const int tile_x = 20 + column * (tile_width + tile_gap);
+        const int tile_y = footer_y + 108 + row * 72;
+        place(g_diag_labels[static_cast<size_t>(i)], tile_x + 10, tile_y + 5,
+              tile_width - 20, 20);
+        place(g_diag_values[static_cast<size_t>(i)], tile_x + 10, tile_y + 30,
+              tile_width - 20, 25);
+        const int visibility = g_diagnostics_expanded ? SW_SHOW : SW_HIDE;
+        ShowWindow(g_diag_labels[static_cast<size_t>(i)], visibility);
+        ShowWindow(g_diag_values[static_cast<size_t>(i)], visibility);
+    }
 
     InvalidateRect(hwnd, nullptr, FALSE);
 }
@@ -438,24 +462,25 @@ void UpdateUI()
         display_state == sr::SessionState::Paused ||
         display_state == sr::SessionState::Stopping) {
         auto ts = g_controller.telemetry_snapshot();
-        wchar_t fps_buf[120];
-        _snwprintf_s(fps_buf, _countof(fps_buf), _TRUNCATE,
-            L"Cap:%u  Enc:%u  Drop:%u (Q:%u)  Queue:%u  Enc:%s%s",
-            ts.frames_captured, ts.frames_encoded, ts.frames_dropped,
-            ts.queue_drops, ts.frames_backlogged,
-            ts.encoder_mode_label(),
-            ts.power_source == sr::PowerSource::Battery ? L"  Battery" :
-            (ts.power_source == sr::PowerSource::Unknown ? L"  Power unknown" : L""));
-        SetWindowTextIfChanged(g_lbl_fps, fps_buf);
-
-        wchar_t drp_buf[64];
-        _snwprintf_s(drp_buf, _countof(drp_buf), _TRUNCATE,
-            L"Dup:%u  AudioPkts:%u",
-            ts.dup_frames, ts.audio_packets);
-        SetWindowTextIfChanged(g_lbl_dropped, drp_buf);
+        wchar_t values[kDiagnosticsTileCount][80]{};
+        _snwprintf_s(values[0], _countof(values[0]), _TRUNCATE, L"%u", ts.frames_captured);
+        _snwprintf_s(values[1], _countof(values[1]), _TRUNCATE, L"%u", ts.frames_encoded);
+        _snwprintf_s(values[2], _countof(values[2]), _TRUNCATE, L"%u", ts.frames_dropped);
+        _snwprintf_s(values[3], _countof(values[3]), _TRUNCATE, L"%u", ts.dup_frames);
+        _snwprintf_s(values[4], _countof(values[4]), _TRUNCATE,
+            L"%u pend / %u lost", ts.frames_backlogged, ts.queue_drops);
+        _snwprintf_s(values[5], _countof(values[5]), _TRUNCATE,
+            L"%s  ·  %u audio", ts.encoder_mode_label(), ts.audio_packets);
+        for (int i = 0; i < kDiagnosticsTileCount; ++i) {
+            SetWindowTextIfChanged(g_diag_values[static_cast<size_t>(i)], values[i]);
+        }
     } else {
-        SetWindowTextIfChanged(g_lbl_fps,     L"Cap:0  Enc:0  Drop:0  Queue:0");
-        SetWindowTextIfChanged(g_lbl_dropped, L"Dup:0  AudioPkts:0");
+        constexpr const wchar_t* values[kDiagnosticsTileCount]{
+            L"0", L"0", L"0", L"0", L"0 pend / 0 lost", L"Not active"
+        };
+        for (int i = 0; i < kDiagnosticsTileCount; ++i) {
+            SetWindowTextIfChanged(g_diag_values[static_cast<size_t>(i)], values[i]);
+        }
     }
 
     // Output path
@@ -475,6 +500,7 @@ void UpdateUI()
 static void ApplyUIFont(HWND hwnd) {
     if (!g_font_ui || !g_font_bold) return;
     HFONT metric_font = g_font_metric ? g_font_metric : g_font_ui;
+    HFONT diagnostic_font = g_font_diagnostic_value ? g_font_diagnostic_value : metric_font;
     SendMessageW(hwnd, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
     if (g_btn_start)    SendMessageW(g_btn_start,    WM_SETFONT, reinterpret_cast<WPARAM>(g_font_bold), TRUE);
     if (g_btn_stop)     SendMessageW(g_btn_stop,     WM_SETFONT, reinterpret_cast<WPARAM>(g_font_bold), TRUE);
@@ -486,10 +512,16 @@ static void ApplyUIFont(HWND hwnd) {
     if (g_btn_diagnostics) SendMessageW(g_btn_diagnostics, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
     if (g_lbl_status)   SendMessageW(g_lbl_status,   WM_SETFONT, reinterpret_cast<WPARAM>(g_font_bold), TRUE);
     if (g_lbl_time)     SendMessageW(g_lbl_time,     WM_SETFONT, reinterpret_cast<WPARAM>(g_font_clock ? g_font_clock : metric_font), TRUE);
-    if (g_lbl_fps)      SendMessageW(g_lbl_fps,      WM_SETFONT, reinterpret_cast<WPARAM>(metric_font), TRUE);
     if (g_lbl_path)     SendMessageW(g_lbl_path,     WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
-    if (g_lbl_dropped)  SendMessageW(g_lbl_dropped,  WM_SETFONT, reinterpret_cast<WPARAM>(metric_font), TRUE);
     if (g_lbl_profile)  SendMessageW(g_lbl_profile,  WM_SETFONT, reinterpret_cast<WPARAM>(metric_font), TRUE);
+    for (size_t i = 0; i < g_diag_labels.size(); ++i) {
+        if (g_diag_labels[i])
+            SendMessageW(g_diag_labels[i], WM_SETFONT,
+                         reinterpret_cast<WPARAM>(g_font_ui), TRUE);
+        if (g_diag_values[i])
+            SendMessageW(g_diag_values[i], WM_SETFONT,
+                         reinterpret_cast<WPARAM>(diagnostic_font), TRUE);
+    }
 }
 
 static void RebuildFonts(HWND hwnd)
@@ -506,12 +538,14 @@ static void RebuildFonts(HWND hwnd)
     HFONT bold = make(18, FW_SEMIBOLD, L"Segoe UI");
     HFONT title = make(20, FW_SEMIBOLD, L"Segoe UI");
     HFONT metric = make(16, FW_SEMIBOLD, L"Cascadia Mono", FIXED_PITCH | FF_MODERN);
+    HFONT diagnostic_value = make(14, FW_SEMIBOLD, L"Cascadia Mono", FIXED_PITCH | FF_MODERN);
     HFONT clock = make(34, FW_SEMIBOLD, L"Segoe UI");
-    if (!ui || !bold || !title || !metric || !clock) {
+    if (!ui || !bold || !title || !metric || !diagnostic_value || !clock) {
         if (ui) DeleteObject(ui);
         if (bold) DeleteObject(bold);
         if (title) DeleteObject(title);
         if (metric) DeleteObject(metric);
+        if (diagnostic_value) DeleteObject(diagnostic_value);
         if (clock) DeleteObject(clock);
         return;
     }
@@ -519,11 +553,13 @@ static void RebuildFonts(HWND hwnd)
     if (g_font_bold) DeleteObject(g_font_bold);
     if (g_font_title) DeleteObject(g_font_title);
     if (g_font_metric) DeleteObject(g_font_metric);
+    if (g_font_diagnostic_value) DeleteObject(g_font_diagnostic_value);
     if (g_font_clock) DeleteObject(g_font_clock);
     g_font_ui = ui;
     g_font_bold = bold;
     g_font_title = title;
     g_font_metric = metric;
+    g_font_diagnostic_value = diagnostic_value;
     g_font_clock = clock;
     ApplyUIFont(hwnd);
 }
@@ -853,6 +889,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
     case WM_CREATE: {
         g_motion_enabled = IsClientAreaAnimationEnabled();
+        g_brush_diagnostics = CreateSolidBrush(sr::ui::kSurface);
+        g_pen_diagnostics = CreatePen(PS_SOLID, 1, sr::ui::kBorder);
         int y = 14;
         RebuildFonts(hwnd);
 
@@ -872,16 +910,30 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         g_lbl_time = CreateWindowW(L"STATIC", L"00:00:00", WS_VISIBLE | WS_CHILD | SS_CENTER,
                      78, y, 120, 20, hwnd, (HMENU)ID_LABEL_TIME, nullptr, nullptr);
 
-        y += 28;
-        g_lbl_fps = CreateWindowW(L"STATIC", L"Captured:0  Encoded:0",
-                    WS_VISIBLE | WS_CHILD,
-                    12, y, 700, 20, hwnd, (HMENU)ID_LABEL_FPS, nullptr, nullptr);
-
-        y += 24;
-        g_lbl_dropped = CreateWindowW(L"STATIC", L"Dropped: 0",
-                        WS_VISIBLE | WS_CHILD,
-                        12, y, 360, 20, hwnd, (HMENU)ID_LABEL_DROPPED, nullptr, nullptr);
-
+        constexpr const wchar_t* diagnostic_titles[kDiagnosticsTileCount]{
+            L"Captured frames", L"Encoded frames", L"Dropped frames",
+            L"Duplicate frames", L"Writer queue", L"Encoder / audio"
+        };
+        constexpr int diagnostic_label_ids[kDiagnosticsTileCount]{
+            ID_DIAG_LABEL_FIRST, ID_DIAG_LABEL_FIRST + 1, ID_DIAG_LABEL_FIRST + 2,
+            ID_DIAG_LABEL_FIRST + 3, ID_DIAG_LABEL_FIRST + 4, ID_DIAG_LABEL_FIRST + 5
+        };
+        constexpr int diagnostic_value_ids[kDiagnosticsTileCount]{
+            ID_LABEL_FPS, ID_DIAG_VALUE_ENCODED, ID_LABEL_DROPPED,
+            ID_DIAG_VALUE_DUPLICATES, ID_DIAG_VALUE_QUEUE, ID_DIAG_VALUE_ENCODER_AUDIO
+        };
+        for (int i = 0; i < kDiagnosticsTileCount; ++i) {
+            g_diag_labels[static_cast<size_t>(i)] = CreateWindowW(
+                L"STATIC", diagnostic_titles[i], WS_CHILD | SS_LEFT | SS_CENTERIMAGE,
+                0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(diagnostic_label_ids[i])),
+                nullptr, nullptr);
+            g_diag_values[static_cast<size_t>(i)] = CreateWindowW(
+                L"STATIC", L"0", WS_CHILD | SS_LEFT | SS_CENTERIMAGE | SS_PATHELLIPSIS,
+                0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(diagnostic_value_ids[i])),
+                nullptr, nullptr);
+        }
         y += 30;
         g_lbl_path = CreateWindowW(L"STATIC", g_storage.outputDirectory().c_str(),
                      WS_VISIBLE | WS_CHILD | SS_PATHELLIPSIS | SS_NOTIFY,
@@ -1003,13 +1055,33 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                           MulDiv(42, ui_scale, 96), MulDiv(33, ui_scale, 96)};
         sr::ui::draw_icon(hdc, product_icon, sr::ui::IconGlyph::Camera,
                           sr::ui::kAccentHot, false);
-        const int footer_reserve = g_diagnostics_expanded ? 190 : 135;
+        const int footer_reserve = g_diagnostics_expanded
+            ? kDiagnosticsExpandedFooterReserveDip : 135;
         const int footer_y = std::max(278,
             MulDiv(rc.bottom, 96, ui_scale) - footer_reserve);
         RECT folder_icon{MulDiv(18, ui_scale, 96), MulDiv(footer_y + 2, ui_scale, 96),
                          MulDiv(38, ui_scale, 96), MulDiv(footer_y + 22, ui_scale, 96)};
         sr::ui::draw_icon(hdc, folder_icon, sr::ui::IconGlyph::Folder,
                           sr::ui::kTextMuted, false);
+
+        if (g_diagnostics_expanded && g_brush_diagnostics && g_pen_diagnostics) {
+            const int width_dip = MulDiv(rc.right, 96, ui_scale);
+            const int gap = 8;
+            const int tile_width = std::max(80, (width_dip - 40 - gap * 2) / 3);
+            const auto old_brush = SelectObject(hdc, g_brush_diagnostics);
+            const auto old_pen = SelectObject(hdc, g_pen_diagnostics);
+            for (int i = 0; i < kDiagnosticsTileCount; ++i) {
+                const int column = i % 3;
+                const int row = i / 3;
+                const int x = 20 + column * (tile_width + gap);
+                const int y = footer_y + 108 + row * 72;
+                RoundRect(hdc, MulDiv(x, ui_scale, 96), MulDiv(y, ui_scale, 96),
+                    MulDiv(x + tile_width, ui_scale, 96), MulDiv(y + 64, ui_scale, 96),
+                    MulDiv(8, ui_scale, 96), MulDiv(8, ui_scale, 96));
+            }
+            SelectObject(hdc, old_brush);
+            SelectObject(hdc, old_pen);
+        }
 
         RECT accent{0, 0, MulDiv(3, ui_scale, 96), header_height};
         const auto state = g_controller.state();
@@ -1041,6 +1113,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             SetTextColor(hdc, sr::ui::kTextStrong);
             return reinterpret_cast<INT_PTR>(g_brush_header);
         } else {
+            for (size_t i = 0; i < g_diag_labels.size(); ++i) {
+                if (child == g_diag_labels[i]) {
+                    SetTextColor(hdc, sr::ui::kTextMuted);
+                    return reinterpret_cast<INT_PTR>(g_brush_diagnostics);
+                }
+                if (child == g_diag_values[i]) {
+                    SetTextColor(hdc, sr::ui::kTextStrong);
+                    return reinterpret_cast<INT_PTR>(g_brush_diagnostics);
+                }
+            }
             SetTextColor(hdc, kTextColor);
         }
         return reinterpret_cast<INT_PTR>(g_brush_bg);
@@ -1085,7 +1167,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             const UINT dpi = GetDpiForWindow(hwnd);
             const int scale = static_cast<int>(dpi ? dpi : 96);
             mmi->ptMinTrackSize.x = MulDiv(480, scale, 96);
-            mmi->ptMinTrackSize.y = MulDiv(400, scale, 96);
+            mmi->ptMinTrackSize.y = MulDiv(
+                g_diagnostics_expanded ? 560 : 400, scale, 96);
         }
         return 0;
     }
@@ -1283,7 +1366,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             RECT window{};
             if (GetWindowRect(hwnd, &window)) {
                 const UINT dpi = GetDpiForWindow(hwnd);
-                const int delta = MulDiv(64, static_cast<int>(dpi ? dpi : 96), 96);
+                const int delta = MulDiv(kDiagnosticsExpandedHeightDip,
+                                         static_cast<int>(dpi ? dpi : 96), 96);
                 SetWindowPos(hwnd, nullptr, 0, 0,
                     window.right - window.left,
                     window.bottom - window.top + (g_diagnostics_expanded ? delta : -delta),
@@ -1393,6 +1477,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             DeleteObject(g_font_metric);
             g_font_metric = nullptr;
         }
+        if (g_font_diagnostic_value) {
+            DeleteObject(g_font_diagnostic_value);
+            g_font_diagnostic_value = nullptr;
+        }
         if (g_font_clock) {
             DeleteObject(g_font_clock);
             g_font_clock = nullptr;
@@ -1400,6 +1488,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         if (g_brush_header) {
             DeleteObject(g_brush_header);
             g_brush_header = nullptr;
+        }
+        if (g_brush_diagnostics) {
+            DeleteObject(g_brush_diagnostics);
+            g_brush_diagnostics = nullptr;
+        }
+        if (g_pen_diagnostics) {
+            DeleteObject(g_pen_diagnostics);
+            g_pen_diagnostics = nullptr;
         }
         if (g_brush_bg) {
             DeleteObject(g_brush_bg);
