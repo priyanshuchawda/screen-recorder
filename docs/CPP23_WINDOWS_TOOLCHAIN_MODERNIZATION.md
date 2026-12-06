@@ -96,6 +96,16 @@ After the storage API change, the checked-in presets were rebuilt and retested: 
 
 The camera-buffer correction was then validated with full builds and full CTest runs: Debug passed 514/514 in 57.13 s and Release passed 514/514 in 45.13 s. The four additional tests are the new camera-buffer helper cases. The Release executable sizes measured in the external build directories were 803,840 bytes for the C++20 baseline and 804,352 bytes for the C++23 build. This 512-byte difference is not treated as a language-mode effect: the builds came from different commits and embed build provenance. No CPU/GPU/power benchmark was run because recording hot paths were otherwise not changed. Physical webcam, audio, and long-duration validation remain separate acceptance work.
 
+### Follow-up: bounded audio-policy storage and diagnostic stack use
+
+After the camera correction, a further review of the `/analyze` findings found that each `AudioMixerLossPolicy` contained 5,001 64-bit millisecond buckets even though each bucket only needs to count up to the 48,000-frame stop threshold. Buckets now use a saturating `uint16_t` count while the rolling aggregate remains 64-bit and exact. This reduces one policy object from 40,040 bytes to below 16 KiB; a regression test enforces that bound and existing threshold/window behavior tests remain enabled.
+
+The same review removed large value copies of the 256-entry controller incident history from recording threads. `snapshot_into()` fills caller-owned storage, first-incident access returns a reference under the existing producer-quiescence contract, and stop-time export allocates its snapshot outside the thread stack. This preserves the chronological snapshot and incident accounting. An additional equivalence test checks caller-owned and value-returned snapshots.
+
+After these changes, the complete checked-in Debug and Release presets each passed 516/516 tests (Debug 66.07 s, Release 50.27 s). The dedicated MSVC `/analyze` Release build completed. It no longer reports the previous 53 KiB history-copy warnings or the 117,168-byte stop-export frame. Remaining C6262 findings are 25,788 bytes in `encode_adaptive_loop` and 24,332 bytes in `encode_loop`; these are retained as bounded worker stack use, not claimed as eliminated. The build continues to report C4324 for intentionally cache-line-aligned bounded queues and other pre-existing findings. Full build output is preserved at `C:\Users\Admin\AppData\Local\ScreenRecorderBuilds\cpp23-msvc-analyze-stackfix2.log`.
+
+The latest test count is 516/516 in both configurations. This follow-up does not establish hardware recording performance or battery improvements; the microphone/camera hardware acceptance and controlled power-transition benchmarks remain pending.
+
 Build/test logs are stored outside the repository under:
 `C:\Users\Admin\AppData\Local\ScreenRecorderBuilds\cpp23-postreview-logs`; analyzer build output is under `C:\Users\Admin\AppData\Local\ScreenRecorderBuilds\cpp23-msvc-analyze.log`.
 

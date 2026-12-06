@@ -835,6 +835,10 @@ TEST(AudioMixerLossPolicyTest, IsolatedPacketLossDoesNotRequireStop) {
     EXPECT_FALSE(policy.latched());
 }
 
+TEST(AudioMixerLossPolicyTest, UsesBoundedStorageSuitableForTheEncodeThreadStack) {
+    EXPECT_LT(sizeof(sr::AudioMixerLossPolicy), 16u * 1024u);
+}
+
 TEST(AudioMixerLossPolicyTest, PersistentLossWithinWindowRequiresStop) {
     sr::AudioMixerLossPolicy policy;
     for (uint64_t i = 0; i < 99; ++i) {

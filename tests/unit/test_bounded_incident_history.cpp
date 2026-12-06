@@ -33,6 +33,26 @@ TEST(BoundedIncidentHistory, WraparoundSnapshotIsChronologicalAndCountsOverwrite
     EXPECT_EQ(snapshot.entries[0].media_pts_100ns, 202);
 }
 
+TEST(BoundedIncidentHistory, SnapshotIntoMatchesValueSnapshot) {
+    sr::BoundedIncidentHistory<TraceEvent, 3> history(true);
+    history.record({1, 1001, 101});
+    history.record({2, 2002, 202});
+    history.record({3, 3003, 303});
+    history.record({4, 4004, 404});
+
+    sr::BoundedIncidentHistory<TraceEvent, 3>::Snapshot output{};
+    history.snapshot_into(output);
+    const auto value = history.snapshot();
+
+    ASSERT_EQ(output.count, value.count);
+    EXPECT_EQ(output.overwritten, value.overwritten);
+    EXPECT_EQ(output.discarded_after_incident, value.discarded_after_incident);
+    for (std::size_t i = 0; i < output.count; ++i) {
+        EXPECT_EQ(output.entries[i].sequence, value.entries[i].sequence);
+        EXPECT_EQ(output.entries[i].qpc_ticks, value.entries[i].qpc_ticks);
+    }
+}
+
 TEST(BoundedIncidentHistory, PreservesTheFirstIncidentAndItsPrecedingHistory) {
     sr::BoundedIncidentHistory<TraceEvent, 4> history(true);
     history.record({10, 10000, 100});

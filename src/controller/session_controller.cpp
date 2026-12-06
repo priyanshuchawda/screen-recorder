@@ -27,6 +27,7 @@
 #include <array>
 #include <limits>
 #include <system_error>
+#include <memory>
 #include <dxgi1_4.h>
 #include <psapi.h>
 
@@ -709,13 +710,14 @@ bool SessionController::stop() {
     const auto export_incident_trace = [this]() noexcept {
       try {
         if (!incident_history_.enabled()) return;
-        const auto controller_recent = incident_history_.snapshot();
-        const auto first_incident = incident_history_.first_incident();
+        const auto& first_incident = incident_history_.first_incident();
+        auto controller_recent = std::make_unique<decltype(incident_history_)::Snapshot>();
+        incident_history_.snapshot_into(*controller_recent);
         const auto microphone_incidents = audio_->incident_trace_snapshot();
         const auto loopback_incidents = loopback_audio_->incident_trace_snapshot();
         std::vector<std::string> records;
         records.reserve((first_incident.captured ? first_incident.preceding.count + 1
-                                                 : controller_recent.count) +
+                                                 : controller_recent->count) +
                         microphone_incidents.count + loopback_incidents.count);
         const auto append_controller = [&records](const ControllerIncidentEvent& event) {
             const char* kind = event.kind == ControllerIncidentEventKind::Iteration ? "iteration" :
@@ -762,8 +764,8 @@ bool SessionController::stop() {
                 append_controller(first_incident.preceding.entries[i]);
             append_controller(first_incident.event);
         } else {
-            for (size_t i = 0; i < controller_recent.count; ++i)
-                append_controller(controller_recent.entries[i]);
+            for (size_t i = 0; i < controller_recent->count; ++i)
+                append_controller(controller_recent->entries[i]);
         }
         const auto append_audio = [&records](const AudioDiscontinuityEvent& event) {
             records.push_back(std::string("{\"type\":\"audio_discontinuity\",\"source\":\"") +
@@ -789,10 +791,10 @@ bool SessionController::stop() {
 
         const uint64_t exported_history_overwrites = first_incident.captured
             ? first_incident.preceding.overwritten
-            : controller_recent.overwritten;
+            : controller_recent->overwritten;
         const uint64_t overwritten = exported_history_overwrites +
             microphone_incidents.overwritten + loopback_incidents.overwritten;
-        const uint64_t discarded = controller_recent.discarded_after_incident +
+        const uint64_t discarded = controller_recent->discarded_after_incident +
             first_incident.preceding.discarded_after_incident +
             microphone_incidents.discarded_after_incident +
             loopback_incidents.discarded_after_incident;

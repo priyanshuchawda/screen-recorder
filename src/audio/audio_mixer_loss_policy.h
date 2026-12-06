@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 namespace sr {
 
@@ -15,6 +16,7 @@ public:
     static constexpr uint64_t kWindowMs = 5'000;
     static constexpr uint64_t kStopLostFrames = 48'000;
     static constexpr size_t kBucketCount = kWindowMs + 1;
+    static_assert(kStopLostFrames <= std::numeric_limits<uint16_t>::max());
 
     bool record(uint64_t now_ms, uint64_t lost_frames) noexcept {
         if (latched_) return true;
@@ -28,7 +30,11 @@ public:
         }
         advance(current_bucket);
         const size_t index = static_cast<size_t>(current_bucket % kBucketCount);
-        buckets_[index] = saturating_add(buckets_[index], lost_frames);
+        const uint64_t bucket_total = buckets_[index];
+        const uint64_t bounded_bucket_total = lost_frames >= kStopLostFrames - bucket_total
+            ? kStopLostFrames
+            : bucket_total + lost_frames;
+        buckets_[index] = static_cast<uint16_t>(bounded_bucket_total);
         recent_lost_frames_ = saturating_add(recent_lost_frames_, lost_frames);
         latched_ = recent_lost_frames_ >= kStopLostFrames;
         return latched_;
@@ -72,7 +78,9 @@ private:
         current_bucket_ = current_bucket;
     }
 
-    std::array<uint64_t, kBucketCount> buckets_{};
+    // Each bucket only needs to retain the stop threshold: reaching that
+    // threshold latches the policy before the bucket can be expired.
+    std::array<uint16_t, kBucketCount> buckets_{};
     uint64_t current_bucket_ = 0;
     uint64_t oldest_bucket_ = 0;
     uint64_t recent_lost_frames_ = 0;
