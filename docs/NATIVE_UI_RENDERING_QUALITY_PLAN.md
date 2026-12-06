@@ -1,6 +1,6 @@
 # Native UI Rendering Quality Plan
 
-- **Status:** DPI-awareness implementation in progress; GDI retained for measured comparison
+- **Status:** DPI implementation and 125% comparison complete; broader display/hardware validation pending
 - **Audit date:** 2026-12-06
 - **Audited UI source:** `8c8b72d` (`feat/native-ui-modernization`), integrated on the C++23 baseline `43ae668`
 - **Scope:** Windows UI sharpness, DPI correctness, text and shape rendering. The recording pipeline is out of scope.
@@ -92,11 +92,11 @@ Keep a renderer only when it visibly improves the same target scenario and passe
 - **Resource impact:** compare CPU, private memory, GDI object count, UI GPU activity, startup, and idle behavior before/after. Proposed budgets such as +0.5 percentage points CPU and +10 MiB UI-only memory are starting targets, not measured facts or pass criteria until a repeatable baseline and noise range are recorded.
 - **Recording regression:** after the UI-only checks pass, run matched short recording checks and compare frame deadlines, encoder/writer results, decode, and A/V behavior. Do not use a UI rendering change to alter recorder scheduling or power policy.
 
-## 5. Current status and next smallest task
+## 5. Current status and remaining acceptance
 
 The app and smoke executable embed the DPI manifest. Debug and Release regression suites passed at 531/531 each; the Release desktop UI smoke passed, verified the main HWND as Per-Monitor V2, and completed two synthetic start/pause/resume/stop sessions. Both generated MP4s passed FFmpeg full decode. The test helper also needs Per-Monitor V2 so its virtual-desktop cover uses physical coordinates.
 
-The available display reports 120 DPI (125%) through the recorder HWND. The next useful UI check is a native-resolution capture at another scale or across mixed-DPI monitors, including move-between-monitor behavior. Do not change display settings remotely. If the UI remains crisp at those scales, keep GDI. If text or geometry shows a measured problem, run the small DirectWrite or Direct2D A/B prototype described above. No renderer migration or graphics dependency has been added.
+The available display reports 120 DPI (125%) through the recorder HWND. The implementation and GDI comparison are complete for this display. No further local software-only check can establish rendering at 100%, 150%, 175%, or 200%, or behavior while moving between monitors with different scales. Do not change display settings remotely. On another available scale, capture the same window at native resolution and check layout, hit targets, saved geometry, and rendering. Keep GDI if it remains crisp; prototype DirectWrite or Direct2D only if that comparison reveals a specific defect. No renderer migration or graphics dependency has been added.
 
 ## 6. Official references
 
@@ -130,3 +130,11 @@ The available display reports 120 DPI (125%) through the recorder HWND. The next
 - The first 125% smoke exposed that the initial 560x440 physical size was too small; the fix sizes the window to 700x550 physical pixels from the actual 120-DPI HWND. The final smoke verifies both dimensions.
 - A native-pixel PrintWindow capture in a Per-Monitor V2 thread at 125% showed clear GDI text and controls. Other display scales and mixed-DPI moves remain untested. No Direct2D/DirectWrite renderer changes were made.
 - The smoke's default FFmpeg null-output decode emitted one equal-DTS warning. Source video packet DTS and decoded best-effort PTS were strictly increasing (153 packets/frames); stream-copy to null and `-fps_mode passthrough -f framemd5` completed without warnings. The warning was isolated to FFmpeg's default null-output frame-sync path, not the MP4's packet timeline.
+
+### 2026-12-06 — final Debug/Release verification
+
+- Re-ran Debug and Release CTest on the pushed UI branch tip `af514777cbd8a526fbdead4a26b8a2bc4fd9d397`: 531/531 passed in each configuration.
+- The Release UI smoke and both output decodes passed on the same source revision. The smoke build intentionally disabled physical camera and audio capture.
+- Updated the existing desktop shortcut to the branch's Release executable. The previous executable was not overwritten and remains available at its original path.
+- No Direct2D or DirectWrite code was introduced: the native-pixel GDI capture was sharp at the tested 125% scale, so there was no measured defect to justify adding a second renderer.
+- Physical webcam/audio acceptance and the remaining scale/mixed-monitor matrix are still pending; no hardware validation is claimed.

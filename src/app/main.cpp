@@ -275,9 +275,9 @@ static void LayoutMainWindow(HWND hwnd)
     RECT rc{};
     if (!hwnd || !GetClientRect(hwnd, &rc)) return;
 
-    // Keep the recording controls centered as the window is resized. Values
-    // are logical 96-DPI pixels; this is the first step toward a fully DPI
-    // aware layout without changing any capture or recording timing.
+    // Keep the recording controls centered as the window is resized. Layout
+    // constants are logical 96-DPI pixels and are converted using this HWND's
+    // current DPI; capture and recording timing are independent of UI scaling.
     const UINT dpi = GetDpiForWindow(hwnd);
     const auto px = [dpi](int value) { return MulDiv(value, static_cast<int>(dpi ? dpi : 96), 96); };
     const int width = MulDiv(rc.right, 96, static_cast<int>(dpi ? dpi : 96));
