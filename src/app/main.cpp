@@ -30,6 +30,9 @@
 #include "app/recovery_actions.h"
 #include "app/stop_flow.h"
 #include "app/ui_theme.h"
+#ifdef SR_UI_D2D_STATUS_PILOT
+#include "app/d2d_status_pill.h"
+#endif
 
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "dwmapi.lib")
@@ -848,6 +851,13 @@ static void DrawStatusPill(HDC hdc, const RECT& bounds, sr::SessionState state,
         sr::ui::status_pulse_color(tone, pulse_on, g_motion_enabled);
 
     const wchar_t* text_label = label ? label : L"";
+#ifdef SR_UI_D2D_STATUS_PILOT
+    if (sr::ui::draw_status_pill_d2d(
+            hdc, bounds, dpi, text_label, visual.fill, visual.border, accent,
+            visual.text)) {
+        return;
+    }
+#endif
     const HGDIOBJ old_font = g_font_bold
         ? SelectObject(hdc, g_font_bold) : nullptr;
     SIZE text_extent{};

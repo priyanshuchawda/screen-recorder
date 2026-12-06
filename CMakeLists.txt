@@ -130,10 +130,11 @@ screen_recorder_embed_dpi_manifest(ScreenRecorder)
 # this process; it is excluded from normal builds and never writes user config.
 add_executable(ScreenRecorderUiSmoke WIN32 EXCLUDE_FROM_ALL
     ${APP_SRC}
+    src/app/d2d_status_pill.cpp
 )
 target_include_directories(ScreenRecorderUiSmoke PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_compile_definitions(ScreenRecorderUiSmoke PRIVATE SR_LOCAL_DESKTOP_UI_SMOKE)
-target_link_libraries(ScreenRecorderUiSmoke PRIVATE screen_recorder_core)
+target_compile_definitions(ScreenRecorderUiSmoke PRIVATE SR_LOCAL_DESKTOP_UI_SMOKE SR_UI_D2D_STATUS_PILOT)
+target_link_libraries(ScreenRecorderUiSmoke PRIVATE screen_recorder_core d2d1 dwrite)
 screen_recorder_embed_dpi_manifest(ScreenRecorderUiSmoke)
 
 # Local-only performance runner build. It is the full desktop app and core,
