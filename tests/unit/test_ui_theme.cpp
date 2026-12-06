@@ -132,6 +132,18 @@ TEST(UiThemeTest, StatusVisualKeepsIdleQuiet) {
     EXPECT_FALSE(idle.animated);
 }
 
+TEST(UiThemeTest, StatusPillUsesContentWidthAndClampsLongLabels) {
+    EXPECT_EQ(sr::ui::status_pill_width_dip(0, 240),
+              sr::ui::kStatusPillMinimumWidthDip);
+    EXPECT_EQ(sr::ui::status_pill_width_dip(30, 240),
+              sr::ui::kStatusPillMinimumWidthDip);
+    EXPECT_EQ(sr::ui::status_pill_width_dip(60, 240),
+              60 + sr::ui::kStatusPillHorizontalChromeDip);
+    EXPECT_EQ(sr::ui::status_pill_width_dip(220, 240), 240);
+    EXPECT_EQ(sr::ui::status_pill_width_dip(30, 60), 60);
+    EXPECT_EQ(sr::ui::status_pill_width_dip(30, 0), 0);
+}
+
 TEST(UiThemeTest, StatusVisualAnimatesRecordingOnlyWhenMotionAllowed) {
     const auto motion =
         sr::ui::status_visual(sr::ui::StatusTone::Recording, true);

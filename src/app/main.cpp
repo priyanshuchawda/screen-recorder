@@ -847,7 +847,27 @@ static void DrawStatusPill(HDC hdc, const RECT& bounds, sr::SessionState state,
     const COLORREF accent =
         sr::ui::status_pulse_color(tone, pulse_on, g_motion_enabled);
 
-    RECT pill = bounds;
+    const wchar_t* text_label = label ? label : L"";
+    const HGDIOBJ old_font = g_font_bold
+        ? SelectObject(hdc, g_font_bold) : nullptr;
+    SIZE text_extent{};
+    const int text_length = lstrlenW(text_label);
+    if (text_length > 0) {
+        GetTextExtentPoint32W(hdc, text_label, text_length, &text_extent);
+    }
+
+    const int available_width_px = std::max(
+        0, static_cast<int>(bounds.right - bounds.left));
+    const int available_width_dip = MulDiv(available_width_px, 96, scale);
+    const int text_width_dip = MulDiv(
+        std::max(0, static_cast<int>(text_extent.cx)), 96, scale);
+    const int pill_width_dip = sr::ui::status_pill_width_dip(
+        text_width_dip, available_width_dip);
+    const int pill_width_px = std::min(available_width_px, px(pill_width_dip));
+    RECT pill{bounds.left + (available_width_px - pill_width_px) / 2,
+              bounds.top,
+              bounds.left + (available_width_px + pill_width_px) / 2,
+              bounds.bottom};
 
     HBRUSH fill_brush = CreateSolidBrush(visual.fill);
     HPEN border_pen = CreatePen(PS_SOLID, 1, visual.border);
@@ -877,8 +897,9 @@ static void DrawStatusPill(HDC hdc, const RECT& bounds, sr::SessionState state,
     SetBkMode(hdc, TRANSPARENT);
     SetTextColor(hdc, visual.text);
     RECT text{dot.right + px(6), pill.top, pill.right - px(8), pill.bottom};
-    DrawTextW(hdc, label ? label : L"", -1, &text,
+    DrawTextW(hdc, text_label, -1, &text,
               DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    if (old_font) SelectObject(hdc, old_font);
 
 }
 

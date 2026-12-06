@@ -36,6 +36,8 @@ inline constexpr COLORREF kOverlayChrome = RGB(12, 15, 18);
 
 inline constexpr int kButtonCornerRadius = 6;
 inline constexpr int kButtonFocusInset = 3;
+inline constexpr int kStatusPillMinimumWidthDip = 76;
+inline constexpr int kStatusPillHorizontalChromeDip = 34;
 inline constexpr int kOverlayCloseInset = 8;
 inline constexpr int kOverlayCloseSize = 24;
 inline constexpr int kOverlayCloseWidth = 28;
@@ -196,6 +198,17 @@ enum class StatusTone {
     Warning,
     Incomplete
 };
+
+constexpr int status_pill_width_dip(int text_width_dip,
+                                    int available_width_dip) noexcept {
+    if (available_width_dip <= 0) return 0;
+    const int content_width = text_width_dip > 0 ? text_width_dip : 0;
+    const int desired = content_width + kStatusPillHorizontalChromeDip;
+    const int minimum = available_width_dip < kStatusPillMinimumWidthDip
+        ? available_width_dip : kStatusPillMinimumWidthDip;
+    return desired < minimum ? minimum
+        : (desired > available_width_dip ? available_width_dip : desired);
+}
 
 constexpr StatusTone status_tone_for_result(RecordingOutcome outcome) noexcept {
     switch (outcome) {

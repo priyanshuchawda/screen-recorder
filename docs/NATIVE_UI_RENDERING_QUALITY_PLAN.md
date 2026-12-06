@@ -107,6 +107,11 @@ The available display reports 120 DPI (125%) through the recorder HWND. The impl
 - [DirectWrite](https://learn.microsoft.com/en-us/windows/win32/directwrite/direct-write-portal) — text layout, ClearType, Unicode, and Direct2D integration.
 - [Typography in Windows](https://learn.microsoft.com/en-us/windows/apps/design/signature-experiences/typography) — Windows typography and Segoe UI Variable guidance.
 - [Segoe Fluent Icons](https://learn.microsoft.com/en-us/windows/apps/design/iconography/segoe-fluent-icons-font) — icon font guidance and availability caveats.
+- [Modernize existing desktop apps](https://learn.microsoft.com/en-us/windows/apps/desktop/modernize/) — Microsoft recommends WinUI 3 for a full UI-layer modernization, while existing Win32 applications can add Windows features incrementally without replacing their UI framework.
+- [Choose a Windows App SDK migration path](https://learn.microsoft.com/en-us/windows/apps/windows-app-sdk/migrate-to-windows-app-sdk/migration-decision-guide) — options for keeping an existing framework, adopting selected SDK features, or migrating UI.
+- [Host WinUI controls with XAML Islands](https://learn.microsoft.com/en-us/windows/apps/desktop/modernize/host-controls-existing-desktop-apps) — embedding WinUI controls in an existing desktop application.
+- [Windows App SDK downloads](https://learn.microsoft.com/en-us/windows/apps/windows-app-sdk/downloads) — release channel and deployment downloads. Checked 2026-12-06: 2.7.0 is listed as the latest stable version (released 2026-11-17); 2.7.1-experimental is not a production selection.
+- [Windows App SDK release channels](https://learn.microsoft.com/en-us/windows/apps/windows-app-sdk/release-channels) — support status and servicing lifecycle.
 
 ## Work log
 
@@ -138,3 +143,11 @@ The available display reports 120 DPI (125%) through the recorder HWND. The impl
 - Updated the existing desktop shortcut to the branch's Release executable. The previous executable was not overwritten and remains available at its original path.
 - No Direct2D or DirectWrite code was introduced: the native-pixel GDI capture was sharp at the tested 125% scale, so there was no measured defect to justify adding a second renderer.
 - Physical webcam/audio acceptance and the remaining scale/mixed-monitor matrix are still pending; no hardware validation is claimed.
+
+### 2026-12-06 — compact status badge and framework decision refresh
+
+- Latest Microsoft guidance was checked against the live Learn pages. Microsoft recommends WinUI 3 when replacing/fully modernizing the UI layer; it also supports incremental modernization of an existing Win32 application. XAML Islands are an option for selected embedded surfaces, with Windows App SDK/runtime and dispatcher integration to evaluate. The stable download page lists Windows App SDK 2.7.0; no SDK dependency was added.
+- Decision: keep the current Win32/GDI UI while the measured 125% native capture remains sharp. Do not add Direct2D/DirectWrite or WinUI 3 solely as a presumed sharpness/performance fix. If the product chooses a full UI-framework migration, prototype WinUI 3 separately and compare deployment/runtime footprint, startup, memory, accessibility, integration, and recording regressions before adopting it.
+- Tightened the main status badge to its measured text width (with a minimum and available-width clamp) instead of stretching it across the center column. Added a pure geometry regression test in `tests/unit/test_ui_theme.cpp`.
+- Full Debug and Release CTest: 532/532 passed each. Release desktop UI smoke passed at 125% DPI and completed two synthetic start/pause/resume/stop sessions. The two generated MP4 files both passed separate FFmpeg video and audio decode checks. Smoke disables physical camera and audio capture; this is not hardware acceptance.
+- One existing MSVC C4324 alignment warning remains in `BoundedQueue` instantiations; this UI change did not introduce it. Other display scales, mixed-DPI movement, physical webcam/audio validation, and the rendering-framework prototype remain pending/conditional.
