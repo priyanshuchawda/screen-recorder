@@ -1529,7 +1529,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             g_settings.set_resolution(selected_resolution);
             ApplyEncoderProfileFromSettings();
             ApplyCameraProfileFromSettings();
+#if !defined(SR_LOCAL_DESKTOP_UI_SMOKE)
             g_settings.save();
+#endif
             UpdateProfileLabel();
             SR_LOG_INFO(L"Resolution changed: %up (%u bps)",
                         g_settings.resolution_height, g_settings.bitrate_bps);

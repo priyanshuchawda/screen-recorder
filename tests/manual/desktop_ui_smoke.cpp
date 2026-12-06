@@ -1,6 +1,7 @@
 #include <windows.h>
 #include <dwmapi.h>
 
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -53,6 +54,11 @@ HWND wait_for_popup_menu(DWORD thread_id, DWORD timeout_ms) {
     return nullptr;
 }
 
+void send_popup_key(HWND menu, UINT key) {
+    SendMessageW(menu, WM_KEYDOWN, key, 0);
+    SendMessageW(menu, WM_KEYUP, key, 0);
+}
+
 bool wait_for_popup_menu_closed(DWORD thread_id, DWORD timeout_ms) {
     const ULONGLONG end = GetTickCount64() + timeout_ms;
     while (GetTickCount64() < end) {
@@ -102,6 +108,93 @@ bool resolution_menu_cancels_without_change(HWND parent) {
             menu != nullptr, menu_cancelled, click_completed, unchanged, before, after);
     }
     return menu && menu_cancelled && click_completed && unchanged;
+}
+
+bool select_resolution(HWND parent, unsigned item_index, const wchar_t* expected) {
+    HWND button = parent ? GetDlgItem(parent, kResolutionId) : nullptr;
+    if (!button || !expected) return false;
+    const DWORD owner_thread = GetWindowThreadProcessId(parent, nullptr);
+    bool click_completed = false;
+    std::thread click_thread([&]() {
+        DWORD_PTR ignored = 0;
+        click_completed = SendMessageTimeoutW(button, BM_CLICK, 0, 0,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK, 3000, &ignored) != 0;
+    });
+
+    const HWND menu = wait_for_popup_menu(owner_thread, 1500);
+    bool selected = false;
+    if (menu) {
+        RECT menu_rect{};
+        if (GetWindowRect(menu, &menu_rect) && item_index < 4) {
+            const int row_height = GetSystemMetrics(SM_CYMENU);
+            const int screen_x = (menu_rect.left + menu_rect.right) / 2;
+            const int screen_y = menu_rect.top + 2 +
+                row_height * static_cast<int>(item_index) + row_height / 2;
+            const int virtual_x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            const int virtual_y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            const int virtual_width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            const int virtual_height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            INPUT input[3]{};
+            input[0].type = INPUT_MOUSE;
+            input[0].mi.dx = MulDiv(screen_x - virtual_x, 65535,
+                std::max(1, virtual_width - 1));
+            input[0].mi.dy = MulDiv(screen_y - virtual_y, 65535,
+                std::max(1, virtual_height - 1));
+            input[0].mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE |
+                                  MOUSEEVENTF_VIRTUALDESK;
+            input[1].type = INPUT_MOUSE;
+            input[1].mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+            input[2].type = INPUT_MOUSE;
+            input[2].mi.dwFlags = MOUSEEVENTF_LEFTUP;
+            selected = SendInput(static_cast<UINT>(std::size(input)), input,
+                                 sizeof(INPUT)) == std::size(input);
+        }
+        selected = selected && wait_for_popup_menu_closed(owner_thread, 1500);
+        if (!selected && IsWindow(menu)) {
+            send_popup_key(menu, VK_ESCAPE);
+            selected = false;
+            wait_for_popup_menu_closed(owner_thread, 1000);
+        }
+    }
+    click_thread.join();
+
+    wchar_t actual[64]{};
+    GetWindowTextW(button, actual, _countof(actual));
+    const bool matches = wcscmp(actual, expected) == 0;
+    if (!menu || !selected || !click_completed || !matches) {
+        fwprintf(stderr,
+            L"resolution selection check: menu=%d selected=%d click=%d expected='%s' actual='%s'\n",
+            menu != nullptr, selected, click_completed, expected, actual);
+    }
+    return menu && selected && click_completed && matches;
+}
+
+bool resolution_menu_selection_round_trips(HWND parent) {
+    HWND button = parent ? GetDlgItem(parent, kResolutionId) : nullptr;
+    HWND profile = parent ? GetDlgItem(parent, kProfileId) : nullptr;
+    if (!button || !profile) return false;
+    wchar_t original[64]{};
+    GetWindowTextW(button, original, _countof(original));
+    unsigned original_index = 0;
+    if (wcscmp(original, L"480p") == 0) original_index = 1;
+    else if (wcscmp(original, L"720p") == 0) original_index = 2;
+    else if (wcscmp(original, L"1080p") == 0) original_index = 3;
+    else if (wcscmp(original, L"360p") != 0) return false;
+
+    const unsigned target_index = original_index == 0 ? 1 : 0;
+    const wchar_t* target_resolution = target_index == 0 ? L"360p" : L"480p";
+    const bool changed_resolution = select_resolution(
+        parent, target_index, target_resolution);
+    wchar_t profile_after[128]{};
+    GetWindowTextW(profile, profile_after, _countof(profile_after));
+    const bool profile_updated = wcsstr(profile_after, target_resolution) != nullptr &&
+        wcsstr(profile_after, L" fps") != nullptr &&
+        wcsstr(profile_after, L" Mbps") != nullptr;
+    const bool restored = select_resolution(parent, original_index, original);
+    wchar_t final_profile[128]{};
+    GetWindowTextW(profile, final_profile, _countof(final_profile));
+    const bool profile_restored = wcsstr(final_profile, original) != nullptr;
+    return changed_resolution && profile_updated && restored && profile_restored;
 }
 
 LRESULT CALLBACK cover_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -456,6 +549,8 @@ int wmain(int argc, wchar_t** argv) {
         wcsstr(profile_caption, L" fps  ·  ") &&
         wcsstr(profile_caption, L" Mbps");
     const bool resolution_dropdown_verified = resolution_menu_cancels_without_change(main);
+    const bool resolution_selection_verified =
+        resolution_menu_selection_round_trips(main);
     HWND diagnostics_control = main ? GetDlgItem(main, kDiagnosticsId) : nullptr;
     HWND fps_control = main ? GetDlgItem(main, kFpsId) : nullptr;
     HWND dropped_control = main ? GetDlgItem(main, kDroppedId) : nullptr;
@@ -503,6 +598,7 @@ int wmain(int argc, wchar_t** argv) {
     }
     bool success = main && per_monitor_v2 && window_size_matches_dpi && camera_ui_present &&
         profile_format_verified && resolution_dropdown_verified &&
+        resolution_selection_verified &&
         wait_enabled(main, kStartId, true, 30000) &&
         diagnostics_toggle_ok &&
         raise_and_verify_cover(cover, x, y, width, height);
@@ -515,6 +611,8 @@ int wmain(int argc, wchar_t** argv) {
             error = L"recording profile text did not use the expected compact format";
         else if (!resolution_dropdown_verified)
             error = L"resolution menu did not open and cancel without changing the selection";
+        else if (!resolution_selection_verified)
+            error = L"resolution menu selection did not update and restore the profile";
         else error = L"synthetic cover or recorder window failed validation before recording";
     }
     std::vector<std::filesystem::path> first_files;
@@ -563,6 +661,7 @@ int wmain(int argc, wchar_t** argv) {
            << L"permanent_camera_control_present=" << (camera_ui_present ? 1 : 0) << L"\n"
            << L"recording_profile_format_verified=" << (profile_format_verified ? 1 : 0) << L"\n"
            << L"resolution_dropdown_verified=" << (resolution_dropdown_verified ? 1 : 0) << L"\n"
+           << L"resolution_selection_verified=" << (resolution_selection_verified ? 1 : 0) << L"\n"
            << L"diagnostics_tile_grid_verified=" << (diagnostics_toggle_ok ? 1 : 0) << L"\n"
            << L"camera_and_audio_capture=disabled_in_smoke_build\n"
            << L"start_pause_resume_stop=complete_first_session=" << (first_files.size() == 1) << L"\n"
