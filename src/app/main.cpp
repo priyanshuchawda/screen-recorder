@@ -57,6 +57,7 @@
 #define ID_DIAG_VALUE_DUPLICATES 1022
 #define ID_DIAG_VALUE_QUEUE 1023
 #define ID_DIAG_VALUE_ENCODER_AUDIO 1024
+#define ID_LABEL_PATH_CAPTION 1025
 #define ID_RESOLUTION_MENU_FIRST 1201
 #define ID_TIMER_UPDATE  1
 #define ID_TIMER_WARNING 2
@@ -96,6 +97,7 @@ static HWND g_btn_resolution = nullptr;
 static HWND g_btn_diagnostics = nullptr;
 static HWND g_lbl_status    = nullptr;
 static HWND g_lbl_time      = nullptr;
+static HWND g_lbl_path_caption = nullptr;
 static HWND g_lbl_path      = nullptr;
 static HWND g_lbl_profile   = nullptr;
 static HWND g_lbl_title     = nullptr;
@@ -367,7 +369,8 @@ static void LayoutMainWindow(HWND hwnd)
         ? kDiagnosticsExpandedFooterReserveDip : 135;
     const int footer_y = std::max(278,
         MulDiv(rc.bottom, 96, static_cast<int>(dpi ? dpi : 96)) - footer_reserve);
-    place(g_lbl_path, 42, footer_y, std::max(120, width - 104), 28);
+    place(g_lbl_path_caption, 42, footer_y - 22, std::max(120, width - 104), 18);
+    place(g_lbl_path, 42, footer_y, std::max(120, width - 104), 24);
     place(g_btn_settings, width - 58, footer_y - 2, 42, 32);
     place(g_btn_resolution, 20, footer_y + 38, 152, 32);
     place(g_btn_diagnostics, 20, footer_y + 76, 150, 26);
@@ -558,6 +561,7 @@ static void ApplyUIFont(HWND hwnd) {
     if (g_btn_diagnostics) SendMessageW(g_btn_diagnostics, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
     if (g_lbl_status)   SendMessageW(g_lbl_status,   WM_SETFONT, reinterpret_cast<WPARAM>(g_font_bold), TRUE);
     if (g_lbl_time)     SendMessageW(g_lbl_time,     WM_SETFONT, reinterpret_cast<WPARAM>(g_font_clock ? g_font_clock : metric_font), TRUE);
+    if (g_lbl_path_caption) SendMessageW(g_lbl_path_caption, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
     if (g_lbl_path)     SendMessageW(g_lbl_path,     WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
     if (g_lbl_profile)  SendMessageW(g_lbl_profile,  WM_SETFONT, reinterpret_cast<WPARAM>(metric_font), TRUE);
     for (size_t i = 0; i < g_diag_labels.size(); ++i) {
@@ -1027,6 +1031,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 nullptr, nullptr);
         }
         y += 30;
+        g_lbl_path_caption = CreateWindowW(L"STATIC", L"Save recordings to",
+                     WS_VISIBLE | WS_CHILD | SS_LEFT | SS_CENTERIMAGE,
+                     42, y, 400, 18, hwnd,
+                     (HMENU)ID_LABEL_PATH_CAPTION, nullptr, nullptr);
         g_lbl_path = CreateWindowW(L"STATIC", g_storage.outputDirectory().c_str(),
                      WS_VISIBLE | WS_CHILD | SS_PATHELLIPSIS | SS_NOTIFY,
                      12, y, 700, 20, hwnd, (HMENU)ID_LABEL_PATH, nullptr, nullptr);
@@ -1204,7 +1212,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         HDC hdc = reinterpret_cast<HDC>(wParam);
         HWND child = reinterpret_cast<HWND>(lParam);
         SetBkMode(hdc, TRANSPARENT);
-        if (child == g_lbl_profile || child == g_lbl_path) {
+        if (child == g_lbl_profile || child == g_lbl_path || child == g_lbl_path_caption) {
             SetTextColor(hdc, kMutedText);
         } else if (child == g_lbl_title) {
             SetTextColor(hdc, sr::ui::kTextStrong);

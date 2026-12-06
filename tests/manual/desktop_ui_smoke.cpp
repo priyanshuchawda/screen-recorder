@@ -17,6 +17,7 @@ constexpr int kStopId = 1002;
 constexpr int kPauseId = 1003;
 constexpr int kStatusId = 1005;
 constexpr int kPathId = 1008;
+constexpr int kPathCaptionId = 1025;
 constexpr int kProfileId = 1011;
 constexpr int kResolutionId = 1012;
 constexpr int kCameraId = 1013;
@@ -548,6 +549,13 @@ int wmain(int argc, wchar_t** argv) {
         wcsstr(profile_caption, L"p  ·  ") &&
         wcsstr(profile_caption, L" fps  ·  ") &&
         wcsstr(profile_caption, L" Mbps");
+    HWND path_caption_control = main ? GetDlgItem(main, kPathCaptionId) : nullptr;
+    wchar_t path_caption[64]{};
+    if (path_caption_control)
+        GetWindowTextW(path_caption_control, path_caption, _countof(path_caption));
+    const bool output_location_hierarchy_verified = path_caption_control &&
+        IsWindowVisible(path_caption_control) &&
+        wcscmp(path_caption, L"Save recordings to") == 0;
     const bool resolution_dropdown_verified = resolution_menu_cancels_without_change(main);
     const bool resolution_selection_verified =
         resolution_menu_selection_round_trips(main);
@@ -568,13 +576,19 @@ int wmain(int argc, wchar_t** argv) {
         diagnostic_labels_hidden && diagnostic_values_hidden;
     if (diagnostics_toggle_ok) {
         int path_top_collapsed = 0;
+        int path_caption_top_collapsed = 0;
         diagnostics_toggle_ok = child_top_in_parent(main, kPathId, path_top_collapsed);
+        diagnostics_toggle_ok = diagnostics_toggle_ok &&
+            child_top_in_parent(main, kPathCaptionId, path_caption_top_collapsed);
         const bool expanded_click = send_click(main, kDiagnosticsId);
         diagnostics_toggle_ok = diagnostics_toggle_ok && expanded_click;
         int path_top_expanded = 0;
+        int path_caption_top_expanded = 0;
         diagnostics_toggle_ok = diagnostics_toggle_ok &&
             child_top_in_parent(main, kPathId, path_top_expanded) &&
-            path_top_expanded == path_top_collapsed;
+            path_top_expanded == path_top_collapsed &&
+            child_top_in_parent(main, kPathCaptionId, path_caption_top_expanded) &&
+            path_caption_top_expanded == path_caption_top_collapsed;
         bool all_tiles_visible = true;
         for (int i = 0; i < 6; ++i) {
             HWND label = GetDlgItem(main, kDiagnosticLabelFirstId + i);
@@ -586,9 +600,12 @@ int wmain(int argc, wchar_t** argv) {
         diagnostics_toggle_ok = diagnostics_toggle_ok && all_tiles_visible;
         diagnostics_toggle_ok = send_click(main, kDiagnosticsId) && diagnostics_toggle_ok;
         int path_top_restored = 0;
+        int path_caption_top_restored = 0;
         diagnostics_toggle_ok = diagnostics_toggle_ok &&
             child_top_in_parent(main, kPathId, path_top_restored) &&
-            path_top_restored == path_top_collapsed;
+            path_top_restored == path_top_collapsed &&
+            child_top_in_parent(main, kPathCaptionId, path_caption_top_restored) &&
+            path_caption_top_restored == path_caption_top_collapsed;
         for (int i = 0; i < 6; ++i) {
             HWND label = GetDlgItem(main, kDiagnosticLabelFirstId + i);
             HWND value = GetDlgItem(main, kDiagnosticValueIds[i]);
@@ -597,7 +614,8 @@ int wmain(int argc, wchar_t** argv) {
         }
     }
     bool success = main && per_monitor_v2 && window_size_matches_dpi && camera_ui_present &&
-        profile_format_verified && resolution_dropdown_verified &&
+        profile_format_verified && output_location_hierarchy_verified &&
+        resolution_dropdown_verified &&
         resolution_selection_verified &&
         wait_enabled(main, kStartId, true, 30000) &&
         diagnostics_toggle_ok &&
@@ -609,6 +627,8 @@ int wmain(int argc, wchar_t** argv) {
             error = L"camera or diagnostics control was missing or in an unexpected state";
         else if (!profile_format_verified)
             error = L"recording profile text did not use the expected compact format";
+        else if (!output_location_hierarchy_verified)
+            error = L"recording destination title was missing or incorrect";
         else if (!resolution_dropdown_verified)
             error = L"resolution menu did not open and cancel without changing the selection";
         else if (!resolution_selection_verified)
@@ -660,6 +680,7 @@ int wmain(int argc, wchar_t** argv) {
            << L"recorder_controls_ready=" << (controls_ready ? 1 : 0) << L"\n"
            << L"permanent_camera_control_present=" << (camera_ui_present ? 1 : 0) << L"\n"
            << L"recording_profile_format_verified=" << (profile_format_verified ? 1 : 0) << L"\n"
+           << L"output_location_hierarchy_verified=" << (output_location_hierarchy_verified ? 1 : 0) << L"\n"
            << L"resolution_dropdown_verified=" << (resolution_dropdown_verified ? 1 : 0) << L"\n"
            << L"resolution_selection_verified=" << (resolution_selection_verified ? 1 : 0) << L"\n"
            << L"diagnostics_tile_grid_verified=" << (diagnostics_toggle_ok ? 1 : 0) << L"\n"
