@@ -114,6 +114,8 @@ The latest full checked-in preset builds and CTest runs after these corrections 
 
 The recovery-test temporary-directory helper now checks `GetTempPathW`, `CoCreateGuid`, and `StringFromGUID2` and throws a clear setup error if any fails. Its focused tests pass 9/9 in both Debug and Release. This removes silent invalid-path setup behavior; it does not change the recovery implementation.
 
+The Release CPack ZIP was generated and inspected. It contains only `ScreenRecorder.exe`, `README.md`, and `LICENSE`, matching the existing portable package rules; the ZIP was removed from the worktree after inspection. The Microsoft v14 Redistributable remains an explicit external prerequisite and is not bundled.
+
 Build/test logs are stored outside the repository under:
 `C:\Users\Admin\AppData\Local\ScreenRecorderBuilds\cpp23-postreview-logs`; analyzer build output is under `C:\Users\Admin\AppData\Local\ScreenRecorderBuilds\cpp23-msvc-analyze.log`.
 
