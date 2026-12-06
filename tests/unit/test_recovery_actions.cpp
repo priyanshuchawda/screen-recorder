@@ -2,6 +2,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <stdexcept>
 #include <string>
 
 #include "app/recovery_actions.h"
@@ -10,12 +11,22 @@ namespace {
 
 std::wstring make_temp_dir() {
     wchar_t temp_path[MAX_PATH]{};
-    GetTempPathW(MAX_PATH, temp_path);
+    const DWORD temp_path_length = GetTempPathW(MAX_PATH, temp_path);
+    if (temp_path_length == 0 || temp_path_length >= MAX_PATH) {
+        throw std::runtime_error("GetTempPathW failed while preparing a recovery test");
+    }
 
     wchar_t guid_text[64]{};
     GUID guid{};
-    CoCreateGuid(&guid);
-    StringFromGUID2(guid, guid_text, static_cast<int>(_countof(guid_text)));
+    const HRESULT create_guid_hr = CoCreateGuid(&guid);
+    if (FAILED(create_guid_hr)) {
+        throw std::runtime_error("CoCreateGuid failed while preparing a recovery test: " +
+                                 std::to_string(static_cast<unsigned long>(create_guid_hr)));
+    }
+    const int guid_chars = StringFromGUID2(guid, guid_text, static_cast<int>(_countof(guid_text)));
+    if (guid_chars == 0) {
+        throw std::runtime_error("StringFromGUID2 failed while preparing a recovery test");
+    }
 
     std::wstring dir = std::wstring(temp_path) + L"sr_recovery_" + guid_text;
     std::filesystem::create_directories(dir);

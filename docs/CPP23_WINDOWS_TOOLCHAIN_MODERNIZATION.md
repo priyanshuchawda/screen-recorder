@@ -112,6 +112,8 @@ The GUI entry point now checks `CoInitializeEx` and reports its HRESULT before e
 
 The latest full checked-in preset builds and CTest runs after these corrections passed Debug 516/516 (55.74 s) and Release 516/516 (45.07 s). A production-target MSVC `/analyze` Release rebuild completed without the prior `CoInitializeEx`, `wWinMain` SAL, timer C6239, or encoder `StringFromGUID2` findings. It still reports the two documented stack frames (25,788 and 24,332 bytes) and intentional bounded-queue alignment padding. The complete production analyzer log is `C:\Users\Admin\AppData\Local\ScreenRecorderBuilds\cpp23-msvc-analyze-final3.log`. Analyzer findings in test-only helpers and third-party GoogleTest code are outside this production-target pass and remain separate cleanup items.
 
+The recovery-test temporary-directory helper now checks `GetTempPathW`, `CoCreateGuid`, and `StringFromGUID2` and throws a clear setup error if any fails. Its focused tests pass 9/9 in both Debug and Release. This removes silent invalid-path setup behavior; it does not change the recovery implementation.
+
 Build/test logs are stored outside the repository under:
 `C:\Users\Admin\AppData\Local\ScreenRecorderBuilds\cpp23-postreview-logs`; analyzer build output is under `C:\Users\Admin\AppData\Local\ScreenRecorderBuilds\cpp23-msvc-analyze.log`.
 
