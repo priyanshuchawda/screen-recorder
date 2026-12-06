@@ -1,6 +1,9 @@
 cmake_minimum_required(VERSION 4.5.1)
 project(ScreenRecorder VERSION 0.3.18 LANGUAGES CXX)
 
+option(SCREEN_RECORDER_ENABLE_D2D_UI_PILOT
+    "Enable the isolated Direct2D/DirectWrite status-pill smoke experiment" OFF)
+
 if(MSVC AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 19.52)
     message(FATAL_ERROR
         "The Windows C++23 build requires MSVC 19.52 (Build Tools 14.52) or newer; "
@@ -93,6 +96,10 @@ file(GLOB_RECURSE ENCODER_SRC CONFIGURE_DEPENDS src/encoder/*.cpp src/encoder/*.
 file(GLOB_RECURSE SYNC_SRC    CONFIGURE_DEPENDS src/sync/*.cpp src/sync/*.h)
 file(GLOB_RECURSE STORAGE_SRC CONFIGURE_DEPENDS src/storage/*.cpp src/storage/*.h)
 file(GLOB_RECURSE APP_SRC     CONFIGURE_DEPENDS src/app/*.cpp src/app/*.h)
+# Keep the experimental D2D/DirectWrite renderer isolated from production,
+# despite the recursive app-source glob. It is added explicitly to the local
+# visual-comparison target below.
+list(FILTER APP_SRC EXCLUDE REGEX "/d2d_status_pill\\.cpp$")
 list(APPEND APP_SRC
     src/app/camera_overlay.cpp
     src/app/camera_overlay.h
@@ -130,11 +137,15 @@ screen_recorder_embed_dpi_manifest(ScreenRecorder)
 # this process; it is excluded from normal builds and never writes user config.
 add_executable(ScreenRecorderUiSmoke WIN32 EXCLUDE_FROM_ALL
     ${APP_SRC}
-    src/app/d2d_status_pill.cpp
 )
 target_include_directories(ScreenRecorderUiSmoke PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_compile_definitions(ScreenRecorderUiSmoke PRIVATE SR_LOCAL_DESKTOP_UI_SMOKE SR_UI_D2D_STATUS_PILOT)
-target_link_libraries(ScreenRecorderUiSmoke PRIVATE screen_recorder_core d2d1 dwrite)
+target_compile_definitions(ScreenRecorderUiSmoke PRIVATE SR_LOCAL_DESKTOP_UI_SMOKE)
+target_link_libraries(ScreenRecorderUiSmoke PRIVATE screen_recorder_core)
+if(SCREEN_RECORDER_ENABLE_D2D_UI_PILOT)
+    target_sources(ScreenRecorderUiSmoke PRIVATE src/app/d2d_status_pill.cpp)
+    target_compile_definitions(ScreenRecorderUiSmoke PRIVATE SR_UI_D2D_STATUS_PILOT)
+    target_link_libraries(ScreenRecorderUiSmoke PRIVATE d2d1 dwrite)
+endif()
 screen_recorder_embed_dpi_manifest(ScreenRecorderUiSmoke)
 
 # Local-only performance runner build. It is the full desktop app and core,

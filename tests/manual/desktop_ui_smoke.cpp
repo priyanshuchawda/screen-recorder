@@ -15,6 +15,7 @@ constexpr int kStartId = 1001;
 constexpr int kStopId = 1002;
 constexpr int kPauseId = 1003;
 constexpr int kStatusId = 1005;
+constexpr int kPathId = 1008;
 constexpr int kCameraId = 1013;
 constexpr int kDiagnosticsId = 1014;
 constexpr int kDiagnosticLabelFirstId = 1015;
@@ -113,6 +114,16 @@ bool diagnostics_tiles_fit(HWND parent) {
                 bounds.bottom + tile_bottom_padding > client.bottom) return false;
         }
     }
+    return true;
+}
+
+bool child_top_in_parent(HWND parent, int child_id, int& top) {
+    HWND child = parent ? GetDlgItem(parent, child_id) : nullptr;
+    RECT bounds{};
+    if (!child || !GetWindowRect(child, &bounds)) return false;
+    MapWindowPoints(HWND_DESKTOP, parent,
+        reinterpret_cast<POINT*>(&bounds), 2);
+    top = bounds.top;
     return true;
 }
 
@@ -373,7 +384,14 @@ int wmain(int argc, wchar_t** argv) {
     bool diagnostics_toggle_ok = diagnostics_control && fps_control && dropped_control &&
         diagnostic_labels_hidden && diagnostic_values_hidden;
     if (diagnostics_toggle_ok) {
-        diagnostics_toggle_ok = send_click(main, kDiagnosticsId);
+        int path_top_collapsed = 0;
+        diagnostics_toggle_ok = child_top_in_parent(main, kPathId, path_top_collapsed);
+        const bool expanded_click = send_click(main, kDiagnosticsId);
+        diagnostics_toggle_ok = diagnostics_toggle_ok && expanded_click;
+        int path_top_expanded = 0;
+        diagnostics_toggle_ok = diagnostics_toggle_ok &&
+            child_top_in_parent(main, kPathId, path_top_expanded) &&
+            path_top_expanded == path_top_collapsed;
         bool all_tiles_visible = true;
         for (int i = 0; i < 6; ++i) {
             HWND label = GetDlgItem(main, kDiagnosticLabelFirstId + i);
@@ -384,6 +402,10 @@ int wmain(int argc, wchar_t** argv) {
         all_tiles_visible = all_tiles_visible && diagnostics_tiles_fit(main);
         diagnostics_toggle_ok = diagnostics_toggle_ok && all_tiles_visible;
         diagnostics_toggle_ok = send_click(main, kDiagnosticsId) && diagnostics_toggle_ok;
+        int path_top_restored = 0;
+        diagnostics_toggle_ok = diagnostics_toggle_ok &&
+            child_top_in_parent(main, kPathId, path_top_restored) &&
+            path_top_restored == path_top_collapsed;
         for (int i = 0; i < 6; ++i) {
             HWND label = GetDlgItem(main, kDiagnosticLabelFirstId + i);
             HWND value = GetDlgItem(main, kDiagnosticValueIds[i]);

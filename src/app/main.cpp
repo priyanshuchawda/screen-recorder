@@ -63,7 +63,10 @@ static constexpr UINT kIdleUiRefreshMs = 2000;
 static constexpr UINT kActiveUiRefreshMs = 500;
 static constexpr ULONGLONG kPowerProfileRefreshMs = 5000;
 static constexpr int kDiagnosticsExpandedHeightDip = 180;
-static constexpr int kDiagnosticsExpandedFooterReserveDip = 260;
+// Keep the footer anchored when diagnostics expands the window below it.
+// The diagnostics window delta (180 DIP) plus the collapsed footer reserve
+// (135 DIP) determines the expanded reserve.
+static constexpr int kDiagnosticsExpandedFooterReserveDip = 315;
 static constexpr int kDiagnosticsTileCount = 6;
 
 // Custom messages for marshalling background thread callbacks to UI thread
