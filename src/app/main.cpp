@@ -264,13 +264,13 @@ static void UpdateProfileLabel()
     wchar_t prof_buf[96];
     const auto bitrate_label = sr::format_bitrate_mbps(active_profile.bitrate_bps);
     const auto power = idle ? g_controller.power_state_snapshot() : sr::PowerStateSnapshot{};
-    const wchar_t* suffix = battery_limited ? L" | Battery limit" :
-        (idle && power.source == sr::PowerSource::Unknown ? L" | Power unknown" :
-        (idle && g_settings.is_high_quality() ? L" | HQ" : L""));
+    const wchar_t* suffix = battery_limited ? L"  ·  Battery limit" :
+        (idle && power.source == sr::PowerSource::Unknown ? L"  ·  Power unknown" :
+        (idle && g_settings.is_high_quality() ? L"  ·  HQ" : L""));
     _snwprintf_s(prof_buf, _countof(prof_buf), _TRUNCATE,
-        L"%ufps | %ux%u | %s%s",
+        L"%up  ·  %u fps  ·  %s%s",
+        active_profile.height,
         active_profile.fps ? active_profile.fps : g_settings.fps,
-        active_profile.width, active_profile.height,
         bitrate_label.c_str(),
         suffix);
     SetWindowTextIfChanged(g_lbl_profile, prof_buf);
@@ -543,7 +543,7 @@ static void RebuildFonts(HWND hwnd)
     HFONT ui = make(18, FW_NORMAL, L"Segoe UI");
     HFONT bold = make(18, FW_SEMIBOLD, L"Segoe UI");
     HFONT title = make(20, FW_SEMIBOLD, L"Segoe UI");
-    HFONT metric = make(16, FW_SEMIBOLD, L"Cascadia Mono", FIXED_PITCH | FF_MODERN);
+    HFONT metric = make(14, FW_NORMAL, L"Segoe UI");
     HFONT diagnostic_value = make(14, FW_SEMIBOLD, L"Cascadia Mono", FIXED_PITCH | FF_MODERN);
     HFONT clock = make(34, FW_SEMIBOLD, L"Segoe UI");
     if (!ui || !bold || !title || !metric || !diagnostic_value || !clock) {

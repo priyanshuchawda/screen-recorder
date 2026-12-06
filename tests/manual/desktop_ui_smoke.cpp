@@ -16,6 +16,7 @@ constexpr int kStopId = 1002;
 constexpr int kPauseId = 1003;
 constexpr int kStatusId = 1005;
 constexpr int kPathId = 1008;
+constexpr int kProfileId = 1011;
 constexpr int kCameraId = 1013;
 constexpr int kDiagnosticsId = 1014;
 constexpr int kDiagnosticLabelFirstId = 1015;
@@ -368,6 +369,13 @@ int wmain(int argc, wchar_t** argv) {
     const std::wstring camera_name(camera_caption);
     const bool camera_ui_present = controls_ready && camera_control &&
         IsWindowEnabled(camera_control) && !camera_name.empty();
+    HWND profile_control = main ? GetDlgItem(main, kProfileId) : nullptr;
+    wchar_t profile_caption[128]{};
+    if (profile_control) GetWindowTextW(profile_control, profile_caption, _countof(profile_caption));
+    const bool profile_format_verified = profile_control &&
+        wcsstr(profile_caption, L"p  ·  ") &&
+        wcsstr(profile_caption, L" fps  ·  ") &&
+        wcsstr(profile_caption, L" Mbps");
     HWND diagnostics_control = main ? GetDlgItem(main, kDiagnosticsId) : nullptr;
     HWND fps_control = main ? GetDlgItem(main, kFpsId) : nullptr;
     HWND dropped_control = main ? GetDlgItem(main, kDroppedId) : nullptr;
@@ -414,6 +422,7 @@ int wmain(int argc, wchar_t** argv) {
         }
     }
     bool success = main && per_monitor_v2 && window_size_matches_dpi && camera_ui_present &&
+        profile_format_verified &&
         wait_enabled(main, kStartId, true, 30000) &&
         diagnostics_toggle_ok &&
         raise_and_verify_cover(cover, x, y, width, height);
@@ -422,6 +431,8 @@ int wmain(int argc, wchar_t** argv) {
         else if (!window_size_matches_dpi) error = L"recorder window outer size is not scaled for its monitor DPI";
         else if (!camera_ui_present || !diagnostics_toggle_ok)
             error = L"camera or diagnostics control was missing or in an unexpected state";
+        else if (!profile_format_verified)
+            error = L"recording profile text did not use the expected compact format";
         else error = L"synthetic cover or recorder window failed validation before recording";
     }
     std::vector<std::filesystem::path> first_files;
@@ -468,6 +479,7 @@ int wmain(int argc, wchar_t** argv) {
            << L"synthetic_cover_verified=1\n"
            << L"recorder_controls_ready=" << (controls_ready ? 1 : 0) << L"\n"
            << L"permanent_camera_control_present=" << (camera_ui_present ? 1 : 0) << L"\n"
+           << L"recording_profile_format_verified=" << (profile_format_verified ? 1 : 0) << L"\n"
            << L"diagnostics_tile_grid_verified=" << (diagnostics_toggle_ok ? 1 : 0) << L"\n"
            << L"camera_and_audio_capture=disabled_in_smoke_build\n"
            << L"start_pause_resume_stop=complete_first_session=" << (first_files.size() == 1) << L"\n"
