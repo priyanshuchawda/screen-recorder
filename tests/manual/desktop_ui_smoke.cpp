@@ -14,6 +14,7 @@ constexpr wchar_t kRecorderClass[] = L"ScreenRecorderClass";
 constexpr int kStartId = 1001;
 constexpr int kStopId = 1002;
 constexpr int kPauseId = 1003;
+constexpr int kStatusId = 1005;
 constexpr int kCameraId = 1013;
 constexpr int kDiagnosticsId = 1014;
 constexpr int kFpsId = 1007;
@@ -113,6 +114,25 @@ bool wait_for_idle(HWND window) {
            wait_enabled(window, kStopId, false, 5000);
 }
 
+bool wait_for_result_status(HWND window, DWORD timeout_ms) {
+    const ULONGLONG end = GetTickCount64() + timeout_ms;
+    while (GetTickCount64() < end) {
+        HWND status = GetDlgItem(window, kStatusId);
+        if (!IsWindow(window) || !status) return false;
+        wchar_t text[128]{};
+        DWORD_PTR copied = 0;
+        if (SendMessageTimeoutW(status, WM_GETTEXT, _countof(text),
+                reinterpret_cast<LPARAM>(text), SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                1000, &copied)) {
+            if (wcsncmp(text, L"Saved", 5) == 0 ||
+                wcsncmp(text, L"Incomplete", 10) == 0 ||
+                wcsncmp(text, L"Partial file kept", 17) == 0) return true;
+        }
+        Sleep(100);
+    }
+    return false;
+}
+
 std::vector<std::filesystem::path> mp4_files(const std::filesystem::path& dir) {
     std::vector<std::filesystem::path> files;
     std::error_code ec;
@@ -199,6 +219,10 @@ bool run_recording(HWND window, HWND cover, int x, int y, int width, int height,
     }
     if (!send_click(window, kStopId)) { error = L"Stop control unavailable or click failed"; return false; }
     if (!wait_for_idle(window)) { error = L"Asynchronous stop did not return the UI to Idle"; return false; }
+    if (!wait_for_result_status(window, 5000)) {
+        error = L"Recording result was not presented after Stop";
+        return false;
+    }
     return true;
 }
 

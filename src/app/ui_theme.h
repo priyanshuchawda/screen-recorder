@@ -2,6 +2,7 @@
 
 #include <windows.h>
 #include <cmath>
+#include "controller/recording_outcome.h"
 
 namespace sr::ui {
 
@@ -27,6 +28,9 @@ inline constexpr COLORREF kRecording = RGB(239, 68, 68);
 inline constexpr COLORREF kRecordingHot = RGB(255, 100, 100);
 inline constexpr COLORREF kPaused = RGB(245, 179, 71);
 inline constexpr COLORREF kStopping = RGB(248, 113, 113);
+inline constexpr COLORREF kSaved = RGB(52, 211, 153);
+inline constexpr COLORREF kResultWarning = RGB(245, 179, 71);
+inline constexpr COLORREF kIncomplete = RGB(248, 113, 113);
 inline constexpr COLORREF kStatusIdle = RGB(86, 99, 116);
 inline constexpr COLORREF kOverlayChrome = RGB(12, 15, 18);
 
@@ -187,8 +191,33 @@ enum class StatusTone {
     Idle,
     Recording,
     Paused,
-    Stopping
+    Stopping,
+    Saved,
+    Warning,
+    Incomplete
 };
+
+constexpr StatusTone status_tone_for_result(RecordingOutcome outcome) noexcept {
+    switch (outcome) {
+        case RecordingOutcome::Complete: return StatusTone::Saved;
+        case RecordingOutcome::CompleteWithWarnings: return StatusTone::Warning;
+        case RecordingOutcome::Incomplete:
+        case RecordingOutcome::FailedPartialKept: return StatusTone::Incomplete;
+        case RecordingOutcome::NotRun: return StatusTone::Idle;
+    }
+    return StatusTone::Idle;
+}
+
+constexpr const wchar_t* result_status_label(RecordingOutcome outcome) noexcept {
+    switch (outcome) {
+        case RecordingOutcome::Complete: return L"Saved";
+        case RecordingOutcome::CompleteWithWarnings: return L"Saved with warnings · details";
+        case RecordingOutcome::Incomplete: return L"Incomplete · details";
+        case RecordingOutcome::FailedPartialKept: return L"Partial file kept · details";
+        case RecordingOutcome::NotRun: return L"Idle";
+    }
+    return L"Idle";
+}
 
 struct StatusVisual {
     COLORREF accent;
@@ -245,6 +274,12 @@ constexpr StatusVisual status_visual(StatusTone tone,
         return { kPaused, RGB(61, 48, 27), kPaused, kTextStrong, false };
     case StatusTone::Stopping:
         return { kStopping, RGB(68, 27, 31), kStopping, kTextStrong, false };
+    case StatusTone::Saved:
+        return { kSaved, RGB(24, 57, 45), kSaved, kTextStrong, false };
+    case StatusTone::Warning:
+        return { kResultWarning, RGB(61, 48, 27), kResultWarning, kTextStrong, false };
+    case StatusTone::Incomplete:
+        return { kIncomplete, RGB(68, 27, 31), kIncomplete, kTextStrong, false };
     case StatusTone::Idle:
         break;
     }

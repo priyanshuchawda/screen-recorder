@@ -98,7 +98,6 @@ static HWND   g_hot_button  = nullptr;
 static bool   g_motion_enabled = true;
 static bool   g_camera_shutdown_pending = false;
 static sr::SessionState g_last_ui_state = sr::SessionState::Idle;
-static bool g_saved_with_warnings = false;
 static std::wstring g_saved_warning_message;
 static std::wstring g_saved_diagnostics_path;
 static std::wstring g_status_tooltip_text;
@@ -165,9 +164,19 @@ static sr::ui::StatusTone StatusToneForState(sr::SessionState state) noexcept
         case sr::SessionState::Recording: return sr::ui::StatusTone::Recording;
         case sr::SessionState::Paused:    return sr::ui::StatusTone::Paused;
         case sr::SessionState::Stopping:  return sr::ui::StatusTone::Stopping;
-        case sr::SessionState::Idle:      break;
+        case sr::SessionState::Idle:
+            return sr::ui::status_tone_for_result(g_controller.last_recording_outcome());
     }
     return sr::ui::StatusTone::Idle;
+}
+
+static void CaptureDiagnosticsPathFromResult()
+{
+    constexpr wchar_t marker[] = L"Diagnostics: ";
+    const auto position = g_saved_warning_message.find(marker);
+    g_saved_diagnostics_path = position == std::wstring::npos
+        ? std::wstring{}
+        : g_saved_warning_message.substr(position + std::size(marker) - 1);
 }
 
 static void InvalidateStatusChrome(HWND hwnd)
@@ -267,7 +276,7 @@ static void LayoutMainWindow(HWND hwnd)
     };
 
     place(g_lbl_title, 52, 14, 260, 28);
-    place(g_lbl_status, std::max(12, center - 69), 68, 138, 28);
+    place(g_lbl_status, std::max(12, center - 120), 68, 240, 28);
     place(g_lbl_time, std::max(12, center - 150), 106, 300, 48);
     place(g_lbl_profile, 24, 160, std::max(120, width - 48), 24);
 
@@ -350,8 +359,8 @@ void UpdateUI()
 
     switch (display_state) {
         case sr::SessionState::Idle:
-            SetWindowTextIfChanged(g_lbl_status, g_saved_with_warnings
-                ? L"Saved with warnings · click for details" : L"Idle");
+            SetWindowTextIfChanged(g_lbl_status,
+                sr::ui::result_status_label(g_controller.last_recording_outcome()));
             break;
         case sr::SessionState::Recording: SetWindowTextIfChanged(g_lbl_status, L"Recording"); break;
         case sr::SessionState::Paused:    SetWindowTextIfChanged(g_lbl_status, L"Paused");    break;
@@ -1109,6 +1118,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     case WM_SR_ERROR: {
         auto* s = reinterpret_cast<wchar_t*>(lParam);
         if (s) {
+            g_saved_warning_message = s;
+            CaptureDiagnosticsPathFromResult();
+            SetTooltipFor(g_lbl_status, g_status_tooltip_text, g_saved_warning_message);
             MessageBoxW(hwnd, s, L"Screen Recorder Error", MB_ICONERROR | MB_OK);
             delete[] s;
         }
@@ -1119,12 +1131,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         auto* message = reinterpret_cast<wchar_t*>(lParam);
         g_saved_warning_message = message ? message : L"Recording saved with warnings.";
         delete[] message;
-        constexpr wchar_t diagnostics_marker[] = L"Diagnostics: ";
-        const auto diagnostics_pos = g_saved_warning_message.find(diagnostics_marker);
-        g_saved_diagnostics_path = diagnostics_pos == std::wstring::npos
-            ? std::wstring{}
-            : g_saved_warning_message.substr(diagnostics_pos + std::size(diagnostics_marker) - 1);
-        g_saved_with_warnings = true;
+        CaptureDiagnosticsPathFromResult();
         UpdateUI();
         SetTooltipFor(g_lbl_status, g_status_tooltip_text, g_saved_warning_message);
         const auto output_path = g_controller.output_path();
@@ -1135,10 +1142,35 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     case WM_SR_STOP_COMPLETE: {
         JoinStopThreadIfFinished();
         const bool exit_after_stop = g_stop_flow.complete_stop();
+        const auto outcome = g_controller.last_recording_outcome();
+        if (g_saved_warning_message.empty()) {
+            const std::wstring output_path = g_controller.output_path();
+            switch (outcome) {
+                case sr::RecordingOutcome::Complete:
+                    g_saved_warning_message = L"Recording saved successfully.\n\nFile: " + output_path;
+                    break;
+                case sr::RecordingOutcome::CompleteWithWarnings:
+                    g_saved_warning_message = L"Recording was saved with warnings.\n\nFile: " + output_path;
+                    break;
+                case sr::RecordingOutcome::Incomplete:
+                    g_saved_warning_message = L"Recording is incomplete; review it before relying on it.\n\nFile: " + output_path;
+                    break;
+                case sr::RecordingOutcome::FailedPartialKept:
+                    g_saved_warning_message = L"Finalization failed. The partial file was retained for inspection.\n\nFile: " + output_path;
+                    break;
+                case sr::RecordingOutcome::NotRun:
+                    break;
+            }
+        }
+        CaptureDiagnosticsPathFromResult();
+        if (!g_saved_warning_message.empty()) {
+            SetTooltipFor(g_lbl_status, g_status_tooltip_text, g_saved_warning_message);
+        }
         if (wParam != 0) {
             SR_LOG_INFO(L"Recording stopped");
         }
         UpdateUI();
+        InvalidateStatusChrome(hwnd);
         if (exit_after_stop) {
             if (g_camera_overlay.begin_shutdown()) {
                 DestroyWindow(hwnd);
@@ -1163,9 +1195,24 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         switch (LOWORD(wParam)) {
 
         case ID_LABEL_STATUS:
-            if (HIWORD(wParam) == STN_CLICKED && !g_saved_diagnostics_path.empty()) {
-                ShellExecuteW(hwnd, L"open", g_saved_diagnostics_path.c_str(),
-                              nullptr, nullptr, SW_SHOWNORMAL);
+            if (HIWORD(wParam) == STN_CLICKED && !g_saved_warning_message.empty()) {
+                const auto outcome = g_controller.last_recording_outcome();
+                const UINT icon = outcome == sr::RecordingOutcome::Incomplete ||
+                                  outcome == sr::RecordingOutcome::FailedPartialKept
+                    ? MB_ICONWARNING
+                    : (outcome == sr::RecordingOutcome::Complete
+                        ? MB_ICONINFORMATION : MB_ICONWARNING);
+                std::wstring detail = g_saved_warning_message;
+                if (!g_saved_diagnostics_path.empty()) {
+                    detail += L"\n\nOpen the diagnostics file?";
+                    if (MessageBoxW(hwnd, detail.c_str(), L"Recording result",
+                                    MB_YESNO | icon | MB_DEFBUTTON2) == IDYES) {
+                        ShellExecuteW(hwnd, L"open", g_saved_diagnostics_path.c_str(),
+                                      nullptr, nullptr, SW_SHOWNORMAL);
+                    }
+                } else {
+                    MessageBoxW(hwnd, detail.c_str(), L"Recording result", MB_OK | icon);
+                }
             }
             break;
 
@@ -1185,7 +1232,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             if (g_controller.start()) {
                 RemoveTooltipFor(g_lbl_status);
                 RemoveTooltipFor(g_lbl_path);
-                g_saved_with_warnings = false;
                 g_saved_warning_message.clear();
                 g_saved_diagnostics_path.clear();
                 g_status_tooltip_text.clear();

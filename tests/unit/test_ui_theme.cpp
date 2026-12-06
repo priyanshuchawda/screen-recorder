@@ -171,3 +171,35 @@ TEST(UiThemeTest, StatusVisualProvidesDistinctPausedAndStoppingTone) {
     EXPECT_FALSE(stopping.animated);
     EXPECT_NE(paused.accent, stopping.accent);
 }
+
+TEST(UiThemeTest, RecordingResultsHaveDistinctLabelsAndStatusTones) {
+    using sr::RecordingOutcome;
+    using sr::ui::StatusTone;
+
+    EXPECT_STREQ(sr::ui::result_status_label(RecordingOutcome::NotRun), L"Idle");
+    EXPECT_STREQ(sr::ui::result_status_label(RecordingOutcome::Complete), L"Saved");
+    EXPECT_STREQ(sr::ui::result_status_label(RecordingOutcome::CompleteWithWarnings),
+                 L"Saved with warnings · details");
+    EXPECT_STREQ(sr::ui::result_status_label(RecordingOutcome::Incomplete),
+                 L"Incomplete · details");
+    EXPECT_STREQ(sr::ui::result_status_label(RecordingOutcome::FailedPartialKept),
+                 L"Partial file kept · details");
+
+    EXPECT_EQ(sr::ui::status_tone_for_result(RecordingOutcome::NotRun), StatusTone::Idle);
+    EXPECT_EQ(sr::ui::status_tone_for_result(RecordingOutcome::Complete), StatusTone::Saved);
+    EXPECT_EQ(sr::ui::status_tone_for_result(RecordingOutcome::CompleteWithWarnings),
+              StatusTone::Warning);
+    EXPECT_EQ(sr::ui::status_tone_for_result(RecordingOutcome::Incomplete),
+              StatusTone::Incomplete);
+    EXPECT_EQ(sr::ui::status_tone_for_result(RecordingOutcome::FailedPartialKept),
+              StatusTone::Incomplete);
+
+    EXPECT_FALSE(sr::ui::status_visual(StatusTone::Saved, true).animated);
+    EXPECT_FALSE(sr::ui::status_visual(StatusTone::Warning, true).animated);
+    EXPECT_FALSE(sr::ui::status_visual(StatusTone::Incomplete, true).animated);
+    EXPECT_EQ(sr::ui::status_visual(StatusTone::Saved, true).accent, sr::ui::kSaved);
+    EXPECT_EQ(sr::ui::status_visual(StatusTone::Warning, true).accent,
+              sr::ui::kResultWarning);
+    EXPECT_EQ(sr::ui::status_visual(StatusTone::Incomplete, true).accent,
+              sr::ui::kIncomplete);
+}
