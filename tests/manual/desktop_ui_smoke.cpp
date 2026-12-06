@@ -14,6 +14,13 @@ constexpr wchar_t kRecorderClass[] = L"ScreenRecorderClass";
 constexpr int kStartId = 1001;
 constexpr int kStopId = 1002;
 constexpr int kPauseId = 1003;
+constexpr int kStatusId = 1005;
+constexpr int kCameraId = 1013;
+constexpr int kDiagnosticsId = 1014;
+constexpr int kDiagnosticLabelFirstId = 1015;
+constexpr int kFpsId = 1007;
+constexpr int kDroppedId = 1009;
+constexpr int kDiagnosticValueIds[6]{kFpsId, 1021, kDroppedId, 1022, 1023, 1024};
 constexpr COLORREF kCoverColor = RGB(48, 8, 80);
 
 LRESULT CALLBACK cover_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -67,6 +74,48 @@ HWND wait_for_main_window(DWORD pid, DWORD timeout_ms) {
     return nullptr;
 }
 
+bool wait_for_recorder_controls(HWND parent, DWORD timeout_ms) {
+    const ULONGLONG end = GetTickCount64() + timeout_ms;
+    while (GetTickCount64() < end) {
+        if (!IsWindow(parent)) return false;
+        bool ready = GetDlgItem(parent, kCameraId) &&
+            GetDlgItem(parent, kDiagnosticsId) &&
+            GetDlgItem(parent, kStartId) && GetDlgItem(parent, kFpsId) &&
+            GetDlgItem(parent, kDroppedId);
+        for (int i = 0; ready && i < 6; ++i) {
+            ready = GetDlgItem(parent, kDiagnosticLabelFirstId + i) &&
+                GetDlgItem(parent, kDiagnosticValueIds[i]);
+        }
+        if (ready && IsWindowEnabled(GetDlgItem(parent, kCameraId)) &&
+            IsWindowEnabled(GetDlgItem(parent, kDiagnosticsId))) return true;
+        Sleep(50);
+    }
+    return false;
+}
+
+bool diagnostics_tiles_fit(HWND parent) {
+    RECT client{};
+    if (!GetClientRect(parent, &client)) return false;
+    const UINT dpi = GetDpiForWindow(parent);
+    const int tile_bottom_padding = MulDiv(9, static_cast<int>(dpi ? dpi : 96), 96);
+    for (int i = 0; i < 6; ++i) {
+        for (int child_index = 0; child_index < 2; ++child_index) {
+            const int id = child_index == 0
+                ? kDiagnosticLabelFirstId + i : kDiagnosticValueIds[i];
+            HWND child = GetDlgItem(parent, id);
+            RECT bounds{};
+            if (!child || !GetWindowRect(child, &bounds)) return false;
+            MapWindowPoints(HWND_DESKTOP, parent,
+                reinterpret_cast<POINT*>(&bounds), 2);
+            if (bounds.left < client.left || bounds.top < client.top ||
+                bounds.right > client.right || bounds.bottom > client.bottom) return false;
+            if (i >= 3 && id == kDiagnosticValueIds[i] &&
+                bounds.bottom + tile_bottom_padding > client.bottom) return false;
+        }
+    }
+    return true;
+}
+
 bool send_click(HWND parent, int id) {
     HWND button = GetDlgItem(parent, id);
     if (!button || !IsWindowEnabled(button)) return false;
@@ -107,6 +156,25 @@ bool wait_caption(HWND parent, int id, const wchar_t* expected, DWORD timeout_ms
 bool wait_for_idle(HWND window) {
     return wait_enabled(window, kStartId, true, 90000) &&
            wait_enabled(window, kStopId, false, 5000);
+}
+
+bool wait_for_result_status(HWND window, DWORD timeout_ms) {
+    const ULONGLONG end = GetTickCount64() + timeout_ms;
+    while (GetTickCount64() < end) {
+        HWND status = GetDlgItem(window, kStatusId);
+        if (!IsWindow(window) || !status) return false;
+        wchar_t text[128]{};
+        DWORD_PTR copied = 0;
+        if (SendMessageTimeoutW(status, WM_GETTEXT, _countof(text),
+                reinterpret_cast<LPARAM>(text), SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                1000, &copied)) {
+            if (wcsncmp(text, L"Saved", 5) == 0 ||
+                wcsncmp(text, L"Incomplete", 10) == 0 ||
+                wcsncmp(text, L"Partial file kept", 17) == 0) return true;
+        }
+        Sleep(100);
+    }
+    return false;
 }
 
 std::vector<std::filesystem::path> mp4_files(const std::filesystem::path& dir) {
@@ -195,6 +263,10 @@ bool run_recording(HWND window, HWND cover, int x, int y, int width, int height,
     }
     if (!send_click(window, kStopId)) { error = L"Stop control unavailable or click failed"; return false; }
     if (!wait_for_idle(window)) { error = L"Asynchronous stop did not return the UI to Idle"; return false; }
+    if (!wait_for_result_status(window, 5000)) {
+        error = L"Recording result was not presented after Stop";
+        return false;
+    }
     return true;
 }
 
@@ -261,11 +333,55 @@ int wmain(int argc, wchar_t** argv) {
     }
 
     HWND main = wait_for_main_window(process.dwProcessId, 30000);
+    const bool controls_ready = main && wait_for_recorder_controls(main, 15000);
     std::wstring error;
-    bool success = main && wait_enabled(main, kStartId, true, 30000) &&
+    HWND camera_control = main ? GetDlgItem(main, kCameraId) : nullptr;
+    wchar_t camera_caption[64]{};
+    if (camera_control) GetWindowTextW(camera_control, camera_caption, _countof(camera_caption));
+    const std::wstring camera_name(camera_caption);
+    const bool camera_ui_present = controls_ready && camera_control &&
+        IsWindowEnabled(camera_control) && !camera_name.empty();
+    HWND diagnostics_control = main ? GetDlgItem(main, kDiagnosticsId) : nullptr;
+    HWND fps_control = main ? GetDlgItem(main, kFpsId) : nullptr;
+    HWND dropped_control = main ? GetDlgItem(main, kDroppedId) : nullptr;
+    bool diagnostic_labels_hidden = true;
+    bool diagnostic_values_hidden = true;
+    for (int i = 0; i < 6; ++i) {
+        HWND label = main ? GetDlgItem(main, kDiagnosticLabelFirstId + i) : nullptr;
+        diagnostic_labels_hidden = diagnostic_labels_hidden && label &&
+            IsWindowVisible(label) == FALSE;
+        HWND value = main ? GetDlgItem(main, kDiagnosticValueIds[i]) : nullptr;
+        diagnostic_values_hidden = diagnostic_values_hidden && value &&
+            IsWindowVisible(value) == FALSE;
+    }
+    bool diagnostics_toggle_ok = diagnostics_control && fps_control && dropped_control &&
+        diagnostic_labels_hidden && diagnostic_values_hidden;
+    if (diagnostics_toggle_ok) {
+        diagnostics_toggle_ok = send_click(main, kDiagnosticsId);
+        bool all_tiles_visible = true;
+        for (int i = 0; i < 6; ++i) {
+            HWND label = GetDlgItem(main, kDiagnosticLabelFirstId + i);
+            HWND value = GetDlgItem(main, kDiagnosticValueIds[i]);
+            all_tiles_visible = all_tiles_visible && label && value &&
+                IsWindowVisible(label) != FALSE && IsWindowVisible(value) != FALSE;
+        }
+        all_tiles_visible = all_tiles_visible && diagnostics_tiles_fit(main);
+        diagnostics_toggle_ok = diagnostics_toggle_ok && all_tiles_visible;
+        diagnostics_toggle_ok = send_click(main, kDiagnosticsId) && diagnostics_toggle_ok;
+        for (int i = 0; i < 6; ++i) {
+            HWND label = GetDlgItem(main, kDiagnosticLabelFirstId + i);
+            HWND value = GetDlgItem(main, kDiagnosticValueIds[i]);
+            diagnostics_toggle_ok = diagnostics_toggle_ok && label && value &&
+                IsWindowVisible(label) == FALSE && IsWindowVisible(value) == FALSE;
+        }
+    }
+    bool success = main && camera_ui_present && wait_enabled(main, kStartId, true, 30000) &&
+        diagnostics_toggle_ok &&
         raise_and_verify_cover(cover, x, y, width, height);
     if (!success && error.empty())
-        error = L"synthetic cover or recorder window failed validation before recording";
+        error = camera_ui_present && diagnostics_toggle_ok
+            ? L"synthetic cover or recorder window failed validation before recording"
+            : L"camera or diagnostics control was missing or in an unexpected state";
     std::vector<std::filesystem::path> first_files;
     std::vector<std::filesystem::path> second_files;
     if (success) success = run_recording(main, cover, x, y, width, height, true, error);
@@ -300,6 +416,9 @@ int wmain(int argc, wchar_t** argv) {
     std::wofstream report(output_dir / L"desktop-ui-smoke-report.txt", std::ios::trunc);
     report << L"result=" << (success ? L"passed" : L"failed") << L"\n"
            << L"synthetic_cover_verified=1\n"
+           << L"recorder_controls_ready=" << (controls_ready ? 1 : 0) << L"\n"
+           << L"permanent_camera_control_present=" << (camera_ui_present ? 1 : 0) << L"\n"
+           << L"diagnostics_tile_grid_verified=" << (diagnostics_toggle_ok ? 1 : 0) << L"\n"
            << L"camera_and_audio_capture=disabled_in_smoke_build\n"
            << L"start_pause_resume_stop=complete_first_session=" << (first_files.size() == 1) << L"\n"
            << L"second_recording_stop=complete_second_session=" << (second_files.size() == 2) << L"\n";

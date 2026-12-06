@@ -689,6 +689,160 @@ TEST(T042_PowerMode, CameraReadFailureStopsAfterPersistentFailures) {
     EXPECT_TRUE(sr::CameraOverlay::should_stop_after_read_failures(50));
 }
 
+TEST(CameraOverlayRuntime, CaptureRequiresVisibleOverlayAndEnabledCamera) {
+    EXPECT_TRUE(sr::CameraOverlay::should_capture(true, true));
+    EXPECT_FALSE(sr::CameraOverlay::should_capture(false, true));
+    EXPECT_FALSE(sr::CameraOverlay::should_capture(true, false));
+    EXPECT_FALSE(sr::CameraOverlay::should_capture(false, false));
+}
+
+TEST(CameraOverlayRuntime, StaleGenerationCannotPublishAfterToggleOrRestart) {
+    EXPECT_TRUE(sr::CameraOverlay::should_publish_sample(true, 4, 4));
+    EXPECT_FALSE(sr::CameraOverlay::should_publish_sample(false, 4, 5));
+    EXPECT_FALSE(sr::CameraOverlay::should_publish_sample(true, 4, 5));
+    EXPECT_TRUE(sr::CameraOverlay::should_publish_sample(true, 6, 6));
+}
+
+TEST(CameraOverlayLifecycle, StartDuringWorkerExitIsReconciled) {
+    sr::CameraCaptureLifecycle lifecycle;
+    ASSERT_TRUE(lifecycle.request_start());
+    const auto first = lifecycle.snapshot();
+    ASSERT_TRUE(first.requested);
+    ASSERT_TRUE(first.worker_active);
+
+    lifecycle.request_stop();
+    EXPECT_FALSE(lifecycle.snapshot().requested);
+    // Simulate On arriving after the worker has decided to leave but before it
+    // publishes completion. No second worker is launched concurrently.
+    EXPECT_FALSE(lifecycle.request_start());
+    const auto restarted = lifecycle.snapshot();
+    EXPECT_TRUE(restarted.requested);
+    EXPECT_TRUE(restarted.worker_active);
+    EXPECT_GT(restarted.generation, first.generation);
+
+    EXPECT_TRUE(lifecycle.worker_finished());
+    const auto finished = lifecycle.snapshot();
+    EXPECT_TRUE(finished.requested);
+    EXPECT_FALSE(finished.worker_active);
+    // The UI completion reconciliation owns the next launch.
+    EXPECT_TRUE(lifecycle.request_start());
+    EXPECT_TRUE(lifecycle.snapshot().worker_active);
+}
+
+TEST(CameraOverlayLifecycle, StaleFailureCannotDisableNewGeneration) {
+    sr::CameraCaptureLifecycle lifecycle;
+    ASSERT_TRUE(lifecycle.request_start());
+    const auto old_generation = lifecycle.snapshot().generation;
+    lifecycle.request_stop();
+    EXPECT_FALSE(lifecycle.publish_failure(old_generation));
+    EXPECT_FALSE(lifecycle.snapshot().failed);
+    EXPECT_FALSE(lifecycle.request_start()); // Existing worker will reopen for new generation.
+    const auto current = lifecycle.snapshot();
+    EXPECT_TRUE(current.requested);
+    EXPECT_FALSE(lifecycle.publish_failure(old_generation));
+    EXPECT_TRUE(lifecycle.worker_finished());
+    ASSERT_TRUE(lifecycle.request_start());
+    const auto retry = lifecycle.snapshot();
+    EXPECT_TRUE(lifecycle.publish_failure(retry.generation));
+    EXPECT_TRUE(lifecycle.snapshot().failed);
+    EXPECT_FALSE(lifecycle.snapshot().requested);
+}
+
+TEST(CameraOverlayLifecycle, ShutdownRejectsRestartAndFailurePublication) {
+    sr::CameraCaptureLifecycle lifecycle;
+    ASSERT_TRUE(lifecycle.request_start());
+    const auto generation = lifecycle.snapshot().generation;
+    lifecycle.shutdown();
+    EXPECT_FALSE(lifecycle.request_start());
+    EXPECT_FALSE(lifecycle.publish_failure(generation));
+    EXPECT_TRUE(lifecycle.snapshot().shutting_down);
+    EXPECT_TRUE(lifecycle.worker_finished() == false);
+}
+
+TEST(CameraOverlayLifecycle, OffRemainsStoppingUntilWorkerReleasesDevice) {
+    sr::CameraCaptureLifecycle lifecycle;
+    ASSERT_TRUE(lifecycle.request_start());
+    lifecycle.set_device_open(true);
+    lifecycle.request_stop();
+
+    auto state = lifecycle.snapshot();
+    EXPECT_FALSE(state.requested);
+    EXPECT_TRUE(state.worker_active);
+    EXPECT_TRUE(state.device_open);
+
+    lifecycle.set_device_open(false);
+    EXPECT_FALSE(lifecycle.worker_finished());
+    state = lifecycle.snapshot();
+    EXPECT_FALSE(state.worker_active);
+    EXPECT_FALSE(state.device_open);
+}
+
+TEST(CameraOverlayLifecycle, ShutdownCompletesOnlyAfterWorkerAndDeviceRelease) {
+    sr::CameraCaptureLifecycle lifecycle;
+    ASSERT_TRUE(lifecycle.request_start());
+    lifecycle.set_device_open(true);
+    lifecycle.shutdown();
+    EXPECT_FALSE(lifecycle.shutdown_complete());
+    EXPECT_FALSE(lifecycle.request_start());
+
+    lifecycle.set_device_open(false);
+    EXPECT_FALSE(lifecycle.shutdown_complete());
+    EXPECT_FALSE(lifecycle.worker_finished());
+    EXPECT_TRUE(lifecycle.shutdown_complete());
+}
+
+TEST(CameraCaptureWaitEvents, StopSignalWakesTheWorkerWithoutAComCall) {
+    sr::CameraCaptureWaitEvents events;
+    ASSERT_TRUE(events.valid());
+    events.signal_stop();
+    EXPECT_EQ(events.wait_for_completion_or_stop(100),
+              sr::CameraCaptureWaitEvents::Result::StopRequested);
+}
+
+TEST(CameraCaptureWaitEvents, ReadCompletionIsNotFlushCompletion) {
+    sr::CameraCaptureWaitEvents events;
+    ASSERT_TRUE(events.valid());
+    events.signal_stop();
+    ASSERT_EQ(events.wait_for_completion_or_stop(100),
+              sr::CameraCaptureWaitEvents::Result::StopRequested);
+
+    // A failed/rejected Flush must not be represented as OnFlush completion.
+    // The outstanding read may still complete and safely end the worker.
+    EXPECT_EQ(events.wait_for_completion(10), sr::CameraCaptureWaitEvents::Result::Timeout);
+    EXPECT_EQ(events.wait_for_flush(10), sr::CameraCaptureWaitEvents::Result::Timeout);
+    events.signal_read_complete();
+    EXPECT_EQ(events.wait_for_completion(100), sr::CameraCaptureWaitEvents::Result::Complete);
+    EXPECT_EQ(events.wait_for_flush(10), sr::CameraCaptureWaitEvents::Result::Timeout);
+
+    // A successful asynchronous Flush is only complete after OnFlush.
+    events.signal_flush_complete();
+    EXPECT_EQ(events.wait_for_flush(100), sr::CameraCaptureWaitEvents::Result::Complete);
+}
+
+TEST(CameraOverlayUiState, MinimizeRestorePreservesCameraPreference) {
+    sr::CameraOverlayUiState state;
+    state.shown();
+    state.camera_enabled = false;
+    state.minimize();
+    EXPECT_EQ(state.main_action(), sr::CameraOverlayUiState::MainAction::Restore);
+    state.shown();
+    EXPECT_TRUE(state.visible);
+    EXPECT_FALSE(state.camera_enabled);
+
+    state.close();
+    EXPECT_EQ(state.main_action(), sr::CameraOverlayUiState::MainAction::OpenAndEnable);
+    state.camera_enabled = true; // Explicit main-window reopen action.
+    state.shown();
+    EXPECT_TRUE(state.camera_enabled);
+}
+
+TEST(CameraOverlayUiState, ControlsRevealForPointerOrKeyboardFocusOnly) {
+    EXPECT_FALSE(sr::CameraOverlay::should_reveal_controls(false, false));
+    EXPECT_TRUE(sr::CameraOverlay::should_reveal_controls(true, false));
+    EXPECT_TRUE(sr::CameraOverlay::should_reveal_controls(false, true));
+    EXPECT_TRUE(sr::CameraOverlay::should_reveal_controls(true, true));
+}
+
 // ============================================================
 // T043: WGC availability check
 // ============================================================

@@ -1,5 +1,4 @@
-// settings_dialog.cpp — Modal settings dialog implementation
-// T027: FPS radio buttons, directory browser, OK/Cancel, persists via AppSettings
+// settings_dialog.cpp — Native, DPI-scaled settings dialog.
 
 #include "app/settings_dialog.h"
 #include "app/app_icon.h"
@@ -8,400 +7,612 @@
 
 #include <windows.h>
 #include <dwmapi.h>
-#include <shlobj.h>     // SHBrowseForFolder
+#include <shlobj.h>
 #include <commctrl.h>
+#include <algorithm>
 #include <string>
 
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "dwmapi.lib")
 
 namespace sr {
+namespace {
 
-// ============================================================================
-// Control IDs
-// ============================================================================
-constexpr int IDC_RADIO_30   = 2001;
-constexpr int IDC_RADIO_60   = 2002;
-constexpr int IDC_EDIT_DIR   = 2003;
+constexpr int IDC_RADIO_30 = 2001;
+constexpr int IDC_RADIO_60 = 2002;
+constexpr int IDC_EDIT_DIR = 2003;
 constexpr int IDC_BTN_BROWSE = 2004;
-constexpr int IDC_BTN_OK     = 2005;
+constexpr int IDC_BTN_OK = 2005;
 constexpr int IDC_BTN_CANCEL = 2006;
-constexpr int IDC_LBL_FPS    = 2007;
-constexpr int IDC_LBL_DIR    = 2008;
 constexpr int IDC_CHK_CAMERA = 2009;
-constexpr int IDC_COMBO_RES  = 2010;
+constexpr int IDC_COMBO_RES = 2010;
 constexpr int IDC_CHK_ADAPTIVE = 2011;
+constexpr int IDC_TITLE = 2012;
+constexpr int IDC_SUBTITLE = 2013;
+constexpr int IDC_VIDEO_HEADING = 2014;
+constexpr int IDC_OUTPUT_HEADING = 2015;
+constexpr int IDC_CAMERA_HELP = 2016;
+constexpr int IDC_ADAPTIVE_HELP = 2017;
+constexpr int IDC_RESOLUTION_LABEL = 2018;
+constexpr int IDC_RESOLUTION_HELP = 2019;
+constexpr int IDC_OUTPUT_HELP = 2020;
 
-// ============================================================================
-// Dialog internal state (per-instance, allocated on the stack of the caller)
-// ============================================================================
+constexpr COLORREF kCard = RGB(19, 23, 28);
+constexpr COLORREF kCardBorder = RGB(45, 53, 63);
+
 struct DlgState {
-    AppSettings* settings = nullptr;   // in/out
-    bool         ok       = false;     // true when user pressed OK
-    HWND         hwnd     = nullptr;
-    HBRUSH       bg_brush = nullptr;
-    HBRUSH       edit_brush = nullptr;
-    HFONT        ui_font = nullptr;
-    HFONT        bold_font = nullptr;
+    AppSettings* settings = nullptr;
+    bool ok = false;
+    HWND hwnd = nullptr;
+    HBRUSH bg_brush = nullptr;
+    HBRUSH card_brush = nullptr;
+    HBRUSH edit_brush = nullptr;
+    HFONT ui_font = nullptr;
+    HFONT heading_font = nullptr;
+    HFONT title_font = nullptr;
+    UINT dpi = USER_DEFAULT_SCREEN_DPI;
 };
 
-#ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
-#define DWMWA_USE_IMMERSIVE_DARK_MODE 20
-#endif
+[[nodiscard]] int px(HWND hwnd, int dip) noexcept {
+    const UINT dpi = hwnd ? GetDpiForWindow(hwnd) : USER_DEFAULT_SCREEN_DPI;
+    return MulDiv(dip, static_cast<int>(dpi ? dpi : USER_DEFAULT_SCREEN_DPI),
+                  USER_DEFAULT_SCREEN_DPI);
+}
 
-static void EnableDarkTitleBar(HWND hwnd) {
+[[nodiscard]] HMENU ControlId(int id) noexcept {
+    return reinterpret_cast<HMENU>(static_cast<INT_PTR>(id));
+}
+
+void EnableDarkTitleBar(HWND hwnd) noexcept {
     BOOL dark = TRUE;
     DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
 }
 
-static BOOL CALLBACK ApplyDialogFont(HWND child, LPARAM param) {
-    auto* state = reinterpret_cast<DlgState*>(param);
-    if (state && state->ui_font) {
-        SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(state->ui_font), TRUE);
-    }
-    return TRUE;
+HWND AddControl(HWND parent, const wchar_t* klass,
+                const wchar_t* text, DWORD style, int id) {
+    return CreateWindowExW(0, klass, text, WS_CHILD | WS_VISIBLE | style,
+                           0, 0, 0, 0, parent, ControlId(id),
+                           GetModuleHandleW(nullptr), nullptr);
 }
 
-static void DestroyDialogTheme(DlgState* state) {
-    if (!state) return;
-    if (state->bg_brush) {
-        DeleteObject(state->bg_brush);
-        state->bg_brush = nullptr;
-    }
-    if (state->edit_brush) {
-        DeleteObject(state->edit_brush);
-        state->edit_brush = nullptr;
-    }
-    if (state->ui_font) {
-        DeleteObject(state->ui_font);
-        state->ui_font = nullptr;
-    }
-    if (state->bold_font) {
-        DeleteObject(state->bold_font);
-        state->bold_font = nullptr;
+void SetChildFont(HWND hwnd, int id, HFONT font) noexcept {
+    if (HWND child = GetDlgItem(hwnd, id)) {
+        SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
     }
 }
 
-static HMENU ControlId(int id) noexcept {
-    return reinterpret_cast<HMENU>(static_cast<INT_PTR>(id));
+void LayoutSettings(HWND hwnd) noexcept {
+    RECT client{};
+    GetClientRect(hwnd, &client);
+    const int w = static_cast<int>(client.right);
+    const int h = static_cast<int>(client.bottom);
+    const int m = px(hwnd, 20);
+    const int inner = px(hwnd, 16);
+    const int card_w = std::max(px(hwnd, 300), w - m * 2);
+    const int btn_h = px(hwnd, 36);
+    const int footer_y = std::max(px(hwnd, 542), h - px(hwnd, 58));
+
+    auto place = [hwnd](int id, int x, int y, int width, int height) {
+        if (HWND child = GetDlgItem(hwnd, id)) {
+            SetWindowPos(child, nullptr, x, y, width, height,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    };
+
+    place(IDC_TITLE, m, px(hwnd, 18), card_w, px(hwnd, 29));
+    place(IDC_SUBTITLE, m, px(hwnd, 48), card_w, px(hwnd, 22));
+
+    const int video_y = px(hwnd, 86);
+    place(IDC_VIDEO_HEADING, m + inner, video_y + px(hwnd, 14),
+          card_w - inner * 2, px(hwnd, 24));
+    place(IDC_RADIO_30, m + inner, video_y + px(hwnd, 48),
+          card_w - inner * 2, px(hwnd, 26));
+    place(IDC_RADIO_60, m + inner, video_y + px(hwnd, 80),
+          card_w - inner * 2, px(hwnd, 26));
+    place(IDC_RESOLUTION_LABEL, m + inner, video_y + px(hwnd, 121),
+          px(hwnd, 95), px(hwnd, 30));
+    place(IDC_COMBO_RES, m + inner + px(hwnd, 98), video_y + px(hwnd, 117),
+          px(hwnd, 220), px(hwnd, 160));
+    place(IDC_RESOLUTION_HELP, m + inner + px(hwnd, 335), video_y + px(hwnd, 121),
+          std::max(px(hwnd, 120), card_w - inner * 2 - px(hwnd, 344)), px(hwnd, 34));
+    place(IDC_CHK_ADAPTIVE, m + inner, video_y + px(hwnd, 164),
+          card_w - inner * 2, px(hwnd, 26));
+    place(IDC_ADAPTIVE_HELP, m + inner + px(hwnd, 26), video_y + px(hwnd, 190),
+          card_w - inner * 2 - px(hwnd, 26), px(hwnd, 38));
+
+    const int output_y = px(hwnd, 354);
+    place(IDC_OUTPUT_HEADING, m + inner, output_y + px(hwnd, 13),
+          card_w - inner * 2, px(hwnd, 24));
+    place(IDC_EDIT_DIR, m + inner, output_y + px(hwnd, 45),
+          std::max(px(hwnd, 180), card_w - inner * 2 - px(hwnd, 126)), px(hwnd, 34));
+    place(IDC_BTN_BROWSE, m + card_w - inner - px(hwnd, 108), output_y + px(hwnd, 45),
+          px(hwnd, 108), px(hwnd, 34));
+    place(IDC_OUTPUT_HELP, m + inner, output_y + px(hwnd, 82),
+          card_w - inner * 2, px(hwnd, 20));
+
+    const int camera_y = px(hwnd, 466);
+    place(IDC_CHK_CAMERA, m + inner, camera_y + px(hwnd, 14),
+          card_w - inner * 2, px(hwnd, 26));
+    place(IDC_CAMERA_HELP, m + inner + px(hwnd, 26), camera_y + px(hwnd, 40),
+          card_w - inner * 2 - px(hwnd, 26), px(hwnd, 20));
+
+    const int buttons_w = px(hwnd, 208);
+    const int buttons_x = w - m - buttons_w;
+    place(IDC_BTN_CANCEL, buttons_x, footer_y, px(hwnd, 96), btn_h);
+    place(IDC_BTN_OK, buttons_x + px(hwnd, 108), footer_y, px(hwnd, 100), btn_h);
 }
 
-// ============================================================================
-// Folder browser (SHBrowseForFolder)
-// ============================================================================
-static std::wstring BrowseForFolder(HWND parent, const std::wstring& initial) {
+[[nodiscard]] std::wstring BrowseForFolder(HWND parent, const std::wstring& initial) {
     wchar_t display_name[MAX_PATH]{};
-
     BROWSEINFOW bi{};
-    bi.hwndOwner    = parent;
-    bi.lpszTitle    = L"Select output folder for recordings:";
-    bi.ulFlags      = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_USENEWUI;
+    bi.hwndOwner = parent;
+    bi.lpszTitle = L"Choose where recordings are saved";
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_USENEWUI;
     bi.pszDisplayName = display_name;
-
-    // Set initial selection via callback
     std::wstring init = initial;
     bi.lParam = reinterpret_cast<LPARAM>(init.c_str());
-    bi.lpfn   = [](HWND hwnd, UINT msg, LPARAM lp, LPARAM data) -> int {
-        (void)lp;
-        if (msg == BFFM_INITIALIZED && data) {
-            SendMessageW(hwnd, BFFM_SETSELECTIONW, TRUE, data);
+    bi.lpfn = [](HWND dialog, UINT message, LPARAM, LPARAM data) -> int {
+        if (message == BFFM_INITIALIZED && data) {
+            SendMessageW(dialog, BFFM_SETSELECTIONW, TRUE, data);
         }
         return 0;
     };
-
     PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
     if (!pidl) return {};
-
     wchar_t path[MAX_PATH]{};
     SHGetPathFromIDListW(pidl, path);
     CoTaskMemFree(pidl);
     return path;
 }
 
-// ============================================================================
-// Dialog WndProc
-// ============================================================================
-static LRESULT CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    DlgState* state = reinterpret_cast<DlgState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-
-    switch (msg) {
-
-    case WM_CREATE: {
-        auto* cs    = reinterpret_cast<CREATESTRUCTW*>(lp);
-        state = reinterpret_cast<DlgState*>(cs->lpCreateParams);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state));
-        state->hwnd = hwnd;
-        state->bg_brush = CreateSolidBrush(ui::kWindowBackground);
-        state->edit_brush = CreateSolidBrush(ui::kSurface);
-        state->ui_font = CreateFontW(
-            -17, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-        state->bold_font = CreateFontW(
-            -18, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
-            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-        EnableDarkTitleBar(hwnd);
-
-        // ---------- Frame rate and resolution ----------
-        int y = 16;
-        CreateWindowW(L"BUTTON", L"Video Quality",
-            WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
-            14, y, 690, 150, hwnd, ControlId(IDC_LBL_FPS), nullptr, nullptr);
-
-        CreateWindowW(L"BUTTON", L"30 fps  (4 Mbps \u2014 recommended for battery)",
-            WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON | WS_GROUP,
-            28, y + 28, 650, 22, hwnd, ControlId(IDC_RADIO_30), nullptr, nullptr);
-
-        CreateWindowW(L"BUTTON", L"60 fps  (6 Mbps \u2014 smoother, more CPU/disk)",
-            WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON,
-            28, y + 54, 650, 22, hwnd, ControlId(IDC_RADIO_60), nullptr, nullptr);
-
-        // Set current fps selection
-        if (state->settings->fps == 60) {
-            CheckRadioButton(hwnd, IDC_RADIO_30, IDC_RADIO_60, IDC_RADIO_60);
-        } else {
-            CheckRadioButton(hwnd, IDC_RADIO_30, IDC_RADIO_60, IDC_RADIO_30);
-        }
-
-        CreateWindowW(L"STATIC", L"Resolution:", WS_CHILD | WS_VISIBLE | SS_LEFT,
-            28, y + 88, 100, 24, hwnd, nullptr, nullptr, nullptr);
-        HWND resolution_combo = CreateWindowW(WC_COMBOBOXW, L"",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
-            130, y + 84, 250, 140, hwnd, ControlId(IDC_COMBO_RES), nullptr, nullptr);
-        constexpr uint32_t heights[] = {360, 480, 720, 1080};
-        for (const uint32_t height : heights) {
-            wchar_t label[80]{};
-            const auto resolution = recording_resolution_for_height(height);
-            _snwprintf_s(label, _countof(label), _TRUNCATE, L"%up  (%u x %u)",
-                         height, resolution.width, resolution.height);
-            const LRESULT index = SendMessageW(resolution_combo, CB_ADDSTRING, 0,
-                                                reinterpret_cast<LPARAM>(label));
-            SendMessageW(resolution_combo, CB_SETITEMDATA, index, height);
-            if (height == state->settings->resolution_height) {
-                SendMessageW(resolution_combo, CB_SETCURSEL, index, 0);
-            }
-        }
-        CreateWindowW(L"STATIC", L"Higher resolutions use more battery and storage.",
-            WS_CHILD | WS_VISIBLE | SS_LEFT,
-            390, y + 88, 300, 24, hwnd, nullptr, nullptr, nullptr);
-
-        CreateWindowW(L"BUTTON", L"Experimental adaptive cadence (500 ms static refresh; requires Quick Sync)",
-            WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-            28, y + 120, 650, 22, hwnd, ControlId(IDC_CHK_ADAPTIVE), nullptr, nullptr);
-        CheckDlgButton(hwnd, IDC_CHK_ADAPTIVE,
-            state->settings->adaptive_recording_enabled ? BST_CHECKED : BST_UNCHECKED);
-
-        // ---------- Output directory group ----------
-        y += 162;
-        CreateWindowW(L"BUTTON", L"Output Directory",
-            WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
-            14, y, 690, 72, hwnd, ControlId(IDC_LBL_DIR), nullptr, nullptr);
-
-        CreateWindowW(L"EDIT", state->settings->output_dir.c_str(),
-            WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL,
-            28, y + 30, 420, 24, hwnd, ControlId(IDC_EDIT_DIR), nullptr, nullptr);
-
-        CreateWindowW(L"BUTTON", L"Browse\u2026",
-            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-            464, y + 28, 110, 28, hwnd, ControlId(IDC_BTN_BROWSE), nullptr, nullptr);
-
-        // ---------- hint ----------
-        y += 82;
-        CreateWindowW(L"STATIC", L"Leave directory blank to use default (Videos\\Recordings)",
-            WS_CHILD | WS_VISIBLE | SS_LEFT,
-            18, y, 680, 20, hwnd, nullptr, nullptr, nullptr);
-
-        y += 32;
-        CreateWindowW(L"BUTTON", L"Enable floating camera overlay (always on top)",
-            WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-            18, y, 680, 22, hwnd, ControlId(IDC_CHK_CAMERA), nullptr, nullptr);
-        CheckDlgButton(hwnd, IDC_CHK_CAMERA,
-            state->settings->camera_overlay_enabled ? BST_CHECKED : BST_UNCHECKED);
-
-        // ---------- OK / Cancel ----------
-        y += 42;
-        CreateWindowW(L"BUTTON", L"OK",
-            WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
-            350, y, 88, 30, hwnd, ControlId(IDC_BTN_OK), nullptr, nullptr);
-        CreateWindowW(L"BUTTON", L"Cancel",
-            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-            450, y, 88, 30, hwnd, ControlId(IDC_BTN_CANCEL), nullptr, nullptr);
-
-        EnumChildWindows(hwnd, ApplyDialogFont, reinterpret_cast<LPARAM>(state));
-        if (state->bold_font) {
-            SendDlgItemMessageW(hwnd, IDC_LBL_FPS, WM_SETFONT,
-                                reinterpret_cast<WPARAM>(state->bold_font), TRUE);
-            SendDlgItemMessageW(hwnd, IDC_LBL_DIR, WM_SETFONT,
-                                reinterpret_cast<WPARAM>(state->bold_font), TRUE);
-        }
-
-        break;
+void DrawRoundRect(HDC dc, const RECT& rc, COLORREF fill, COLORREF border,
+                   int radius, int border_width = 1) noexcept {
+    HBRUSH brush = CreateSolidBrush(fill);
+    HPEN pen = CreatePen(PS_SOLID, border_width, border);
+    if (!brush || !pen) {
+        if (brush) DeleteObject(brush);
+        if (pen) DeleteObject(pen);
+        return;
     }
+    const auto old_brush = SelectObject(dc, brush);
+    const auto old_pen = SelectObject(dc, pen);
+    RoundRect(dc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
+    SelectObject(dc, old_pen);
+    SelectObject(dc, old_brush);
+    DeleteObject(pen);
+    DeleteObject(brush);
+}
 
-    case WM_ERASEBKGND: {
-        HDC hdc = reinterpret_cast<HDC>(wp);
+void DrawButton(const DRAWITEMSTRUCT& dis) noexcept {
+    const bool disabled = (dis.itemState & ODS_DISABLED) != 0;
+    const bool pressed = (dis.itemState & ODS_SELECTED) != 0;
+    const bool hot = (dis.itemState & ODS_HOTLIGHT) != 0;
+    const bool primary = dis.CtlID == IDC_BTN_OK;
+    ui::ButtonRole role = primary ? ui::ButtonRole::Primary : ui::ButtonRole::Secondary;
+    const ui::ButtonInteraction interaction = disabled ? ui::ButtonInteraction::Disabled
+        : pressed ? ui::ButtonInteraction::Pressed
+        : hot ? ui::ButtonInteraction::Hot : ui::ButtonInteraction::Normal;
+    const auto visual = ui::button_visual(role, interaction);
+    RECT rc = dis.rcItem;
+    DrawRoundRect(dis.hDC, rc, visual.fill, visual.border,
+                  px(dis.hwndItem, 8), px(dis.hwndItem, 1));
+    wchar_t label[64]{};
+    GetWindowTextW(dis.hwndItem, label, static_cast<int>(_countof(label)));
+    SetBkMode(dis.hDC, TRANSPARENT);
+    SetTextColor(dis.hDC, visual.text);
+    DrawTextW(dis.hDC, label, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    if (dis.itemState & ODS_FOCUS) {
+        InflateRect(&rc, -px(dis.hwndItem, 4), -px(dis.hwndItem, 4));
+        DrawFocusRect(dis.hDC, &rc);
+    }
+}
+
+void DrawChoice(HDC dc, HWND control, RECT item) noexcept {
+    const int id = GetDlgCtrlID(control);
+    const bool radio = id == IDC_RADIO_30 || id == IDC_RADIO_60;
+    const bool checked = SendMessageW(control, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    const bool disabled = !IsWindowEnabled(control);
+    const int box = px(control, 18);
+    HBRUSH background = CreateSolidBrush(kCard);
+    FillRect(dc, &item, background);
+    DeleteObject(background);
+    const int x = item.left + px(control, 2);
+    const int y = item.top + (item.bottom - item.top - box) / 2;
+    RECT mark{x, y, x + box, y + box};
+    const COLORREF border = disabled ? ui::kBorder : checked ? ui::kAccent : ui::kBorderStrong;
+    DrawRoundRect(dc, mark, ui::kSurfaceRaised, border,
+                  radio ? box : px(control, 5), px(control, 1));
+    if (checked) {
+        if (radio) {
+            RECT dot{ x + box / 3, y + box / 3, x + box - box / 3, y + box - box / 3 };
+            HBRUSH dot_brush = CreateSolidBrush(ui::kAccentHot);
+            const auto old_dot_brush = SelectObject(dc, dot_brush);
+            const auto old_dot_pen = SelectObject(dc, GetStockObject(NULL_PEN));
+            Ellipse(dc, dot.left, dot.top, dot.right, dot.bottom);
+            SelectObject(dc, old_dot_pen);
+            SelectObject(dc, old_dot_brush);
+            DeleteObject(dot_brush);
+        } else {
+            HPEN pen = CreatePen(PS_SOLID, px(control, 2), ui::kTextStrong);
+            const auto old = SelectObject(dc, pen);
+            MoveToEx(dc, x + px(control, 4), y + box / 2, nullptr);
+            LineTo(dc, x + box / 2 - 1, y + box - px(control, 4));
+            LineTo(dc, x + box - px(control, 3), y + px(control, 4));
+            SelectObject(dc, old);
+            DeleteObject(pen);
+        }
+    }
+    RECT text_rc = item;
+    text_rc.left = mark.right + px(control, 10);
+    wchar_t label[256]{};
+    GetWindowTextW(control, label, static_cast<int>(_countof(label)));
+    const HFONT font = reinterpret_cast<HFONT>(SendMessageW(control, WM_GETFONT, 0, 0));
+    const HGDIOBJ old_font = font ? SelectObject(dc, font) : nullptr;
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, disabled ? ui::kTextDisabled : ui::kText);
+    DrawTextW(dc, label, -1, &text_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    if (GetFocus() == control) {
+        InflateRect(&text_rc, -px(control, 2), -px(control, 2));
+        DrawFocusRect(dc, &text_rc);
+    }
+    if (old_font) SelectObject(dc, old_font);
+}
+
+LRESULT CALLBACK SettingsChoiceSubclassProc(HWND control, UINT message, WPARAM wp,
+                                             LPARAM lp, UINT_PTR subclass_id,
+                                             DWORD_PTR /*ref_data*/) {
+    if (message == WM_ERASEBKGND) return 1;
+    if (message == WM_PAINT) {
+        PAINTSTRUCT ps{};
+        HDC dc = BeginPaint(control, &ps);
         RECT rc{};
-        GetClientRect(hwnd, &rc);
-        HBRUSH brush = state && state->bg_brush ? state->bg_brush : GetSysColorBrush(COLOR_WINDOW);
-        FillRect(hdc, &rc, brush);
+        GetClientRect(control, &rc);
+        DrawChoice(dc, control, rc);
+        EndPaint(control, &ps);
+        return 0;
+    }
+    if (message == WM_PRINTCLIENT) {
+        RECT rc{};
+        GetClientRect(control, &rc);
+        DrawChoice(reinterpret_cast<HDC>(wp), control, rc);
+        return 0;
+    }
+    if (message == WM_NCDESTROY) RemoveWindowSubclass(control, SettingsChoiceSubclassProc, subclass_id);
+    return DefSubclassProc(control, message, wp, lp);
+}
+
+void DrawComboItem(const DRAWITEMSTRUCT& dis) noexcept {
+    if (dis.itemID == static_cast<UINT>(-1)) return;
+    const bool selected = (dis.itemState & ODS_SELECTED) != 0;
+    const COLORREF fill = selected ? ui::kSurfaceHot : ui::kSurface;
+    HBRUSH brush = CreateSolidBrush(fill);
+    FillRect(dis.hDC, &dis.rcItem, brush);
+    DeleteObject(brush);
+    wchar_t text[96]{};
+    SendMessageW(dis.hwndItem, CB_GETLBTEXT, dis.itemID, reinterpret_cast<LPARAM>(text));
+    RECT rc = dis.rcItem;
+    rc.left += px(dis.hwndItem, 9);
+    SetBkMode(dis.hDC, TRANSPARENT);
+    SetTextColor(dis.hDC, ui::kText);
+    DrawTextW(dis.hDC, text, -1, &rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+}
+
+void DestroyDialogTheme(DlgState* state) noexcept {
+    if (!state) return;
+    for (HBRUSH* brush : {&state->bg_brush, &state->card_brush, &state->edit_brush}) {
+        if (*brush) { DeleteObject(*brush); *brush = nullptr; }
+    }
+    for (HFONT* font : {&state->ui_font, &state->heading_font, &state->title_font}) {
+        if (*font) { DeleteObject(*font); *font = nullptr; }
+    }
+}
+
+void RecreateFonts(DlgState* state, UINT dpi) noexcept {
+    if (!state) return;
+    const int scale = static_cast<int>(dpi ? dpi : USER_DEFAULT_SCREEN_DPI);
+    auto make = [scale](int dip, int weight) {
+        return CreateFontW(-MulDiv(dip, scale, USER_DEFAULT_SCREEN_DPI), 0, 0, 0,
+            weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
+            L"Segoe UI");
+    };
+    if (state->ui_font) DeleteObject(state->ui_font);
+    if (state->heading_font) DeleteObject(state->heading_font);
+    if (state->title_font) DeleteObject(state->title_font);
+    state->ui_font = make(14, FW_NORMAL);
+    state->heading_font = make(15, FW_SEMIBOLD);
+    state->title_font = make(22, FW_SEMIBOLD);
+    if (state->hwnd) {
+        for (int id : {IDC_RADIO_30, IDC_RADIO_60, IDC_EDIT_DIR, IDC_BTN_BROWSE,
+                       IDC_BTN_OK, IDC_BTN_CANCEL, IDC_CHK_CAMERA, IDC_COMBO_RES,
+                       IDC_CHK_ADAPTIVE, IDC_RESOLUTION_LABEL, IDC_RESOLUTION_HELP,
+                       IDC_ADAPTIVE_HELP, IDC_CAMERA_HELP, IDC_OUTPUT_HELP,
+                       IDC_SUBTITLE}) SetChildFont(state->hwnd, id, state->ui_font);
+        for (int id : {IDC_VIDEO_HEADING, IDC_OUTPUT_HEADING})
+            SetChildFont(state->hwnd, id, state->heading_font);
+        SetChildFont(state->hwnd, IDC_TITLE, state->title_font);
+    }
+}
+
+void CreateControls(HWND hwnd, DlgState* state) {
+    state->dpi = GetDpiForWindow(hwnd);
+    if (!state->dpi) state->dpi = USER_DEFAULT_SCREEN_DPI;
+    state->bg_brush = CreateSolidBrush(ui::kWindowBackground);
+    state->card_brush = CreateSolidBrush(kCard);
+    state->edit_brush = CreateSolidBrush(ui::kSurface);
+    EnableDarkTitleBar(hwnd);
+
+    AddControl(hwnd, L"STATIC", L"Settings", SS_LEFT, IDC_TITLE);
+    AddControl(hwnd, L"STATIC", L"Choose your recording quality and where files are saved.",
+               SS_LEFT, IDC_SUBTITLE);
+    AddControl(hwnd, L"STATIC", L"VIDEO QUALITY", SS_LEFT, IDC_VIDEO_HEADING);
+    HWND radio_30 = AddControl(hwnd, L"BUTTON", L"30 FPS  ·  Recommended for battery life",
+               BS_AUTORADIOBUTTON | WS_TABSTOP | WS_GROUP, IDC_RADIO_30);
+    HWND radio_60 = AddControl(hwnd, L"BUTTON", L"60 FPS  ·  Smoother motion, larger files",
+               BS_AUTORADIOBUTTON | WS_TABSTOP, IDC_RADIO_60);
+    SetWindowSubclass(radio_30, SettingsChoiceSubclassProc, 1, 0);
+    SetWindowSubclass(radio_60, SettingsChoiceSubclassProc, 1, 0);
+    CheckRadioButton(hwnd, IDC_RADIO_30, IDC_RADIO_60,
+                     state->settings->fps == 60 ? IDC_RADIO_60 : IDC_RADIO_30);
+
+    AddControl(hwnd, L"STATIC", L"Resolution", SS_LEFT | SS_CENTERIMAGE, IDC_RESOLUTION_LABEL);
+    HWND combo = AddControl(hwnd, WC_COMBOBOXW,
+        L"", CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL | WS_TABSTOP,
+        IDC_COMBO_RES);
+    constexpr uint32_t heights[] = {360, 480, 720, 1080};
+    for (const uint32_t height : heights) {
+        const auto res = recording_resolution_for_height(height);
+        wchar_t label[64]{};
+        _snwprintf_s(label, _countof(label), _TRUNCATE, L"%up  (%u × %u)",
+                     height, res.width, res.height);
+        const LRESULT index = SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label));
+        SendMessageW(combo, CB_SETITEMDATA, index, height);
+        if (height == state->settings->resolution_height)
+            SendMessageW(combo, CB_SETCURSEL, index, 0);
+    }
+    AddControl(hwnd, L"STATIC", L"Higher uses more power and disk.",
+               SS_LEFT | SS_CENTERIMAGE, IDC_RESOLUTION_HELP);
+
+    HWND adaptive = AddControl(hwnd, L"BUTTON", L"Adaptive cadence (experimental)",
+               BS_AUTOCHECKBOX | WS_TABSTOP, IDC_CHK_ADAPTIVE);
+    SetWindowSubclass(adaptive, SettingsChoiceSubclassProc, 1, 0);
+    CheckDlgButton(hwnd, IDC_CHK_ADAPTIVE,
+        state->settings->adaptive_recording_enabled ? BST_CHECKED : BST_UNCHECKED);
+    AddControl(hwnd, L"STATIC", L"Reduces capture work on static screens. Requires Quick Sync.",
+               SS_LEFT, IDC_ADAPTIVE_HELP);
+
+    AddControl(hwnd, L"STATIC", L"SAVE LOCATION", SS_LEFT, IDC_OUTPUT_HEADING);
+    AddControl(hwnd, L"EDIT", state->settings->output_dir.c_str(),
+               WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP, IDC_EDIT_DIR);
+    AddControl(hwnd, L"BUTTON", L"Browse…", BS_OWNERDRAW | WS_TABSTOP, IDC_BTN_BROWSE);
+    AddControl(hwnd, L"STATIC", L"Leave empty to use Videos\\Recordings.",
+               SS_LEFT, IDC_OUTPUT_HELP);
+
+    HWND camera = AddControl(hwnd, L"BUTTON", L"Show camera overlay when the app starts",
+               BS_AUTOCHECKBOX | WS_TABSTOP, IDC_CHK_CAMERA);
+    SetWindowSubclass(camera, SettingsChoiceSubclassProc, 1, 0);
+    CheckDlgButton(hwnd, IDC_CHK_CAMERA,
+        state->settings->camera_overlay_enabled ? BST_CHECKED : BST_UNCHECKED);
+    AddControl(hwnd, L"STATIC", L"You can still control the camera while recording.",
+               SS_LEFT, IDC_CAMERA_HELP);
+    AddControl(hwnd, L"BUTTON", L"Cancel", BS_OWNERDRAW | WS_TABSTOP, IDC_BTN_CANCEL);
+    AddControl(hwnd, L"BUTTON", L"Save changes", BS_OWNERDRAW | WS_TABSTOP, IDC_BTN_OK);
+
+    RecreateFonts(state, state->dpi);
+    LayoutSettings(hwnd);
+}
+
+LRESULT CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* state = reinterpret_cast<DlgState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (msg) {
+    case WM_NCCREATE: {
+        const auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lp);
+        state = static_cast<DlgState*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state));
+        if (state) { state->hwnd = hwnd; }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    case WM_CREATE:
+        CreateControls(hwnd, state);
+        return 0;
+    case WM_ERASEBKGND: {
+        RECT rc{}; GetClientRect(hwnd, &rc);
+        FillRect(reinterpret_cast<HDC>(wp), &rc,
+                 state && state->bg_brush ? state->bg_brush : GetSysColorBrush(COLOR_WINDOW));
         return 1;
     }
-
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        HDC dc = BeginPaint(hwnd, &ps);
+        const int m = px(hwnd, 20);
+        RECT client{}; GetClientRect(hwnd, &client);
+        const int card_w = std::max(px(hwnd, 300), static_cast<int>(client.right) - m * 2);
+        const int radius = px(hwnd, 12);
+        for (const RECT card : {RECT{m, px(hwnd, 86), m + card_w, px(hwnd, 340)},
+                                RECT{m, px(hwnd, 354), m + card_w, px(hwnd, 456)},
+                                RECT{m, px(hwnd, 466), m + card_w, px(hwnd, 526)}})
+            DrawRoundRect(dc, card, kCard, kCardBorder, radius, px(hwnd, 1));
+        RECT rule{m, px(hwnd, 78), client.right - m, px(hwnd, 79)};
+        HBRUSH rule_brush = CreateSolidBrush(ui::kBorder);
+        FillRect(dc, &rule, rule_brush);
+        RECT footer{m, px(hwnd, 538), client.right - m, px(hwnd, 539)};
+        FillRect(dc, &footer, rule_brush);
+        DeleteObject(rule_brush);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
     case WM_CTLCOLORSTATIC:
     case WM_CTLCOLORBTN: {
-        HDC hdc = reinterpret_cast<HDC>(wp);
-        SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, ui::kText);
+        HDC dc = reinterpret_cast<HDC>(wp);
+        SetBkMode(dc, TRANSPARENT);
+        const HWND control = reinterpret_cast<HWND>(lp);
+        const int id = GetDlgCtrlID(control);
+        SetTextColor(dc, id == IDC_SUBTITLE || id == IDC_ADAPTIVE_HELP ||
+                            id == IDC_CAMERA_HELP || id == IDC_OUTPUT_HELP ||
+                            id == IDC_RESOLUTION_HELP ? ui::kTextMuted : ui::kText);
+        if (id != IDC_TITLE && id != IDC_SUBTITLE) {
+            SetBkMode(dc, OPAQUE);
+            SetBkColor(dc, kCard);
+            return reinterpret_cast<INT_PTR>(state && state->card_brush
+                ? state->card_brush : GetSysColorBrush(COLOR_WINDOW));
+        }
+        SetBkMode(dc, TRANSPARENT);
         return reinterpret_cast<INT_PTR>(state && state->bg_brush
-            ? state->bg_brush
-            : GetSysColorBrush(COLOR_WINDOW));
+            ? state->bg_brush : GetSysColorBrush(COLOR_WINDOW));
     }
-
-    case WM_CTLCOLOREDIT: {
-        HDC hdc = reinterpret_cast<HDC>(wp);
-        SetBkColor(hdc, ui::kSurface);
-        SetTextColor(hdc, ui::kText);
+    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLORLISTBOX: {
+        HDC dc = reinterpret_cast<HDC>(wp);
+        SetBkColor(dc, ui::kSurface);
+        SetTextColor(dc, ui::kText);
         return reinterpret_cast<INT_PTR>(state && state->edit_brush
-            ? state->edit_brush
-            : GetSysColorBrush(COLOR_WINDOW));
+            ? state->edit_brush : GetSysColorBrush(COLOR_WINDOW));
     }
-
+    case WM_DRAWITEM: {
+        const auto& dis = *reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
+        if (dis.CtlType == ODT_COMBOBOX) DrawComboItem(dis);
+        else DrawButton(dis);
+        return TRUE;
+    }
+    case WM_MEASUREITEM: {
+        auto* measure = reinterpret_cast<MEASUREITEMSTRUCT*>(lp);
+        if (measure->CtlType == ODT_COMBOBOX) {
+            measure->itemHeight = static_cast<UINT>(px(hwnd, 30));
+            return TRUE;
+        }
+        break;
+    }
+    case WM_DPICHANGED: {
+        const UINT dpi = HIWORD(wp);
+        state->dpi = dpi ? dpi : USER_DEFAULT_SCREEN_DPI;
+        const auto* suggested = reinterpret_cast<const RECT*>(lp);
+        SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
+            suggested->right - suggested->left, suggested->bottom - suggested->top,
+            SWP_NOZORDER | SWP_NOACTIVATE);
+        RecreateFonts(state, state->dpi);
+        LayoutSettings(hwnd);
+        InvalidateRect(hwnd, nullptr, TRUE);
+        return 0;
+    }
     case WM_COMMAND:
         switch (LOWORD(wp)) {
-
         case IDC_BTN_BROWSE: {
-            wchar_t cur_dir[MAX_PATH]{};
-            GetDlgItemTextW(hwnd, IDC_EDIT_DIR, cur_dir, MAX_PATH);
-            std::wstring chosen = BrowseForFolder(hwnd, cur_dir);
-            if (!chosen.empty()) {
-                SetDlgItemTextW(hwnd, IDC_EDIT_DIR, chosen.c_str());
-            }
-            break;
+            wchar_t current[MAX_PATH]{};
+            GetDlgItemTextW(hwnd, IDC_EDIT_DIR, current, MAX_PATH);
+            const auto selected = BrowseForFolder(hwnd, current);
+            if (!selected.empty()) SetDlgItemTextW(hwnd, IDC_EDIT_DIR, selected.c_str());
+            return 0;
         }
-
         case IDC_BTN_OK: {
-            if (state) {
-                // Read fps
-                state->settings->fps = IsDlgButtonChecked(hwnd, IDC_RADIO_60)
+            if (state && state->settings) {
+                state->settings->fps = IsDlgButtonChecked(hwnd, IDC_RADIO_60) == BST_CHECKED
                     ? 60u : 30u;
-
-                {
-                    HWND resolution_combo = GetDlgItem(hwnd, IDC_COMBO_RES);
-                    const LRESULT selected = SendMessageW(resolution_combo, CB_GETCURSEL, 0, 0);
-                    if (selected != CB_ERR) {
-                        const auto height = static_cast<uint32_t>(
-                            SendMessageW(resolution_combo, CB_GETITEMDATA, selected, 0));
-                        state->settings->set_resolution(height);
-                    }
+                HWND combo = GetDlgItem(hwnd, IDC_COMBO_RES);
+                const LRESULT selected = SendMessageW(combo, CB_GETCURSEL, 0, 0);
+                if (selected != CB_ERR) {
+                    const auto height = static_cast<uint32_t>(SendMessageW(
+                        combo, CB_GETITEMDATA, selected, 0));
+                    state->settings->set_resolution(height);
                 }
                 state->settings->bitrate_bps = AppSettings::compute_bitrate(
                     state->settings->fps, state->settings->resolution_height);
-
-                // Read output dir
-                wchar_t dir[MAX_PATH]{};
-                GetDlgItemTextW(hwnd, IDC_EDIT_DIR, dir, MAX_PATH);
-                state->settings->output_dir = dir;
-
+                wchar_t directory[MAX_PATH]{};
+                GetDlgItemTextW(hwnd, IDC_EDIT_DIR, directory, MAX_PATH);
+                state->settings->output_dir = directory;
                 state->settings->camera_overlay_enabled =
-                    (IsDlgButtonChecked(hwnd, IDC_CHK_CAMERA) == BST_CHECKED);
+                    IsDlgButtonChecked(hwnd, IDC_CHK_CAMERA) == BST_CHECKED;
                 state->settings->adaptive_recording_enabled =
-                    (IsDlgButtonChecked(hwnd, IDC_CHK_ADAPTIVE) == BST_CHECKED);
-
+                    IsDlgButtonChecked(hwnd, IDC_CHK_ADAPTIVE) == BST_CHECKED;
                 state->ok = true;
             }
             DestroyWindow(hwnd);
-            break;
+            return 0;
         }
-
         case IDC_BTN_CANCEL:
             DestroyWindow(hwnd);
-            break;
+            return 0;
         }
         break;
-
     case WM_CLOSE:
         DestroyWindow(hwnd);
-        break;
-
+        return 0;
     case WM_DESTROY:
         DestroyDialogTheme(state);
-        PostQuitMessage(0);   // Ends our local modal loop
-        break;
-
-    default:
-        return DefWindowProcW(hwnd, msg, wp, lp);
+        PostQuitMessage(0);
+        return 0;
     }
-    return 0;
+    return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-// ============================================================================
-// Public API
-// ============================================================================
+} // namespace
+
 bool ShowSettingsDialog(HWND parent, AppSettings& settings) {
     static bool registered = false;
     if (!registered) {
         WNDCLASSEXW wc{};
-        wc.cbSize        = sizeof(wc);
-        wc.style         = CS_HREDRAW | CS_VREDRAW;
-        wc.lpfnWndProc   = SettingsDlgProc;
-        wc.hInstance     = GetModuleHandleW(nullptr);
-        wc.hCursor       = LoadCursor(nullptr, IDC_ARROW);
+        wc.cbSize = sizeof(wc);
+        wc.style = CS_HREDRAW | CS_VREDRAW;
+        wc.lpfnWndProc = SettingsDlgProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
         wc.hbrBackground = nullptr;
         wc.lpszClassName = L"SRSettingsDialog";
-        wc.hIcon         = load_app_icon(wc.hInstance);
-        wc.hIconSm       = load_app_icon(wc.hInstance,
-                                         GetSystemMetrics(SM_CXSMICON),
-                                         GetSystemMetrics(SM_CYSMICON));
+        wc.hIcon = load_app_icon(wc.hInstance);
+        wc.hIconSm = load_app_icon(wc.hInstance,
+            GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON));
         if (!RegisterClassExW(&wc)) {
-            SR_LOG_ERROR(L"RegisterClassEx for SettingsDialog failed");
+            SR_LOG_ERROR(L"RegisterClassEx for SettingsDialog failed: %u", GetLastError());
             return false;
         }
         registered = true;
     }
 
-    DlgState state{ &settings, false, nullptr };
+    const UINT dpi = parent ? GetDpiForWindow(parent) : GetDpiForSystem();
+    const int scale = static_cast<int>(dpi ? dpi : USER_DEFAULT_SCREEN_DPI);
+    const int dlg_w = MulDiv(640, scale, USER_DEFAULT_SCREEN_DPI);
+    const int dlg_h = MulDiv(640, scale, USER_DEFAULT_SCREEN_DPI);
+    RECT work_area{};
+    const HMONITOR monitor = MonitorFromWindow(parent, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO monitor_info{};
+    monitor_info.cbSize = sizeof(monitor_info);
+    if (monitor && GetMonitorInfoW(monitor, &monitor_info)) {
+        work_area = monitor_info.rcWork;
+    } else {
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &work_area, 0);
+    }
+    const int work_w = work_area.right - work_area.left;
+    const int work_h = work_area.bottom - work_area.top;
+    const int x = work_area.left + std::max(0, (work_w - dlg_w) / 2);
+    const int y = work_area.top + std::max(0, (work_h - dlg_h) / 2);
+    DlgState state{};
+    state.settings = &settings;
 
-    // Compute centered position relative to parent
-    RECT parent_rect{};
-    if (parent) GetWindowRect(parent, &parent_rect);
-    int dlg_w = 728, dlg_h = 620;
-    int x = parent_rect.left + (parent_rect.right  - parent_rect.left - dlg_w) / 2;
-    int y = parent_rect.top  + (parent_rect.bottom - parent_rect.top  - dlg_h) / 2;
-
-    HWND dlg = CreateWindowExW(
-        WS_EX_DLGMODALFRAME | WS_EX_APPWINDOW,
-        L"SRSettingsDialog",
-        L"Recording Settings",
-        WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_POPUP,
-        x, y, dlg_w, dlg_h,
-        parent, nullptr,
-        GetModuleHandleW(nullptr),
-        &state
-    );
+    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_APPWINDOW,
+        L"SRSettingsDialog", L"Recording Settings",
+        WS_CAPTION | WS_SYSMENU | WS_POPUP,
+        x, y, dlg_w, dlg_h, parent, nullptr, GetModuleHandleW(nullptr), &state);
     if (!dlg) {
         SR_LOG_ERROR(L"CreateWindowEx for SettingsDialog failed: %u", GetLastError());
         return false;
     }
-
-    // Disable parent to create modal behaviour
     if (parent) EnableWindow(parent, FALSE);
+    ShowWindow(dlg, SW_SHOW);
+    UpdateWindow(dlg);
+    SetFocus(GetDlgItem(dlg, IDC_RADIO_30));
 
-    // Run local message loop until dialog is destroyed (PostQuitMessage(0))
     MSG msg{};
-    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    int result = 0;
+    while ((result = GetMessageW(&msg, nullptr, 0, 0)) > 0) {
         if (!IsDialogMessageW(dlg, &msg)) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
     }
-
-    // Re-enable parent and bring it to front
+    if (result == -1) SR_LOG_ERROR(L"Settings dialog message loop failed: %u", GetLastError());
     if (parent) {
         EnableWindow(parent, TRUE);
         SetForegroundWindow(parent);
     }
-
     return state.ok;
 }
 

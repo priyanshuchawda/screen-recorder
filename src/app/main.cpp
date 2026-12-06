@@ -8,7 +8,10 @@
 #include <commctrl.h>
 #include <shellapi.h>
 #include <dwmapi.h>
+#include <array>
 #include <string>
+#include <algorithm>
+#include <cwchar>
 #include <cstdio>
 #include <iterator>
 #include <new>
@@ -44,11 +47,21 @@
 #define ID_BTN_SETTINGS  1010
 #define ID_LABEL_PROFILE 1011
 #define ID_BTN_RESOLUTION 1012
+#define ID_BTN_CAMERA 1013
+#define ID_BTN_DIAGNOSTICS 1014
+#define ID_DIAG_LABEL_FIRST 1015
+#define ID_DIAG_VALUE_ENCODED 1021
+#define ID_DIAG_VALUE_DUPLICATES 1022
+#define ID_DIAG_VALUE_QUEUE 1023
+#define ID_DIAG_VALUE_ENCODER_AUDIO 1024
 #define ID_TIMER_UPDATE  1
 #define ID_TIMER_WARNING 2
 static constexpr UINT kIdleUiRefreshMs = 2000;
 static constexpr UINT kActiveUiRefreshMs = 500;
 static constexpr ULONGLONG kPowerProfileRefreshMs = 5000;
+static constexpr int kDiagnosticsExpandedHeightDip = 180;
+static constexpr int kDiagnosticsExpandedFooterReserveDip = 260;
+static constexpr int kDiagnosticsTileCount = 6;
 
 // Custom messages for marshalling background thread callbacks to UI thread
 #define WM_SR_STATUS  (WM_USER + 1)
@@ -70,31 +83,40 @@ static HWND g_btn_start     = nullptr;
 static HWND g_btn_stop      = nullptr;
 static HWND g_btn_pause     = nullptr;
 static HWND g_btn_mute      = nullptr;
+static HWND g_btn_camera    = nullptr;
 static HWND g_btn_settings  = nullptr;
 static HWND g_btn_resolution = nullptr;
+static HWND g_btn_diagnostics = nullptr;
 static HWND g_lbl_status    = nullptr;
 static HWND g_lbl_time      = nullptr;
-static HWND g_lbl_fps       = nullptr;
 static HWND g_lbl_path      = nullptr;
-static HWND g_lbl_dropped   = nullptr;
 static HWND g_lbl_profile   = nullptr;
 static HWND g_lbl_title     = nullptr;
 static HWND g_tooltip       = nullptr;
+static std::array<HWND, kDiagnosticsTileCount> g_diag_labels{};
+static std::array<HWND, kDiagnosticsTileCount> g_diag_values{};
 
 static HBRUSH g_brush_bg    = nullptr;
 static HBRUSH g_brush_header = nullptr;
+static HBRUSH g_brush_diagnostics = nullptr;
+static HPEN g_pen_diagnostics = nullptr;
 static HFONT  g_font_ui     = nullptr;
 static HFONT  g_font_bold   = nullptr;
 static HFONT  g_font_title  = nullptr;
 static HFONT  g_font_metric = nullptr;
+static HFONT  g_font_diagnostic_value = nullptr;
+static HFONT  g_font_clock  = nullptr;
 static HWND   g_hot_button  = nullptr;
 static bool   g_motion_enabled = true;
+static bool   g_camera_shutdown_pending = false;
 static sr::SessionState g_last_ui_state = sr::SessionState::Idle;
-static bool g_saved_with_warnings = false;
 static std::wstring g_saved_warning_message;
 static std::wstring g_saved_diagnostics_path;
 static std::wstring g_status_tooltip_text;
 static std::wstring g_path_tooltip_text;
+static std::wstring g_camera_tooltip_text;
+static std::wstring g_diagnostics_tooltip_text;
+static bool g_diagnostics_expanded = false;
 
 static void RemoveTooltipFor(HWND control) {
     if (!g_tooltip || !control || !g_hwnd) return;
@@ -154,20 +176,19 @@ static sr::ui::StatusTone StatusToneForState(sr::SessionState state) noexcept
         case sr::SessionState::Recording: return sr::ui::StatusTone::Recording;
         case sr::SessionState::Paused:    return sr::ui::StatusTone::Paused;
         case sr::SessionState::Stopping:  return sr::ui::StatusTone::Stopping;
-        case sr::SessionState::Idle:      break;
+        case sr::SessionState::Idle:
+            return sr::ui::status_tone_for_result(g_controller.last_recording_outcome());
     }
     return sr::ui::StatusTone::Idle;
 }
 
-static const wchar_t* StatusPillLabel(sr::SessionState state) noexcept
+static void CaptureDiagnosticsPathFromResult()
 {
-    switch (state) {
-        case sr::SessionState::Recording: return L"REC";
-        case sr::SessionState::Paused:    return L"PAUSED";
-        case sr::SessionState::Stopping:  return L"STOPPING";
-        case sr::SessionState::Idle:      break;
-    }
-    return L"READY";
+    constexpr wchar_t marker[] = L"Diagnostics: ";
+    const auto position = g_saved_warning_message.find(marker);
+    g_saved_diagnostics_path = position == std::wstring::npos
+        ? std::wstring{}
+        : g_saved_warning_message.substr(position + std::size(marker) - 1);
 }
 
 static void InvalidateStatusChrome(HWND hwnd)
@@ -175,7 +196,8 @@ static void InvalidateStatusChrome(HWND hwnd)
     if (!hwnd) return;
     RECT rc{};
     GetClientRect(hwnd, &rc);
-    rc.bottom = 44;
+    const UINT dpi = GetDpiForWindow(hwnd);
+    rc.bottom = MulDiv(44, static_cast<int>(dpi ? dpi : 96), 96);
     InvalidateRect(hwnd, &rc, FALSE);
 }
 
@@ -194,6 +216,24 @@ static void ApplyEncoderProfileFromSettings()
 static void ApplyCameraProfileFromSettings()
 {
     g_camera_overlay.set_high_quality(g_settings.is_high_quality());
+}
+
+static void SetWindowTextIfChanged(HWND hwnd, const wchar_t* text)
+{
+    if (!hwnd || !text) return;
+    const int current_length = GetWindowTextLengthW(hwnd);
+    if (current_length >= 0 && current_length < 512) {
+        wchar_t current[512]{};
+        const int copied = GetWindowTextW(hwnd, current, _countof(current));
+        if (copied == current_length && std::wcscmp(current, text) == 0) return;
+    }
+    SetWindowTextW(hwnd, text);
+}
+
+static void EnableWindowIfChanged(HWND hwnd, bool enabled)
+{
+    if (hwnd && (IsWindowEnabled(hwnd) != FALSE) != enabled)
+        EnableWindow(hwnd, enabled ? TRUE : FALSE);
 }
 
 static void UpdateProfileLabel()
@@ -227,7 +267,7 @@ static void UpdateProfileLabel()
         active_profile.width, active_profile.height,
         bitrate_label.c_str(),
         suffix);
-    SetWindowTextW(g_lbl_profile, prof_buf);
+    SetWindowTextIfChanged(g_lbl_profile, prof_buf);
 }
 
 static void LayoutMainWindow(HWND hwnd)
@@ -235,24 +275,70 @@ static void LayoutMainWindow(HWND hwnd)
     RECT rc{};
     if (!hwnd || !GetClientRect(hwnd, &rc)) return;
 
-    const int content_w = rc.right > 24 ? rc.right - 24 : 100;
-    if (g_lbl_fps) {
-        SetWindowPos(g_lbl_fps, nullptr, 12, 102, content_w, 20,
-                     SWP_NOZORDER | SWP_NOACTIVATE);
+    // Keep the recording controls centered as the window is resized. Values
+    // are logical 96-DPI pixels; this is the first step toward a fully DPI
+    // aware layout without changing any capture or recording timing.
+    const UINT dpi = GetDpiForWindow(hwnd);
+    const auto px = [dpi](int value) { return MulDiv(value, static_cast<int>(dpi ? dpi : 96), 96); };
+    const int width = MulDiv(rc.right, 96, static_cast<int>(dpi ? dpi : 96));
+    const int center = width / 2;
+    auto place = [&](HWND control, int x, int y, int w, int h) {
+        if (control) SetWindowPos(control, nullptr, px(x), px(y), px(w), px(h),
+                                  SWP_NOZORDER | SWP_NOACTIVATE);
+    };
+
+    place(g_lbl_title, 52, 14, 260, 28);
+    place(g_lbl_status, std::max(12, center - 120), 68, 240, 28);
+    place(g_lbl_time, std::max(12, center - 150), 106, 300, 48);
+    place(g_lbl_profile, 24, 160, std::max(120, width - 48), 24);
+
+    const int action_y = 204;
+    const int icon_size = 48;
+    const int gap = 10;
+    const int record_width = 148;
+    const bool active = g_controller.state() == sr::SessionState::Recording ||
+                        g_controller.state() == sr::SessionState::Paused ||
+                        g_stop_flow.stop_in_progress();
+    if (active) {
+        const int total = icon_size * 3 + gap * 3 + record_width;
+        const int x = std::max(12, center - total / 2);
+        place(g_btn_mute, x, action_y, icon_size, icon_size);
+        place(g_btn_camera, x + icon_size + gap, action_y, icon_size, icon_size);
+        place(g_btn_pause, x + (icon_size + gap) * 2, action_y, icon_size, icon_size);
+        place(g_btn_stop, x + (icon_size + gap) * 3, action_y, record_width, icon_size);
+        place(g_btn_start, x + (icon_size + gap) * 3, action_y, record_width, icon_size);
+    } else {
+        const int total = icon_size * 2 + gap * 2 + record_width;
+        const int x = std::max(12, center - total / 2);
+        place(g_btn_mute, x, action_y, icon_size, icon_size);
+        place(g_btn_start, x + icon_size + gap, action_y, record_width, icon_size);
+        place(g_btn_stop, x + icon_size + gap, action_y, record_width, icon_size);
+        place(g_btn_camera, x + icon_size + gap + record_width + gap, action_y, icon_size, icon_size);
+        place(g_btn_pause, x + icon_size + gap + record_width + gap, action_y, icon_size, icon_size);
     }
-    if (g_lbl_dropped) {
-        SetWindowPos(g_lbl_dropped, nullptr, 12, 126, content_w, 20,
-                     SWP_NOZORDER | SWP_NOACTIVATE);
-    }
-    if (g_lbl_path) {
-        SetWindowPos(g_lbl_path, nullptr, 12, 156, content_w, 20,
-                     SWP_NOZORDER | SWP_NOACTIVATE);
-    }
-    if (g_lbl_profile) {
-        const int x = 262;
-        const int w = rc.right > x + 24 ? rc.right - x - 24 : 120;
-        SetWindowPos(g_lbl_profile, nullptr, x, 242, w, 18,
-                     SWP_NOZORDER | SWP_NOACTIVATE);
+
+    const int footer_reserve = g_diagnostics_expanded
+        ? kDiagnosticsExpandedFooterReserveDip : 135;
+    const int footer_y = std::max(278,
+        MulDiv(rc.bottom, 96, static_cast<int>(dpi ? dpi : 96)) - footer_reserve);
+    place(g_lbl_path, 42, footer_y, std::max(120, width - 104), 28);
+    place(g_btn_settings, width - 58, footer_y - 2, 42, 32);
+    place(g_btn_resolution, 20, footer_y + 38, 92, 32);
+    place(g_btn_diagnostics, 20, footer_y + 76, 150, 26);
+    const int tile_gap = 8;
+    const int tile_width = std::max(80, (width - 40 - tile_gap * 2) / 3);
+    for (int i = 0; i < kDiagnosticsTileCount; ++i) {
+        const int column = i % 3;
+        const int row = i / 3;
+        const int tile_x = 20 + column * (tile_width + tile_gap);
+        const int tile_y = footer_y + 108 + row * 72;
+        place(g_diag_labels[static_cast<size_t>(i)], tile_x + 10, tile_y + 5,
+              tile_width - 20, 20);
+        place(g_diag_values[static_cast<size_t>(i)], tile_x + 10, tile_y + 30,
+              tile_width - 20, 25);
+        const int visibility = g_diagnostics_expanded ? SW_SHOW : SW_HIDE;
+        ShowWindow(g_diag_labels[static_cast<size_t>(i)], visibility);
+        ShowWindow(g_diag_values[static_cast<size_t>(i)], visibility);
     }
 
     InvalidateRect(hwnd, nullptr, FALSE);
@@ -297,30 +383,59 @@ void UpdateUI()
 
     switch (display_state) {
         case sr::SessionState::Idle:
-            SetWindowTextW(g_lbl_status, g_saved_with_warnings
-                ? L"Saved with warnings · click for details" : L"Idle");
+            SetWindowTextIfChanged(g_lbl_status,
+                sr::ui::result_status_label(g_controller.last_recording_outcome()));
             break;
-        case sr::SessionState::Recording: SetWindowTextW(g_lbl_status, L"Recording"); break;
-        case sr::SessionState::Paused:    SetWindowTextW(g_lbl_status, L"Paused");    break;
-        case sr::SessionState::Stopping:  SetWindowTextW(g_lbl_status, L"Stopping");  break;
+        case sr::SessionState::Recording: SetWindowTextIfChanged(g_lbl_status, L"Recording"); break;
+        case sr::SessionState::Paused:    SetWindowTextIfChanged(g_lbl_status, L"Paused");    break;
+        case sr::SessionState::Stopping:  SetWindowTextIfChanged(g_lbl_status, L"Stopping");  break;
     }
+    if (g_camera_shutdown_pending) SetWindowTextIfChanged(g_lbl_status, L"Closing camera…");
 
-    bool can_start = (state == sr::SessionState::Idle) && !stop_in_progress;
+    bool can_start = (state == sr::SessionState::Idle) && !stop_in_progress &&
+                     !g_camera_shutdown_pending;
     bool can_stop  = (state == sr::SessionState::Recording || state == sr::SessionState::Paused) &&
                      !stop_in_progress;
 
-    EnableWindow(g_btn_start, can_start ? TRUE : FALSE);
-    EnableWindow(g_btn_stop,  can_stop  ? TRUE : FALSE);
-    EnableWindow(g_btn_pause, can_stop  ? TRUE : FALSE);
-    EnableWindow(g_btn_mute,  can_stop  ? TRUE : FALSE);
-    EnableWindow(g_btn_resolution, can_start ? TRUE : FALSE);
+    EnableWindowIfChanged(g_btn_start, can_start);
+    EnableWindowIfChanged(g_btn_stop, can_stop);
+    EnableWindowIfChanged(g_btn_pause, can_stop);
+    EnableWindowIfChanged(g_btn_mute, can_stop);
+    EnableWindowIfChanged(g_btn_camera, !g_camera_shutdown_pending);
+    if (g_btn_settings) EnableWindowIfChanged(g_btn_settings, !g_camera_shutdown_pending);
+    SetWindowTextIfChanged(g_btn_camera,
+        g_camera_overlay.is_visible() && g_camera_overlay.capture_failed()
+            ? L"Retry camera access"
+            : (!g_camera_overlay.is_visible()
+                ? L"Restore camera overlay"
+                : (g_camera_overlay.camera_enabled()
+                    ? L"Turn camera off" : L"Turn camera on")));
+    const std::wstring camera_tooltip =
+        g_camera_overlay.is_visible() && g_camera_overlay.capture_failed()
+            ? L"Retry camera access"
+            : (!g_camera_overlay.is_visible()
+                ? L"Show the camera overlay and resume its previous camera preference"
+                : (g_camera_overlay.camera_enabled()
+                    ? L"Turn off camera capture without stopping the recording"
+                    : L"Turn on camera capture without stopping the recording"));
+    if (camera_tooltip != g_camera_tooltip_text) {
+        SetTooltipFor(g_btn_camera, g_camera_tooltip_text, camera_tooltip);
+    }
+    EnableWindowIfChanged(g_btn_resolution, can_start);
 
-    SetWindowTextW(g_btn_pause, (state == sr::SessionState::Paused) ? L"Resume" : L"Pause");
-    SetWindowTextW(g_btn_mute,  g_controller.is_muted() ? L"Unmute" : L"Mute");
+    if (state_changed) {
+        ShowWindow(g_btn_start, can_start ? SW_SHOW : SW_HIDE);
+        ShowWindow(g_btn_stop, can_stop ? SW_SHOW : SW_HIDE);
+        ShowWindow(g_btn_pause, can_stop ? SW_SHOW : SW_HIDE);
+        LayoutMainWindow(g_hwnd);
+    }
+
+    SetWindowTextIfChanged(g_btn_pause, (state == sr::SessionState::Paused) ? L"Resume" : L"Pause");
+    SetWindowTextIfChanged(g_btn_mute,  g_controller.is_muted() ? L"Unmute" : L"Mute");
     wchar_t resolution_label[16]{};
     _snwprintf_s(resolution_label, _countof(resolution_label), _TRUNCATE,
                  L"%up", g_settings.resolution_height);
-    SetWindowTextW(g_btn_resolution, resolution_label);
+    SetWindowTextIfChanged(g_btn_resolution, resolution_label);
 
     // Elapsed time
     if (display_state == sr::SessionState::Recording ||
@@ -337,9 +452,9 @@ void UpdateUI()
         int hrs  = mins / 60; mins %= 60;
         wchar_t tbuf[32];
         _snwprintf_s(tbuf, _countof(tbuf), _TRUNCATE, L"%02d:%02d:%02d", hrs, mins, secs);
-        SetWindowTextW(g_lbl_time, tbuf);
+        SetWindowTextIfChanged(g_lbl_time, tbuf);
     } else {
-        SetWindowTextW(g_lbl_time, L"00:00:00");
+        SetWindowTextIfChanged(g_lbl_time, L"00:00:00");
     }
 
     // Counters — T037: use the rich telemetry snapshot
@@ -347,29 +462,30 @@ void UpdateUI()
         display_state == sr::SessionState::Paused ||
         display_state == sr::SessionState::Stopping) {
         auto ts = g_controller.telemetry_snapshot();
-        wchar_t fps_buf[120];
-        _snwprintf_s(fps_buf, _countof(fps_buf), _TRUNCATE,
-            L"Cap:%u  Enc:%u  Drop:%u (Q:%u)  Queue:%u  Enc:%s%s",
-            ts.frames_captured, ts.frames_encoded, ts.frames_dropped,
-            ts.queue_drops, ts.frames_backlogged,
-            ts.encoder_mode_label(),
-            ts.power_source == sr::PowerSource::Battery ? L"  Battery" :
-            (ts.power_source == sr::PowerSource::Unknown ? L"  Power unknown" : L""));
-        SetWindowTextW(g_lbl_fps, fps_buf);
-
-        wchar_t drp_buf[64];
-        _snwprintf_s(drp_buf, _countof(drp_buf), _TRUNCATE,
-            L"Dup:%u  AudioPkts:%u",
-            ts.dup_frames, ts.audio_packets);
-        SetWindowTextW(g_lbl_dropped, drp_buf);
+        wchar_t values[kDiagnosticsTileCount][80]{};
+        _snwprintf_s(values[0], _countof(values[0]), _TRUNCATE, L"%u", ts.frames_captured);
+        _snwprintf_s(values[1], _countof(values[1]), _TRUNCATE, L"%u", ts.frames_encoded);
+        _snwprintf_s(values[2], _countof(values[2]), _TRUNCATE, L"%u", ts.frames_dropped);
+        _snwprintf_s(values[3], _countof(values[3]), _TRUNCATE, L"%u", ts.dup_frames);
+        _snwprintf_s(values[4], _countof(values[4]), _TRUNCATE,
+            L"%u pend / %u lost", ts.frames_backlogged, ts.queue_drops);
+        _snwprintf_s(values[5], _countof(values[5]), _TRUNCATE,
+            L"%s  ·  %u audio", ts.encoder_mode_label(), ts.audio_packets);
+        for (int i = 0; i < kDiagnosticsTileCount; ++i) {
+            SetWindowTextIfChanged(g_diag_values[static_cast<size_t>(i)], values[i]);
+        }
     } else {
-        SetWindowTextW(g_lbl_fps,     L"Cap:0  Enc:0  Drop:0  Queue:0");
-        SetWindowTextW(g_lbl_dropped, L"Dup:0  AudioPkts:0");
+        constexpr const wchar_t* values[kDiagnosticsTileCount]{
+            L"0", L"0", L"0", L"0", L"0 pend / 0 lost", L"Not active"
+        };
+        for (int i = 0; i < kDiagnosticsTileCount; ++i) {
+            SetWindowTextIfChanged(g_diag_values[static_cast<size_t>(i)], values[i]);
+        }
     }
 
     // Output path
     const std::wstring& out_path = g_controller.output_path();
-    SetWindowTextW(g_lbl_path, out_path.empty()
+    SetWindowTextIfChanged(g_lbl_path, out_path.empty()
         ? g_storage.outputDirectory().c_str()
         : out_path.c_str());
 
@@ -377,25 +493,75 @@ void UpdateUI()
     const auto status = sr::ui::status_visual(status_tone, g_motion_enabled);
     if (state_changed || status.animated) {
         InvalidateStatusChrome(g_hwnd);
+        if (g_lbl_status) InvalidateRect(g_lbl_status, nullptr, FALSE);
     }
 }
 
 static void ApplyUIFont(HWND hwnd) {
     if (!g_font_ui || !g_font_bold) return;
     HFONT metric_font = g_font_metric ? g_font_metric : g_font_ui;
+    HFONT diagnostic_font = g_font_diagnostic_value ? g_font_diagnostic_value : metric_font;
     SendMessageW(hwnd, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
     if (g_btn_start)    SendMessageW(g_btn_start,    WM_SETFONT, reinterpret_cast<WPARAM>(g_font_bold), TRUE);
     if (g_btn_stop)     SendMessageW(g_btn_stop,     WM_SETFONT, reinterpret_cast<WPARAM>(g_font_bold), TRUE);
     if (g_btn_pause)    SendMessageW(g_btn_pause,    WM_SETFONT, reinterpret_cast<WPARAM>(g_font_bold), TRUE);
     if (g_btn_mute)     SendMessageW(g_btn_mute,     WM_SETFONT, reinterpret_cast<WPARAM>(g_font_bold), TRUE);
+    if (g_btn_camera)   SendMessageW(g_btn_camera,   WM_SETFONT, reinterpret_cast<WPARAM>(g_font_bold), TRUE);
     if (g_btn_settings) SendMessageW(g_btn_settings, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
     if (g_btn_resolution) SendMessageW(g_btn_resolution, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
+    if (g_btn_diagnostics) SendMessageW(g_btn_diagnostics, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
     if (g_lbl_status)   SendMessageW(g_lbl_status,   WM_SETFONT, reinterpret_cast<WPARAM>(g_font_bold), TRUE);
-    if (g_lbl_time)     SendMessageW(g_lbl_time,     WM_SETFONT, reinterpret_cast<WPARAM>(metric_font), TRUE);
-    if (g_lbl_fps)      SendMessageW(g_lbl_fps,      WM_SETFONT, reinterpret_cast<WPARAM>(metric_font), TRUE);
+    if (g_lbl_time)     SendMessageW(g_lbl_time,     WM_SETFONT, reinterpret_cast<WPARAM>(g_font_clock ? g_font_clock : metric_font), TRUE);
     if (g_lbl_path)     SendMessageW(g_lbl_path,     WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
-    if (g_lbl_dropped)  SendMessageW(g_lbl_dropped,  WM_SETFONT, reinterpret_cast<WPARAM>(metric_font), TRUE);
     if (g_lbl_profile)  SendMessageW(g_lbl_profile,  WM_SETFONT, reinterpret_cast<WPARAM>(metric_font), TRUE);
+    for (size_t i = 0; i < g_diag_labels.size(); ++i) {
+        if (g_diag_labels[i])
+            SendMessageW(g_diag_labels[i], WM_SETFONT,
+                         reinterpret_cast<WPARAM>(g_font_ui), TRUE);
+        if (g_diag_values[i])
+            SendMessageW(g_diag_values[i], WM_SETFONT,
+                         reinterpret_cast<WPARAM>(diagnostic_font), TRUE);
+    }
+}
+
+static void RebuildFonts(HWND hwnd)
+{
+    const UINT dpi = GetDpiForWindow(hwnd);
+    const int scale = static_cast<int>(dpi ? dpi : 96);
+    auto make = [scale](int dips, int weight, const wchar_t* face,
+                        DWORD pitch = DEFAULT_PITCH | FF_DONTCARE) {
+        return CreateFontW(-MulDiv(dips, scale, 96), 0, 0, 0, weight,
+            FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, pitch, face);
+    };
+    HFONT ui = make(18, FW_NORMAL, L"Segoe UI");
+    HFONT bold = make(18, FW_SEMIBOLD, L"Segoe UI");
+    HFONT title = make(20, FW_SEMIBOLD, L"Segoe UI");
+    HFONT metric = make(16, FW_SEMIBOLD, L"Cascadia Mono", FIXED_PITCH | FF_MODERN);
+    HFONT diagnostic_value = make(14, FW_SEMIBOLD, L"Cascadia Mono", FIXED_PITCH | FF_MODERN);
+    HFONT clock = make(34, FW_SEMIBOLD, L"Segoe UI");
+    if (!ui || !bold || !title || !metric || !diagnostic_value || !clock) {
+        if (ui) DeleteObject(ui);
+        if (bold) DeleteObject(bold);
+        if (title) DeleteObject(title);
+        if (metric) DeleteObject(metric);
+        if (diagnostic_value) DeleteObject(diagnostic_value);
+        if (clock) DeleteObject(clock);
+        return;
+    }
+    if (g_font_ui) DeleteObject(g_font_ui);
+    if (g_font_bold) DeleteObject(g_font_bold);
+    if (g_font_title) DeleteObject(g_font_title);
+    if (g_font_metric) DeleteObject(g_font_metric);
+    if (g_font_diagnostic_value) DeleteObject(g_font_diagnostic_value);
+    if (g_font_clock) DeleteObject(g_font_clock);
+    g_font_ui = ui;
+    g_font_bold = bold;
+    g_font_title = title;
+    g_font_metric = metric;
+    g_font_diagnostic_value = diagnostic_value;
+    g_font_clock = clock;
+    ApplyUIFont(hwnd);
 }
 
 static void EnableDarkTitleBar(HWND hwnd) {
@@ -503,30 +669,201 @@ static void DrawButton(HDC hdc, const RECT& rc, const std::wstring& text,
               DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 }
 
-static void DrawStatusPill(HDC hdc, const RECT& client_rc, sr::SessionState state)
+static void DrawCameraButton(HDC hdc, const RECT& rc, bool enabled,
+                             bool pressed, bool hot, bool focused,
+                             bool camera_off)
 {
+    (void)camera_off;
+    const int width = rc.right - rc.left;
+    const int height = rc.bottom - rc.top;
+    const auto interaction = !enabled ? sr::ui::ButtonInteraction::Disabled :
+        pressed ? sr::ui::ButtonInteraction::Pressed :
+        hot ? sr::ui::ButtonInteraction::Hot : sr::ui::ButtonInteraction::Normal;
+    const auto visual = sr::ui::button_visual(sr::ui::ButtonRole::Secondary, interaction);
+    HBRUSH fill = CreateSolidBrush(visual.fill);
+    HPEN border = CreatePen(PS_SOLID, 1, visual.border);
+    const auto old_pen = SelectObject(hdc, border);
+    const auto old_brush = SelectObject(hdc, fill);
+    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, height, height);
+    SelectObject(hdc, old_brush);
+    SelectObject(hdc, old_pen);
+    DeleteObject(fill);
+    DeleteObject(border);
+    if (focused && enabled) {
+        RECT focus = rc;
+        InflateRect(&focus, -sr::ui::kButtonFocusInset, -sr::ui::kButtonFocusInset);
+        HPEN pen = CreatePen(PS_SOLID, 1, sr::ui::kFocusRing);
+        const auto old = SelectObject(hdc, pen);
+        const auto old_fill = SelectObject(hdc, GetStockObject(HOLLOW_BRUSH));
+        RoundRect(hdc, focus.left, focus.top, focus.right, focus.bottom, height, height);
+        SelectObject(hdc, old_fill);
+        SelectObject(hdc, old);
+        DeleteObject(pen);
+    }
+    RECT glyph{rc.left + width / 4, rc.top + height / 4,
+               rc.right - width / 4, rc.bottom - height / 4};
+    const COLORREF color = !enabled ? sr::ui::kTextDisabled :
+        (hot || pressed ? sr::ui::kTextStrong : sr::ui::kText);
+    sr::ui::draw_icon(hdc, glyph, sr::ui::IconGlyph::Camera, color,
+                      !g_camera_overlay.camera_enabled() || !g_camera_overlay.is_visible());
+}
+
+static void DrawMainIconButton(HDC hdc, const RECT& rc, UINT id, bool enabled,
+                               bool pressed, bool hot, bool focused)
+{
+    const int width = rc.right - rc.left;
+    const int height = rc.bottom - rc.top;
+    const auto interaction = !enabled ? sr::ui::ButtonInteraction::Disabled :
+        pressed ? sr::ui::ButtonInteraction::Pressed :
+        hot ? sr::ui::ButtonInteraction::Hot : sr::ui::ButtonInteraction::Normal;
+    const auto visual = sr::ui::button_visual(sr::ui::ButtonRole::Secondary, interaction);
+    HBRUSH fill = CreateSolidBrush(visual.fill);
+    HPEN border = CreatePen(PS_SOLID, 1, visual.border);
+    const auto old_pen = SelectObject(hdc, border);
+    const auto old_brush = SelectObject(hdc, fill);
+    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, height, height);
+    SelectObject(hdc, old_brush);
+    SelectObject(hdc, old_pen);
+    DeleteObject(fill);
+    DeleteObject(border);
+    if (focused && enabled) {
+        RECT focus = rc;
+        InflateRect(&focus, -sr::ui::kButtonFocusInset, -sr::ui::kButtonFocusInset);
+        HPEN pen = CreatePen(PS_SOLID, 1, sr::ui::kFocusRing);
+        const auto old = SelectObject(hdc, pen);
+        const auto old_fill = SelectObject(hdc, GetStockObject(HOLLOW_BRUSH));
+        RoundRect(hdc, focus.left, focus.top, focus.right, focus.bottom, height, height);
+        SelectObject(hdc, old_fill);
+        SelectObject(hdc, old);
+        DeleteObject(pen);
+    }
+
+    sr::ui::IconGlyph glyph = sr::ui::IconGlyph::Camera;
+    bool slash = false;
+    if (id == ID_BTN_SETTINGS) {
+        glyph = sr::ui::IconGlyph::Settings;
+    } else if (id == ID_BTN_MUTE) {
+        glyph = sr::ui::IconGlyph::Microphone;
+        slash = g_controller.is_muted();
+    } else if (id == ID_BTN_PAUSE) {
+        glyph = g_controller.state() == sr::SessionState::Paused
+            ? sr::ui::IconGlyph::Play : sr::ui::IconGlyph::Pause;
+    } else {
+        slash = !g_camera_overlay.camera_enabled() || !g_camera_overlay.is_visible();
+    }
+    const int inset = id == ID_BTN_SETTINGS ? width / 8 : width / 4;
+    RECT glyph_rc{rc.left + inset, rc.top + inset, rc.right - inset, rc.bottom - inset};
+    sr::ui::draw_icon(hdc, glyph_rc, glyph,
+        !enabled ? sr::ui::kTextDisabled :
+            ((hot || pressed || focused) ? sr::ui::kTextStrong : sr::ui::kText), slash);
+}
+
+static void DrawDiagnosticsButton(HDC hdc, const RECT& rc, bool enabled,
+                                  bool pressed, bool hot, bool focused)
+{
+    const int height = rc.bottom - rc.top;
+    if (hot || pressed) {
+        HBRUSH fill = CreateSolidBrush(pressed ? sr::ui::kSurfacePressed
+                                                : sr::ui::kSurfaceHot);
+        FillRect(hdc, &rc, fill);
+        DeleteObject(fill);
+    }
+    if (focused && enabled) {
+        HPEN focus_pen = CreatePen(PS_SOLID, 1, sr::ui::kFocusRing);
+        HGDIOBJ old_pen = SelectObject(hdc, focus_pen);
+        HGDIOBJ old_brush = SelectObject(hdc, GetStockObject(HOLLOW_BRUSH));
+        Rectangle(hdc, rc.left, rc.top, rc.right, rc.bottom);
+        SelectObject(hdc, old_brush);
+        SelectObject(hdc, old_pen);
+        DeleteObject(focus_pen);
+    }
+
+    const COLORREF text_color = !enabled ? sr::ui::kTextDisabled
+        : (hot || pressed ? sr::ui::kTextStrong : sr::ui::kTextMuted);
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, text_color);
+    RECT label{rc.left + 6, rc.top, rc.right - 24, rc.bottom};
+    DrawTextW(hdc, L"Diagnostics", -1, &label,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+    HPEN chevron_pen = CreatePen(PS_SOLID, 2, text_color);
+    HGDIOBJ old_pen = SelectObject(hdc, chevron_pen);
+    const int cx = rc.right - 12;
+    const int cy = rc.top + height / 2;
+    if (g_diagnostics_expanded) {
+        MoveToEx(hdc, cx - 4, cy + 2, nullptr);
+        LineTo(hdc, cx, cy - 2);
+        LineTo(hdc, cx + 4, cy + 2);
+    } else {
+        MoveToEx(hdc, cx - 4, cy - 2, nullptr);
+        LineTo(hdc, cx, cy + 2);
+        LineTo(hdc, cx + 4, cy - 2);
+    }
+    SelectObject(hdc, old_pen);
+    DeleteObject(chevron_pen);
+}
+
+static void DrawRecordButton(HDC hdc, const RECT& rc, const wchar_t* label,
+                             bool enabled, bool pressed, bool hot, bool focused)
+{
+    COLORREF fill_color = enabled ? sr::ui::kStopping : sr::ui::kSurfaceDisabled;
+    if (enabled && hot) fill_color = RGB(255, 82, 82);
+    if (enabled && pressed) fill_color = RGB(190, 35, 42);
+    HBRUSH fill = CreateSolidBrush(fill_color);
+    HPEN border = CreatePen(PS_SOLID, 1, fill_color);
+    const auto old_pen = SelectObject(hdc, border);
+    const auto old_brush = SelectObject(hdc, fill);
+    const int height = rc.bottom - rc.top;
+    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, height / 2, height / 2);
+    SelectObject(hdc, old_brush);
+    SelectObject(hdc, old_pen);
+    DeleteObject(fill);
+    DeleteObject(border);
+    if (focused && enabled) {
+        RECT focus = rc;
+        InflateRect(&focus, -sr::ui::kButtonFocusInset, -sr::ui::kButtonFocusInset);
+        HPEN pen = CreatePen(PS_SOLID, 1, sr::ui::kTextStrong);
+        const auto old = SelectObject(hdc, pen);
+        const auto old_fill = SelectObject(hdc, GetStockObject(HOLLOW_BRUSH));
+        RoundRect(hdc, focus.left, focus.top, focus.right, focus.bottom, height / 2, height / 2);
+        SelectObject(hdc, old_fill);
+        SelectObject(hdc, old);
+        DeleteObject(pen);
+    }
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, enabled ? sr::ui::kTextStrong : sr::ui::kTextDisabled);
+    RECT text = rc;
+    DrawTextW(hdc, label, -1, &text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+}
+
+static void DrawStatusPill(HDC hdc, const RECT& bounds, sr::SessionState state,
+                           UINT dpi, const wchar_t* label)
+{
+    const int scale = static_cast<int>(dpi ? dpi : 96);
+    const auto px = [scale](int value) { return MulDiv(value, scale, 96); };
     const auto tone = StatusToneForState(state);
     const auto visual = sr::ui::status_visual(tone, g_motion_enabled);
     const bool pulse_on = ((GetTickCount64() / 500ULL) % 2ULL) == 0ULL;
     const COLORREF accent =
         sr::ui::status_pulse_color(tone, pulse_on, g_motion_enabled);
 
-    RECT pill{client_rc.right - 142, 10, client_rc.right - 16, 34};
-    if (pill.left < 300) {
-        pill.left = 300;
-    }
+    RECT pill = bounds;
 
     HBRUSH fill_brush = CreateSolidBrush(visual.fill);
     HPEN border_pen = CreatePen(PS_SOLID, 1, visual.border);
     HGDIOBJ old_pen = SelectObject(hdc, border_pen);
     HGDIOBJ old_brush = SelectObject(hdc, fill_brush);
-    RoundRect(hdc, pill.left, pill.top, pill.right, pill.bottom, 12, 12);
+    RoundRect(hdc, pill.left, pill.top, pill.right, pill.bottom, px(14), px(14));
     SelectObject(hdc, old_brush);
     SelectObject(hdc, old_pen);
     DeleteObject(fill_brush);
     DeleteObject(border_pen);
 
-    RECT dot{pill.left + 12, pill.top + 8, pill.left + 20, pill.top + 16};
+    const int pill_height = pill.bottom - pill.top;
+    const int dot_size = px(7);
+    const int dot_center_y = pill.top + pill_height / 2;
+    RECT dot{pill.left + px(13), dot_center_y - dot_size / 2,
+             pill.left + px(13) + dot_size, dot_center_y + (dot_size + 1) / 2};
     HBRUSH dot_brush = CreateSolidBrush(accent);
     HPEN dot_pen = CreatePen(PS_SOLID, 1, accent);
     old_pen = SelectObject(hdc, dot_pen);
@@ -539,16 +876,10 @@ static void DrawStatusPill(HDC hdc, const RECT& client_rc, sr::SessionState stat
 
     SetBkMode(hdc, TRANSPARENT);
     SetTextColor(hdc, visual.text);
-    HGDIOBJ old_font = nullptr;
-    if (g_font_metric) {
-        old_font = SelectObject(hdc, g_font_metric);
-    }
-    RECT text_rc{pill.left + 28, pill.top + 3, pill.right - 10, pill.bottom - 3};
-    DrawTextW(hdc, StatusPillLabel(state), -1, &text_rc,
-              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    if (old_font) {
-        SelectObject(hdc, old_font);
-    }
+    RECT text{dot.right + px(6), pill.top, pill.right - px(8), pill.bottom};
+    DrawTextW(hdc, label ? label : L"", -1, &text,
+              DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
 }
 
 // ----------------------------------------------------------------------------
@@ -558,24 +889,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
     case WM_CREATE: {
         g_motion_enabled = IsClientAreaAnimationEnabled();
+        g_brush_diagnostics = CreateSolidBrush(sr::ui::kSurface);
+        g_pen_diagnostics = CreatePen(PS_SOLID, 1, sr::ui::kBorder);
         int y = 14;
-
-        g_font_ui = CreateFontW(
-            -18, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-        g_font_bold = CreateFontW(
-            -18, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
-            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-        g_font_title = CreateFontW(
-            -20, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
-            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-        g_font_metric = CreateFontW(
-            -16, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
-            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Cascadia Mono");
+        RebuildFonts(hwnd);
 
         g_lbl_title = CreateWindowW(L"STATIC", L"Screen Recorder",
                                     WS_VISIBLE | WS_CHILD,
@@ -585,68 +902,92 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         }
 
         y += 30;
-        CreateWindowW(L"STATIC", L"Status:", WS_VISIBLE | WS_CHILD,
-                      12, y, 60, 20, hwnd, nullptr, nullptr, nullptr);
-        g_lbl_status = CreateWindowW(L"STATIC", L"Idle", WS_VISIBLE | WS_CHILD | SS_NOTIFY,
-                       78, y, 350, 20, hwnd, (HMENU)ID_LABEL_STATUS, nullptr, nullptr);
+        g_lbl_status = CreateWindowW(L"STATIC", L"Idle",
+                       WS_VISIBLE | WS_CHILD | SS_NOTIFY | SS_OWNERDRAW,
+                       78, y, 138, 28, hwnd, (HMENU)ID_LABEL_STATUS, nullptr, nullptr);
 
         y += 30;
-        CreateWindowW(L"STATIC", L"Time:", WS_VISIBLE | WS_CHILD,
-                      12, y, 60, 20, hwnd, nullptr, nullptr, nullptr);
-        g_lbl_time = CreateWindowW(L"STATIC", L"00:00:00", WS_VISIBLE | WS_CHILD,
+        g_lbl_time = CreateWindowW(L"STATIC", L"00:00:00", WS_VISIBLE | WS_CHILD | SS_CENTER,
                      78, y, 120, 20, hwnd, (HMENU)ID_LABEL_TIME, nullptr, nullptr);
 
-        y += 28;
-        g_lbl_fps = CreateWindowW(L"STATIC", L"Captured:0  Encoded:0",
-                    WS_VISIBLE | WS_CHILD,
-                    12, y, 700, 20, hwnd, (HMENU)ID_LABEL_FPS, nullptr, nullptr);
-
-        y += 24;
-        g_lbl_dropped = CreateWindowW(L"STATIC", L"Dropped: 0",
-                        WS_VISIBLE | WS_CHILD,
-                        12, y, 360, 20, hwnd, (HMENU)ID_LABEL_DROPPED, nullptr, nullptr);
-
+        constexpr const wchar_t* diagnostic_titles[kDiagnosticsTileCount]{
+            L"Captured frames", L"Encoded frames", L"Dropped frames",
+            L"Duplicate frames", L"Writer queue", L"Encoder / audio"
+        };
+        constexpr int diagnostic_label_ids[kDiagnosticsTileCount]{
+            ID_DIAG_LABEL_FIRST, ID_DIAG_LABEL_FIRST + 1, ID_DIAG_LABEL_FIRST + 2,
+            ID_DIAG_LABEL_FIRST + 3, ID_DIAG_LABEL_FIRST + 4, ID_DIAG_LABEL_FIRST + 5
+        };
+        constexpr int diagnostic_value_ids[kDiagnosticsTileCount]{
+            ID_LABEL_FPS, ID_DIAG_VALUE_ENCODED, ID_LABEL_DROPPED,
+            ID_DIAG_VALUE_DUPLICATES, ID_DIAG_VALUE_QUEUE, ID_DIAG_VALUE_ENCODER_AUDIO
+        };
+        for (int i = 0; i < kDiagnosticsTileCount; ++i) {
+            g_diag_labels[static_cast<size_t>(i)] = CreateWindowW(
+                L"STATIC", diagnostic_titles[i], WS_CHILD | SS_LEFT | SS_CENTERIMAGE,
+                0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(diagnostic_label_ids[i])),
+                nullptr, nullptr);
+            g_diag_values[static_cast<size_t>(i)] = CreateWindowW(
+                L"STATIC", L"0", WS_CHILD | SS_LEFT | SS_CENTERIMAGE | SS_PATHELLIPSIS,
+                0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(diagnostic_value_ids[i])),
+                nullptr, nullptr);
+        }
         y += 30;
         g_lbl_path = CreateWindowW(L"STATIC", g_storage.outputDirectory().c_str(),
                      WS_VISIBLE | WS_CHILD | SS_PATHELLIPSIS | SS_NOTIFY,
                      12, y, 700, 20, hwnd, (HMENU)ID_LABEL_PATH, nullptr, nullptr);
 
         y += 38;
-        g_btn_start = CreateWindowW(L"BUTTON", L"Start",
+        g_btn_start = CreateWindowW(L"BUTTON", L"Start recording",
                       WS_VISIBLE | WS_CHILD | BS_OWNERDRAW,
-                      12,  y, 120, 32, hwnd, (HMENU)ID_BTN_START, nullptr, nullptr);
+                      12,  y, 120, 48, hwnd, (HMENU)ID_BTN_START, nullptr, nullptr);
         g_btn_stop  = CreateWindowW(L"BUTTON", L"Stop",
                       WS_VISIBLE | WS_CHILD | BS_OWNERDRAW,
-                      144, y, 120, 32, hwnd, (HMENU)ID_BTN_STOP, nullptr, nullptr);
+                      144, y, 120, 48, hwnd, (HMENU)ID_BTN_STOP, nullptr, nullptr);
         g_btn_pause = CreateWindowW(L"BUTTON", L"Pause",
                       WS_VISIBLE | WS_CHILD | BS_OWNERDRAW,
-                      276, y, 120, 32, hwnd, (HMENU)ID_BTN_PAUSE, nullptr, nullptr);
+                      276, y, 48, 48, hwnd, (HMENU)ID_BTN_PAUSE, nullptr, nullptr);
         g_btn_mute  = CreateWindowW(L"BUTTON", L"Mute",
                       WS_VISIBLE | WS_CHILD | BS_OWNERDRAW,
-                      408, y, 120, 32, hwnd, (HMENU)ID_BTN_MUTE, nullptr, nullptr);
+                      408, y, 48, 48, hwnd, (HMENU)ID_BTN_MUTE, nullptr, nullptr);
+        g_btn_camera = CreateWindowW(L"BUTTON", L"Turn camera on",
+                      WS_VISIBLE | WS_CHILD | BS_OWNERDRAW | WS_TABSTOP,
+                      540, y, 48, 48, hwnd, (HMENU)ID_BTN_CAMERA, nullptr, nullptr);
 
         y += 42;
         g_btn_settings = CreateWindowW(L"BUTTON", L"Settings",
                          WS_VISIBLE | WS_CHILD | BS_OWNERDRAW,
-                         12, y, 132, 28, hwnd, (HMENU)ID_BTN_SETTINGS, nullptr, nullptr);
+                         12, y, 42, 32, hwnd, (HMENU)ID_BTN_SETTINGS, nullptr, nullptr);
         g_btn_resolution = CreateWindowW(L"BUTTON", L"480p",
                    WS_VISIBLE | WS_CHILD | BS_OWNERDRAW,
                          156, y, 92, 28, hwnd, (HMENU)ID_BTN_RESOLUTION, nullptr, nullptr);
+        g_btn_diagnostics = CreateWindowW(L"BUTTON", L"Diagnostics",
+                         WS_VISIBLE | WS_CHILD | BS_OWNERDRAW | WS_TABSTOP,
+                         12, y + 36, 150, 26, hwnd, (HMENU)ID_BTN_DIAGNOSTICS,
+                         nullptr, nullptr);
 
         InstallButtonHover(g_btn_start);
         InstallButtonHover(g_btn_stop);
         InstallButtonHover(g_btn_pause);
         InstallButtonHover(g_btn_mute);
+        InstallButtonHover(g_btn_camera);
         InstallButtonHover(g_btn_settings);
         InstallButtonHover(g_btn_resolution);
+        InstallButtonHover(g_btn_diagnostics);
+        SetTooltipFor(g_btn_diagnostics, g_diagnostics_tooltip_text,
+                      L"Show recording diagnostics");
 
         // Profile label: e.g. "30fps | 848x480 | 4Mbps"
         g_lbl_profile = CreateWindowW(L"STATIC", L"30fps | 848x480 | 4Mbps",
-                        WS_VISIBLE | WS_CHILD | SS_LEFT,
+                        WS_VISIBLE | WS_CHILD | SS_CENTER,
                         262, y + 6, 450, 18, hwnd, (HMENU)ID_LABEL_PROFILE, nullptr, nullptr);
 
         ApplyUIFont(hwnd);
         LayoutMainWindow(hwnd);
+        ShowWindow(g_btn_stop, SW_HIDE);
+        ShowWindow(g_btn_pause, SW_HIDE);
 
         SetTimer(hwnd, ID_TIMER_UPDATE, kIdleUiRefreshMs, nullptr);
         UpdateUI();
@@ -655,7 +996,18 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
     case WM_DRAWITEM: {
         auto* dis = reinterpret_cast<LPDRAWITEMSTRUCT>(lParam);
-        if (!dis || dis->CtlType != ODT_BUTTON) break;
+        if (!dis) break;
+
+        if (dis->CtlType == ODT_STATIC && dis->CtlID == ID_LABEL_STATUS) {
+            wchar_t status_text[128]{};
+            GetWindowTextW(dis->hwndItem, status_text, _countof(status_text));
+            const auto display_state = g_stop_flow.stop_in_progress()
+                ? sr::SessionState::Stopping : g_controller.state();
+            DrawStatusPill(dis->hDC, dis->rcItem, display_state,
+                           GetDpiForWindow(hwnd), status_text);
+            return TRUE;
+        }
+        if (dis->CtlType != ODT_BUTTON) break;
 
         wchar_t text[64]{};
         GetWindowTextW(dis->hwndItem, text, _countof(text));
@@ -667,7 +1019,18 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         const bool focused = (dis->itemState & ODS_FOCUS) != 0;
         const bool primary = (id == ID_BTN_START);
 
-        DrawButton(dis->hDC, dis->rcItem, text, enabled, pressed, hot, focused, primary);
+        if (id == ID_BTN_CAMERA) {
+            DrawCameraButton(dis->hDC, dis->rcItem, enabled, pressed, hot, focused,
+                !g_camera_overlay.camera_enabled() || !g_camera_overlay.is_visible());
+        } else if (id == ID_BTN_DIAGNOSTICS) {
+            DrawDiagnosticsButton(dis->hDC, dis->rcItem, enabled, pressed, hot, focused);
+        } else if (id == ID_BTN_MUTE || id == ID_BTN_PAUSE || id == ID_BTN_SETTINGS) {
+            DrawMainIconButton(dis->hDC, dis->rcItem, id, enabled, pressed, hot, focused);
+        } else if (id == ID_BTN_START || id == ID_BTN_STOP) {
+            DrawRecordButton(dis->hDC, dis->rcItem, text, enabled, pressed, hot, focused);
+        } else {
+            DrawButton(dis->hDC, dis->rcItem, text, enabled, pressed, hot, focused, primary);
+        }
         return TRUE;
     }
 
@@ -682,10 +1045,45 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         GetClientRect(hwnd, &rc);
         FillRect(hdc, &rc, g_brush_bg);
 
-        RECT header{0, 0, rc.right, 44};
+        const UINT dpi = GetDpiForWindow(hwnd);
+        const int ui_scale = static_cast<int>(dpi ? dpi : 96);
+        const int header_height = MulDiv(44, ui_scale, 96);
+        RECT header{0, 0, rc.right, header_height};
         FillRect(hdc, &header, g_brush_header);
 
-        RECT accent{0, 0, 3, 44};
+        RECT product_icon{MulDiv(20, ui_scale, 96), MulDiv(11, ui_scale, 96),
+                          MulDiv(42, ui_scale, 96), MulDiv(33, ui_scale, 96)};
+        sr::ui::draw_icon(hdc, product_icon, sr::ui::IconGlyph::Camera,
+                          sr::ui::kAccentHot, false);
+        const int footer_reserve = g_diagnostics_expanded
+            ? kDiagnosticsExpandedFooterReserveDip : 135;
+        const int footer_y = std::max(278,
+            MulDiv(rc.bottom, 96, ui_scale) - footer_reserve);
+        RECT folder_icon{MulDiv(18, ui_scale, 96), MulDiv(footer_y + 2, ui_scale, 96),
+                         MulDiv(38, ui_scale, 96), MulDiv(footer_y + 22, ui_scale, 96)};
+        sr::ui::draw_icon(hdc, folder_icon, sr::ui::IconGlyph::Folder,
+                          sr::ui::kTextMuted, false);
+
+        if (g_diagnostics_expanded && g_brush_diagnostics && g_pen_diagnostics) {
+            const int width_dip = MulDiv(rc.right, 96, ui_scale);
+            const int gap = 8;
+            const int tile_width = std::max(80, (width_dip - 40 - gap * 2) / 3);
+            const auto old_brush = SelectObject(hdc, g_brush_diagnostics);
+            const auto old_pen = SelectObject(hdc, g_pen_diagnostics);
+            for (int i = 0; i < kDiagnosticsTileCount; ++i) {
+                const int column = i % 3;
+                const int row = i / 3;
+                const int x = 20 + column * (tile_width + gap);
+                const int y = footer_y + 108 + row * 72;
+                RoundRect(hdc, MulDiv(x, ui_scale, 96), MulDiv(y, ui_scale, 96),
+                    MulDiv(x + tile_width, ui_scale, 96), MulDiv(y + 64, ui_scale, 96),
+                    MulDiv(8, ui_scale, 96), MulDiv(8, ui_scale, 96));
+            }
+            SelectObject(hdc, old_brush);
+            SelectObject(hdc, old_pen);
+        }
+
+        RECT accent{0, 0, MulDiv(3, ui_scale, 96), header_height};
         const auto state = g_controller.state();
         const auto tone = StatusToneForState(state);
         const bool pulse_on = ((GetTickCount64() / 500ULL) % 2ULL) == 0ULL;
@@ -694,12 +1092,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         FillRect(hdc, &accent, accent_brush);
         DeleteObject(accent_brush);
 
-        DrawStatusPill(hdc, rc, state);
-
         HPEN pen = CreatePen(PS_SOLID, 1, kBorderColor);
         HGDIOBJ old_pen = SelectObject(hdc, pen);
-        MoveToEx(hdc, 0, 44, nullptr);
-        LineTo(hdc, rc.right, 44);
+        MoveToEx(hdc, 0, header_height, nullptr);
+        LineTo(hdc, rc.right, header_height);
         SelectObject(hdc, old_pen);
         DeleteObject(pen);
 
@@ -717,6 +1113,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             SetTextColor(hdc, sr::ui::kTextStrong);
             return reinterpret_cast<INT_PTR>(g_brush_header);
         } else {
+            for (size_t i = 0; i < g_diag_labels.size(); ++i) {
+                if (child == g_diag_labels[i]) {
+                    SetTextColor(hdc, sr::ui::kTextMuted);
+                    return reinterpret_cast<INT_PTR>(g_brush_diagnostics);
+                }
+                if (child == g_diag_values[i]) {
+                    SetTextColor(hdc, sr::ui::kTextStrong);
+                    return reinterpret_cast<INT_PTR>(g_brush_diagnostics);
+                }
+            }
             SetTextColor(hdc, kTextColor);
         }
         return reinterpret_cast<INT_PTR>(g_brush_bg);
@@ -758,8 +1164,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     case WM_GETMINMAXINFO: {
         auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
         if (mmi) {
-            mmi->ptMinTrackSize.x = sr::ui::kMainWindowMinWidth;
-            mmi->ptMinTrackSize.y = sr::ui::kMainWindowMinHeight;
+            const UINT dpi = GetDpiForWindow(hwnd);
+            const int scale = static_cast<int>(dpi ? dpi : 96);
+            mmi->ptMinTrackSize.x = MulDiv(480, scale, 96);
+            mmi->ptMinTrackSize.y = MulDiv(
+                g_diagnostics_expanded ? 560 : 400, scale, 96);
         }
         return 0;
     }
@@ -770,6 +1179,20 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         }
         return 0;
 
+    case WM_DPICHANGED: {
+        const auto* suggested = reinterpret_cast<const RECT*>(lParam);
+        if (suggested) {
+            SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
+                suggested->right - suggested->left,
+                suggested->bottom - suggested->top,
+                SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        RebuildFonts(hwnd);
+        LayoutMainWindow(hwnd);
+        InvalidateRect(hwnd, nullptr, TRUE);
+        return 0;
+    }
+
     case WM_SR_STATUS: {
         auto* s = reinterpret_cast<wchar_t*>(lParam);
         if (s) { SetWindowTextW(g_lbl_status, s); delete[] s; }
@@ -778,6 +1201,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     case WM_SR_ERROR: {
         auto* s = reinterpret_cast<wchar_t*>(lParam);
         if (s) {
+            g_saved_warning_message = s;
+            CaptureDiagnosticsPathFromResult();
+            SetTooltipFor(g_lbl_status, g_status_tooltip_text, g_saved_warning_message);
             MessageBoxW(hwnd, s, L"Screen Recorder Error", MB_ICONERROR | MB_OK);
             delete[] s;
         }
@@ -788,12 +1214,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         auto* message = reinterpret_cast<wchar_t*>(lParam);
         g_saved_warning_message = message ? message : L"Recording saved with warnings.";
         delete[] message;
-        constexpr wchar_t diagnostics_marker[] = L"Diagnostics: ";
-        const auto diagnostics_pos = g_saved_warning_message.find(diagnostics_marker);
-        g_saved_diagnostics_path = diagnostics_pos == std::wstring::npos
-            ? std::wstring{}
-            : g_saved_warning_message.substr(diagnostics_pos + std::size(diagnostics_marker) - 1);
-        g_saved_with_warnings = true;
+        CaptureDiagnosticsPathFromResult();
         UpdateUI();
         SetTooltipFor(g_lbl_status, g_status_tooltip_text, g_saved_warning_message);
         const auto output_path = g_controller.output_path();
@@ -804,15 +1225,51 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     case WM_SR_STOP_COMPLETE: {
         JoinStopThreadIfFinished();
         const bool exit_after_stop = g_stop_flow.complete_stop();
+        const auto outcome = g_controller.last_recording_outcome();
+        if (g_saved_warning_message.empty()) {
+            const std::wstring output_path = g_controller.output_path();
+            switch (outcome) {
+                case sr::RecordingOutcome::Complete:
+                    g_saved_warning_message = L"Recording saved successfully.\n\nFile: " + output_path;
+                    break;
+                case sr::RecordingOutcome::CompleteWithWarnings:
+                    g_saved_warning_message = L"Recording was saved with warnings.\n\nFile: " + output_path;
+                    break;
+                case sr::RecordingOutcome::Incomplete:
+                    g_saved_warning_message = L"Recording is incomplete; review it before relying on it.\n\nFile: " + output_path;
+                    break;
+                case sr::RecordingOutcome::FailedPartialKept:
+                    g_saved_warning_message = L"Finalization failed. The partial file was retained for inspection.\n\nFile: " + output_path;
+                    break;
+                case sr::RecordingOutcome::NotRun:
+                    break;
+            }
+        }
+        CaptureDiagnosticsPathFromResult();
+        if (!g_saved_warning_message.empty()) {
+            SetTooltipFor(g_lbl_status, g_status_tooltip_text, g_saved_warning_message);
+        }
         if (wParam != 0) {
             SR_LOG_INFO(L"Recording stopped");
         }
         UpdateUI();
+        InvalidateStatusChrome(hwnd);
         if (exit_after_stop) {
-            DestroyWindow(hwnd);
+            if (g_camera_overlay.begin_shutdown()) {
+                DestroyWindow(hwnd);
+            } else {
+                g_camera_shutdown_pending = true;
+                UpdateUI();
+            }
         }
         return 0;
     }
+    case sr::kCameraShutdownCompleteMessage:
+        if (g_controller.state_is_idle() && !g_stop_flow.stop_in_progress() &&
+            g_camera_overlay.capture_stopping() == false) {
+            DestroyWindow(hwnd);
+        }
+        return 0;
     case WM_SR_STOP_REQUEST:
         BeginStopAsync(hwnd, false);
         return 0;
@@ -821,9 +1278,24 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         switch (LOWORD(wParam)) {
 
         case ID_LABEL_STATUS:
-            if (HIWORD(wParam) == STN_CLICKED && !g_saved_diagnostics_path.empty()) {
-                ShellExecuteW(hwnd, L"open", g_saved_diagnostics_path.c_str(),
-                              nullptr, nullptr, SW_SHOWNORMAL);
+            if (HIWORD(wParam) == STN_CLICKED && !g_saved_warning_message.empty()) {
+                const auto outcome = g_controller.last_recording_outcome();
+                const UINT icon = outcome == sr::RecordingOutcome::Incomplete ||
+                                  outcome == sr::RecordingOutcome::FailedPartialKept
+                    ? MB_ICONWARNING
+                    : (outcome == sr::RecordingOutcome::Complete
+                        ? MB_ICONINFORMATION : MB_ICONWARNING);
+                std::wstring detail = g_saved_warning_message;
+                if (!g_saved_diagnostics_path.empty()) {
+                    detail += L"\n\nOpen the diagnostics file?";
+                    if (MessageBoxW(hwnd, detail.c_str(), L"Recording result",
+                                    MB_YESNO | icon | MB_DEFBUTTON2) == IDYES) {
+                        ShellExecuteW(hwnd, L"open", g_saved_diagnostics_path.c_str(),
+                                      nullptr, nullptr, SW_SHOWNORMAL);
+                    }
+                } else {
+                    MessageBoxW(hwnd, detail.c_str(), L"Recording result", MB_OK | icon);
+                }
             }
             break;
 
@@ -843,7 +1315,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             if (g_controller.start()) {
                 RemoveTooltipFor(g_lbl_status);
                 RemoveTooltipFor(g_lbl_path);
-                g_saved_with_warnings = false;
                 g_saved_warning_message.clear();
                 g_saved_diagnostics_path.clear();
                 g_status_tooltip_text.clear();
@@ -881,6 +1352,31 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             UpdateUI();
             break;
 
+        case ID_BTN_CAMERA:
+            g_camera_overlay.handle_main_camera_button(hwnd);
+            UpdateUI();
+            break;
+
+        case ID_BTN_DIAGNOSTICS: {
+            g_diagnostics_expanded = !g_diagnostics_expanded;
+            if (g_btn_diagnostics) InvalidateRect(g_btn_diagnostics, nullptr, FALSE);
+            SetTooltipFor(g_btn_diagnostics, g_diagnostics_tooltip_text,
+                g_diagnostics_expanded ? L"Hide recording diagnostics"
+                                       : L"Show recording diagnostics");
+            RECT window{};
+            if (GetWindowRect(hwnd, &window)) {
+                const UINT dpi = GetDpiForWindow(hwnd);
+                const int delta = MulDiv(kDiagnosticsExpandedHeightDip,
+                                         static_cast<int>(dpi ? dpi : 96), 96);
+                SetWindowPos(hwnd, nullptr, 0, 0,
+                    window.right - window.left,
+                    window.bottom - window.top + (g_diagnostics_expanded ? delta : -delta),
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            LayoutMainWindow(hwnd);
+            break;
+        }
+
         case ID_BTN_SETTINGS:
             if (!g_controller.state_is_idle()) {
                 MessageBoxW(hwnd,
@@ -888,12 +1384,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                     L"Settings", MB_ICONINFORMATION | MB_OK);
                 break;
             }
+            {
+            const bool previous_camera_startup_preference = g_settings.camera_overlay_enabled;
             if (sr::ShowSettingsDialog(hwnd, g_settings)) {
-                const bool camera_was_running = g_camera_overlay.is_running();
-                if (camera_was_running) {
-                    g_camera_overlay.stop();
-                }
-
                 // Apply output directory
                 if (!g_settings.output_dir.empty()) {
                     if (auto result = g_storage.setOutputDirectory(g_settings.output_dir); !result) {
@@ -911,8 +1404,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 g_settings.save();
 
                 // Camera overlay
-                if (g_settings.camera_overlay_enabled) {
-                    g_camera_overlay.start(g_hwnd);
+                if (g_settings.camera_overlay_enabled != previous_camera_startup_preference) {
+                    if (g_settings.camera_overlay_enabled) g_camera_overlay.start(g_hwnd);
+                    else g_camera_overlay.close_overlay();
                 }
 
                 UpdateProfileLabel();
@@ -922,6 +1416,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                             g_settings.fps,
                             g_settings.resolution_height,
                             g_settings.output_dir.empty() ? L"(default)" : g_settings.output_dir.c_str());
+            }
             }
             break;
 
@@ -944,13 +1439,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 g_settings.set_resolution(next);
             }
             ApplyEncoderProfileFromSettings();
-            if (g_settings.camera_overlay_enabled && g_camera_overlay.is_running()) {
-                g_camera_overlay.stop();
-                ApplyCameraProfileFromSettings();
-                g_camera_overlay.start(g_hwnd);
-            } else {
-                ApplyCameraProfileFromSettings();
-            }
+            ApplyCameraProfileFromSettings();
             g_settings.save();
             UpdateProfileLabel();
             SR_LOG_INFO(L"Resolution changed: %up (%u bps)",
@@ -965,14 +1454,18 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             BeginStopAsync(hwnd, true);
             return 0;
         }
-        DestroyWindow(hwnd);
+        if (g_camera_overlay.begin_shutdown()) {
+            DestroyWindow(hwnd);
+        } else {
+            g_camera_shutdown_pending = true;
+            UpdateUI();
+        }
         return 0;
 
     case WM_DESTROY:
         KillTimer(hwnd, ID_TIMER_UPDATE);
         JoinStopThreadIfFinished();
         if (!g_controller.state_is_idle()) g_controller.stop();
-        g_camera_overlay.stop();
         if (g_font_ui) {
             DeleteObject(g_font_ui);
             g_font_ui = nullptr;
@@ -989,9 +1482,25 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             DeleteObject(g_font_metric);
             g_font_metric = nullptr;
         }
+        if (g_font_diagnostic_value) {
+            DeleteObject(g_font_diagnostic_value);
+            g_font_diagnostic_value = nullptr;
+        }
+        if (g_font_clock) {
+            DeleteObject(g_font_clock);
+            g_font_clock = nullptr;
+        }
         if (g_brush_header) {
             DeleteObject(g_brush_header);
             g_brush_header = nullptr;
+        }
+        if (g_brush_diagnostics) {
+            DeleteObject(g_brush_diagnostics);
+            g_brush_diagnostics = nullptr;
+        }
+        if (g_pen_diagnostics) {
+            DeleteObject(g_pen_diagnostics);
+            g_pen_diagnostics = nullptr;
         }
         if (g_brush_bg) {
             DeleteObject(g_brush_bg);
@@ -1158,9 +1667,12 @@ int WINAPI wWinMain(
     g_hwnd = CreateWindowExW(
         0, L"ScreenRecorderClass", sr::kAppWindowTitle,
         WS_OVERLAPPEDWINDOW,
-        CW_USEDEFAULT, CW_USEDEFAULT, 760, 430,
+        CW_USEDEFAULT, CW_USEDEFAULT, 560, 440,
         nullptr, nullptr, hInstance, nullptr
     );
+
+    SetTooltipFor(g_btn_diagnostics, g_diagnostics_tooltip_text,
+                  L"Show recording diagnostics");
 
     EnableDarkTitleBar(g_hwnd);
 
@@ -1245,6 +1757,7 @@ int WINAPI wWinMain(
         DispatchMessageW(&msg_loop);
     }
 
+    g_camera_overlay.stop();
     CoUninitialize();
     if (g_brush_bg) {
         DeleteObject(g_brush_bg);

@@ -9,12 +9,14 @@
 #include <mfreadwrite.h>
 #include <mferror.h>
 #include <shellapi.h>
+#include <commctrl.h>
 #include <wrl/client.h>
 #include <climits>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <new>
 
 namespace sr {
 
@@ -23,6 +25,34 @@ using Microsoft::WRL::ComPtr;
 namespace {
 
 constexpr int kOverlayHeaderHeight = 36;
+constexpr UINT kOverlayToggleId = 1;
+constexpr UINT kOverlayMinimizeId = 2;
+constexpr UINT kOverlayCloseId = 3;
+constexpr UINT kOverlayControlStateMessage = WM_APP + 20;
+
+LRESULT CALLBACK overlay_control_subclass(HWND hwnd, UINT message, WPARAM wparam,
+                                          LPARAM lparam, UINT_PTR subclass_id,
+                                          DWORD_PTR reference_data) {
+    auto* tracking_active = reinterpret_cast<bool*>(reference_data);
+    const HWND host = GetParent(hwnd);
+    if (message == WM_MOUSEMOVE) {
+        if (tracking_active && !*tracking_active) {
+            TRACKMOUSEEVENT tracking{};
+            tracking.cbSize = sizeof(tracking);
+            tracking.dwFlags = TME_LEAVE;
+            tracking.hwndTrack = hwnd;
+            *tracking_active = TrackMouseEvent(&tracking) != FALSE;
+        }
+        if (host) PostMessageW(host, kOverlayControlStateMessage, 0, 0);
+    } else if (message == WM_MOUSELEAVE) {
+        if (tracking_active) *tracking_active = false;
+        if (host) PostMessageW(host, kOverlayControlStateMessage, 0, 0);
+    } else if (message == WM_SETFOCUS || message == WM_KILLFOCUS) {
+        if (host) PostMessageW(host, kOverlayControlStateMessage, 0, 0);
+    }
+    if (message == WM_NCDESTROY) RemoveWindowSubclass(hwnd, overlay_control_subclass, subclass_id);
+    return DefSubclassProc(hwnd, message, wparam, lparam);
+}
 
 struct CameraFormatChoice {
     ComPtr<IMFMediaType> native_type;
@@ -141,31 +171,6 @@ bool choose_camera_format(IMFSourceReader* reader,
     return true;
 }
 
-void draw_overlay_close_button_rect(HDC hdc, const RECT& close_rc) {
-    HBRUSH fill = CreateSolidBrush(ui::kAccentPressed);
-    HPEN border = CreatePen(PS_SOLID, 1, ui::kAccentBorder);
-    HGDIOBJ old_pen = SelectObject(hdc, border);
-    HGDIOBJ old_brush = SelectObject(hdc, fill);
-    Rectangle(hdc, close_rc.left, close_rc.top, close_rc.right, close_rc.bottom);
-    SelectObject(hdc, old_brush);
-    SelectObject(hdc, old_pen);
-    DeleteObject(fill);
-    DeleteObject(border);
-
-    HPEN x_pen = CreatePen(PS_SOLID, 2, ui::kTextStrong);
-    old_pen = SelectObject(hdc, x_pen);
-    MoveToEx(hdc, close_rc.left + 7, close_rc.top + 7, nullptr);
-    LineTo(hdc, close_rc.right - 7, close_rc.bottom - 7);
-    MoveToEx(hdc, close_rc.right - 8, close_rc.top + 7, nullptr);
-    LineTo(hdc, close_rc.left + 6, close_rc.bottom - 7);
-    SelectObject(hdc, old_pen);
-    DeleteObject(x_pen);
-}
-
-void draw_overlay_close_button(HDC hdc, const RECT& host_rc) {
-    draw_overlay_close_button_rect(hdc, ui::overlay_close_rect(host_rc));
-}
-
 void draw_camera_settings_action(HDC hdc, const RECT& action_rc) {
     HBRUSH fill = CreateSolidBrush(ui::kSurfaceRaised);
     HPEN border = CreatePen(PS_SOLID, 1, ui::kAccentBorder);
@@ -186,7 +191,308 @@ void draw_camera_settings_action(HDC hdc, const RECT& action_rc) {
               DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 }
 
+void draw_overlay_control(HDC hdc, const RECT& rc, UINT control_id,
+                          bool camera_enabled, bool capture_failed,
+                          bool pressed, bool hot, bool focused, bool revealed) {
+    const int width = rc.right - rc.left;
+    const int height = rc.bottom - rc.top;
+    const int cx = rc.left + width / 2;
+    const int cy = rc.top + height / 2;
+    HBRUSH header_fill = CreateSolidBrush(ui::kHeaderBackground);
+    if (header_fill) {
+        FillRect(hdc, &rc, header_fill);
+        DeleteObject(header_fill);
+    }
+    if (hot || pressed) {
+        const COLORREF halo = pressed ? RGB(42, 49, 58) : RGB(31, 37, 44);
+        HBRUSH fill = CreateSolidBrush(halo);
+        HPEN outline = CreatePen(PS_SOLID, 1, halo);
+        if (fill && outline) {
+            const HGDIOBJ old_brush = SelectObject(hdc, fill);
+            const HGDIOBJ old_pen = SelectObject(hdc, outline);
+            Ellipse(hdc, cx - 9, cy - 9, cx + 9, cy + 9);
+            SelectObject(hdc, old_pen);
+            SelectObject(hdc, old_brush);
+        }
+        if (fill) {
+            DeleteObject(fill);
+        }
+        if (outline) DeleteObject(outline);
+    }
+    if (focused) {
+        RECT focus = rc;
+        InflateRect(&focus, -ui::kButtonFocusInset, -ui::kButtonFocusInset);
+        HPEN focus_pen = CreatePen(PS_SOLID, 1, ui::kFocusRing);
+        const auto old_focus_pen = SelectObject(hdc, focus_pen);
+        const auto old_focus_brush = SelectObject(hdc, GetStockObject(HOLLOW_BRUSH));
+        RoundRect(hdc, focus.left, focus.top, focus.right, focus.bottom, 6, 6);
+        SelectObject(hdc, old_focus_brush);
+        SelectObject(hdc, old_focus_pen);
+        DeleteObject(focus_pen);
+    }
+    if (!revealed && !focused && !hot && !pressed) return;
+    const COLORREF icon_color = hot || pressed || focused ? ui::kText : RGB(135, 146, 160);
+    RECT glyph = rc;
+    InflateRect(&glyph, -4, -3);
+    const auto icon = control_id == kOverlayCloseId ? ui::IconGlyph::Close :
+        control_id == kOverlayMinimizeId ? ui::IconGlyph::Minimize : ui::IconGlyph::Camera;
+    ui::draw_icon(hdc, glyph, icon, icon_color,
+                  control_id == kOverlayToggleId && (!camera_enabled || capture_failed));
+}
+
 } // namespace
+
+class CameraReadCallback final : public IMFSourceReaderCallback {
+public:
+    CameraReadCallback(CameraOverlay* owner,
+                       uint64_t generation,
+                       UINT32 width,
+                       UINT32 height,
+                       LONG default_stride)
+        : owner_(owner), generation_(generation), width_(width), height_(height),
+          default_stride_(default_stride) {}
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** object) override {
+        if (!object) return E_POINTER;
+        *object = nullptr;
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(IMFSourceReaderCallback)) {
+            *object = static_cast<IMFSourceReaderCallback*>(this);
+            AddRef();
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() override {
+        return refs_.fetch_add(1, std::memory_order_relaxed) + 1;
+    }
+
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG remaining = refs_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (remaining == 0) delete this;
+        return remaining;
+    }
+
+    HRESULT STDMETHODCALLTYPE OnReadSample(HRESULT status,
+                                            DWORD,
+                                            DWORD flags,
+                                            LONGLONG,
+                                            IMFSample* sample) override {
+        std::lock_guard<std::mutex> owner_lock(owner_mutex_);
+        if (FAILED(status)) {
+            if (owner_ && owner_->publish_capture_failure(generation_)) {
+                owner_->clear_latest_frame();
+                if (owner_->host_hwnd_) PostMessageW(owner_->host_hwnd_, WM_APP + 17, 0, 0);
+            }
+            terminal_status_.store(status, std::memory_order_release);
+            signals_.signal_read_complete();
+            return S_OK;
+        }
+
+        if ((flags & MF_SOURCE_READERF_ENDOFSTREAM) != 0) {
+            terminal_status_.store(MF_E_END_OF_STREAM, std::memory_order_release);
+            if (owner_ && owner_->publish_capture_failure(generation_)) {
+                owner_->clear_latest_frame();
+                if (owner_->host_hwnd_) PostMessageW(owner_->host_hwnd_, WM_APP + 17, 0, 0);
+            }
+            signals_.signal_read_complete();
+            return S_OK;
+        }
+
+        if ((flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) != 0) {
+            const HRESULT format_hr = refresh_current_format();
+            if (FAILED(format_hr)) {
+                terminal_status_.store(format_hr, std::memory_order_release);
+                if (owner_ && owner_->publish_capture_failure(generation_)) {
+                    owner_->clear_latest_frame();
+                    if (owner_->host_hwnd_) PostMessageW(owner_->host_hwnd_, WM_APP + 17, 0, 0);
+                }
+                signals_.signal_read_complete();
+                return S_OK;
+            }
+        }
+
+        if (owner_ && sample && owner_->capture_is_current(generation_)) {
+            const ULONGLONG now = GetTickCount64();
+            const int interval = owner_->capture_interval_ms_.load(std::memory_order_relaxed);
+            if (CameraOverlay::should_process_preview_frame(now, last_processed_ms_, interval)) {
+                owner_->process_camera_sample(sample, reader_.Get(), generation_, width_, height_,
+                                              default_stride_, reusable_frame_);
+                last_processed_ms_ = now;
+            }
+        }
+
+        if ((flags & MF_SOURCE_READERF_ERROR) != 0) {
+            const HRESULT error = MF_E_INVALIDREQUEST;
+            terminal_status_.store(error, std::memory_order_release);
+            if (owner_ && owner_->publish_capture_failure(generation_)) {
+                owner_->clear_latest_frame();
+                if (owner_->host_hwnd_) PostMessageW(owner_->host_hwnd_, WM_APP + 17, 0, 0);
+            }
+            signals_.signal_read_complete();
+            return S_OK;
+        }
+
+        std::lock_guard<std::mutex> lock(request_mutex_);
+        if (stopping_.load(std::memory_order_acquire) || !reader_ || !owner_ ||
+            !owner_->capture_is_current(generation_)) {
+            signals_.signal_read_complete();
+            return S_OK;
+        }
+
+        signals_.reset_read_complete();
+        const HRESULT next = reader_->ReadSample(
+            static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), 0,
+            nullptr, nullptr, nullptr, nullptr);
+        if (FAILED(next)) {
+            terminal_status_.store(next, std::memory_order_release);
+            if (owner_->publish_capture_failure(generation_)) {
+                owner_->clear_latest_frame();
+                if (owner_->host_hwnd_) PostMessageW(owner_->host_hwnd_, WM_APP + 17, 0, 0);
+            }
+            signals_.signal_read_complete();
+        }
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE OnEvent(DWORD, IMFMediaEvent*) override { return S_OK; }
+
+    HRESULT STDMETHODCALLTYPE OnFlush(DWORD) override {
+        std::lock_guard<std::mutex> owner_lock(owner_mutex_);
+        signals_.signal_flush_complete();
+        return S_OK;
+    }
+
+    void detach_owner() {
+        std::lock_guard<std::mutex> lock(owner_mutex_);
+        owner_ = nullptr;
+    }
+
+    void set_reader(IMFSourceReader* reader) {
+        std::lock_guard<std::mutex> lock(request_mutex_);
+        reader_.Reset();
+        reader_ = reader;
+    }
+
+    void set_format(UINT32 width, UINT32 height, LONG stride) {
+        width_ = width;
+        height_ = height;
+        default_stride_ = stride;
+    }
+
+    HRESULT begin_read() {
+        std::lock_guard<std::mutex> lock(request_mutex_);
+        if (!reader_ || stopping_.load(std::memory_order_acquire)) return MF_E_NOT_INITIALIZED;
+        return reader_->ReadSample(
+            static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), 0,
+            nullptr, nullptr, nullptr, nullptr);
+    }
+
+    HRESULT request_stop() {
+        const bool was_stopping = stopping_.exchange(true, std::memory_order_acq_rel);
+        if (was_stopping) return S_FALSE;
+        signals_.signal_stop();
+        return S_OK;
+    }
+
+    HRESULT flush_pending_read() {
+        if (signals_.wait_for_completion(0) == CameraCaptureWaitEvents::Result::Complete)
+            return S_FALSE;
+        ComPtr<IMFSourceReader> reader;
+        {
+            std::lock_guard<std::mutex> lock(request_mutex_);
+            if (flush_started_) return S_FALSE;
+            flush_started_ = true;
+            reader = reader_;
+        }
+        if (!reader) {
+            signals_.signal_read_complete();
+            return S_FALSE;
+        }
+        const HRESULT hr = reader->Flush(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS));
+        if (FAILED(hr)) {
+            terminal_status_.store(hr, std::memory_order_release);
+        }
+        return hr;
+    }
+
+    void wait_for_shutdown() {
+        const auto first = signals_.wait_for_completion_or_stop(INFINITE);
+        if (first == CameraCaptureWaitEvents::Result::StopRequested) {
+            const HRESULT hr = flush_pending_read();
+            if (FAILED(hr)) {
+                SR_LOG_WARN(L"CameraOverlay: Source Reader Flush was rejected (0x%08X); waiting for the outstanding read callback", hr);
+            }
+            const auto completed = hr == S_OK
+                ? signals_.wait_for_flush(INFINITE)
+                : signals_.wait_for_completion(INFINITE);
+            if (completed == CameraCaptureWaitEvents::Result::Complete) return;
+        } else if (first == CameraCaptureWaitEvents::Result::Complete) {
+            return;
+        }
+
+        // Unexpected wait failure is fail-closed: keep the worker's COM
+        // ownership until the callback confirms completion rather than tearing
+        // down a live reader. This is not a normal shutdown path.
+        SR_LOG_ERROR(L"CameraOverlay: multi-event wait failed; waiting for callback completion");
+        if (signals_.wait_for_completion(INFINITE) != CameraCaptureWaitEvents::Result::Complete)
+            Sleep(INFINITE);
+    }
+
+    void complete_initial_read_failure(HRESULT error) {
+        terminal_status_.store(error, std::memory_order_release);
+        signals_.signal_read_complete();
+    }
+
+    HRESULT refresh_current_format() {
+        ComPtr<IMFSourceReader> reader;
+        {
+            std::lock_guard<std::mutex> lock(request_mutex_);
+            reader = reader_;
+        }
+        if (!reader) return MF_E_NOT_INITIALIZED;
+        ComPtr<IMFMediaType> type;
+        HRESULT hr = reader->GetCurrentMediaType(
+            static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), &type);
+        if (FAILED(hr) || !type) return FAILED(hr) ? hr : E_UNEXPECTED;
+        GUID subtype{};
+        hr = type->GetGUID(MF_MT_SUBTYPE, &subtype);
+        if (FAILED(hr) || subtype != MFVideoFormat_RGB32)
+            return FAILED(hr) ? hr : MF_E_INVALIDMEDIATYPE;
+        UINT32 width = 0, height = 0;
+        hr = MFGetAttributeSize(type.Get(), MF_MT_FRAME_SIZE, &width, &height);
+        if (FAILED(hr) || width == 0 || height == 0 || width > 4096 || height > 2160)
+            return FAILED(hr) ? hr : MF_E_INVALIDMEDIATYPE;
+        LONG stride = static_cast<LONG>(width * 4u);
+        UINT32 actual_stride = 0;
+        if (SUCCEEDED(type->GetUINT32(MF_MT_DEFAULT_STRIDE, &actual_stride)) && actual_stride != 0)
+            stride = static_cast<LONG>(actual_stride);
+        width_ = width;
+        height_ = height;
+        default_stride_ = stride;
+        return S_OK;
+    }
+
+    HRESULT terminal_status() const noexcept { return terminal_status_.load(std::memory_order_acquire); }
+    bool events_valid() const noexcept { return signals_.valid(); }
+
+private:
+    std::atomic<ULONG> refs_{ 1 };
+    CameraOverlay* owner_ = nullptr; // The overlay joins this worker before destruction.
+    const uint64_t generation_;
+    UINT32 width_;
+    UINT32 height_;
+    LONG default_stride_;
+    std::mutex request_mutex_;
+    std::mutex owner_mutex_;
+    ComPtr<IMFSourceReader> reader_; // Temporary cycle is explicitly broken after OnFlush.
+    std::atomic<bool> stopping_{ false };
+    bool flush_started_ = false;
+    CameraCaptureWaitEvents signals_;
+    std::atomic<HRESULT> terminal_status_{ S_OK };
+    ULONGLONG last_processed_ms_ = 0;
+    std::vector<uint8_t> reusable_frame_;
+};
 
 bool CameraOverlay::detect_on_battery() const {
     SYSTEM_POWER_STATUS s{};
@@ -211,6 +517,112 @@ LRESULT CALLBACK CameraOverlay::HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPAR
     }
 
     switch (msg) {
+    case WM_COMMAND:
+        if (!self || HIWORD(wp) != BN_CLICKED) break;
+        if (LOWORD(wp) == kOverlayToggleId) {
+            self->set_camera_enabled(self->capture_lifecycle_.snapshot().failed
+                ? true : !self->ui_state_.camera_enabled);
+            return 0;
+        }
+        if (LOWORD(wp) == kOverlayMinimizeId) {
+            self->minimize_overlay();
+            return 0;
+        }
+        if (LOWORD(wp) == kOverlayCloseId) {
+            self->close_overlay();
+            return 0;
+        }
+        break;
+    case WM_DRAWITEM: {
+        const auto* draw = reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
+        if (!self || !draw || draw->CtlType != ODT_BUTTON) break;
+        draw_overlay_control(draw->hDC, draw->rcItem, draw->CtlID,
+            self->ui_state_.camera_enabled,
+            self->capture_lifecycle_.snapshot().failed,
+            (draw->itemState & ODS_SELECTED) != 0,
+            (draw->itemState & ODS_HOTLIGHT) != 0,
+            (draw->itemState & ODS_FOCUS) != 0,
+            self->controls_revealed_);
+        return TRUE;
+    }
+    case WM_MOUSEMOVE: {
+        if (self) {
+            if (!self->host_leave_tracking_) {
+                TRACKMOUSEEVENT tracking{};
+                tracking.cbSize = sizeof(tracking);
+                tracking.dwFlags = TME_LEAVE;
+                tracking.hwndTrack = hwnd;
+                self->host_leave_tracking_ = TrackMouseEvent(&tracking) != FALSE;
+            }
+            if (!self->controls_revealed_) {
+                self->controls_revealed_ = true;
+                for (HWND control : {self->toggle_button_, self->minimize_button_, self->close_button_})
+                    if (control) InvalidateRect(control, nullptr, FALSE);
+            }
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    case WM_MOUSELEAVE:
+        if (self) {
+            self->host_leave_tracking_ = false;
+            self->update_control_reveal();
+        }
+        return 0;
+    case kOverlayControlStateMessage:
+        if (self) self->update_control_reveal();
+        return 0;
+    case WM_APP + 17:
+        if (self && self->toggle_button_) {
+            SetWindowTextW(self->toggle_button_,
+                self->capture_lifecycle_.snapshot().failed
+                    ? L"Retry camera"
+                    : (self->ui_state_.camera_enabled ? L"Turn camera off" : L"Turn camera on"));
+            InvalidateRect(hwnd, nullptr, FALSE);
+            if (self->overlay_tooltip_) {
+                TOOLINFOW tool{};
+                tool.cbSize = sizeof(tool);
+                tool.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+                tool.hwnd = hwnd;
+                tool.uId = reinterpret_cast<UINT_PTR>(self->toggle_button_);
+                tool.lpszText = const_cast<LPWSTR>(
+                    self->capture_lifecycle_.snapshot().failed
+                        ? L"Retry camera access"
+                        : (self->ui_state_.camera_enabled ? L"Turn camera capture off"
+                                                 : L"Turn camera capture on"));
+                SendMessageW(self->overlay_tooltip_, TTM_UPDATETIPTEXTW, 0,
+                             reinterpret_cast<LPARAM>(&tool));
+            }
+            if (wp != 0 && !self->capture_lifecycle_.snapshot().failed &&
+                self->ui_state_.visible && self->ui_state_.camera_enabled &&
+                !self->capture_lifecycle_.snapshot().worker_active) {
+                self->start_capture_worker();
+            }
+        }
+        return 0;
+    case WM_APP + 18:
+        if (self) self->repaint_pending_.store(false, std::memory_order_release);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    case WM_DPICHANGED: {
+        const auto* suggested = reinterpret_cast<const RECT*>(lp);
+        if (suggested) SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
+            suggested->right - suggested->left, suggested->bottom - suggested->top,
+            SWP_NOZORDER | SWP_NOACTIVATE);
+        if (self) {
+            self->layout_overlay_controls();
+            self->release_paint_buffer();
+        }
+        return 0;
+    }
+    case WM_GETMINMAXINFO: {
+        auto* info = reinterpret_cast<MINMAXINFO*>(lp);
+        if (info) {
+            const UINT dpi = GetDpiForWindow(hwnd);
+            info->ptMinTrackSize.x = ui::overlay_scale_for_dpi(280, dpi);
+            info->ptMinTrackSize.y = ui::overlay_scale_for_dpi(150, dpi);
+        }
+        return 0;
+    }
     case WM_NCHITTEST: {
         LRESULT hit = DefWindowProcW(hwnd, msg, wp, lp);
         if (hit != HTCLIENT) {
@@ -246,16 +658,16 @@ LRESULT CALLBACK CameraOverlay::HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPAR
         const int y = static_cast<short>(HIWORD(lp));
         RECT rc{};
         GetClientRect(hwnd, &rc);
-        const RECT close_rc = ui::overlay_close_rect(rc);
+        const RECT close_rc = ui::overlay_close_rect(rc, GetDpiForWindow(hwnd));
         if (ui::point_in_rect(close_rc, x, y)) {
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
             return 0;
         }
 
         RECT content_rc = rc;
-        content_rc.top = content_rc.top + kOverlayHeaderHeight;
+        content_rc.top += ui::overlay_scale_for_dpi(kOverlayHeaderHeight, GetDpiForWindow(hwnd));
         const RECT action_rc = ui::overlay_camera_action_rect(content_rc);
-        if (self && !self->has_latest_frame() &&
+        if (self && self->ui_state_.camera_enabled && !self->has_latest_frame() &&
             ui::point_in_rect(action_rc, x, y)) {
             self->open_camera_privacy_settings();
             return 0;
@@ -266,7 +678,10 @@ LRESULT CALLBACK CameraOverlay::HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPAR
         return 0;
     }
     case WM_SIZE:
-        if (self) self->resize_capture_to_client();
+        if (self) {
+            self->layout_overlay_controls();
+            self->resize_capture_to_client();
+        }
         return 0;
     case WM_PAINT: {
         PAINTSTRUCT ps{};
@@ -277,37 +692,25 @@ LRESULT CALLBACK CameraOverlay::HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPAR
         const int w = rc.right - rc.left;
         const int h = rc.bottom - rc.top;
         if (w > 0 && h > 0) {
-            HDC mem_dc = CreateCompatibleDC(hdc);
-            HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
-            HGDIOBJ old_obj = SelectObject(mem_dc, bmp);
-
-            if (self) {
+            if (self && self->ensure_paint_buffer(hdc, w, h)) {
                 RECT mem_rc{ 0, 0, w, h };
-                self->draw_latest_frame(mem_dc, mem_rc);
+                self->draw_latest_frame(self->paint_dc_, mem_rc);
+                BitBlt(hdc, 0, 0, w, h, self->paint_dc_, 0, 0, SRCCOPY);
+            } else {
+                FillRect(hdc, &rc, GetSysColorBrush(COLOR_WINDOW));
             }
-
-            BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
-            draw_overlay_close_button(hdc, rc);
-
-            SelectObject(mem_dc, old_obj);
-            DeleteObject(bmp);
-            DeleteDC(mem_dc);
         }
 
         EndPaint(hwnd, &ps);
         return 0;
     }
     case WM_CLOSE:
-        // Stop capture thread when overlay is hidden to save battery/RAM
-        if (self) {
-            self->stop_capture_thread();
-            self->running_ = false;
-        }
-        ShowWindow(hwnd, SW_HIDE);
+        if (self) self->close_overlay();
         return 0;
     default:
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
+    return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
 void CameraOverlay::apply_preview_tuning() {
@@ -332,19 +735,20 @@ void CameraOverlay::apply_preview_tuning() {
 }
 
 void CameraOverlay::draw_latest_frame(HDC hdc, const RECT& rc) {
+    const UINT dpi = host_hwnd_ ? GetDpiForWindow(host_hwnd_) : 96;
+    const int header_height = ui::overlay_scale_for_dpi(kOverlayHeaderHeight, dpi);
     HBRUSH bg = CreateSolidBrush(ui::kOverlayChrome);
     FillRect(hdc, &rc, bg);
     DeleteObject(bg);
 
-    RECT header_rc{rc.left, rc.top, rc.right, rc.top + kOverlayHeaderHeight};
+    RECT header_rc{rc.left, rc.top, rc.right, rc.top + header_height};
     if (header_rc.bottom > rc.bottom) {
         header_rc.bottom = rc.bottom;
     }
     HBRUSH header_bg = CreateSolidBrush(ui::kHeaderBackground);
     FillRect(hdc, &header_rc, header_bg);
     DeleteObject(header_bg);
-    draw_overlay_close_button(hdc, rc);
-
+    SetBkMode(hdc, TRANSPARENT);
     RECT content_rc = rc;
     content_rc.top = header_rc.bottom;
     if (content_rc.bottom <= content_rc.top) {
@@ -357,15 +761,24 @@ void CameraOverlay::draw_latest_frame(HDC hdc, const RECT& rc) {
         SetTextColor(hdc, ui::kTextMuted);
         RECT txt = content_rc;
         const RECT action_rc = ui::overlay_camera_action_rect(content_rc);
-        txt.bottom = action_rc.top - ui::kOverlayCameraActionGap;
-        if (txt.bottom > txt.top) {
-            DrawTextW(hdc, L"No camera frame", -1, &txt, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        txt.bottom = content_rc.bottom;
+        const bool stopping = capture_stopping();
+        const bool failed = capture_lifecycle_.snapshot().failed;
+        if (!ui_state_.camera_enabled && !stopping) {
+            RECT glyph = content_rc;
+            InflateRect(&glyph, -(content_rc.right - content_rc.left) / 3,
+                        -(content_rc.bottom - content_rc.top) / 3);
+            ui::draw_icon(hdc, glyph, ui::IconGlyph::Camera, ui::kTextDisabled, true);
+        } else {
+            const wchar_t* message = stopping ? L"Camera stopping…" :
+                (failed ? L"Camera unavailable" : L"Starting camera…");
+            DrawTextW(hdc, message, -1, &txt,
+                      DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
-        if (action_rc.right > action_rc.left && action_rc.bottom > action_rc.top) {
+        if (ui_state_.camera_enabled && !capture_lifecycle_.snapshot().failed &&
+            action_rc.right > action_rc.left && action_rc.bottom > action_rc.top) {
             draw_camera_settings_action(hdc, action_rc);
         }
-
-        draw_overlay_close_button(hdc, rc);
         return;
     }
 
@@ -415,7 +828,6 @@ void CameraOverlay::draw_latest_frame(HDC hdc, const RECT& rc) {
     SelectObject(hdc, old_pen);
     DeleteObject(frame_pen);
 
-    draw_overlay_close_button(hdc, rc);
 }
 
 bool CameraOverlay::has_latest_frame() {
@@ -439,368 +851,695 @@ void CameraOverlay::open_camera_privacy_settings() {
 }
 
 void CameraOverlay::capture_loop() {
-    HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    bool coinit_ok = SUCCEEDED(hr) || hr == RPC_E_CHANGED_MODE;
+    auto mark_failed = [this](uint64_t generation, HRESULT error, const wchar_t* stage) {
+        if (!publish_capture_failure(generation)) return;
+        clear_latest_frame();
+        SR_LOG_WARN(L"CameraOverlay: %s failed: 0x%08X", stage, error);
+        if (host_hwnd_) PostMessageW(host_hwnd_, WM_APP + 17, 0, 0);
+    };
 
-    hr = MFStartup(MF_VERSION);
-    if (FAILED(hr)) {
-        SR_LOG_ERROR(L"CameraOverlay: MFStartup failed: 0x%08X", hr);
-        if (coinit_ok) CoUninitialize();
-        return;
-    }
-
-    ComPtr<IMFAttributes> enum_attrs;
-    hr = MFCreateAttributes(&enum_attrs, 1);
-    if (FAILED(hr)) {
-        SR_LOG_ERROR(L"CameraOverlay: MFCreateAttributes(enum) failed: 0x%08X", hr);
-        MFShutdown();
-        if (coinit_ok) CoUninitialize();
-        return;
-    }
-
-    enum_attrs->SetGUID(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
-                        MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID);
-
-    IMFActivate** devices = nullptr;
-    UINT32 dev_count = 0;
-    hr = MFEnumDeviceSources(enum_attrs.Get(), &devices, &dev_count);
-    if (FAILED(hr) || dev_count == 0) {
-        SR_LOG_WARN(L"CameraOverlay: no video capture devices found");
-        if (devices) CoTaskMemFree(devices);
-        MFShutdown();
-        if (coinit_ok) CoUninitialize();
-        return;
-    }
-
-    ComPtr<IMFMediaSource> source;
-    hr = devices[0]->ActivateObject(IID_PPV_ARGS(&source));
-    WCHAR dev_name[256]{};
-    devices[0]->GetString(MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, dev_name, _countof(dev_name), nullptr);
-    SR_LOG_INFO(L"CameraOverlay: using MF camera device: %s", dev_name);
-
-    for (UINT32 i = 0; i < dev_count; ++i) {
-        if (devices[i]) devices[i]->Release();
-    }
-    CoTaskMemFree(devices);
-
-    if (FAILED(hr) || !source) {
-        SR_LOG_ERROR(L"CameraOverlay: ActivateObject camera failed: 0x%08X", hr);
-        MFShutdown();
-        if (coinit_ok) CoUninitialize();
-        return;
-    }
-
-    ComPtr<IMFAttributes> reader_attrs;
-    MFCreateAttributes(&reader_attrs, 1);
-    reader_attrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
-    reader_attrs->SetUINT32(MF_LOW_LATENCY, TRUE);
-
-    ComPtr<IMFSourceReader> reader;
-    hr = MFCreateSourceReaderFromMediaSource(source.Get(), reader_attrs.Get(), &reader);
-    if (FAILED(hr) || !reader) {
-        SR_LOG_ERROR(L"CameraOverlay: MFCreateSourceReaderFromMediaSource failed: 0x%08X", hr);
-        MFShutdown();
-        if (coinit_ok) CoUninitialize();
-        return;
-    }
-
-    UINT32 chosen_w = 0;
-    UINT32 chosen_h = 0;
-    UINT32 chosen_fps_num = 30;
-    UINT32 chosen_fps_den = 1;
-    const bool high_quality = high_quality_.load(std::memory_order_relaxed);
-    const bool on_battery = on_battery_.load(std::memory_order_relaxed);
-    if (!choose_camera_format(reader.Get(), on_battery, high_quality,
-                              chosen_w, chosen_h, chosen_fps_num, chosen_fps_den)) {
-        SR_LOG_WARN(L"CameraOverlay: choose_camera_format failed, forcing RGB32 output type");
-        // Fallback: manually request RGB32 output without specifying resolution
-        ComPtr<IMFMediaType> fallback_type;
-        if (SUCCEEDED(MFCreateMediaType(&fallback_type)) && fallback_type) {
-            fallback_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-            fallback_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
-            reader->SetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), nullptr, fallback_type.Get());
-        }
-    } else {
-        const double chosen_fps = static_cast<double>(chosen_fps_num) / static_cast<double>(chosen_fps_den ? chosen_fps_den : 1);
-        SR_LOG_INFO(L"CameraOverlay: %s preview format %ux%u @ %.2f fps (RGB32)",
-                    use_high_quality_preview(on_battery, high_quality) ? L"HQ" : L"efficiency",
-                    chosen_w, chosen_h, chosen_fps);
-    }
-
-    // Query the actual output type to get correct dimensions and stride
-    LONG default_stride = 0;
-    {
-        ComPtr<IMFMediaType> actual_type;
-        if (SUCCEEDED(reader->GetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), &actual_type)) && actual_type) {
-            UINT32 aw = 0, ah = 0;
-            if (SUCCEEDED(MFGetAttributeSize(actual_type.Get(), MF_MT_FRAME_SIZE, &aw, &ah)) && aw > 0 && ah > 0) {
-                chosen_w = aw;
-                chosen_h = ah;
+    auto run_generation = [this](uint64_t generation) -> HRESULT {
+        struct Runtime {
+            bool com_initialized = false;
+            bool mf_started = false;
+            ~Runtime() {
+                if (mf_started) MFShutdown();
+                if (com_initialized) CoUninitialize();
             }
-            // MF_MT_DEFAULT_STRIDE: positive = top-down, negative = bottom-up
-            actual_type->GetUINT32(MF_MT_DEFAULT_STRIDE, reinterpret_cast<UINT32*>(&default_stride));
-            GUID subtype{};
-            actual_type->GetGUID(MF_MT_SUBTYPE, &subtype);
-            SR_LOG_INFO(L"CameraOverlay: actual output %ux%u stride=%d subtype={%08X-...}",
-                        chosen_w, chosen_h, default_stride, subtype.Data1);
+        } runtime;
+
+        HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        if (FAILED(hr)) return hr;
+        runtime.com_initialized = true;
+        hr = MFStartup(MF_VERSION);
+        if (FAILED(hr)) return hr;
+        runtime.mf_started = true;
+
+        ComPtr<IMFAttributes> enum_attrs;
+        hr = MFCreateAttributes(&enum_attrs, 1);
+        if (FAILED(hr) || !enum_attrs) return FAILED(hr) ? hr : E_OUTOFMEMORY;
+        hr = enum_attrs->SetGUID(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
+                                 MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID);
+        if (FAILED(hr)) return hr;
+
+        IMFActivate** devices = nullptr;
+        UINT32 device_count = 0;
+        hr = MFEnumDeviceSources(enum_attrs.Get(), &devices, &device_count);
+        if (FAILED(hr)) return hr;
+        if (device_count == 0) {
+            if (devices) CoTaskMemFree(devices);
+            return MF_E_NOT_FOUND;
         }
-    }
 
-    if (chosen_w > 0 && chosen_h > 0) {
-        frame_width_ = chosen_w;
-        frame_height_ = chosen_h;
-    }
-    // If stride unknown, default to width * 4 (RGB32 top-down)
-    if (default_stride == 0 && chosen_w > 0) {
-        default_stride = static_cast<LONG>(chosen_w) * 4;
-    }
+        ComPtr<IMFMediaSource> source;
+        struct SourceRelease {
+            ComPtr<IMFMediaSource>& source;
+            CameraCaptureLifecycle& lifecycle;
+            ~SourceRelease() {
+                if (source) {
+                    const HRESULT hr = source->Shutdown();
+                    if (FAILED(hr)) SR_LOG_WARN(L"CameraOverlay: media source shutdown failed: 0x%08X", hr);
+                    source.Reset();
+                }
+                lifecycle.set_device_open(false);
+            }
+        } source_release{ source, capture_lifecycle_ };
+        hr = devices[0]->ActivateObject(IID_PPV_ARGS(&source));
+        WCHAR device_name[256]{};
+        devices[0]->GetString(MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
+                              device_name, _countof(device_name), nullptr);
+        SR_LOG_INFO(L"CameraOverlay: using MF camera device: %s", device_name);
+        for (UINT32 i = 0; i < device_count; ++i) {
+            if (devices[i]) devices[i]->Release();
+        }
+        CoTaskMemFree(devices);
+        if (FAILED(hr) || !source) return FAILED(hr) ? hr : MF_E_NOT_FOUND;
+        capture_lifecycle_.set_device_open(true);
 
-    capture_running_.store(true, std::memory_order_release);
-    ULONGLONG last_processed_ms = 0;
-    UINT32 consecutive_read_failures = 0;
-    std::vector<uint8_t> tight_rgba;
-    while (capture_running_.load(std::memory_order_acquire)) {
-        DWORD stream_index = 0, flags = 0;
-        LONGLONG ts = 0;
-        ComPtr<IMFSample> sample;
-        hr = reader->ReadSample(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), 0,
-                                &stream_index, &flags, &ts, &sample);
+        if (!capture_is_current(generation)) {
+            return S_FALSE;
+        }
+
+        UINT32 width = 0;
+        UINT32 height = 0;
+        UINT32 fps_num = 30;
+        UINT32 fps_den = 1;
+        const bool high_quality = high_quality_.load(std::memory_order_relaxed);
+        const bool on_battery = on_battery_.load(std::memory_order_relaxed);
+
+        ComPtr<CameraReadCallback> callback;
+        callback.Attach(new (std::nothrow) CameraReadCallback(this, generation, 0, 0, 0));
+        if (!callback || !callback->events_valid()) {
+            return E_OUTOFMEMORY;
+        }
+
+        ComPtr<IMFAttributes> reader_attrs;
+        hr = MFCreateAttributes(&reader_attrs, 4);
+        if (FAILED(hr) || !reader_attrs) {
+            return FAILED(hr) ? hr : E_OUTOFMEMORY;
+        }
+        hr = reader_attrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
+        if (SUCCEEDED(hr)) hr = reader_attrs->SetUINT32(MF_LOW_LATENCY, TRUE);
+        // SourceRelease below is the single explicit owner of media-source
+        // shutdown. Prevent the Source Reader from shutting it down on release.
+        if (SUCCEEDED(hr)) hr = reader_attrs->SetUINT32(
+            MF_SOURCE_READER_DISCONNECT_MEDIASOURCE_ON_SHUTDOWN, TRUE);
+        if (SUCCEEDED(hr)) hr = reader_attrs->SetUnknown(MF_SOURCE_READER_ASYNC_CALLBACK, callback.Get());
         if (FAILED(hr)) {
-            ++consecutive_read_failures;
-            if (consecutive_read_failures == 1 ||
-                should_stop_after_read_failures(consecutive_read_failures) ||
-                consecutive_read_failures % 10u == 0u) {
-                SR_LOG_WARN(L"CameraOverlay: ReadSample failed: 0x%08X (consecutive=%u)",
-                            hr, consecutive_read_failures);
-            }
-            if (should_stop_after_read_failures(consecutive_read_failures)) {
-                SR_LOG_ERROR(L"CameraOverlay: stopping camera capture after repeated ReadSample failures");
-                capture_running_.store(false, std::memory_order_release);
-                if (host_hwnd_) {
-                    PostMessageW(host_hwnd_, WM_CLOSE, 0, 0);
-                }
-                break;
-            }
-            Sleep(read_failure_backoff_ms(consecutive_read_failures));
-            continue;
-        }
-        consecutive_read_failures = 0;
-
-        if (flags & MF_SOURCE_READERF_STREAMTICK) {
-            Sleep(1);
-            continue;
+            return hr;
         }
 
-        if (sample) {
-            const int present_interval_ms = capture_interval_ms_.load(std::memory_order_relaxed);
-            const ULONGLONG now_ms = GetTickCount64();
-            if (!should_process_preview_frame(now_ms, last_processed_ms, present_interval_ms)) {
-                continue;
+        ComPtr<IMFSourceReader> reader;
+        hr = MFCreateSourceReaderFromMediaSource(source.Get(), reader_attrs.Get(), &reader);
+        if (FAILED(hr) || !reader) {
+            return FAILED(hr) ? hr : E_UNEXPECTED;
+        }
+
+        if (!choose_camera_format(reader.Get(), on_battery, high_quality,
+                                  width, height, fps_num, fps_den) ||
+            width == 0 || height == 0) {
+            reader.Reset();
+            return MF_E_INVALIDMEDIATYPE;
+        }
+
+        LONG stride = static_cast<LONG>(width * 4u);
+        ComPtr<IMFMediaType> actual_type;
+        hr = reader->GetCurrentMediaType(
+            static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), &actual_type);
+        if (SUCCEEDED(hr) && actual_type) {
+            UINT32 actual_width = 0, actual_height = 0;
+            if (SUCCEEDED(MFGetAttributeSize(actual_type.Get(), MF_MT_FRAME_SIZE,
+                                             &actual_width, &actual_height)) &&
+                actual_width > 0 && actual_height > 0) {
+                width = actual_width;
+                height = actual_height;
             }
-
-            ComPtr<IMFMediaBuffer> buf;
-            if (SUCCEEDED(sample->ConvertToContiguousBuffer(&buf)) && buf) {
-                UINT32 w = frame_width_;
-                UINT32 h = frame_height_;
-                if (w == 0 || h == 0) {
-                    ComPtr<IMFMediaType> current_type;
-                    if (SUCCEEDED(reader->GetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), &current_type)) && current_type) {
-                        MFGetAttributeSize(current_type.Get(), MF_MT_FRAME_SIZE, &w, &h);
-                    }
-                }
-
-                if (w == 0 || h == 0) {
-                    continue;
-                }
-
-                if (static_cast<size_t>(w) > std::numeric_limits<size_t>::max() / 4) {
-                    continue;
-                }
-                const size_t row_bytes = static_cast<size_t>(w) * 4;
-                if (static_cast<size_t>(h) > std::numeric_limits<size_t>::max() / row_bytes) {
-                    continue;
-                }
-                const size_t tight_size = row_bytes * static_cast<size_t>(h);
-                bool copied = false;
-
-                // Try IMF2DBuffer first — this gives us the real stride and
-                // avoids conflicting with a 1D Lock().
-                ComPtr<IMF2DBuffer> buf2d;
-                if (SUCCEEDED(buf.As(&buf2d)) && buf2d) {
-                    BYTE* scan0 = nullptr;
-                    LONG stride = 0;
-                    if (SUCCEEDED(buf2d->Lock2D(&scan0, &stride))) {
-                        const int64_t pitch_magnitude = stride < 0
-                            ? -static_cast<int64_t>(stride)
-                            : static_cast<int64_t>(stride);
-                        const bool pitch_valid = pitch_magnitude >= static_cast<int64_t>(row_bytes) &&
-                            static_cast<size_t>(h - 1) <=
-                                static_cast<size_t>(std::numeric_limits<ptrdiff_t>::max()) /
-                                    static_cast<size_t>(pitch_magnitude);
-                        if (scan0 && tight_size > 0 && pitch_valid) {
-                            tight_rgba.resize(tight_size);
-                            // Lock2D returns the first displayed row; signed pitch
-                            // walks to each following displayed row.
-                            for (UINT32 row = 0; row < h; ++row) {
-                                const BYTE* src_row = scan0 + static_cast<ptrdiff_t>(row) *
-                                    static_cast<ptrdiff_t>(stride);
-                                std::memcpy(tight_rgba.data() + static_cast<size_t>(row) * row_bytes,
-                                            src_row, row_bytes);
-                            }
-                            copied = true;
-                        }
-                        buf2d->Unlock2D();
-                    }
-                }
-
-                // Fallback: 1D Lock — use MF_MT_DEFAULT_STRIDE for row pitch.
-                if (!copied) {
-                    BYTE* data = nullptr;
-                    DWORD max_len = 0, cur_len = 0;
-                    if (SUCCEEDED(buf->Lock(&data, &max_len, &cur_len)) && data && cur_len > 0) {
-                        const int64_t stride = (default_stride != 0)
-                            ? static_cast<int64_t>(default_stride)
-                            : (row_bytes <= static_cast<size_t>(std::numeric_limits<LONG>::max())
-                                ? static_cast<int64_t>(row_bytes)
-                                : 0);
-                        copied = copy_camera_rgba_rows(data, cur_len, stride, w, h, tight_rgba);
-                        buf->Unlock();
-                    }
-                }
-
-                if (copied) {
-                    {
-                        std::lock_guard<std::mutex> lock(frame_mutex_);
-                        latest_frame_.swap(tight_rgba);
-                        frame_width_ = w;
-                        frame_height_ = h;
-                    }
-
-                    if (host_hwnd_) {
-                        InvalidateRect(host_hwnd_, nullptr, FALSE);
-                    }
-                    last_processed_ms = now_ms;
-                }
+            UINT32 actual_stride = 0;
+            if (SUCCEEDED(actual_type->GetUINT32(MF_MT_DEFAULT_STRIDE,
+                                                 &actual_stride)) && actual_stride != 0) {
+                stride = static_cast<LONG>(actual_stride);
             }
         }
+        callback->set_format(width, height, stride);
+        callback->set_reader(reader.Get());
+
+        if (!capture_is_current(generation)) {
+            callback->set_reader(nullptr);
+            reader.Reset();
+            return S_FALSE;
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(reader_mutex_);
+            active_callback_ = callback.Get();
+            active_callback_->AddRef();
+        }
+        hr = callback->begin_read();
+        if (FAILED(hr)) {
+            // In async mode ReadSample can fail synchronously. No callback is
+            // owed for a request that was not accepted, so never wait for one.
+            callback->complete_initial_read_failure(hr);
+            callback->detach_owner();
+            std::lock_guard<std::mutex> lock(reader_mutex_);
+            if (active_callback_ == callback.Get()) {
+                active_callback_ = nullptr;
+                callback->Release();
+            }
+            callback->set_reader(nullptr);
+            reader.Reset();
+            return hr;
+        }
+
+        // A stop during initialization is remembered. Flush cancels the outstanding
+        // asynchronous read and OnFlush is the ownership boundary before teardown.
+        if (!capture_is_current(generation)) {
+            callback->request_stop();
+        }
+        callback->wait_for_shutdown();
+        const HRESULT terminal = callback->terminal_status();
+        callback->detach_owner();
+
+        {
+            std::lock_guard<std::mutex> lock(reader_mutex_);
+            if (active_callback_ == callback.Get()) {
+                active_callback_ = nullptr;
+                callback->Release();
+            }
+        }
+        callback->set_reader(nullptr); // Break the temporary reader/callback reference cycle.
+        reader.Reset();
+        return terminal;
+    };
+
+    for (;;) {
+        const auto before = capture_lifecycle_.snapshot();
+        if (before.shutting_down || !before.requested) break;
+        const uint64_t generation = before.generation;
+        clear_latest_frame();
+        const HRESULT hr = run_generation(generation);
+        const auto after = capture_lifecycle_.snapshot();
+        if (after.requested && after.generation != generation) {
+            continue; // A rapid toggle or profile change requests a clean re-open.
+        }
+        if (FAILED(hr) && after.requested) {
+            mark_failed(generation, hr, L"camera capture");
+        }
+        if (!after.requested || FAILED(hr) || hr == S_FALSE) break;
     }
 
-    source->Shutdown();
-    MFShutdown();
-    if (coinit_ok) CoUninitialize();
+    const bool reconcile_requested_start = capture_lifecycle_.worker_finished();
+    // The UI thread reconciles a start request that raced with worker exit.
+    if (host_hwnd_) PostMessageW(host_hwnd_, WM_APP + 17,
+                                 reconcile_requested_start ? 1 : 0, 0);
+    if (shutdown_deferred_.load(std::memory_order_acquire) &&
+        capture_lifecycle_.shutdown_complete() && owner_) {
+        PostMessageW(owner_, kCameraShutdownCompleteMessage, 0, 0);
+    }
 }
 
+void CameraOverlay::process_camera_sample(IMFSample* sample,
+                                          IMFSourceReader*,
+                                          uint64_t generation,
+                                          UINT32 width,
+                                          UINT32 height,
+                                          LONG default_stride,
+                                          std::vector<uint8_t>& reusable_frame) {
+    if (!sample || width == 0 || height == 0 || width > 4096 || height > 2160 ||
+        !capture_is_current(generation)) return;
+
+    constexpr size_t kBytesPerPixel = 4;
+    if (static_cast<size_t>(width) > SIZE_MAX / kBytesPerPixel) return;
+    const size_t row_bytes = static_cast<size_t>(width) * kBytesPerPixel;
+    if (static_cast<size_t>(height) > SIZE_MAX / row_bytes) return;
+    const size_t frame_bytes = row_bytes * static_cast<size_t>(height);
+    try {
+        // Allocate before locking a Media Foundation buffer. The callback must
+        // not unwind through COM or leave a locked buffer if allocation fails.
+        reusable_frame.resize(frame_bytes);
+    } catch (const std::bad_alloc&) {
+        SR_LOG_WARN(L"CameraOverlay: unable to allocate %llu-byte preview frame",
+                    static_cast<unsigned long long>(frame_bytes));
+        return;
+    }
+
+    ComPtr<IMFMediaBuffer> buffer;
+    HRESULT hr = sample->ConvertToContiguousBuffer(&buffer);
+    if (FAILED(hr) || !buffer) return;
+
+    bool copied = false;
+    ComPtr<IMF2DBuffer> buffer_2d;
+    if (SUCCEEDED(buffer.As(&buffer_2d)) && buffer_2d) {
+        DWORD current_len = 0;
+        const HRESULT length_hr = buffer->GetCurrentLength(&current_len);
+        BYTE* scan0 = nullptr;
+        LONG stride = 0;
+        hr = buffer_2d->Lock2D(&scan0, &stride);
+        if (SUCCEEDED(hr)) {
+            if (scan0 && stride != 0) {
+                const int64_t pitch = static_cast<int64_t>(stride);
+                const uint64_t pitch_magnitude = static_cast<uint64_t>(
+                    pitch < 0 ? -pitch : pitch);
+                const size_t rows_before_last = static_cast<size_t>(height - 1);
+                const bool pitch_fits_pointer = rows_before_last == 0 ||
+                    pitch_magnitude <= static_cast<uint64_t>(
+                        std::numeric_limits<ptrdiff_t>::max()) / rows_before_last;
+                const bool buffer_covers_rows = SUCCEEDED(length_hr) &&
+                    pitch_magnitude >= row_bytes && row_bytes <= current_len &&
+                    (rows_before_last == 0 || pitch_magnitude <=
+                        (static_cast<size_t>(current_len) - row_bytes) / rows_before_last);
+                if (pitch_fits_pointer && buffer_covers_rows) {
+                    const ptrdiff_t signed_stride = static_cast<ptrdiff_t>(stride);
+                    for (UINT32 row = 0; row < height; ++row) {
+                        const BYTE* src = scan0 + static_cast<ptrdiff_t>(row) * signed_stride;
+                        std::memcpy(reusable_frame.data() + static_cast<size_t>(row) * row_bytes,
+                                    src, row_bytes);
+                    }
+                    copied = true;
+                }
+            }
+            const HRESULT unlock_hr = buffer_2d->Unlock2D();
+            if (FAILED(unlock_hr)) {
+                SR_LOG_WARN(L"CameraOverlay: Unlock2D failed: 0x%08X", unlock_hr);
+                return;
+            }
+        }
+    }
+
+    if (!copied) {
+        BYTE* data = nullptr;
+        DWORD max_len = 0, current_len = 0;
+        hr = buffer->Lock(&data, &max_len, &current_len);
+        if (SUCCEEDED(hr)) {
+            if (data && current_len > 0) {
+                const int64_t stride = default_stride != 0
+                    ? static_cast<int64_t>(default_stride)
+                    : static_cast<int64_t>(row_bytes);
+                copied = copy_camera_rgba_rows(data, current_len, stride,
+                                               width, height, reusable_frame);
+            }
+            const HRESULT unlock_hr = buffer->Unlock();
+            if (FAILED(unlock_hr)) {
+                SR_LOG_WARN(L"CameraOverlay: buffer Unlock failed: 0x%08X", unlock_hr);
+                copied = false;
+            }
+        }
+    }
+
+    if (!copied || !capture_is_current(generation)) return;
+
+    {
+        std::lock_guard<std::mutex> lock(frame_mutex_);
+        if (!capture_is_current(generation)) return;
+        latest_frame_.swap(reusable_frame);
+        frame_width_ = width;
+        frame_height_ = height;
+    }
+    request_overlay_repaint();
+}
+
+void CameraOverlay::request_overlay_repaint() {
+    if (!host_hwnd_ || repaint_pending_.exchange(true, std::memory_order_acq_rel)) return;
+    if (!PostMessageW(host_hwnd_, WM_APP + 18, 0, 0)) {
+        repaint_pending_.store(false, std::memory_order_release);
+    }
+}
 bool CameraOverlay::start(HWND owner) {
-    if (running_) {
-        if (host_hwnd_) {
-            ShowWindow(host_hwnd_, SW_SHOW);
-            SetWindowPos(host_hwnd_, HWND_TOPMOST, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
-            resize_capture_to_client();
-        }
-        return true;
-    }
+    ensure_overlay_window(owner);
+    if (!host_hwnd_) return false;
+    set_camera_enabled(true);
+    return true;
+}
 
-    constexpr int host_w = 280;
-    constexpr int host_h = 210;
+void CameraOverlay::ensure_overlay_window(HWND owner) {
+    if (owner) owner_ = owner;
+    if (host_hwnd_) return;
 
-    int x = 40;
-    int y = 40;
-    if (owner) {
-        RECT rc{};
-        if (GetWindowRect(owner, &rc)) {
-            x = rc.right + 12;
-            y = rc.top;
-        }
-    }
-
-    static bool class_registered = false;
-    if (!class_registered) {
+    static INIT_ONCE class_once = INIT_ONCE_STATIC_INIT;
+    const BOOL class_ready = InitOnceExecuteOnce(&class_once, [](PINIT_ONCE, PVOID, PVOID*) -> BOOL {
         WNDCLASSEXW wc{};
         wc.cbSize = sizeof(wc);
         wc.lpfnWndProc = HostWndProc;
         wc.hInstance = GetModuleHandleW(nullptr);
-        wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         wc.hbrBackground = nullptr;
         wc.lpszClassName = L"SRCameraOverlayHost";
-        RegisterClassExW(&wc);
-        class_registered = true;
+        if (RegisterClassExW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return FALSE;
+        return TRUE;
+    }, nullptr, nullptr);
+    if (!class_ready) {
+        SR_LOG_ERROR(L"CameraOverlay: window class registration failed: %u", GetLastError());
+        return;
     }
 
-    owner_ = owner;
-    if (!host_hwnd_) {
-        host_hwnd_ = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-            L"SRCameraOverlayHost",
-            L"",
-            WS_POPUP | WS_VISIBLE,
-            x, y, host_w, host_h,
-            nullptr,
-            nullptr,
-            GetModuleHandleW(nullptr),
-            this);
-
-        if (!host_hwnd_) {
-            SR_LOG_ERROR(L"CameraOverlay: host window create failed: %u", GetLastError());
-            return false;
+    constexpr int logical_width = 280;
+    constexpr int logical_height = 210;
+    const UINT dpi = owner_ ? GetDpiForWindow(owner_) : GetDpiForSystem();
+    const int width = ui::overlay_scale_for_dpi(logical_width, dpi);
+    const int height = ui::overlay_scale_for_dpi(logical_height, dpi);
+    int x = ui::overlay_scale_for_dpi(40, dpi);
+    int y = ui::overlay_scale_for_dpi(40, dpi);
+    if (owner_) {
+        RECT owner_rect{};
+        if (GetWindowRect(owner_, &owner_rect)) {
+            x = owner_rect.right + ui::overlay_scale_for_dpi(12, dpi);
+            y = owner_rect.top;
         }
-
     }
 
-    SetWindowPos(host_hwnd_, HWND_TOPMOST, x, y, host_w, host_h,
-                 SWP_SHOWWINDOW | SWP_NOACTIVATE);
-    resize_capture_to_client();
+    host_hwnd_ = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+        L"SRCameraOverlayHost", L"Camera overlay",
+        WS_POPUP,
+        x, y, width, height,
+        nullptr, nullptr, GetModuleHandleW(nullptr), this);
+    if (!host_hwnd_) {
+        SR_LOG_ERROR(L"CameraOverlay: host window create failed: %u", GetLastError());
+        return;
+    }
 
-    on_battery_.store(detect_on_battery(), std::memory_order_relaxed);
-    preview_tuning_applied_ = false;
-    apply_preview_tuning();
-    capture_thread_ = std::thread(&CameraOverlay::capture_loop, this);
+    overlay_font_ = CreateFontW(
+        -ui::overlay_scale_for_dpi(12, dpi), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    const DWORD button_style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW | BS_NOTIFY;
+    toggle_button_ = CreateWindowW(L"BUTTON", L"Turn camera off", button_style,
+        0, 0, 0, 0, host_hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kOverlayToggleId)),
+        GetModuleHandleW(nullptr), nullptr);
+    minimize_button_ = CreateWindowW(L"BUTTON", L"Minimize camera preview", button_style,
+        0, 0, 0, 0, host_hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kOverlayMinimizeId)),
+        GetModuleHandleW(nullptr), nullptr);
+    close_button_ = CreateWindowW(L"BUTTON", L"Close camera preview", button_style,
+        0, 0, 0, 0, host_hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kOverlayCloseId)),
+        GetModuleHandleW(nullptr), nullptr);
+    if (!toggle_button_ || !minimize_button_ || !close_button_) {
+        SR_LOG_ERROR(L"CameraOverlay: overlay control creation failed: %u", GetLastError());
+        DestroyWindow(host_hwnd_);
+        host_hwnd_ = nullptr;
+        toggle_button_ = nullptr;
+        minimize_button_ = nullptr;
+        close_button_ = nullptr;
+        if (overlay_font_) {
+            DeleteObject(overlay_font_);
+            overlay_font_ = nullptr;
+        }
+        return;
+    }
+    SetWindowSubclass(toggle_button_, overlay_control_subclass, 1,
+                      reinterpret_cast<DWORD_PTR>(&toggle_leave_tracking_));
+    SetWindowSubclass(minimize_button_, overlay_control_subclass, 1,
+                      reinterpret_cast<DWORD_PTR>(&minimize_leave_tracking_));
+    SetWindowSubclass(close_button_, overlay_control_subclass, 1,
+                      reinterpret_cast<DWORD_PTR>(&close_leave_tracking_));
+    for (HWND button : {toggle_button_, minimize_button_, close_button_}) {
+        if (button && overlay_font_) SendMessageW(button, WM_SETFONT,
+            reinterpret_cast<WPARAM>(overlay_font_), TRUE);
+    }
+
+    overlay_tooltip_ = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
+        WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+        CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
+        host_hwnd_, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (overlay_tooltip_) {
+        TOOLINFOW tool{};
+        tool.cbSize = sizeof(tool);
+        tool.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+        tool.hwnd = host_hwnd_;
+        tool.uId = reinterpret_cast<UINT_PTR>(toggle_button_);
+        tool.lpszText = const_cast<LPWSTR>(L"Turn camera capture off");
+        SendMessageW(overlay_tooltip_, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&tool));
+        tool.uId = reinterpret_cast<UINT_PTR>(minimize_button_);
+        tool.lpszText = const_cast<LPWSTR>(L"Hide overlay and suspend camera capture");
+        SendMessageW(overlay_tooltip_, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&tool));
+        tool.uId = reinterpret_cast<UINT_PTR>(close_button_);
+        tool.lpszText = const_cast<LPWSTR>(L"Close overlay and turn camera off");
+        SendMessageW(overlay_tooltip_, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&tool));
+    }
 
     running_ = true;
-    SR_LOG_INFO(L"CameraOverlay: started (stable mode)");
+    layout_overlay_controls();
+    SR_LOG_INFO(L"CameraOverlay: overlay window initialized");
+}
+
+void CameraOverlay::show(HWND owner) {
+    ensure_overlay_window(owner);
+    if (!host_hwnd_) return;
+    ui_state_.shown();
+    ShowWindow(host_hwnd_, SW_SHOWNOACTIVATE);
+    SetWindowPos(host_hwnd_, HWND_TOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
+    layout_overlay_controls();
+    resize_capture_to_client();
+    on_battery_.store(detect_on_battery(), std::memory_order_relaxed);
+    apply_preview_tuning();
+    if (ui_state_.camera_enabled) start_capture_worker();
+    if (toggle_button_) SetWindowTextW(toggle_button_,
+        capture_lifecycle_.snapshot().failed ? L"Retry camera access" :
+        (ui_state_.camera_enabled ? L"Turn camera off" : L"Turn camera on"));
+}
+
+void CameraOverlay::set_camera_enabled(bool enabled) {
+    if (enabled) {
+        ui_state_.camera_enabled = true;
+        if (!ui_state_.visible) show(owner_);
+        else start_capture_worker();
+    } else {
+        ui_state_.camera_enabled = false;
+        request_capture_stop(true);
+    }
+    if (toggle_button_) SetWindowTextW(toggle_button_,
+        capture_lifecycle_.snapshot().failed ? L"Retry camera access" :
+        (ui_state_.camera_enabled ? L"Turn camera off" : L"Turn camera on"));
+    if (overlay_tooltip_ && toggle_button_) {
+        TOOLINFOW tool{};
+        tool.cbSize = sizeof(tool);
+        tool.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+        tool.hwnd = host_hwnd_;
+        tool.uId = reinterpret_cast<UINT_PTR>(toggle_button_);
+        tool.lpszText = const_cast<LPWSTR>(ui_state_.camera_enabled
+            ? L"Turn camera capture off" : L"Turn camera capture on");
+        SendMessageW(overlay_tooltip_, TTM_UPDATETIPTEXTW, 0,
+                     reinterpret_cast<LPARAM>(&tool));
+    }
+    if (host_hwnd_) InvalidateRect(host_hwnd_, nullptr, FALSE);
+}
+
+void CameraOverlay::handle_main_camera_button(HWND owner) {
+    switch (ui_state_.main_action()) {
+    case CameraOverlayUiState::MainAction::Restore:
+        show(owner); // Keep the previous On/Off preference after minimizing.
+        break;
+    case CameraOverlayUiState::MainAction::OpenAndEnable:
+        ensure_overlay_window(owner);
+        ui_state_.camera_enabled = true;
+        show(owner);
+        break;
+    case CameraOverlayUiState::MainAction::ToggleCamera:
+        set_camera_enabled(capture_failed() || !ui_state_.camera_enabled);
+        break;
+    }
+}
+
+void CameraOverlay::minimize_overlay() {
+    if (!host_hwnd_ || !ui_state_.visible) return;
+    ui_state_.minimize();
+    ShowWindow(host_hwnd_, SW_HIDE);
+    request_capture_stop(true); // Keep the camera preference; reacquire on restore.
+    release_paint_buffer();
+}
+
+void CameraOverlay::close_overlay() {
+    ui_state_.close();
+    request_capture_stop(true);
+    if (host_hwnd_) ShowWindow(host_hwnd_, SW_HIDE);
+    release_paint_buffer();
+}
+
+void CameraOverlay::layout_overlay_controls() {
+    if (!host_hwnd_) return;
+    RECT rc{};
+    GetClientRect(host_hwnd_, &rc);
+    const UINT dpi = GetDpiForWindow(host_hwnd_);
+    const RECT toggle = ui::overlay_camera_toggle_rect(rc, dpi);
+    const RECT minimize = ui::overlay_minimize_rect(rc, dpi);
+    const RECT close = ui::overlay_close_rect(rc, dpi);
+    auto place = [](HWND hwnd, const RECT& r) {
+        if (hwnd) SetWindowPos(hwnd, nullptr, r.left, r.top,
+            r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+    };
+    place(toggle_button_, toggle);
+    place(minimize_button_, minimize);
+    place(close_button_, close);
+}
+
+void CameraOverlay::update_control_reveal() {
+    if (!host_hwnd_) return;
+    POINT cursor{};
+    RECT host_rect{};
+    const bool cursor_inside = GetCursorPos(&cursor) && GetWindowRect(host_hwnd_, &host_rect) &&
+        PtInRect(&host_rect, cursor) != FALSE;
+    const HWND focus = GetFocus();
+    const bool control_focused = focus && IsChild(host_hwnd_, focus);
+    const bool reveal = should_reveal_controls(cursor_inside, control_focused);
+    if (reveal == controls_revealed_) return;
+    controls_revealed_ = reveal;
+    for (HWND control : {toggle_button_, minimize_button_, close_button_})
+        if (control) InvalidateRect(control, nullptr, FALSE);
+}
+
+bool CameraOverlay::ensure_paint_buffer(HDC reference, int width, int height) {
+    if (paint_dc_ && paint_bitmap_ && paint_width_ == width && paint_height_ == height) return true;
+    release_paint_buffer();
+    paint_dc_ = CreateCompatibleDC(reference);
+    if (!paint_dc_) return false;
+    paint_bitmap_ = CreateCompatibleBitmap(reference, width, height);
+    if (!paint_bitmap_) {
+        DeleteDC(paint_dc_);
+        paint_dc_ = nullptr;
+        return false;
+    }
+    SelectObject(paint_dc_, paint_bitmap_);
+    paint_width_ = width;
+    paint_height_ = height;
     return true;
 }
 
-void CameraOverlay::set_high_quality(bool enabled) {
-    high_quality_.store(enabled, std::memory_order_relaxed);
-    if (running_) {
-        apply_preview_tuning();
+void CameraOverlay::release_paint_buffer() {
+    if (paint_dc_) DeleteDC(paint_dc_);
+    if (paint_bitmap_) DeleteObject(paint_bitmap_);
+    paint_dc_ = nullptr;
+    paint_bitmap_ = nullptr;
+    paint_width_ = 0;
+    paint_height_ = 0;
+}
+
+void CameraOverlay::clear_latest_frame() {
+    std::lock_guard<std::mutex> lock(frame_mutex_);
+    std::vector<uint8_t>().swap(latest_frame_);
+    frame_width_ = 0;
+    frame_height_ = 0;
+}
+
+void CameraOverlay::request_capture_stop(bool clear_frame) {
+    capture_lifecycle_.request_stop();
+    CameraReadCallback* callback = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(reader_mutex_);
+        callback = active_callback_;
+        if (callback) callback->AddRef();
+    }
+    if (callback) {
+        const HRESULT hr = callback->request_stop();
+        if (FAILED(hr)) SR_LOG_WARN(L"CameraOverlay: asynchronous Source Reader flush failed: 0x%08X", hr);
+        callback->Release();
+    }
+    if (clear_frame) clear_latest_frame();
+    if (host_hwnd_) PostMessageW(host_hwnd_, WM_APP + 17, 0, 0);
+}
+
+void CameraOverlay::start_capture_worker() {
+    if (!should_capture(ui_state_.visible, ui_state_.camera_enabled) ||
+        !capture_lifecycle_.request_start()) return;
+    if (capture_thread_.joinable()) capture_thread_.join(); // Prior worker published inactive under the same state lock.
+    try {
+        capture_thread_ = std::thread(&CameraOverlay::capture_loop, this);
+    } catch (...) {
+        capture_lifecycle_.worker_launch_failed();
+        SR_LOG_ERROR(L"CameraOverlay: could not start capture worker");
     }
 }
 
+bool CameraOverlay::publish_capture_failure(uint64_t generation) {
+    return capture_lifecycle_.publish_failure(generation);
+}
+
+bool CameraOverlay::capture_is_current(uint64_t generation) const {
+    const auto state = capture_lifecycle_.snapshot();
+    return should_publish_sample(state.requested, generation, state.generation);
+}
+
+void CameraOverlay::restart_capture_worker() {
+    const auto before = capture_lifecycle_.snapshot();
+    if (!before.requested) return;
+    capture_lifecycle_.restart_requested();
+    clear_latest_frame();
+    request_overlay_repaint();
+    CameraReadCallback* callback = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(reader_mutex_);
+        callback = active_callback_;
+        if (callback) callback->AddRef();
+    }
+    if (callback) {
+        const HRESULT hr = callback->request_stop();
+        if (FAILED(hr)) SR_LOG_WARN(L"CameraOverlay: profile-change flush failed: 0x%08X", hr);
+        callback->Release();
+    } else if (!capture_lifecycle_.snapshot().worker_active) {
+        start_capture_worker();
+    }
+}
+
+void CameraOverlay::set_high_quality(bool enabled) {
+    const bool previous = high_quality_.exchange(enabled, std::memory_order_acq_rel);
+    if (previous == enabled) return;
+    preview_tuning_applied_ = false;
+    apply_preview_tuning();
+    if (ui_state_.camera_enabled && ui_state_.visible) restart_capture_worker();
+}
+
 void CameraOverlay::refresh_power_profile() {
-    if (!running_) return;
+    if (!ui_state_.camera_enabled || !ui_state_.visible) return;
     on_battery_.store(detect_on_battery(), std::memory_order_relaxed);
     apply_preview_tuning();
 }
 
-void CameraOverlay::stop_capture_thread() {
-    capture_running_.store(false, std::memory_order_release);
-    if (capture_thread_.joinable()) {
-        capture_thread_.join();
+bool CameraOverlay::begin_shutdown() {
+    capture_lifecycle_.shutdown();
+    // Publish deferral before requesting cancellation: the worker may finish
+    // immediately and must not miss the one completion notification.
+    shutdown_deferred_.store(true, std::memory_order_release);
+    ui_state_.close();
+    request_capture_stop(true);
+    if (host_hwnd_) ShowWindow(host_hwnd_, SW_HIDE);
+    release_paint_buffer();
+    const auto state = capture_lifecycle_.snapshot();
+    if (state.worker_active || state.device_open) {
+        return false;
     }
+    shutdown_deferred_.store(false, std::memory_order_release);
+    return true;
 }
 
 void CameraOverlay::stop() {
-    stop_capture_thread();
-
+    begin_shutdown();
+    if (capture_thread_.joinable()) capture_thread_.join();
+    {
+        std::lock_guard<std::mutex> lock(reader_mutex_);
+        if (active_callback_) {
+            active_callback_->Release();
+            active_callback_ = nullptr;
+        }
+    }
+    release_paint_buffer();
+    if (overlay_tooltip_) {
+        DestroyWindow(overlay_tooltip_);
+        overlay_tooltip_ = nullptr;
+    }
     if (host_hwnd_) {
         DestroyWindow(host_hwnd_);
         host_hwnd_ = nullptr;
     }
-
-    {
-        std::lock_guard<std::mutex> lock(frame_mutex_);
-        latest_frame_.clear();
-        frame_width_ = 0;
-        frame_height_ = 0;
+    if (overlay_font_) {
+        DeleteObject(overlay_font_);
+        overlay_font_ = nullptr;
     }
-
-    if (running_) {
-        SR_LOG_INFO(L"CameraOverlay: stopped");
-    }
+    toggle_button_ = nullptr;
+    minimize_button_ = nullptr;
+    close_button_ = nullptr;
     running_ = false;
     preview_tuning_applied_ = false;
 }
 
+CameraOverlay::~CameraOverlay() {
+    stop();
+}
 } // namespace sr

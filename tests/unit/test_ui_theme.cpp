@@ -53,13 +53,45 @@ TEST(UiThemeTest, OverlayCloseTargetIsInsetAndClickable) {
     const RECT host{0, 0, 280, 210};
     const RECT close = sr::ui::overlay_close_rect(host);
 
-    EXPECT_EQ(close.left, 248);
+    EXPECT_EQ(close.left, 244);
     EXPECT_EQ(close.top, 8);
     EXPECT_EQ(close.right, 272);
     EXPECT_EQ(close.bottom, 32);
     EXPECT_TRUE(sr::ui::point_in_rect(close, 260, 20));
-    EXPECT_FALSE(sr::ui::point_in_rect(close, 247, 20));
+    EXPECT_FALSE(sr::ui::point_in_rect(close, 243, 20));
     EXPECT_FALSE(sr::ui::point_in_rect(close, 260, 32));
+}
+
+TEST(UiThemeTest, CameraOverlayControlsAreAccessibleAndDoNotOverlap) {
+    const RECT host{0, 0, 280, 210};
+    const RECT toggle = sr::ui::overlay_camera_toggle_rect(host);
+    const RECT minimize = sr::ui::overlay_minimize_rect(host);
+    const RECT close = sr::ui::overlay_close_rect(host);
+
+    EXPECT_EQ(toggle.left, 180);
+    EXPECT_EQ(toggle.right, 208);
+    EXPECT_EQ(minimize.left, 212);
+    EXPECT_EQ(minimize.right, 240);
+    EXPECT_EQ(close.left, 244);
+    EXPECT_TRUE(toggle.right < minimize.left);
+    EXPECT_TRUE(minimize.right < close.left);
+
+    const RECT high_dpi_host{0, 0, 420, 315};
+    const RECT high_dpi_toggle = sr::ui::overlay_camera_toggle_rect(high_dpi_host, 144);
+    const RECT high_dpi_minimize = sr::ui::overlay_minimize_rect(high_dpi_host, 144);
+    const RECT high_dpi_close = sr::ui::overlay_close_rect(high_dpi_host, 144);
+    EXPECT_TRUE(high_dpi_toggle.right < high_dpi_minimize.left);
+    EXPECT_TRUE(high_dpi_minimize.right < high_dpi_close.left);
+    EXPECT_EQ(high_dpi_close.right, high_dpi_host.right - 12);
+}
+
+TEST(UiThemeTest, CameraOverlayHeaderHasNoVisibleTitleAndUsesIconTargets) {
+    EXPECT_LT(sr::ui::kOverlayCameraToggleWidth, 32);
+    EXPECT_LT(sr::ui::kOverlayMinimizeWidth, 32);
+    EXPECT_LT(sr::ui::kOverlayCloseWidth, 32);
+    EXPECT_EQ(sr::ui::kOverlayCameraToggleWidth, 28);
+    EXPECT_EQ(sr::ui::kOverlayMinimizeWidth, 28);
+    EXPECT_EQ(sr::ui::kOverlayCloseWidth, 28);
 }
 
 TEST(UiThemeTest, OverlayCameraActionIsCenteredUnderNoFrameText) {
@@ -107,6 +139,7 @@ TEST(UiThemeTest, StatusVisualAnimatesRecordingOnlyWhenMotionAllowed) {
         sr::ui::status_visual(sr::ui::StatusTone::Recording, false);
 
     EXPECT_EQ(motion.accent, sr::ui::kRecording);
+    EXPECT_EQ(motion.fill, RGB(68, 27, 31));
     EXPECT_TRUE(motion.animated);
     EXPECT_EQ(reduced_motion.accent, sr::ui::kRecording);
     EXPECT_FALSE(reduced_motion.animated);
@@ -137,4 +170,36 @@ TEST(UiThemeTest, StatusVisualProvidesDistinctPausedAndStoppingTone) {
     EXPECT_FALSE(paused.animated);
     EXPECT_FALSE(stopping.animated);
     EXPECT_NE(paused.accent, stopping.accent);
+}
+
+TEST(UiThemeTest, RecordingResultsHaveDistinctLabelsAndStatusTones) {
+    using sr::RecordingOutcome;
+    using sr::ui::StatusTone;
+
+    EXPECT_STREQ(sr::ui::result_status_label(RecordingOutcome::NotRun), L"Idle");
+    EXPECT_STREQ(sr::ui::result_status_label(RecordingOutcome::Complete), L"Saved");
+    EXPECT_STREQ(sr::ui::result_status_label(RecordingOutcome::CompleteWithWarnings),
+                 L"Saved with warnings · details");
+    EXPECT_STREQ(sr::ui::result_status_label(RecordingOutcome::Incomplete),
+                 L"Incomplete · details");
+    EXPECT_STREQ(sr::ui::result_status_label(RecordingOutcome::FailedPartialKept),
+                 L"Partial file kept · details");
+
+    EXPECT_EQ(sr::ui::status_tone_for_result(RecordingOutcome::NotRun), StatusTone::Idle);
+    EXPECT_EQ(sr::ui::status_tone_for_result(RecordingOutcome::Complete), StatusTone::Saved);
+    EXPECT_EQ(sr::ui::status_tone_for_result(RecordingOutcome::CompleteWithWarnings),
+              StatusTone::Warning);
+    EXPECT_EQ(sr::ui::status_tone_for_result(RecordingOutcome::Incomplete),
+              StatusTone::Incomplete);
+    EXPECT_EQ(sr::ui::status_tone_for_result(RecordingOutcome::FailedPartialKept),
+              StatusTone::Incomplete);
+
+    EXPECT_FALSE(sr::ui::status_visual(StatusTone::Saved, true).animated);
+    EXPECT_FALSE(sr::ui::status_visual(StatusTone::Warning, true).animated);
+    EXPECT_FALSE(sr::ui::status_visual(StatusTone::Incomplete, true).animated);
+    EXPECT_EQ(sr::ui::status_visual(StatusTone::Saved, true).accent, sr::ui::kSaved);
+    EXPECT_EQ(sr::ui::status_visual(StatusTone::Warning, true).accent,
+              sr::ui::kResultWarning);
+    EXPECT_EQ(sr::ui::status_visual(StatusTone::Incomplete, true).accent,
+              sr::ui::kIncomplete);
 }

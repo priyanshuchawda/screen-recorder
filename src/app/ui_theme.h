@@ -1,6 +1,8 @@
 #pragma once
 
 #include <windows.h>
+#include <cmath>
+#include "controller/recording_outcome.h"
 
 namespace sr::ui {
 
@@ -22,10 +24,13 @@ inline constexpr COLORREF kAccent = RGB(0, 136, 204);
 inline constexpr COLORREF kAccentHot = RGB(0, 158, 230);
 inline constexpr COLORREF kAccentPressed = RGB(0, 108, 176);
 inline constexpr COLORREF kAccentBorder = RGB(84, 191, 245);
-inline constexpr COLORREF kRecording = RGB(40, 210, 146);
-inline constexpr COLORREF kRecordingHot = RGB(82, 235, 180);
+inline constexpr COLORREF kRecording = RGB(239, 68, 68);
+inline constexpr COLORREF kRecordingHot = RGB(255, 100, 100);
 inline constexpr COLORREF kPaused = RGB(245, 179, 71);
 inline constexpr COLORREF kStopping = RGB(248, 113, 113);
+inline constexpr COLORREF kSaved = RGB(52, 211, 153);
+inline constexpr COLORREF kResultWarning = RGB(245, 179, 71);
+inline constexpr COLORREF kIncomplete = RGB(248, 113, 113);
 inline constexpr COLORREF kStatusIdle = RGB(86, 99, 116);
 inline constexpr COLORREF kOverlayChrome = RGB(12, 15, 18);
 
@@ -33,11 +38,136 @@ inline constexpr int kButtonCornerRadius = 6;
 inline constexpr int kButtonFocusInset = 3;
 inline constexpr int kOverlayCloseInset = 8;
 inline constexpr int kOverlayCloseSize = 24;
+inline constexpr int kOverlayCloseWidth = 28;
+inline constexpr int kOverlayMinimizeWidth = 28;
+inline constexpr int kOverlayCameraToggleWidth = 28;
 inline constexpr int kOverlayCameraActionWidth = 196;
 inline constexpr int kOverlayCameraActionHeight = 30;
 inline constexpr int kOverlayCameraActionGap = 12;
 inline constexpr int kMainWindowMinWidth = 640;
 inline constexpr int kMainWindowMinHeight = 360;
+
+enum class IconGlyph { Camera, Minimize, Close, Microphone, Pause, Play, Stop, Folder, Settings };
+
+inline void draw_camera_icon(HDC hdc, const RECT& bounds, COLORREF color,
+                             bool camera_off) noexcept {
+    const int width = bounds.right - bounds.left;
+    const int height = bounds.bottom - bounds.top;
+    if (!hdc || width <= 0 || height <= 0) return;
+    const int cx = bounds.left + width / 2;
+    const int cy = bounds.top + height / 2;
+    const int pen_width = height >= 36 ? 3 : 2;
+    HPEN pen = CreatePen(PS_SOLID, pen_width, color);
+    if (!pen) return;
+    const HGDIOBJ old_pen = SelectObject(hdc, pen);
+    const HGDIOBJ old_brush = SelectObject(hdc, GetStockObject(HOLLOW_BRUSH));
+    const int body_left = cx - width / 4;
+    const int body_right = cx + width / 8;
+    const int body_top = cy - height / 5;
+    const int body_bottom = cy + height / 5;
+    RoundRect(hdc, body_left, body_top, body_right, body_bottom, pen_width * 2, pen_width * 2);
+    MoveToEx(hdc, body_right, cy - height / 9, nullptr);
+    LineTo(hdc, cx + width / 3, cy - height / 4);
+    LineTo(hdc, cx + width / 3, cy + height / 4);
+    LineTo(hdc, body_right, cy + height / 9);
+    MoveToEx(hdc, cx - width / 8, body_top, nullptr);
+    LineTo(hdc, cx - width / 12, cy - height / 3);
+    LineTo(hdc, cx + width / 16, cy - height / 3);
+    LineTo(hdc, cx + width / 12, body_top);
+    if (camera_off) {
+        MoveToEx(hdc, cx - width / 3, cy + height / 3, nullptr);
+        LineTo(hdc, cx + width / 3, cy - height / 3);
+    }
+    SelectObject(hdc, old_brush);
+    SelectObject(hdc, old_pen);
+    DeleteObject(pen);
+}
+
+inline void draw_icon(HDC hdc, const RECT& bounds, IconGlyph glyph,
+                      COLORREF color, bool camera_off = false) noexcept {
+    if (glyph == IconGlyph::Camera) {
+        draw_camera_icon(hdc, bounds, color, camera_off);
+        return;
+    }
+    const int width = bounds.right - bounds.left;
+    const int height = bounds.bottom - bounds.top;
+    if (!hdc || width <= 0 || height <= 0) return;
+    const int cx = bounds.left + width / 2;
+    const int cy = bounds.top + height / 2;
+    const int radius = (width < height ? width : height) / 4;
+    const int stroke = height >= 36 ? 3 : 2;
+    HPEN pen = CreatePen(PS_SOLID, stroke, color);
+    if (!pen) return;
+    const HGDIOBJ old_pen = SelectObject(hdc, pen);
+    const HGDIOBJ old_brush = SelectObject(hdc, GetStockObject(HOLLOW_BRUSH));
+    if (glyph == IconGlyph::Microphone) {
+        const int mic_w = width / 5 > 4 ? width / 5 : 4;
+        const int mic_h = height / 3 > 7 ? height / 3 : 7;
+        RoundRect(hdc, cx - mic_w / 2, cy - mic_h, cx + mic_w / 2,
+                  cy + mic_h / 3, mic_w, mic_w);
+        MoveToEx(hdc, cx - width / 4, cy, nullptr);
+        LineTo(hdc, cx - width / 4, cy + height / 10);
+        LineTo(hdc, cx - width / 8, cy + height / 4);
+        LineTo(hdc, cx + width / 8, cy + height / 4);
+        LineTo(hdc, cx + width / 4, cy + height / 10);
+        LineTo(hdc, cx + width / 4, cy);
+        MoveToEx(hdc, cx, cy + height / 3, nullptr);
+        LineTo(hdc, cx, cy + height / 2);
+        MoveToEx(hdc, cx - width / 6, cy + height / 2, nullptr);
+        LineTo(hdc, cx + width / 6, cy + height / 2);
+        if (camera_off) {
+            MoveToEx(hdc, cx - width / 3, cy + height / 3, nullptr);
+            LineTo(hdc, cx + width / 3, cy - height / 3);
+        }
+    } else if (glyph == IconGlyph::Pause) {
+        const int bar = width / 8 > 2 ? width / 8 : 2;
+        const int top = cy - height / 4;
+        const int bottom = cy + height / 4;
+        MoveToEx(hdc, cx - bar, top, nullptr); LineTo(hdc, cx - bar, bottom);
+        MoveToEx(hdc, cx + bar, top, nullptr); LineTo(hdc, cx + bar, bottom);
+    } else if (glyph == IconGlyph::Play) {
+        POINT points[3]{{cx - radius / 2, cy - radius},
+                        {cx - radius / 2, cy + radius},
+                        {cx + radius, cy}};
+        Polygon(hdc, points, 3);
+    } else if (glyph == IconGlyph::Stop) {
+        Rectangle(hdc, cx - radius / 2, cy - radius / 2,
+                  cx + radius / 2, cy + radius / 2);
+    } else if (glyph == IconGlyph::Folder) {
+        MoveToEx(hdc, cx - width / 3, cy - height / 5, nullptr);
+        LineTo(hdc, cx - width / 3, cy + height / 4);
+        LineTo(hdc, cx + width / 3, cy + height / 4);
+        LineTo(hdc, cx + width / 3, cy - height / 6);
+        LineTo(hdc, cx - width / 20, cy - height / 6);
+        LineTo(hdc, cx - width / 8, cy - height / 5);
+        LineTo(hdc, cx - width / 3, cy - height / 5);
+    } else if (glyph == IconGlyph::Settings) {
+        const int gear = radius > 4 ? radius - 1 : 3;
+        Ellipse(hdc, cx - gear, cy - gear, cx + gear, cy + gear);
+        Ellipse(hdc, cx - gear / 3, cy - gear / 3,
+                cx + gear / 3, cy + gear / 3);
+        for (int i = 0; i < 8; ++i) {
+            const double angle = static_cast<double>(i) * 0.7853981633974483;
+            const int inner = gear;
+            const int outer = radius + (radius > 3 ? 2 : 1);
+            MoveToEx(hdc, cx + static_cast<int>(std::cos(angle) * inner),
+                     cy + static_cast<int>(std::sin(angle) * inner), nullptr);
+            LineTo(hdc, cx + static_cast<int>(std::cos(angle) * outer),
+                   cy + static_cast<int>(std::sin(angle) * outer));
+        }
+    } else if (glyph == IconGlyph::Minimize) {
+        MoveToEx(hdc, cx - radius, cy + radius / 2, nullptr);
+        LineTo(hdc, cx + radius, cy + radius / 2);
+    } else {
+        MoveToEx(hdc, cx - radius, cy - radius, nullptr);
+        LineTo(hdc, cx + radius, cy + radius);
+        MoveToEx(hdc, cx + radius, cy - radius, nullptr);
+        LineTo(hdc, cx - radius, cy + radius);
+    }
+    SelectObject(hdc, old_brush);
+    SelectObject(hdc, old_pen);
+    DeleteObject(pen);
+}
 
 enum class ButtonRole {
     Primary,
@@ -61,8 +191,33 @@ enum class StatusTone {
     Idle,
     Recording,
     Paused,
-    Stopping
+    Stopping,
+    Saved,
+    Warning,
+    Incomplete
 };
+
+constexpr StatusTone status_tone_for_result(RecordingOutcome outcome) noexcept {
+    switch (outcome) {
+        case RecordingOutcome::Complete: return StatusTone::Saved;
+        case RecordingOutcome::CompleteWithWarnings: return StatusTone::Warning;
+        case RecordingOutcome::Incomplete:
+        case RecordingOutcome::FailedPartialKept: return StatusTone::Incomplete;
+        case RecordingOutcome::NotRun: return StatusTone::Idle;
+    }
+    return StatusTone::Idle;
+}
+
+constexpr const wchar_t* result_status_label(RecordingOutcome outcome) noexcept {
+    switch (outcome) {
+        case RecordingOutcome::Complete: return L"Saved";
+        case RecordingOutcome::CompleteWithWarnings: return L"Saved with warnings · details";
+        case RecordingOutcome::Incomplete: return L"Incomplete · details";
+        case RecordingOutcome::FailedPartialKept: return L"Partial file kept · details";
+        case RecordingOutcome::NotRun: return L"Idle";
+    }
+    return L"Idle";
+}
 
 struct StatusVisual {
     COLORREF accent;
@@ -110,15 +265,21 @@ constexpr StatusVisual status_visual(StatusTone tone,
     case StatusTone::Recording:
         return {
             kRecording,
-            kSurface,
+            RGB(68, 27, 31),
             kRecording,
             kTextStrong,
             motion_enabled
         };
     case StatusTone::Paused:
-        return { kPaused, kSurface, kPaused, kTextStrong, false };
+        return { kPaused, RGB(61, 48, 27), kPaused, kTextStrong, false };
     case StatusTone::Stopping:
-        return { kStopping, kSurface, kStopping, kTextStrong, false };
+        return { kStopping, RGB(68, 27, 31), kStopping, kTextStrong, false };
+    case StatusTone::Saved:
+        return { kSaved, RGB(24, 57, 45), kSaved, kTextStrong, false };
+    case StatusTone::Warning:
+        return { kResultWarning, RGB(61, 48, 27), kResultWarning, kTextStrong, false };
+    case StatusTone::Incomplete:
+        return { kIncomplete, RGB(68, 27, 31), kIncomplete, kTextStrong, false };
     case StatusTone::Idle:
         break;
     }
@@ -136,13 +297,38 @@ constexpr COLORREF status_pulse_color(StatusTone tone,
     return visual.accent;
 }
 
-constexpr RECT overlay_close_rect(const RECT& bounds) noexcept {
+constexpr int overlay_scale_for_dpi(int value, UINT dpi) noexcept {
+    return static_cast<int>((static_cast<long long>(value) *
+                             static_cast<long long>(dpi ? dpi : 96) + 48) / 96);
+}
+
+constexpr RECT overlay_close_rect(const RECT& bounds, UINT dpi = 96) noexcept {
+    const int inset = overlay_scale_for_dpi(kOverlayCloseInset, dpi);
+    const int width = overlay_scale_for_dpi(kOverlayCloseWidth, dpi);
+    const int height = overlay_scale_for_dpi(kOverlayCloseSize, dpi);
     return {
-        bounds.right - kOverlayCloseInset - kOverlayCloseSize,
-        bounds.top + kOverlayCloseInset,
-        bounds.right - kOverlayCloseInset,
-        bounds.top + kOverlayCloseInset + kOverlayCloseSize
+        bounds.right - inset - width,
+        bounds.top + inset,
+        bounds.right - inset,
+        bounds.top + inset + height
     };
+}
+
+constexpr RECT overlay_minimize_rect(const RECT& bounds, UINT dpi = 96) noexcept {
+    const RECT close = overlay_close_rect(bounds, dpi);
+    const int width = overlay_scale_for_dpi(kOverlayMinimizeWidth, dpi);
+    const int height = overlay_scale_for_dpi(kOverlayCloseSize, dpi);
+    const int gap = overlay_scale_for_dpi(4, dpi);
+    return {close.left - gap - width, close.top, close.left - gap, close.top + height};
+}
+
+constexpr RECT overlay_camera_toggle_rect(const RECT& bounds, UINT dpi = 96) noexcept {
+    const RECT minimize = overlay_minimize_rect(bounds, dpi);
+    const int width = overlay_scale_for_dpi(kOverlayCameraToggleWidth, dpi);
+    const int height = overlay_scale_for_dpi(kOverlayCloseSize, dpi);
+    const int gap = overlay_scale_for_dpi(4, dpi);
+    return {minimize.left - gap - width, minimize.top,
+            minimize.left - gap, minimize.top + height};
 }
 
 constexpr int clamp_int(int value, int min_value, int max_value) noexcept {
