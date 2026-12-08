@@ -471,6 +471,31 @@ bool diagnostics_tiles_fit(HWND parent) {
     return true;
 }
 
+bool control_uses_font(HWND control, const wchar_t* expected_face,
+                       int expected_dip_height, UINT dpi) {
+    if (!control || !expected_face) return false;
+    const auto font = reinterpret_cast<HFONT>(SendMessageW(control, WM_GETFONT, 0, 0));
+    LOGFONTW description{};
+    if (!font || GetObjectW(font, sizeof(description), &description) != sizeof(description))
+        return false;
+    const int expected_height = MulDiv(expected_dip_height,
+        static_cast<int>(dpi ? dpi : USER_DEFAULT_SCREEN_DPI), USER_DEFAULT_SCREEN_DPI);
+    return wcscmp(description.lfFaceName, expected_face) == 0 &&
+        std::abs(static_cast<int>(description.lfHeight)) == expected_height;
+}
+
+bool diagnostics_fonts_are_consistent(HWND parent, UINT dpi) {
+    if (!parent || !control_uses_font(GetDlgItem(parent, kDiagnosticsId),
+            L"Segoe UI", 14, dpi)) return false;
+    for (int i = 0; i < 6; ++i) {
+        if (!control_uses_font(GetDlgItem(parent, kDiagnosticLabelFirstId + i),
+                L"Segoe UI", 14, dpi) ||
+            !control_uses_font(GetDlgItem(parent, kDiagnosticValueIds[i]),
+                L"Segoe UI", 15, dpi)) return false;
+    }
+    return true;
+}
+
 bool child_top_in_parent(HWND parent, int child_id, int& top) {
     HWND child = parent ? GetDlgItem(parent, child_id) : nullptr;
     RECT bounds{};
@@ -789,6 +814,7 @@ int wmain(int argc, wchar_t** argv) {
     }
     bool diagnostics_toggle_ok = diagnostics_control && fps_control && dropped_control &&
         diagnostic_labels_hidden && diagnostic_values_hidden;
+    const bool diagnostics_fonts_verified = diagnostics_fonts_are_consistent(main, window_dpi);
     if (diagnostics_toggle_ok) {
         int path_top_collapsed = 0;
         int path_caption_top_collapsed = 0;
@@ -832,7 +858,7 @@ int wmain(int argc, wchar_t** argv) {
         profile_format_verified && output_location_hierarchy_verified &&
         resolution_dropdown_verified &&
         resolution_selection_verified && settings_cancel_verified && path_picker_verified &&
-        wait_enabled(main, kStartId, true, 30000) &&
+        diagnostics_fonts_verified && wait_enabled(main, kStartId, true, 30000) &&
         diagnostics_toggle_ok &&
         raise_and_verify_cover(cover, x, y, width, height);
     if (!success && error.empty()) {
@@ -852,6 +878,8 @@ int wmain(int argc, wchar_t** argv) {
             error = L"settings draft did not cancel without changing the main profile";
         else if (!path_picker_verified)
             error = L"recording-folder picker did not open and cancel safely";
+        else if (!diagnostics_fonts_verified)
+            error = L"diagnostics controls do not use the expected Segoe UI size hierarchy";
         else error = L"synthetic cover or recorder window failed validation before recording";
     }
     std::vector<std::filesystem::path> first_files;
@@ -905,6 +933,7 @@ int wmain(int argc, wchar_t** argv) {
            << L"resolution_selection_verified=" << (resolution_selection_verified ? 1 : 0) << L"\n"
            << L"settings_cancel_verified=" << (settings_cancel_verified ? 1 : 0) << L"\n"
            << L"path_picker_cancel_verified=" << (path_picker_verified ? 1 : 0) << L"\n"
+           << L"diagnostics_typography_verified=" << (diagnostics_fonts_verified ? 1 : 0) << L"\n"
            << L"diagnostics_tile_grid_verified=" << (diagnostics_toggle_ok ? 1 : 0) << L"\n"
            << L"camera_and_audio_capture=disabled_in_smoke_build\n"
            << L"start_pause_resume_stop=complete_first_session=" << (first_files.size() == 1) << L"\n"

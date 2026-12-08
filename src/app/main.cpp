@@ -117,6 +117,7 @@ static HFONT  g_font_ui     = nullptr;
 static HFONT  g_font_bold   = nullptr;
 static HFONT  g_font_title  = nullptr;
 static HFONT  g_font_metric = nullptr;
+static HFONT  g_font_diagnostic_label = nullptr;
 static HFONT  g_font_diagnostic_value = nullptr;
 static HFONT  g_font_clock  = nullptr;
 static HWND   g_hot_button  = nullptr;
@@ -595,7 +596,7 @@ static void ApplyUIFont(HWND hwnd) {
     if (g_btn_camera)   SendMessageW(g_btn_camera,   WM_SETFONT, reinterpret_cast<WPARAM>(g_font_bold), TRUE);
     if (g_btn_settings) SendMessageW(g_btn_settings, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
     if (g_btn_resolution) SendMessageW(g_btn_resolution, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
-    if (g_btn_diagnostics) SendMessageW(g_btn_diagnostics, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
+    if (g_btn_diagnostics) SendMessageW(g_btn_diagnostics, WM_SETFONT, reinterpret_cast<WPARAM>(metric_font), TRUE);
     if (g_lbl_status)   SendMessageW(g_lbl_status,   WM_SETFONT, reinterpret_cast<WPARAM>(g_font_bold), TRUE);
     if (g_lbl_time)     SendMessageW(g_lbl_time,     WM_SETFONT, reinterpret_cast<WPARAM>(g_font_clock ? g_font_clock : metric_font), TRUE);
     if (g_lbl_path_caption) SendMessageW(g_lbl_path_caption, WM_SETFONT, reinterpret_cast<WPARAM>(metric_font), TRUE);
@@ -604,7 +605,8 @@ static void ApplyUIFont(HWND hwnd) {
     for (size_t i = 0; i < g_diag_labels.size(); ++i) {
         if (g_diag_labels[i])
             SendMessageW(g_diag_labels[i], WM_SETFONT,
-                         reinterpret_cast<WPARAM>(g_font_ui), TRUE);
+                         reinterpret_cast<WPARAM>(g_font_diagnostic_label
+                             ? g_font_diagnostic_label : metric_font), TRUE);
         if (g_diag_values[i])
             SendMessageW(g_diag_values[i], WM_SETFONT,
                          reinterpret_cast<WPARAM>(diagnostic_font), TRUE);
@@ -625,13 +627,16 @@ static void RebuildFonts(HWND hwnd)
     HFONT bold = make(18, FW_SEMIBOLD, L"Segoe UI");
     HFONT title = make(20, FW_SEMIBOLD, L"Segoe UI");
     HFONT metric = make(14, FW_NORMAL, L"Segoe UI");
-    HFONT diagnostic_value = make(14, FW_SEMIBOLD, L"Cascadia Mono", FIXED_PITCH | FF_MODERN);
+    HFONT diagnostic_label = make(14, FW_NORMAL, L"Segoe UI");
+    HFONT diagnostic_value = make(15, FW_SEMIBOLD, L"Segoe UI");
     HFONT clock = make(34, FW_SEMIBOLD, L"Segoe UI");
-    if (!ui || !bold || !title || !metric || !diagnostic_value || !clock) {
+    if (!ui || !bold || !title || !metric || !diagnostic_label ||
+        !diagnostic_value || !clock) {
         if (ui) DeleteObject(ui);
         if (bold) DeleteObject(bold);
         if (title) DeleteObject(title);
         if (metric) DeleteObject(metric);
+        if (diagnostic_label) DeleteObject(diagnostic_label);
         if (diagnostic_value) DeleteObject(diagnostic_value);
         if (clock) DeleteObject(clock);
         return;
@@ -640,12 +645,14 @@ static void RebuildFonts(HWND hwnd)
     if (g_font_bold) DeleteObject(g_font_bold);
     if (g_font_title) DeleteObject(g_font_title);
     if (g_font_metric) DeleteObject(g_font_metric);
+    if (g_font_diagnostic_label) DeleteObject(g_font_diagnostic_label);
     if (g_font_diagnostic_value) DeleteObject(g_font_diagnostic_value);
     if (g_font_clock) DeleteObject(g_font_clock);
     g_font_ui = ui;
     g_font_bold = bold;
     g_font_title = title;
     g_font_metric = metric;
+    g_font_diagnostic_label = diagnostic_label;
     g_font_diagnostic_value = diagnostic_value;
     g_font_clock = clock;
     ApplyUIFont(hwnd);
@@ -934,6 +941,8 @@ static void DrawDiagnosticsButton(HDC hdc, const RECT& rc, bool enabled,
 
     const COLORREF text_color = !enabled ? sr::ui::kTextDisabled
         : (hot || pressed ? sr::ui::kTextStrong : sr::ui::kTextMuted);
+    const HGDIOBJ old_font = g_font_metric
+        ? SelectObject(hdc, g_font_metric) : nullptr;
     SetBkMode(hdc, TRANSPARENT);
     SetTextColor(hdc, text_color);
     RECT label{rc.left + 6, rc.top, rc.right - 24, rc.bottom};
@@ -955,6 +964,7 @@ static void DrawDiagnosticsButton(HDC hdc, const RECT& rc, bool enabled,
     }
     SelectObject(hdc, old_pen);
     DeleteObject(chevron_pen);
+    if (old_font) SelectObject(hdc, old_font);
 }
 
 static void DrawRecordButton(HDC hdc, const RECT& rc, const wchar_t* label,
@@ -1715,6 +1725,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         if (g_font_metric) {
             DeleteObject(g_font_metric);
             g_font_metric = nullptr;
+        }
+        if (g_font_diagnostic_label) {
+            DeleteObject(g_font_diagnostic_label);
+            g_font_diagnostic_label = nullptr;
         }
         if (g_font_diagnostic_value) {
             DeleteObject(g_font_diagnostic_value);
