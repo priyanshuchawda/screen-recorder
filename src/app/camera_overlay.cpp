@@ -618,8 +618,11 @@ LRESULT CALLBACK CameraOverlay::HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPAR
         auto* info = reinterpret_cast<MINMAXINFO*>(lp);
         if (info) {
             const UINT dpi = GetDpiForWindow(hwnd);
-            info->ptMinTrackSize.x = ui::overlay_scale_for_dpi(280, dpi);
-            info->ptMinTrackSize.y = ui::overlay_scale_for_dpi(150, dpi);
+            // Preserve the preview's breadth. The overlay is deliberately
+            // resizable only along its vertical axis (including corner drags).
+            info->ptMinTrackSize.x = CameraOverlaySizing::fixed_width_px(dpi);
+            info->ptMaxTrackSize.x = info->ptMinTrackSize.x;
+            info->ptMinTrackSize.y = CameraOverlaySizing::minimum_height_px(dpi);
         }
         return 0;
     }
@@ -640,16 +643,26 @@ LRESULT CALLBACK CameraOverlay::HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPAR
         const bool top    = y >= rc.top && y < rc.top + border;
         const bool bottom = y < rc.bottom && y >= rc.bottom - border;
 
-        if (top && left) return HTTOPLEFT;
-        if (top && right) return HTTOPRIGHT;
-        if (bottom && left) return HTBOTTOMLEFT;
-        if (bottom && right) return HTBOTTOMRIGHT;
-        if (left) return HTLEFT;
-        if (right) return HTRIGHT;
+        // Side and corner drags on the left/right edges resize height only;
+        // never let a corner drag change the fixed preview width.
+        if (top && (left || right)) return HTTOP;
+        if (bottom && (left || right)) return HTBOTTOM;
+        if (left || right) return HTCLIENT;
         if (top) return HTTOP;
         if (bottom) return HTBOTTOM;
 
         return HTCLIENT;
+    }
+    case WM_SIZING: {
+        auto* bounds = reinterpret_cast<RECT*>(lp);
+        if (bounds) {
+            // Keep the opposite horizontal edge anchored while resizing from
+            // either vertical corner. WM_NCHITTEST maps corners to HTTOP/BOTTOM.
+            *bounds = CameraOverlaySizing::clamp_width(
+                *bounds, wp, CameraOverlaySizing::fixed_width_px(GetDpiForWindow(hwnd)));
+            return TRUE;
+        }
+        return FALSE;
     }
     case WM_ERASEBKGND:
         return 1;
@@ -1194,8 +1207,12 @@ void CameraOverlay::ensure_overlay_window(HWND owner) {
     constexpr int logical_width = 280;
     constexpr int logical_height = 210;
     const UINT dpi = owner_ ? GetDpiForWindow(owner_) : GetDpiForSystem();
-    const int width = ui::overlay_scale_for_dpi(logical_width, dpi);
-    const int height = ui::overlay_scale_for_dpi(logical_height, dpi);
+    RECT initial_bounds{0, 0, ui::overlay_scale_for_dpi(logical_width, dpi),
+                        ui::overlay_scale_for_dpi(logical_height, dpi)};
+    AdjustWindowRectExForDpi(&initial_bounds, WS_POPUP | WS_THICKFRAME, FALSE,
+                             WS_EX_TOPMOST | WS_EX_TOOLWINDOW, dpi);
+    const int width = initial_bounds.right - initial_bounds.left;
+    const int height = initial_bounds.bottom - initial_bounds.top;
     int x = ui::overlay_scale_for_dpi(40, dpi);
     int y = ui::overlay_scale_for_dpi(40, dpi);
     if (owner_) {
@@ -1209,7 +1226,7 @@ void CameraOverlay::ensure_overlay_window(HWND owner) {
     host_hwnd_ = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
         L"SRCameraOverlayHost", L"Camera overlay",
-        WS_POPUP,
+        WS_POPUP | WS_THICKFRAME,
         x, y, width, height,
         nullptr, nullptr, GetModuleHandleW(nullptr), this);
     if (!host_hwnd_) {

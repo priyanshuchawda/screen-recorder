@@ -696,6 +696,34 @@ TEST(CameraOverlayRuntime, CaptureRequiresVisibleOverlayAndEnabledCamera) {
     EXPECT_FALSE(sr::CameraOverlay::should_capture(false, false));
 }
 
+TEST(CameraOverlaySizing, KeepsWidthFixedAtSupportedDpiScales) {
+    EXPECT_EQ(sr::CameraOverlaySizing::client_width_px(96), 280);
+    EXPECT_EQ(sr::CameraOverlaySizing::client_width_px(120), 350);
+    EXPECT_EQ(sr::CameraOverlaySizing::client_width_px(144), 420);
+    EXPECT_GE(sr::CameraOverlaySizing::fixed_width_px(96), 280);
+    EXPECT_GE(sr::CameraOverlaySizing::fixed_width_px(144), 420);
+    EXPECT_GE(sr::CameraOverlaySizing::minimum_height_px(96), 150);
+    EXPECT_GE(sr::CameraOverlaySizing::minimum_height_px(144), 225);
+}
+
+TEST(CameraOverlaySizing, VerticalCornerDragsKeepOppositeHorizontalEdgeAnchored) {
+    const RECT from_left{100, 100, 500, 400};
+    const RECT left_result = sr::CameraOverlaySizing::clamp_width(
+        from_left, WMSZ_TOPLEFT, 280);
+    EXPECT_EQ(left_result.left, 220);
+    EXPECT_EQ(left_result.right, 500);
+    EXPECT_EQ(left_result.top, 100);
+    EXPECT_EQ(left_result.bottom, 400);
+
+    const RECT from_right{100, 100, 500, 400};
+    const RECT right_result = sr::CameraOverlaySizing::clamp_width(
+        from_right, WMSZ_BOTTOMRIGHT, 280);
+    EXPECT_EQ(right_result.left, 100);
+    EXPECT_EQ(right_result.right, 380);
+    EXPECT_EQ(right_result.top, 100);
+    EXPECT_EQ(right_result.bottom, 400);
+}
+
 TEST(CameraOverlayRuntime, StaleGenerationCannotPublishAfterToggleOrRestart) {
     EXPECT_TRUE(sr::CameraOverlay::should_publish_sample(true, 4, 4));
     EXPECT_FALSE(sr::CameraOverlay::should_publish_sample(false, 4, 5));

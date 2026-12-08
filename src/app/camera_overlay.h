@@ -14,6 +14,36 @@ namespace sr {
 
 inline constexpr UINT kCameraShutdownCompleteMessage = WM_APP + 19;
 
+struct CameraOverlaySizing {
+    static constexpr int kFixedWidthDip = 280;
+    static constexpr int kMinimumHeightDip = 150;
+
+    static constexpr int client_width_px(UINT dpi) noexcept {
+        return MulDiv(kFixedWidthDip, static_cast<int>(dpi ? dpi : 96), 96);
+    }
+    static int fixed_width_px(UINT dpi) noexcept {
+        RECT bounds{0, 0, client_width_px(dpi), 0};
+        AdjustWindowRectExForDpi(&bounds, WS_POPUP | WS_THICKFRAME, FALSE,
+                                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW, dpi ? dpi : 96);
+        return bounds.right - bounds.left;
+    }
+    static int minimum_height_px(UINT dpi) noexcept {
+        const UINT effective_dpi = dpi ? dpi : 96;
+        RECT bounds{0, 0, 0,
+                    MulDiv(kMinimumHeightDip, static_cast<int>(effective_dpi), 96)};
+        AdjustWindowRectExForDpi(&bounds, WS_POPUP | WS_THICKFRAME, FALSE,
+                                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW, effective_dpi);
+        return bounds.bottom - bounds.top;
+    }
+    static constexpr RECT clamp_width(RECT proposed, WPARAM edge, int width) noexcept {
+        if (edge == WMSZ_LEFT || edge == WMSZ_TOPLEFT || edge == WMSZ_BOTTOMLEFT)
+            proposed.left = proposed.right - width;
+        else
+            proposed.right = proposed.left + width;
+        return proposed;
+    }
+};
+
 // UI intent is separate from the worker's actual capture lifecycle. This small
 // state machine is also exercised by tests so restoring a minimized overlay
 // cannot accidentally turn the camera on.
