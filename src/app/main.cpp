@@ -1003,6 +1003,11 @@ static void DrawRecordButton(HDC hdc, const RECT& rc, const wchar_t* label,
 static void DrawStatusPill(HDC hdc, const RECT& bounds, sr::SessionState state,
                            UINT dpi, const wchar_t* label)
 {
+    // This owner-drawn child is invalidated for the recording pulse. Clear its
+    // full client area before drawing the current pill so previous pulse frames
+    // cannot remain as a second, ghost outline.
+    if (g_brush_bg) FillRect(hdc, &bounds, g_brush_bg);
+
     const int scale = static_cast<int>(dpi ? dpi : 96);
     const auto px = [scale](int value) { return MulDiv(value, scale, 96); };
     const auto tone = StatusToneForState(state);
