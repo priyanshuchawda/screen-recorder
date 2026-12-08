@@ -618,11 +618,10 @@ LRESULT CALLBACK CameraOverlay::HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPAR
         auto* info = reinterpret_cast<MINMAXINFO*>(lp);
         if (info) {
             const UINT dpi = GetDpiForWindow(hwnd);
-            // Preserve the preview's breadth. The overlay is deliberately
-            // resizable only along its vertical axis (including corner drags).
-            info->ptMinTrackSize.x = CameraOverlaySizing::fixed_width_px(dpi);
-            info->ptMaxTrackSize.x = info->ptMinTrackSize.x;
+            info->ptMinTrackSize.x = CameraOverlaySizing::minimum_width_px(dpi);
+            info->ptMaxTrackSize.x = CameraOverlaySizing::maximum_width_px(dpi);
             info->ptMinTrackSize.y = CameraOverlaySizing::minimum_height_px(dpi);
+            info->ptMaxTrackSize.y = CameraOverlaySizing::maximum_height_px(dpi);
         }
         return 0;
     }
@@ -638,28 +637,14 @@ LRESULT CALLBACK CameraOverlay::HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPAR
         const int x = static_cast<int>(static_cast<short>(LOWORD(lp)));
         const int y = static_cast<int>(static_cast<short>(HIWORD(lp)));
 
-        const bool left   = x >= rc.left && x < rc.left + border;
-        const bool right  = x < rc.right && x >= rc.right - border;
-        const bool top    = y >= rc.top && y < rc.top + border;
-        const bool bottom = y < rc.bottom && y >= rc.bottom - border;
-
-        // Side and corner drags on the left/right edges resize height only;
-        // never let a corner drag change the fixed preview width.
-        if (top && (left || right)) return HTTOP;
-        if (bottom && (left || right)) return HTBOTTOM;
-        if (left || right) return HTCLIENT;
-        if (top) return HTTOP;
-        if (bottom) return HTBOTTOM;
-
-        return HTCLIENT;
+        return CameraOverlaySizing::border_hit(
+            x - rc.left, y - rc.top, rc.right - rc.left, rc.bottom - rc.top, border);
     }
     case WM_SIZING: {
         auto* bounds = reinterpret_cast<RECT*>(lp);
         if (bounds) {
-            // Keep the opposite horizontal edge anchored while resizing from
-            // either vertical corner. WM_NCHITTEST maps corners to HTTOP/BOTTOM.
-            *bounds = CameraOverlaySizing::clamp_width(
-                *bounds, wp, CameraOverlaySizing::fixed_width_px(GetDpiForWindow(hwnd)));
+            // Leave the proposed rectangle unchanged: side drags alter one
+            // dimension while corner drags alter both.
             return TRUE;
         }
         return FALSE;

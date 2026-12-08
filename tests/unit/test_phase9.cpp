@@ -696,32 +696,31 @@ TEST(CameraOverlayRuntime, CaptureRequiresVisibleOverlayAndEnabledCamera) {
     EXPECT_FALSE(sr::CameraOverlay::should_capture(false, false));
 }
 
-TEST(CameraOverlaySizing, KeepsWidthFixedAtSupportedDpiScales) {
-    EXPECT_EQ(sr::CameraOverlaySizing::client_width_px(96), 280);
-    EXPECT_EQ(sr::CameraOverlaySizing::client_width_px(120), 350);
-    EXPECT_EQ(sr::CameraOverlaySizing::client_width_px(144), 420);
-    EXPECT_GE(sr::CameraOverlaySizing::fixed_width_px(96), 280);
-    EXPECT_GE(sr::CameraOverlaySizing::fixed_width_px(144), 420);
-    EXPECT_GE(sr::CameraOverlaySizing::minimum_height_px(96), 150);
-    EXPECT_GE(sr::CameraOverlaySizing::minimum_height_px(144), 225);
+TEST(CameraOverlaySizing, AllowsCompactFreeResizeAtDpiScales) {
+    EXPECT_EQ(sr::CameraOverlaySizing::client_width_px(144, 96), 144);
+    EXPECT_EQ(sr::CameraOverlaySizing::client_width_px(144, 120), 180);
+    EXPECT_EQ(sr::CameraOverlaySizing::client_width_px(960, 144), 1440);
+    EXPECT_GE(sr::CameraOverlaySizing::minimum_width_px(96), 144);
+    EXPECT_GT(sr::CameraOverlaySizing::maximum_width_px(96),
+              sr::CameraOverlaySizing::minimum_width_px(96));
+    EXPECT_GE(sr::CameraOverlaySizing::minimum_height_px(96), 108);
+    EXPECT_GT(sr::CameraOverlaySizing::maximum_height_px(144),
+              sr::CameraOverlaySizing::minimum_height_px(144));
 }
 
-TEST(CameraOverlaySizing, VerticalCornerDragsKeepOppositeHorizontalEdgeAnchored) {
-    const RECT from_left{100, 100, 500, 400};
-    const RECT left_result = sr::CameraOverlaySizing::clamp_width(
-        from_left, WMSZ_TOPLEFT, 280);
-    EXPECT_EQ(left_result.left, 220);
-    EXPECT_EQ(left_result.right, 500);
-    EXPECT_EQ(left_result.top, 100);
-    EXPECT_EQ(left_result.bottom, 400);
-
-    const RECT from_right{100, 100, 500, 400};
-    const RECT right_result = sr::CameraOverlaySizing::clamp_width(
-        from_right, WMSZ_BOTTOMRIGHT, 280);
-    EXPECT_EQ(right_result.left, 100);
-    EXPECT_EQ(right_result.right, 380);
-    EXPECT_EQ(right_result.top, 100);
-    EXPECT_EQ(right_result.bottom, 400);
+TEST(CameraOverlaySizing, AllEightBordersAndCornersAreResizeHandles) {
+    constexpr int width = 300;
+    constexpr int height = 240;
+    constexpr int border = 8;
+    EXPECT_EQ(sr::CameraOverlaySizing::border_hit(1, 120, width, height, border), HTLEFT);
+    EXPECT_EQ(sr::CameraOverlaySizing::border_hit(299, 120, width, height, border), HTRIGHT);
+    EXPECT_EQ(sr::CameraOverlaySizing::border_hit(150, 1, width, height, border), HTTOP);
+    EXPECT_EQ(sr::CameraOverlaySizing::border_hit(150, 239, width, height, border), HTBOTTOM);
+    EXPECT_EQ(sr::CameraOverlaySizing::border_hit(1, 1, width, height, border), HTTOPLEFT);
+    EXPECT_EQ(sr::CameraOverlaySizing::border_hit(299, 1, width, height, border), HTTOPRIGHT);
+    EXPECT_EQ(sr::CameraOverlaySizing::border_hit(1, 239, width, height, border), HTBOTTOMLEFT);
+    EXPECT_EQ(sr::CameraOverlaySizing::border_hit(299, 239, width, height, border), HTBOTTOMRIGHT);
+    EXPECT_EQ(sr::CameraOverlaySizing::border_hit(150, 120, width, height, border), HTCLIENT);
 }
 
 TEST(CameraOverlayRuntime, StaleGenerationCannotPublishAfterToggleOrRestart) {
