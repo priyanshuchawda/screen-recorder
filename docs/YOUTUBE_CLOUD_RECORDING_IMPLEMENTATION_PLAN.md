@@ -112,6 +112,16 @@ unverified. The target is Windows x64; Fedora is outside this feature scope.
   not connected to `SessionController`, the Media Foundation encoder, or
   `MuxWriter`; no RTMPS, OAuth, UI, audio retention, transcription, caption
   upload, hardware or live-channel validation has occurred.
+- A local tool inventory found FFmpeg `9.1-full_build-www.gyan.dev`; its build
+  configuration includes `--enable-gpl`, and it exposes RTMPS, FLV, H.264
+  Quick Sync and Media Foundation AAC encoders. It is a GPL-enabled developer
+  tool, not a product dependency candidate as configured. A 4-second synthetic
+  H.264/AAC FLV stream was sent to an FFmpeg localhost RTMP listener: sender
+  and receiver exited successfully and the receiver reported 120 H.264 frames
+  and AAC audio. This confirms only the installed FFmpeg plain-RTMP/FLV local
+  probe; it does not validate RTMPS, the recorder's encoder packets, YouTube,
+  performance, or a redistributable LGPL build. No new FFmpeg package was
+  downloaded.
 
 The cloud-only acceptance gate includes file-I/O tracing proving there is no
 full local video file or video spool; merely seeing no `.mp4` filename is not
