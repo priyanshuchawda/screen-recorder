@@ -1,8 +1,9 @@
 # YouTube Cloud Recording and Local Transcription
 
-Status: M0 audit complete; packet/lifecycle contracts and an optional
-worker-backed FFmpeg FLV sink are implemented and validated with synthetic
-Quick Sync packets. Production recording path remains unchanged.
+Status: M0 audit complete; packet/lifecycle contracts, an optional
+worker-backed FFmpeg FLV sink, and a separately tested Media Foundation AAC
+packet encoder are available behind the opt-in streaming build. Production
+recording path remains unchanged.
 
 This document records the repository audit and implementation decisions for
 GitHub issue #175. It is intentionally explicit about work that remains
@@ -49,8 +50,12 @@ unverified. The target is Windows x64; Fedora is outside this feature scope.
 4. Audio is the largest media-pipeline design question: the existing Sink
    Writer hides AAC output. Prototype a Windows Media Foundation AAC encoder
    before changing local muxing; compare it with FFmpeg's native AAC encoder.
-   The chosen path must retain a single authoritative mixed-audio timeline,
-   bounded compressed-audio retention, and correct local/cloud synchronization.
+   The opt-in prototype accepts the mixer's float PCM, converts it to the
+   documented PCM16 input, and emits raw AAC access units with the encoder's
+   AudioSpecificConfig. This proves a packet source exists, but it is not yet
+   connected to SessionController or the MP4 writer. The chosen path must
+   retain one authoritative mixed-audio timeline, bounded compressed-audio
+   retention, and correct local/cloud synchronization.
 5. Use system-browser Google desktop OAuth with PKCE, loopback redirect,
    unpredictable state, least privilege, DPAPI/Credential Manager storage and
    token/key redaction. Keep OAuth client ID configuration outside secrets and
@@ -86,7 +91,8 @@ unverified. The target is Windows x64; Fedora is outside this feature scope.
   add packet and sink interfaces/tests without changing the production path.
 - [ ] M2 (in progress): Validate the opt-in FFmpeg sink, FLV packet passthrough,
   and RTMPS/TLS behavior. Local RTMPS receiver and successful network publish
-  remain open.
+  remain open. A standalone Media Foundation AAC encoder now emits tested raw
+  AAC packets and ASC; production packet extraction/fan-out remains open.
 - [ ] M3: Add encoded audio output and bounded local/cloud fan-out while keeping
   the current local recording behavior as the default.
 - [ ] M4: Add OAuth credential storage and YouTube broadcast orchestration;
@@ -157,6 +163,23 @@ checkout. It is not committed; no global PATH or FFmpeg installation changed.
   self-signed certificate was rejected by SChannel and was never added to the
   Windows trust store. This FFmpeg build does not support RTMPS listen mode, so
   a direct local RTMPS receive test remains open.
+- `MfAacEncoder` is an opt-in prototype that accepts the recorder mixer's
+  interleaved float samples, converts them to signed PCM16, and uses the native
+  Media Foundation AAC-LC transform to produce raw AAC access units. It reads
+  the AudioSpecificConfig from the documented 12-byte HEAACWAVEINFO tail in
+  `MF_MT_USER_DATA` and returns packets using the shared 100 ns timestamp
+  contract. Debug tests on this machine verified raw framing, ASC presence,
+  packet ordering and approximately one second of output after draining. This
+  does not yet validate sustained real-time audio, packet sharing with the MP4
+  sink, synchronization against captured video, or network delivery.
+- After adding the AAC prototype, the isolated local-only build completed with
+  542/542 Debug and 542/542 Release CTest cases passing. In the FFmpeg-enabled
+  build, the AAC encoder tests passed 2/2 and the FFmpeg sink tests passed 3/3
+  in both Debug and Release. The AAC test uses a generated one-second 48 kHz
+  stereo sine input; it is a format/timeline smoke check, not a quality or
+  real-time performance benchmark. Existing queue-padding and test conversion
+  warnings remain; the new AAC encoder/test produced no compiler warnings in
+  the final Debug/Release builds.
 - Earlier localhost plain-RTMP evidence used the machine's unrelated GPL
   FFmpeg CLI, not this pinned SDK; it is not evidence of RTMPS or product
   behavior.

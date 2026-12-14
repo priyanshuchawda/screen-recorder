@@ -329,9 +329,12 @@ if(SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING)
         sr_ffmpeg_avutil sr_ffmpeg_swresample)
     target_link_libraries(sr_ffmpeg_avformat INTERFACE
         sr_ffmpeg_avcodec sr_ffmpeg_avutil)
-    add_library(sr_ffmpeg_streaming STATIC src/streaming/ffmpeg_flv_sink.cpp)
+    add_library(sr_ffmpeg_streaming STATIC
+        src/streaming/ffmpeg_flv_sink.cpp
+        src/streaming/mf_aac_encoder.cpp)
     target_include_directories(sr_ffmpeg_streaming PUBLIC ${CMAKE_SOURCE_DIR}/src)
-    target_link_libraries(sr_ffmpeg_streaming PUBLIC sr_ffmpeg_avformat)
+    target_link_libraries(sr_ffmpeg_streaming PUBLIC
+        sr_ffmpeg_avformat mfplat mfuuid wmcodecdspuuid ole32)
 
     function(sr_copy_ffmpeg_runtime target_name)
         add_custom_command(TARGET ${target_name} POST_BUILD
