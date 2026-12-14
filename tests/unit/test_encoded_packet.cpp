@@ -51,8 +51,10 @@ TEST(EncodedPacket, TrackFormatValidatesCodecFramingAndPacketKind) {
     EXPECT_TRUE(video.is_valid());
     EXPECT_TRUE(video.accepts(make_video_packet()));
 
+    const auto aac_config = std::make_shared<const std::vector<std::byte>>(
+        std::vector<std::byte>{std::byte{0x11}, std::byte{0x90}});
     const EncodedTrackFormat audio{EncodedTrackKind::Audio, EncodedCodec::AacLc,
-        EncodedFraming::AacRaw, {}, 0, 0, 0, 1, 48'000, 2};
+        EncodedFraming::AacRaw, aac_config, 0, 0, 0, 1, 48'000, 2};
     EXPECT_TRUE(audio.is_valid());
     EXPECT_FALSE(audio.accepts(make_video_packet()));
 
@@ -60,9 +62,20 @@ TEST(EncodedPacket, TrackFormatValidatesCodecFramingAndPacketKind) {
     invalid_video.framing = EncodedFraming::AacRaw;
     EXPECT_FALSE(invalid_video.is_valid());
 
+    auto avcc_video = video;
+    avcc_video.framing = EncodedFraming::H264Avcc;
+    EXPECT_FALSE(avcc_video.is_valid());
+    avcc_video.codec_data = std::make_shared<const std::vector<std::byte>>(
+        std::vector<std::byte>{std::byte{0x01}});
+    EXPECT_TRUE(avcc_video.is_valid());
+
     auto invalid_audio = audio;
     invalid_audio.channels = 0;
     EXPECT_FALSE(invalid_audio.is_valid());
+
+    auto missing_audio_config = audio;
+    missing_audio_config.codec_data.reset();
+    EXPECT_FALSE(missing_audio_config.is_valid());
 }
 
 TEST(EncodedPacket, ImmutablePayloadCanBeSharedAcrossOutputSinks) {

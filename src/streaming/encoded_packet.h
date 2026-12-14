@@ -28,17 +28,20 @@ struct EncodedTrackFormat {
     uint16_t channels = 0;
 
     bool is_valid() const noexcept {
+        const bool has_codec_data = codec_data && !codec_data->empty();
         if (kind == EncodedTrackKind::Video) {
             return codec == EncodedCodec::H264 &&
                    (framing == EncodedFraming::H264AnnexB ||
                     framing == EncodedFraming::H264Avcc) &&
                    width != 0 && height != 0 && frame_rate_num != 0 &&
-                   frame_rate_den != 0;
+                   frame_rate_den != 0 &&
+                   (framing != EncodedFraming::H264Avcc || has_codec_data);
         }
         return codec == EncodedCodec::AacLc &&
                (framing == EncodedFraming::AacRaw ||
                 framing == EncodedFraming::AacAdts) &&
-               sample_rate != 0 && channels != 0;
+               sample_rate != 0 && channels != 0 &&
+               (framing != EncodedFraming::AacRaw || has_codec_data);
     }
 
     bool accepts(const struct EncodedPacket& packet) const noexcept;

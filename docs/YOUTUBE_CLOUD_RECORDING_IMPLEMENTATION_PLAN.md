@@ -113,15 +113,20 @@ unverified. The target is Windows x64; Fedora is outside this feature scope.
   `MuxWriter`; no RTMPS, OAuth, UI, audio retention, transcription, caption
   upload, hardware or live-channel validation has occurred.
 - A local tool inventory found FFmpeg `9.1-full_build-www.gyan.dev`; its build
-  configuration includes `--enable-gpl`, and it exposes RTMPS, FLV, H.264
-  Quick Sync and Media Foundation AAC encoders. It is a GPL-enabled developer
-  tool, not a product dependency candidate as configured. A 4-second synthetic
+  configuration includes `--enable-gpl` and static linking, and it exposes
+  RTMPS, FLV, H.264 Quick Sync and Media Foundation AAC encoders. It is a
+  GPL-enabled developer tool, not a product dependency candidate as
+  configured. A 4-second synthetic
   H.264/AAC FLV stream was sent to an FFmpeg localhost RTMP listener: sender
-  and receiver exited successfully and the receiver reported 120 H.264 frames
-  and AAC audio. This confirms only the installed FFmpeg plain-RTMP/FLV local
-  probe; it does not validate RTMPS, the recorder's encoder packets, YouTube,
-  performance, or a redistributable LGPL build. No new FFmpeg package was
-  downloaded.
+  and receiver exited successfully. The captured FLV was independently probed
+  and fully decoded: 120 H.264 frames at 30 FPS, 189 AAC packets at 48 kHz, and
+  monotonic per-stream DTS ending at 3.988 s (video) and 4.010 s (audio). This
+  confirms only the installed FFmpeg plain-RTMP/FLV local probe; it does not
+  validate RTMPS, the recorder's encoder packets, YouTube, performance, or a
+  redistributable LGPL build. No new FFmpeg package was downloaded. Current
+  Windows shared LGPL prebuilt bundles are around 79.4 MiB before pruning, but
+  are broad bundles rather than an accepted minimal product dependency
+  ([FFmpeg-Builds releases](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases)).
 
 The cloud-only acceptance gate includes file-I/O tracing proving there is no
 full local video file or video spool; merely seeing no `.mp4` filename is not
