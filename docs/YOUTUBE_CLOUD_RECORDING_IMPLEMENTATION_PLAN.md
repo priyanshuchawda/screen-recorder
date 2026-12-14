@@ -1,7 +1,8 @@
 # YouTube Cloud Recording and Local Transcription
 
-Status: M0 audit complete; M1 packet-contract foundation implemented and
-validated. No production recording path has been changed.
+Status: M0 audit complete; M1 packet-contract and lifecycle-state foundations
+implemented and validated; pinned FFmpeg SDK inspected and optionally linked
+for ABI smoke. No production recording path has been changed.
 
 This document records the repository audit and implementation decisions for
 GitHub issue #175. It is intentionally explicit about work that remains
@@ -72,6 +73,10 @@ unverified. The target is Windows x64; Fedora is outside this feature scope.
    measured GPU-memory use is large. Keep compressed audio within an explicit
    limit; on exhaustion, fail visibly or use an explicitly enabled audio-only
    recovery file, never silently discard the transcript prefix.
+9. Keep the FFmpeg dependency opt-in. The initial development SDK is isolated
+   outside the repository and the normal local-only build remains independent
+   of it. Retain licensing notices and corresponding-source/build-configuration
+   obligations before distributing any FFmpeg-based binary.
 
 ## Milestones
 
@@ -91,6 +96,59 @@ unverified. The target is Windows x64; Fedora is outside this feature scope.
   enabling caption upload.
 - [ ] M7: Add mock integration tests, local RTMPS tests, real account/channel
   tests and measurable local/cloud/hybrid performance comparisons.
+
+## FFmpeg SDK investigation (2026-12-14)
+
+The user approved downloading the pinned LGPL shared SDK for development,
+keeping it isolated, and deferring pruning/custom compilation until the
+streaming architecture is demonstrated. The SDK is stored under
+`C:\Tools\screen-recorder-deps\ffmpeg-9.1-lgpl-shared`, outside this Git
+checkout. It is not committed; no global PATH or FFmpeg installation changed.
+
+- Package: FFmpeg `n9.1-34-g0cad0744d7-20261214`, release
+  `autobuild-2026-12-14-12-45`; archive size 82,802,379 bytes; SHA-256
+  `8bf817dd094cb899615703aeee9a677483000679261118ad839eaf0a702bb187`.
+- Build configuration reports shared libraries enabled, static libraries
+  disabled, `--enable-version3`, SChannel enabled, and neither `--enable-gpl`
+  nor `--enable-nonfree`. It includes H.264 Media Foundation and Quick Sync,
+  AAC and Media Foundation AAC encoders, FLV, RTMP/RTMPS and TLS. It does not
+  include libx264. This is an LGPLv3 broad build, not a minimal build.
+- PE dependency inspection established the runtime chain used by avformat:
+  `avformat-63.dll` -> `avcodec-63.dll` and `avutil-61.dll`;
+  `avcodec-63.dll` -> `avutil-61.dll` and `swresample-7.dll`;
+  `swresample-7.dll` -> `avutil-61.dll`. The optional ABI smoke therefore
+  copies only these four FFmpeg DLLs. `avfilter`, `avdevice` and `swscale` are
+  outside this chain. These four DLLs in the broad package total about 121.7
+  MB; the desired <=20 MB runtime remains a later unproven target.
+- CMake integration is gated by `SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING`
+  (default OFF) and `SCREEN_RECORDER_FFMPEG_ROOT`. `sr_ffmpeg_streaming` is
+  currently for focused prototypes; it is not linked into the application or
+  `screen_recorder_core`.
+- The ABI smoke linked to the pinned MSVC import libraries, loaded the four
+  copied DLLs and reported the expected majors: avformat 63, avcodec 63,
+  avutil 61, swresample 7.
+- A pinned-SDK RTMPS probe to YouTube's public ingest hostname reached TLS,
+  completed the RTMP handshake and received the server version and window
+  acknowledgement. Publishing then failed as expected because no stream key
+  was supplied. This demonstrates connectivity and protocol negotiation from
+  this machine, not successful media publishing, broadcast activation, packet
+  passthrough, or recording quality. No insecure verification override was
+  used; peer verification is enabled by default in the TLS options. A local
+  self-signed certificate was rejected by SChannel and was never added to the
+  Windows trust store. This FFmpeg build does not support RTMPS listen mode, so
+  a direct local RTMPS receive test remains open.
+- Earlier localhost plain-RTMP evidence used the machine's unrelated GPL
+  FFmpeg CLI, not this pinned SDK; it is not evidence of RTMPS or product
+  behavior.
+
+### Lifecycle-state foundation
+
+`src/streaming/workflow_state.h` defines independent recording and
+transcription transitions plus an atomic compare/exchange lifecycle wrapper.
+Unit tests exercise local start/stop, waiting for explicit LIVE confirmation,
+reconnect transitions, idempotent concurrent duplicate transitions,
+transcription failure/retry and subtitle stages. This is a state contract
+only; no UI, worker or network side effects are connected yet.
 
 ## Acceptance and explicit limitations
 
@@ -112,6 +170,9 @@ unverified. The target is Windows x64; Fedora is outside this feature scope.
   not connected to `SessionController`, the Media Foundation encoder, or
   `MuxWriter`; no RTMPS, OAuth, UI, audio retention, transcription, caption
   upload, hardware or live-channel validation has occurred.
+- After adding the optional FFmpeg target and workflow-state tests, full CTest
+  passed 542/542 Debug and 542/542 Release. The separate SDK ABI smoke passed
+  1/1. These results do not imply that the unconnected application can stream.
 - A local tool inventory found FFmpeg `9.1-full_build-www.gyan.dev`; its build
   configuration includes `--enable-gpl` and static linking, and it exposes
   RTMPS, FLV, H.264 Quick Sync and Media Foundation AAC encoders. It is a
@@ -122,11 +183,8 @@ unverified. The target is Windows x64; Fedora is outside this feature scope.
   and fully decoded: 120 H.264 frames at 30 FPS, 189 AAC packets at 48 kHz, and
   monotonic per-stream DTS ending at 3.988 s (video) and 4.010 s (audio). This
   confirms only the installed FFmpeg plain-RTMP/FLV local probe; it does not
-  validate RTMPS, the recorder's encoder packets, YouTube, performance, or a
-  redistributable LGPL build. No new FFmpeg package was downloaded. Current
-  Windows shared LGPL prebuilt bundles are around 79.4 MiB before pruning, but
-  are broad bundles rather than an accepted minimal product dependency
-  ([FFmpeg-Builds releases](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases)).
+  validate the recorder's encoder packets, performance or a successful YouTube
+  stream. The pinned LGPL SDK was subsequently obtained and inspected above.
 
 The cloud-only acceptance gate includes file-I/O tracing proving there is no
 full local video file or video spool; merely seeing no `.mp4` filename is not
@@ -134,9 +192,10 @@ enough. Reconnect tests must report irrecoverable media and wait for a valid
 keyframe/configuration before resuming. YouTube archive readiness and caption
 upload are asynchronous and must not be represented as complete prematurely.
 
-No OAuth client, account authorization, private broadcast, caption upload,
-forced-aligner model, streaming dependency or hardware/network benchmark has
-been configured or tested yet. Do not describe the feature as implemented
+No OAuth client, account authorization, live YouTube broadcast, successful
+RTMPS media publish, recorder packet passthrough, caption upload,
+forced-aligner model or hardware/network benchmark has been configured or
+tested yet. Do not describe the feature as implemented
 until its actual end-to-end acceptance flow passes on the target Windows
 hardware and an authorized YouTube test channel.
 
@@ -150,3 +209,5 @@ hardware and an authorized YouTube test channel.
 - [YouTube caption upload (`captions.insert`)](https://developers.google.com/youtube/data/reference/rest/v3/captions/insert)
 - [Qwen3-ASR models and forced alignment](https://github.com/QwenLM/Qwen3-ASR)
 - [FFmpeg licensing guidance](https://www.ffmpeg.org/legal.html)
+- [FFmpeg protocol documentation](https://ffmpeg.org/ffmpeg-protocols.html)
+- [YouTube RTMPS ingestion requirements](https://developers.google.com/youtube/data/live/guides/rtmps-ingestion)

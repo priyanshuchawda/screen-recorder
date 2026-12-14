@@ -3,6 +3,10 @@ project(ScreenRecorder VERSION 0.3.18 LANGUAGES CXX)
 
 option(SCREEN_RECORDER_ENABLE_D2D_UI_PILOT
     "Enable the isolated Direct2D/DirectWrite status-pill smoke experiment" OFF)
+option(SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
+    "Enable the optional FFmpeg 9.1 streaming SDK integration and ABI smoke target" OFF)
+set(SCREEN_RECORDER_FFMPEG_ROOT "" CACHE PATH
+    "Root of the pinned FFmpeg 9.1 LGPL shared SDK (contains include, lib, and bin)")
 
 if(MSVC AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 19.52)
     message(FATAL_ERROR
@@ -283,6 +287,62 @@ install(FILES
 
 # Tests
 enable_testing()
+
+# Keep FFmpeg optional so local-only builds do not need the SDK. The pinned
+# Windows LGPL shared archive supplies MSVC import libraries and runtime DLLs.
+if(SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING)
+    if(NOT SCREEN_RECORDER_FFMPEG_ROOT)
+        message(FATAL_ERROR
+            "Set SCREEN_RECORDER_FFMPEG_ROOT to the extracted FFmpeg 9.1 LGPL shared SDK")
+    endif()
+
+    set(SR_FFMPEG_INCLUDE_DIR "${SCREEN_RECORDER_FFMPEG_ROOT}/include")
+    if(NOT EXISTS "${SR_FFMPEG_INCLUDE_DIR}/libavformat/avformat.h")
+        message(FATAL_ERROR "FFmpeg headers not found under ${SR_FFMPEG_INCLUDE_DIR}")
+    endif()
+
+    function(sr_import_ffmpeg_component component dll_name)
+        find_library(SR_FFMPEG_${component}_IMPLIB
+            NAMES ${component}
+            PATHS "${SCREEN_RECORDER_FFMPEG_ROOT}/lib"
+            NO_DEFAULT_PATH REQUIRED)
+        find_file(SR_FFMPEG_${component}_DLL
+            NAMES "${dll_name}"
+            PATHS "${SCREEN_RECORDER_FFMPEG_ROOT}/bin"
+            NO_DEFAULT_PATH REQUIRED)
+        add_library(sr_ffmpeg_${component} SHARED IMPORTED GLOBAL)
+        set_target_properties(sr_ffmpeg_${component} PROPERTIES
+            IMPORTED_IMPLIB "${SR_FFMPEG_${component}_IMPLIB}"
+            IMPORTED_LOCATION "${SR_FFMPEG_${component}_DLL}"
+            INTERFACE_INCLUDE_DIRECTORIES "${SR_FFMPEG_INCLUDE_DIR}")
+    endfunction()
+
+    sr_import_ffmpeg_component(avutil avutil-61.dll)
+    sr_import_ffmpeg_component(swresample swresample-7.dll)
+    sr_import_ffmpeg_component(avcodec avcodec-63.dll)
+    sr_import_ffmpeg_component(avformat avformat-63.dll)
+
+    # PE import inspection of the pinned build showed this transitive graph:
+    # avformat -> avcodec,avutil; avcodec -> avutil,swresample;
+    # swresample -> avutil. avfilter, avdevice and swscale are not required.
+    target_link_libraries(sr_ffmpeg_avcodec INTERFACE
+        sr_ffmpeg_avutil sr_ffmpeg_swresample)
+    target_link_libraries(sr_ffmpeg_avformat INTERFACE
+        sr_ffmpeg_avcodec sr_ffmpeg_avutil)
+    add_library(sr_ffmpeg_streaming INTERFACE)
+    target_link_libraries(sr_ffmpeg_streaming INTERFACE sr_ffmpeg_avformat)
+
+    add_executable(ffmpeg_sdk_abi_smoke tests/manual/ffmpeg_sdk_abi_smoke.cpp)
+    target_link_libraries(ffmpeg_sdk_abi_smoke PRIVATE sr_ffmpeg_streaming)
+    add_custom_command(TARGET ffmpeg_sdk_abi_smoke POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            $<TARGET_RUNTIME_DLLS:ffmpeg_sdk_abi_smoke>
+            $<TARGET_FILE_DIR:ffmpeg_sdk_abi_smoke>
+        COMMAND_EXPAND_LISTS
+        VERBATIM)
+    add_test(NAME FfmpegSdkAbiSmoke COMMAND ffmpeg_sdk_abi_smoke)
+endif()
+
 add_subdirectory(tests)
 find_program(POWERSHELL_CORE_EXECUTABLE NAMES pwsh pwsh.exe)
 if(POWERSHELL_CORE_EXECUTABLE)
