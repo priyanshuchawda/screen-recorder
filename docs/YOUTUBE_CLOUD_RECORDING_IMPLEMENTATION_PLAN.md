@@ -1,8 +1,8 @@
 # YouTube Cloud Recording and Local Transcription
 
-Status: M0 audit complete; M1 packet-contract and lifecycle-state foundations
-implemented and validated; pinned FFmpeg SDK inspected and optionally linked
-for ABI smoke. No production recording path has been changed.
+Status: M0 audit complete; packet/lifecycle contracts and an optional
+worker-backed FFmpeg FLV sink are implemented and validated with synthetic
+Quick Sync packets. Production recording path remains unchanged.
 
 This document records the repository audit and implementation decisions for
 GitHub issue #175. It is intentionally explicit about work that remains
@@ -19,9 +19,9 @@ unverified. The target is Windows x64; Fedora is outside this feature scope.
 - `MuxWriter` accepts interleaved PCM/float PCM audio and asks the Media
   Foundation Sink Writer to encode AAC internally. The recorder does not
   currently publish encoded AAC packets to a second sink.
-- There is no YouTube API, OAuth, RTMP(S), FFmpeg library or Python-worker
-  integration in the application. FFmpeg is used by development verification
-  tools only.
+- There is no YouTube API, OAuth or Python-worker integration in the
+  application. The optional FFmpeg sink is a separate prototype and is not
+  linked into the production app or recorder core.
 - The existing test project discovers unit sources with CMake globbing.
 - The validated inference environment is
   `C:\Tools\python-stack\environments\inference\.venv\Scripts\python.exe`;
@@ -84,8 +84,9 @@ unverified. The target is Windows x64; Fedora is outside this feature scope.
   build dependencies, local inference environment and official API behavior.
 - [x] M1: Capture Debug/Release baseline results on the exact starting commit;
   add packet and sink interfaces/tests without changing the production path.
-- [ ] M2: Prove a minimal RTMPS + FLV H.264/AAC prototype with a bounded local
-  test endpoint; document dependency and license configuration.
+- [ ] M2 (in progress): Validate the opt-in FFmpeg sink, FLV packet passthrough,
+  and RTMPS/TLS behavior. Local RTMPS receiver and successful network publish
+  remain open.
 - [ ] M3: Add encoded audio output and bounded local/cloud fan-out while keeping
   the current local recording behavior as the default.
 - [ ] M4: Add OAuth credential storage and YouTube broadcast orchestration;
@@ -127,6 +128,25 @@ checkout. It is not committed; no global PATH or FFmpeg installation changed.
 - The ABI smoke linked to the pinned MSVC import libraries, loaded the four
   copied DLLs and reported the expected majors: avformat 63, avcodec 63,
   avutil 61, swresample 7.
+- `FfmpegFlvSink` is an optional worker-backed sink with a 64 MiB default
+  bounded queue, a 2,048-packet ceiling, and a 20-second transport-open
+  deadline. The byte budget includes queued plus one in-flight packet, and the
+  packet ceiling also counts that in-flight packet. Submit returns Accepted,
+  Backpressure or Failed; mux/network writes run on the worker. It currently
+  accepts only H.264 AVCC with an AVCDecoderConfigurationRecord and raw AAC-LC
+  with AudioSpecificConfig. It does not yet convert Annex-B H.264 or ADTS AAC,
+  nor extract either format from the recorder's Media Foundation outputs. The
+  worker currently copies each compressed packet once into FFmpeg's packet
+  buffer. The first video packet must be a keyframe.
+- A manual packet-passthrough probe used FFmpeg `h264_qsv` on Intel Iris Xe
+  (device `8086:46a8`) and `aac_mf` to produce a four-second 640x360/30 FPS
+  H.264 + 48 kHz AAC MP4. The sink remuxed 120 H.264 and 188 AAC access units
+  into FLV without decoding or re-encoding. FFprobe counted 120 H.264 frames,
+  reported 30/1 frame rate and 4.010-second duration; the output decoded fully
+  with the pinned FFmpeg build. This validates the local FLV packet/timestamp
+  path for the synthetic input format, not a ScreenRecorder capture or YouTube
+  upload. The four FFmpeg-only unit tests and the manual remux/decode probe
+  passed in both Debug and Release configurations.
 - A pinned-SDK RTMPS probe to YouTube's public ingest hostname reached TLS,
   completed the RTMP handshake and received the server version and window
   acknowledgement. Publishing then failed as expected because no stream key
@@ -166,13 +186,16 @@ only; no UI, worker or network side effects are connected yet.
 - Existing warnings surfaced in bounded-queue alignment and unrelated test
   conversion/unused-variable code; no warning was reported in the new packet
   contract or its tests.
-- The packet/sink interfaces are currently a tested contract only. They are
-  not connected to `SessionController`, the Media Foundation encoder, or
-  `MuxWriter`; no RTMPS, OAuth, UI, audio retention, transcription, caption
-  upload, hardware or live-channel validation has occurred.
+- The encoded-packet contract and optional FFmpeg sink are not connected to
+  `SessionController`, the Media Foundation encoder, or `MuxWriter`. No
+  successful RTMPS media publish, OAuth, UI, audio retention, transcription,
+  caption upload, app-path hardware or authorized live-channel validation has
+  occurred.
 - After adding the optional FFmpeg target and workflow-state tests, full CTest
-  passed 542/542 Debug and 542/542 Release. The separate SDK ABI smoke passed
-  1/1. These results do not imply that the unconnected application can stream.
+  passed 542/542 Debug and 542/542 Release. The FFmpeg-enabled ABI/sink test
+  group passed 4/4 in each configuration; the separate hardware packet-remux
+  probe also passed in Debug and Release. These results do not imply that the
+  unconnected application can stream.
 - A local tool inventory found FFmpeg `9.1-full_build-www.gyan.dev`; its build
   configuration includes `--enable-gpl` and static linking, and it exposes
   RTMPS, FLV, H.264 Quick Sync and Media Foundation AAC encoders. It is a

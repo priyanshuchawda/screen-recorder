@@ -14,6 +14,7 @@ FetchContent_MakeAvailable(googletest)
 # Collect all unit test sources
 file(GLOB_RECURSE UNIT_TEST_SRC CONFIGURE_DEPENDS unit/*.cpp)
 list(FILTER UNIT_TEST_SRC EXCLUDE REGEX ".*/test_pipeline_wake_probe\\.cpp$")
+list(FILTER UNIT_TEST_SRC EXCLUDE REGEX ".*/test_ffmpeg_flv_sink\\.cpp$")
 
 if(UNIT_TEST_SRC)
     add_executable(unit_tests ${UNIT_TEST_SRC})
@@ -57,4 +58,16 @@ if(INTEGRATION_TEST_SRC)
     )
     include(GoogleTest)
     gtest_discover_tests(integration_tests DISCOVERY_TIMEOUT 30)
+endif()
+
+if(SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING)
+    add_executable(ffmpeg_sink_tests unit/test_ffmpeg_flv_sink.cpp)
+    target_include_directories(ffmpeg_sink_tests PRIVATE ${CMAKE_SOURCE_DIR}/src)
+    target_link_libraries(ffmpeg_sink_tests PRIVATE
+        GTest::gtest_main
+        sr_ffmpeg_streaming
+    )
+    sr_copy_ffmpeg_runtime(ffmpeg_sink_tests)
+    include(GoogleTest)
+    gtest_discover_tests(ffmpeg_sink_tests DISCOVERY_TIMEOUT 30)
 endif()

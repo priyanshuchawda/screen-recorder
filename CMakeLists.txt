@@ -329,18 +329,28 @@ if(SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING)
         sr_ffmpeg_avutil sr_ffmpeg_swresample)
     target_link_libraries(sr_ffmpeg_avformat INTERFACE
         sr_ffmpeg_avcodec sr_ffmpeg_avutil)
-    add_library(sr_ffmpeg_streaming INTERFACE)
-    target_link_libraries(sr_ffmpeg_streaming INTERFACE sr_ffmpeg_avformat)
+    add_library(sr_ffmpeg_streaming STATIC src/streaming/ffmpeg_flv_sink.cpp)
+    target_include_directories(sr_ffmpeg_streaming PUBLIC ${CMAKE_SOURCE_DIR}/src)
+    target_link_libraries(sr_ffmpeg_streaming PUBLIC sr_ffmpeg_avformat)
+
+    function(sr_copy_ffmpeg_runtime target_name)
+        add_custom_command(TARGET ${target_name} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                $<TARGET_RUNTIME_DLLS:${target_name}>
+                $<TARGET_FILE_DIR:${target_name}>
+            COMMAND_EXPAND_LISTS
+            VERBATIM)
+    endfunction()
 
     add_executable(ffmpeg_sdk_abi_smoke tests/manual/ffmpeg_sdk_abi_smoke.cpp)
     target_link_libraries(ffmpeg_sdk_abi_smoke PRIVATE sr_ffmpeg_streaming)
-    add_custom_command(TARGET ffmpeg_sdk_abi_smoke POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            $<TARGET_RUNTIME_DLLS:ffmpeg_sdk_abi_smoke>
-            $<TARGET_FILE_DIR:ffmpeg_sdk_abi_smoke>
-        COMMAND_EXPAND_LISTS
-        VERBATIM)
+    sr_copy_ffmpeg_runtime(ffmpeg_sdk_abi_smoke)
     add_test(NAME FfmpegSdkAbiSmoke COMMAND ffmpeg_sdk_abi_smoke)
+
+    add_executable(ffmpeg_packet_passthrough_probe
+        tests/manual/ffmpeg_packet_passthrough_probe.cpp)
+    target_link_libraries(ffmpeg_packet_passthrough_probe PRIVATE sr_ffmpeg_streaming)
+    sr_copy_ffmpeg_runtime(ffmpeg_packet_passthrough_probe)
 endif()
 
 add_subdirectory(tests)
