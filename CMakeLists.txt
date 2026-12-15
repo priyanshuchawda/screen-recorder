@@ -3,6 +3,10 @@ project(ScreenRecorder VERSION 0.3.18 LANGUAGES CXX)
 
 option(SCREEN_RECORDER_ENABLE_D2D_UI_PILOT
     "Enable the isolated Direct2D/DirectWrite status-pill smoke experiment" OFF)
+option(SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
+    "Enable the optional FFmpeg 9.1 streaming SDK integration and ABI smoke target" OFF)
+set(SCREEN_RECORDER_FFMPEG_ROOT "" CACHE PATH
+    "Root of the pinned FFmpeg 9.1 LGPL shared SDK (contains include, lib, and bin)")
 
 if(MSVC AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 19.52)
     message(FATAL_ERROR
@@ -69,6 +73,7 @@ set(WIN_LIBS
     mf
     wmcodecdspuuid
     ole32
+    oleaut32
     windowsapp
     Shlwapi
     shell32
@@ -117,6 +122,7 @@ set(SCREEN_RECORDER_CORE_SOURCES
     ${SYNC_SRC}
     ${STORAGE_SRC}
     ${UTIL_SRC}
+    src/streaming/audio_retention_buffer.cpp
 )
 
 add_library(screen_recorder_core STATIC ${SCREEN_RECORDER_CORE_SOURCES})
@@ -205,6 +211,71 @@ target_include_directories(d3d11_conversion_timing_probe PRIVATE
     ${CMAKE_SOURCE_DIR}/src ${SCREEN_RECORDER_GENERATED_DIR})
 target_link_libraries(d3d11_conversion_timing_probe PRIVATE screen_recorder_core)
 
+# Local-only GPU-resident baseline: real Windows Graphics Capture NV12
+# surfaces are passed directly into the production Media Foundation encoder.
+# It writes no media file and never initializes network streaming.
+add_executable(gpu_resident_capture_mf_probe EXCLUDE_FROM_ALL
+    tools/experimental/gpu_resident_capture_mf_probe.cpp
+)
+add_dependencies(gpu_resident_capture_mf_probe refresh_build_info)
+target_include_directories(gpu_resident_capture_mf_probe PRIVATE
+    ${CMAKE_SOURCE_DIR}/src ${SCREEN_RECORDER_GENERATED_DIR})
+target_compile_definitions(gpu_resident_capture_mf_probe PRIVATE
+    WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
+target_link_libraries(gpu_resident_capture_mf_probe PRIVATE screen_recorder_core d3d12)
+
+# Isolated end-to-end WGC -> shareable D3D11 NV12 -> native D3D12 H.264 path.
+# This opt-in probe does not alter the production Media Foundation backend.
+set(D3D12_NATIVE_H264_UPSTREAM "${CMAKE_SOURCE_DIR}/tools/experimental/d3d12_native_reference/upstream")
+add_executable(wgc_native_d3d12_probe EXCLUDE_FROM_ALL
+    tools/experimental/wgc_native_d3d12_probe.cpp
+    ${D3D12_NATIVE_H264_UPSTREAM}/private/EncoderH264.cpp
+    ${D3D12_NATIVE_H264_UPSTREAM}/private/EncoderH264DX12.cpp
+    ${D3D12_NATIVE_H264_UPSTREAM}/private/GalliumHelpers.cpp
+    ${D3D12_NATIVE_H264_UPSTREAM}/private/InputFrameResources.cpp
+    ${D3D12_NATIVE_H264_UPSTREAM}/private/ReferenceFramesManager.cpp
+    ${D3D12_NATIVE_H264_UPSTREAM}/private/Utils.cpp
+    ${D3D12_NATIVE_H264_UPSTREAM}/thirdparty/gallium/d3d12_video_encoder_bitstream.cpp
+    ${D3D12_NATIVE_H264_UPSTREAM}/thirdparty/gallium/d3d12_video_encoder_bitstream_builder_h264.cpp
+    ${D3D12_NATIVE_H264_UPSTREAM}/thirdparty/gallium/d3d12_video_encoder_nalu_writer_h264.cpp
+)
+add_dependencies(wgc_native_d3d12_probe refresh_build_info)
+target_include_directories(wgc_native_d3d12_probe PRIVATE
+    ${CMAKE_SOURCE_DIR}/src
+    ${SCREEN_RECORDER_GENERATED_DIR}
+    ${D3D12_NATIVE_H264_UPSTREAM}
+    ${D3D12_NATIVE_H264_UPSTREAM}/private
+    ${D3D12_NATIVE_H264_UPSTREAM}/thirdparty
+)
+target_compile_definitions(wgc_native_d3d12_probe PRIVATE
+    NOMINMAX UNICODE _UNICODE)
+target_compile_features(wgc_native_d3d12_probe PRIVATE cxx_std_23)
+target_link_libraries(wgc_native_d3d12_probe PRIVATE screen_recorder_core d3d12 dxgi dxguid)
+
+# Driver capability inventory for native D3D12 video encoding. This only
+# queries support; it does not allocate encode resources or affect production.
+add_executable(d3d12_video_encoder_capability_probe EXCLUDE_FROM_ALL
+    tools/experimental/d3d12_video_encoder_capability_probe.cpp
+)
+add_dependencies(d3d12_video_encoder_capability_probe refresh_build_info)
+target_include_directories(d3d12_video_encoder_capability_probe PRIVATE
+    ${CMAKE_SOURCE_DIR}/src ${SCREEN_RECORDER_GENERATED_DIR})
+target_compile_definitions(d3d12_video_encoder_capability_probe PRIVATE
+    WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
+target_link_libraries(d3d12_video_encoder_capability_probe PRIVATE screen_recorder_core d3d12)
+
+# Feasibility-only import test for a D3D11 NV12 texture shared with D3D12.
+# It allocates one throwaway texture and performs no readback or encoding.
+add_executable(d3d11_d3d12_shared_texture_probe EXCLUDE_FROM_ALL
+    tools/experimental/d3d11_d3d12_shared_texture_probe.cpp
+)
+add_dependencies(d3d11_d3d12_shared_texture_probe refresh_build_info)
+target_include_directories(d3d11_d3d12_shared_texture_probe PRIVATE
+    ${CMAKE_SOURCE_DIR}/src ${SCREEN_RECORDER_GENERATED_DIR})
+target_compile_definitions(d3d11_d3d12_shared_texture_probe PRIVATE
+    WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
+target_link_libraries(d3d11_d3d12_shared_texture_probe PRIVATE screen_recorder_core d3d12)
+
 # Local-only M4.2 feasibility experiment. This duplicates the core only for
 # probe diagnostics and the explicit-duration feasibility helper. The desktop
 # app now exposes adaptive submission behind a persisted opt-in; CFR remains
@@ -283,6 +354,87 @@ install(FILES
 
 # Tests
 enable_testing()
+
+# Keep FFmpeg optional so local-only builds do not need the SDK. The pinned
+# Windows LGPL shared archive supplies MSVC import libraries and runtime DLLs.
+if(SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING)
+    if(NOT SCREEN_RECORDER_FFMPEG_ROOT)
+        message(FATAL_ERROR
+            "Set SCREEN_RECORDER_FFMPEG_ROOT to the extracted FFmpeg 9.1 LGPL shared SDK")
+    endif()
+
+    set(SR_FFMPEG_INCLUDE_DIR "${SCREEN_RECORDER_FFMPEG_ROOT}/include")
+    if(NOT EXISTS "${SR_FFMPEG_INCLUDE_DIR}/libavformat/avformat.h")
+        message(FATAL_ERROR "FFmpeg headers not found under ${SR_FFMPEG_INCLUDE_DIR}")
+    endif()
+
+    function(sr_import_ffmpeg_component component dll_name)
+        find_library(SR_FFMPEG_${component}_IMPLIB
+            NAMES ${component}
+            PATHS "${SCREEN_RECORDER_FFMPEG_ROOT}/lib"
+            NO_DEFAULT_PATH REQUIRED)
+        find_file(SR_FFMPEG_${component}_DLL
+            NAMES "${dll_name}"
+            PATHS "${SCREEN_RECORDER_FFMPEG_ROOT}/bin"
+            NO_DEFAULT_PATH REQUIRED)
+        add_library(sr_ffmpeg_${component} SHARED IMPORTED GLOBAL)
+        set_target_properties(sr_ffmpeg_${component} PROPERTIES
+            IMPORTED_IMPLIB "${SR_FFMPEG_${component}_IMPLIB}"
+            IMPORTED_LOCATION "${SR_FFMPEG_${component}_DLL}"
+            INTERFACE_INCLUDE_DIRECTORIES "${SR_FFMPEG_INCLUDE_DIR}")
+    endfunction()
+
+    sr_import_ffmpeg_component(avutil avutil-61.dll)
+    sr_import_ffmpeg_component(swresample swresample-7.dll)
+    sr_import_ffmpeg_component(avcodec avcodec-63.dll)
+    sr_import_ffmpeg_component(avformat avformat-63.dll)
+
+    # PE import inspection of the pinned build showed this transitive graph:
+    # avformat -> avcodec,avutil; avcodec -> avutil,swresample;
+    # swresample -> avutil. avfilter, avdevice and swscale are not required.
+    target_link_libraries(sr_ffmpeg_avcodec INTERFACE
+        sr_ffmpeg_avutil sr_ffmpeg_swresample)
+    target_link_libraries(sr_ffmpeg_avformat INTERFACE
+        sr_ffmpeg_avcodec sr_ffmpeg_avutil)
+    add_library(sr_ffmpeg_streaming STATIC
+        src/streaming/ffmpeg_flv_sink.cpp
+        src/streaming/mf_aac_encoder.cpp
+        src/streaming/mf_h264_packetizer.cpp)
+    target_include_directories(sr_ffmpeg_streaming PUBLIC ${CMAKE_SOURCE_DIR}/src)
+    target_link_libraries(sr_ffmpeg_streaming PUBLIC
+        sr_ffmpeg_avformat mfplat mfuuid wmcodecdspuuid ole32)
+    target_link_libraries(screen_recorder_core PRIVATE sr_ffmpeg_streaming)
+    target_compile_definitions(screen_recorder_core PUBLIC
+        SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING=1)
+
+    function(sr_copy_ffmpeg_runtime target_name)
+        add_custom_command(TARGET ${target_name} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                $<TARGET_RUNTIME_DLLS:${target_name}>
+                $<TARGET_FILE_DIR:${target_name}>
+            # avcodec-63.dll imports swresample-7.dll directly. CMake's
+            # TARGET_RUNTIME_DLLS does not traverse this imported-target edge
+            # through the static streaming library on all generators.
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "$<TARGET_FILE:sr_ffmpeg_swresample>"
+                "$<TARGET_FILE_DIR:${target_name}>"
+            COMMAND_EXPAND_LISTS
+            VERBATIM)
+    endfunction()
+
+    sr_copy_ffmpeg_runtime(ScreenRecorder)
+
+    add_executable(ffmpeg_sdk_abi_smoke tests/manual/ffmpeg_sdk_abi_smoke.cpp)
+    target_link_libraries(ffmpeg_sdk_abi_smoke PRIVATE sr_ffmpeg_streaming)
+    sr_copy_ffmpeg_runtime(ffmpeg_sdk_abi_smoke)
+    add_test(NAME FfmpegSdkAbiSmoke COMMAND ffmpeg_sdk_abi_smoke)
+
+    add_executable(ffmpeg_packet_passthrough_probe
+        tests/manual/ffmpeg_packet_passthrough_probe.cpp)
+    target_link_libraries(ffmpeg_packet_passthrough_probe PRIVATE sr_ffmpeg_streaming)
+    sr_copy_ffmpeg_runtime(ffmpeg_packet_passthrough_probe)
+endif()
+
 add_subdirectory(tests)
 find_program(POWERSHELL_CORE_EXECUTABLE NAMES pwsh pwsh.exe)
 if(POWERSHELL_CORE_EXECUTABLE)

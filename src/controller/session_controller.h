@@ -18,6 +18,7 @@
 #include <memory>
 #include <string>
 #include "controller/session_machine.h"
+#include "controller/recording_destination.h"
 #include "controller/adaptive_encoder_drain_state.h"
 #include "controller/recording_outcome.h"
 #include "controller/recording_drain_policy.h"
@@ -41,6 +42,11 @@
 #include "audio/audio_engine.h"     // for AudioQueue typedef
 #include "audio/audio_mixer.h"
 #include "audio/audio_mixer_loss_policy.h"
+#ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
+#include "streaming/ffmpeg_flv_sink.h"
+#include "streaming/encoded_packet.h"
+#include "streaming/audio_retention_buffer.h"
+#endif
 
 namespace sr {
 
@@ -70,7 +76,10 @@ public:
                     WarningCallback on_warning = nullptr);
 
     // Start recording — transitions state machine Idle->Recording
-    bool start();
+    bool start(RecordingDestination destination = RecordingDestination::Local);
+    // Non-blocking request used by the UI while cloud transport startup waits
+    // for RTMPS. Startup checks the request at stage boundaries and rolls back.
+    bool request_startup_cancel() noexcept;
 
     // Stop recording — transitions Recording/Paused->Stopping->Idle
     bool stop();
@@ -128,9 +137,17 @@ public:
 
     // T037: Rich telemetry snapshot for debug overlay
     TelemetrySnapshot telemetry_snapshot() const;
+ #ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
+    AudioRetentionSnapshot retained_audio_snapshot() const {
+        return retained_stream_audio_.snapshot();
+    }
+ #endif
     PowerStateSnapshot power_state_snapshot() const { return power_state_monitor_.snapshot(); }
 
-    std::wstring output_path() const { return current_output_path_; }
+    std::wstring output_path() const {
+        return cloud_streaming_active_ ? L"YouTube cloud stream (no local video file)"
+                                       : current_output_path_;
+    }
 
 private:
     struct StageTimingSnapshot {
@@ -199,6 +216,9 @@ private:
     void diagnostics_monitor_loop();
     void rollback_startup(const wchar_t* reason);
     void apply_power_state_change();
+#ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
+    bool write_encoded_video_destination(IMFSample* sample, int64_t fallback_pts_100ns);
+#endif
 
     // Shared state
     SessionMachine  machine_;
@@ -225,6 +245,23 @@ private:
     std::unique_ptr<AudioEngine>   loopback_audio_;  // system/desktop audio
     std::unique_ptr<VideoEncoder>  encoder_;
     std::unique_ptr<MuxWriter>     muxer_;
+    bool cloud_streaming_active_ = false;
+#ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
+    std::unique_ptr<FfmpegFlvSink> streaming_sink_;
+    std::mutex streaming_startup_mutex_;
+    FfmpegFlvSink* streaming_sink_startup_target_ = nullptr;
+    EncodedTrackFormat streaming_video_format_{};
+    EncodedTrackFormat streaming_audio_format_{};
+    std::atomic<uint64_t> streaming_video_sequence_{0};
+    std::atomic<uint64_t> streaming_video_packets_{0};
+    std::atomic<uint64_t> streaming_audio_packets_{0};
+    // Retain the same AAC payload allocations submitted to RTMPS for a later
+    // local transcription job. Memory is bounded and incomplete retention is
+    // reported without interrupting a live stream.
+    AudioRetentionBuffer retained_stream_audio_{256U * 1024U * 1024U};
+#endif
+    std::atomic<bool> startup_in_progress_{false};
+    std::atomic<bool> startup_cancel_requested_{false};
     StorageManager*                storage_ = nullptr;
 
     // Queues shared between capture/audio producers and encode consumer

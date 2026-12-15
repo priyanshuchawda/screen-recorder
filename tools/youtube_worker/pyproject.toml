@@ -1,0 +1,9 @@
+[project]
+name = "screen-recorder-youtube-worker"
+version = "0.1.0"
+description = "Optional local YouTube OAuth, Live API, captions and ASR worker components"
+requires-python = ">=3.14,<3.16"
+dependencies = ["google-api-python-client>=2.201,<3", "google-auth-oauthlib>=1.5,<2"]
+
+[tool.uv]
+package = false

@@ -11,6 +11,7 @@
 #include <commctrl.h>
 #include <algorithm>
 #include <array>
+#include <filesystem>
 #include <iterator>
 #include <string>
 #include <thread>
@@ -39,7 +40,20 @@ constexpr int IDC_ADAPTIVE_HELP = 2017;
 constexpr int IDC_RESOLUTION_LABEL = 2018;
 constexpr int IDC_RESOLUTION_HELP = 2019;
 constexpr int IDC_OUTPUT_HELP = 2020;
+constexpr int IDC_COMBO_DEST = 2022;
+constexpr int IDC_BTN_YT_CONNECT = 2024;
 constexpr int IDM_RESOLUTION_FIRST = 2101;
+constexpr int IDM_DEST_LOCAL = 2110;
+constexpr int IDM_DEST_YOUTUBE = 2111;
+#ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
+constexpr int kSettingsFooterDip = 542;
+constexpr int kSettingsHeightDip = 640;
+constexpr int kSettingsFooterRuleDip = 538;
+#else
+constexpr int kSettingsFooterDip = 542;
+constexpr int kSettingsHeightDip = 640;
+constexpr int kSettingsFooterRuleDip = 538;
+#endif
 
 constexpr COLORREF kCard = RGB(19, 23, 28);
 constexpr COLORREF kCardBorder = RGB(45, 53, 63);
@@ -56,6 +70,7 @@ struct DlgState {
     HFONT title_font = nullptr;
     UINT dpi = USER_DEFAULT_SCREEN_DPI;
     uint32_t resolution_height = 480;
+    bool youtube_destination = false;
 };
 
 [[nodiscard]] int px(HWND hwnd, int dip) noexcept {
@@ -95,7 +110,7 @@ void LayoutSettings(HWND hwnd) noexcept {
     const int inner = px(hwnd, 16);
     const int card_w = std::max(px(hwnd, 300), w - m * 2);
     const int btn_h = px(hwnd, 36);
-    const int footer_y = std::max(px(hwnd, 542), h - px(hwnd, 58));
+    const int footer_y = std::max(px(hwnd, kSettingsFooterDip), h - px(hwnd, 58));
 
     auto place = [hwnd](int id, int x, int y, int width, int height) {
         if (HWND child = GetDlgItem(hwnd, id)) {
@@ -140,6 +155,13 @@ void LayoutSettings(HWND hwnd) noexcept {
           card_w - inner * 2, px(hwnd, 26));
     place(IDC_CAMERA_HELP, m + inner + px(hwnd, 26), camera_y + px(hwnd, 40),
           card_w - inner * 2 - px(hwnd, 26), px(hwnd, 20));
+
+#ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
+    place(IDC_CHK_CAMERA, m + inner, px(hwnd, 478), px(hwnd, 270), px(hwnd, 30));
+    place(IDC_COMBO_DEST, m + inner + px(hwnd, 280), px(hwnd, 476), px(hwnd, 122), px(hwnd, 34));
+    place(IDC_BTN_YT_CONNECT, m + inner + px(hwnd, 410), px(hwnd, 476),
+          px(hwnd, 150), px(hwnd, 34));
+#endif
 
     const int buttons_w = px(hwnd, 208);
     const int buttons_x = w - m - buttons_w;
@@ -232,6 +254,95 @@ std::wstring BrowseForOutputFolder(HWND parent, const std::wstring& initial) {
     }
     return result.path;
 }
+
+#ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
+bool YouTubeAccountTokenExists() {
+    wchar_t app_data[MAX_PATH]{};
+    const DWORD length = GetEnvironmentVariableW(
+        L"APPDATA", app_data, static_cast<DWORD>(std::size(app_data)));
+    if (length == 0 || length >= std::size(app_data)) return false;
+    return std::filesystem::exists(std::filesystem::path(app_data) /
+        L"ScreenRecorder" / L"YouTube" / L"oauth.dpapi");
+}
+
+bool LaunchYouTubeAccountAction(HWND owner, bool connect) {
+    if (connect) {
+        wchar_t client_file[MAX_PATH]{};
+        const DWORD client_length = GetEnvironmentVariableW(
+            L"SR_GOOGLE_OAUTH_CLIENT_FILE", client_file,
+            static_cast<DWORD>(std::size(client_file)));
+        if (client_length == 0 || client_length >= std::size(client_file) ||
+            GetFileAttributesW(client_file) == INVALID_FILE_ATTRIBUTES) {
+            MessageBoxW(owner,
+                L"Set SR_GOOGLE_OAUTH_CLIENT_FILE to your Google Desktop OAuth client JSON, then reopen Settings. The client JSON is read locally and is not copied into the repository.",
+                L"YouTube account setup", MB_ICONINFORMATION | MB_OK);
+            return false;
+        }
+    }
+    wchar_t executable[MAX_PATH]{};
+    if (!SearchPathW(nullptr, L"uv.exe", nullptr,
+                     static_cast<DWORD>(std::size(executable)), executable, nullptr)) {
+        MessageBoxW(owner, L"uv was not found on PATH. See the project documentation for the worker command.",
+                    L"YouTube account setup", MB_ICONWARNING | MB_OK);
+        return false;
+    }
+    wchar_t module_path[32768]{};
+    const DWORD module_length = GetModuleFileNameW(nullptr, module_path,
+        static_cast<DWORD>(std::size(module_path)));
+    if (module_length == 0 || module_length >= std::size(module_path)) return false;
+    auto current = std::filesystem::path(module_path).parent_path();
+    std::filesystem::path project_root;
+    for (int depth = 0; depth < 6 && !current.empty(); ++depth) {
+        if (std::filesystem::exists(current / L"tools" / L"youtube_worker" / L"__main__.py")) {
+            project_root = current;
+            break;
+        }
+        current = current.parent_path();
+    }
+    if (project_root.empty()) {
+        MessageBoxW(owner, L"The optional YouTube worker source was not found beside this development build.",
+                    L"YouTube account setup", MB_ICONWARNING | MB_OK);
+        return false;
+    }
+    wchar_t python[MAX_PATH] = L"C:\\Python314\\python.exe";
+    const DWORD python_length = GetEnvironmentVariableW(
+        L"SR_YOUTUBE_WORKER_PYTHON", python, static_cast<DWORD>(std::size(python)));
+    if (python_length >= std::size(python) ||
+        GetFileAttributesW(python) == INVALID_FILE_ATTRIBUTES) {
+        MessageBoxW(owner, L"Set SR_YOUTUBE_WORKER_PYTHON to a Python 3.14 executable with the Google API packages installed.",
+                    L"YouTube account setup", MB_ICONWARNING | MB_OK);
+        return false;
+    }
+    std::wstring command = L"\"" + std::wstring(executable) +
+        L"\" run --no-project --python \"" + python +
+        L"\" -- python -m tools.youtube_worker " + (connect ? L"connect" : L"disconnect");
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    SECURITY_ATTRIBUTES security{};
+    security.nLength = sizeof(security);
+    security.bInheritHandle = TRUE;
+    HANDLE null_device = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, &security, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (null_device == INVALID_HANDLE_VALUE) return false;
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdInput = null_device;
+    startup.hStdOutput = null_device;
+    startup.hStdError = null_device;
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(executable, command.data(), nullptr, nullptr, TRUE,
+            CREATE_NO_WINDOW, nullptr, project_root.c_str(), &startup, &process)) {
+        CloseHandle(null_device);
+        MessageBoxW(owner, L"Could not start the uv YouTube account worker.",
+                    L"YouTube account setup", MB_ICONERROR | MB_OK);
+        return false;
+    }
+    CloseHandle(null_device);
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    return true;
+}
+#endif
 
 namespace {
 
@@ -402,7 +513,8 @@ void RecreateFonts(DlgState* state, UINT dpi) noexcept {
                        IDC_BTN_OK, IDC_BTN_CANCEL, IDC_CHK_CAMERA, IDC_COMBO_RES,
                        IDC_CHK_ADAPTIVE, IDC_RESOLUTION_LABEL, IDC_RESOLUTION_HELP,
                        IDC_ADAPTIVE_HELP, IDC_CAMERA_HELP, IDC_OUTPUT_HELP,
-                       IDC_SUBTITLE}) SetChildFont(state->hwnd, id, state->ui_font);
+                       IDC_SUBTITLE, IDC_COMBO_DEST, IDC_BTN_YT_CONNECT})
+            SetChildFont(state->hwnd, id, state->ui_font);
         for (int id : {IDC_VIDEO_HEADING, IDC_OUTPUT_HEADING})
             SetChildFont(state->hwnd, id, state->heading_font);
         SetChildFont(state->hwnd, IDC_TITLE, state->title_font);
@@ -465,6 +577,14 @@ void CreateControls(HWND hwnd, DlgState* state) {
         state->settings->camera_overlay_enabled ? BST_CHECKED : BST_UNCHECKED);
     AddControl(hwnd, L"STATIC", L"You can still control the camera while recording.",
                SS_LEFT, IDC_CAMERA_HELP);
+#ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
+    state->youtube_destination = state->settings->youtube_destination;
+    AddControl(hwnd, L"BUTTON", state->youtube_destination ? L"YouTube" : L"Local",
+               BS_OWNERDRAW | WS_TABSTOP, IDC_COMBO_DEST);
+    AddControl(hwnd, L"BUTTON", YouTubeAccountTokenExists()
+                   ? L"Disconnect account" : L"Connect YouTube account",
+               BS_OWNERDRAW | WS_TABSTOP, IDC_BTN_YT_CONNECT);
+#endif
     AddControl(hwnd, L"BUTTON", L"Cancel", BS_OWNERDRAW | WS_TABSTOP, IDC_BTN_CANCEL);
     AddControl(hwnd, L"BUTTON", L"Save changes", BS_OWNERDRAW | WS_TABSTOP, IDC_BTN_OK);
 
@@ -505,7 +625,8 @@ LRESULT CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         RECT rule{m, px(hwnd, 78), client.right - m, px(hwnd, 79)};
         HBRUSH rule_brush = CreateSolidBrush(ui::kBorder);
         FillRect(dc, &rule, rule_brush);
-        RECT footer{m, px(hwnd, 538), client.right - m, px(hwnd, 539)};
+        RECT footer{m, px(hwnd, kSettingsFooterRuleDip), client.right - m,
+                    px(hwnd, kSettingsFooterRuleDip + 1)};
         FillRect(dc, &footer, rule_brush);
         DeleteObject(rule_brush);
         EndPaint(hwnd, &ps);
@@ -572,6 +693,16 @@ LRESULT CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (!selected.empty()) SetDlgItemTextW(hwnd, IDC_EDIT_DIR, selected.c_str());
             return 0;
         }
+#ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
+        case IDC_BTN_YT_CONNECT:
+            if (LaunchYouTubeAccountAction(hwnd, !YouTubeAccountTokenExists())) {
+                SetDlgItemTextW(hwnd, IDC_CAMERA_HELP,
+                    YouTubeAccountTokenExists()
+                      ? L"Disconnect request started. Reopen Settings to refresh account status."
+                      : L"Google sign-in opened in your browser. Finish the flow there to connect.");
+            }
+            return 0;
+#endif
         case IDC_BTN_OK: {
             if (state && state->settings) {
                 state->settings->fps = IsDlgButtonChecked(hwnd, IDC_RADIO_60) == BST_CHECKED
@@ -586,6 +717,7 @@ LRESULT CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     IsDlgButtonChecked(hwnd, IDC_CHK_CAMERA) == BST_CHECKED;
                 state->settings->adaptive_recording_enabled =
                     IsDlgButtonChecked(hwnd, IDC_CHK_ADAPTIVE) == BST_CHECKED;
+                state->settings->youtube_destination = state->youtube_destination;
                 state->ok = true;
             }
             DestroyWindow(hwnd);
@@ -640,6 +772,34 @@ LRESULT CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
+        case IDC_COMBO_DEST: {
+            if (!state) return 0;
+            HMENU menu = CreatePopupMenu();
+            if (!menu) return 0;
+            const HBRUSH menu_background = ui::set_dark_menu_background(menu);
+            ui::MenuItemData local{L"Local"};
+            ui::MenuItemData youtube{L"YouTube  ·  Cloud only"};
+            AppendMenuW(menu, MF_OWNERDRAW | (!state->youtube_destination ? MF_CHECKED : 0),
+                        IDM_DEST_LOCAL, reinterpret_cast<LPCWSTR>(&local));
+            AppendMenuW(menu, MF_OWNERDRAW | (state->youtube_destination ? MF_CHECKED : 0),
+                        IDM_DEST_YOUTUBE, reinterpret_cast<LPCWSTR>(&youtube));
+            RECT button{};
+            UINT selected = 0;
+            if (GetWindowRect(GetDlgItem(hwnd, IDC_COMBO_DEST), &button)) {
+                selected = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN |
+                    TPM_TOPALIGN | TPM_RIGHTBUTTON, button.left, button.bottom,
+                    0, hwnd, nullptr);
+            }
+            DestroyMenu(menu);
+            if (menu_background) DeleteObject(menu_background);
+            if (selected == IDM_DEST_LOCAL || selected == IDM_DEST_YOUTUBE) {
+                state->youtube_destination = selected == IDM_DEST_YOUTUBE;
+                SetWindowTextW(GetDlgItem(hwnd, IDC_COMBO_DEST),
+                    state->youtube_destination ? L"YouTube" : L"Local");
+                InvalidateRect(GetDlgItem(hwnd, IDC_COMBO_DEST), nullptr, TRUE);
+            }
+            return 0;
+        }
         }
         break;
     case WM_CLOSE:
@@ -680,7 +840,7 @@ bool ShowSettingsDialog(HWND parent, AppSettings& settings) {
     const UINT dpi = parent ? GetDpiForWindow(parent) : GetDpiForSystem();
     const int scale = static_cast<int>(dpi ? dpi : USER_DEFAULT_SCREEN_DPI);
     const int dlg_w = MulDiv(640, scale, USER_DEFAULT_SCREEN_DPI);
-    const int dlg_h = MulDiv(640, scale, USER_DEFAULT_SCREEN_DPI);
+    const int dlg_h = MulDiv(kSettingsHeightDip, scale, USER_DEFAULT_SCREEN_DPI);
     RECT work_area{};
     const HMONITOR monitor = MonitorFromWindow(parent, MONITOR_DEFAULTTONEAREST);
     MONITORINFO monitor_info{};

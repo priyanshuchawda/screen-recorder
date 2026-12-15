@@ -16,6 +16,8 @@
 #include <iterator>
 #include <new>
 #include <thread>
+#include <atomic>
+#include <system_error>
 #include "utils/logging.h"
 #include "utils/qpc_clock.h"
 #include "storage/storage_manager.h"
@@ -79,6 +81,7 @@ static constexpr int kDiagnosticsTileCount = 6;
 #define WM_SR_STOP_COMPLETE (WM_USER + 3)
 #define WM_SR_STOP_REQUEST (WM_USER + 4)
 #define WM_SR_WARNING (WM_USER + 5)
+#define WM_SR_START_COMPLETE (WM_USER + 6)
 
 // Global state
 static sr::AppSettings       g_settings;
@@ -87,6 +90,13 @@ static sr::SessionController g_controller;
 static sr::CameraOverlay     g_camera_overlay;
 static sr::StopFlow          g_stop_flow;
 static std::thread           g_stop_thread;
+static std::thread           g_startup_thread;
+static bool                  g_startup_pending = false;
+static bool                  g_startup_close_pending = false;
+static bool                  g_startup_cancel_requested = false;
+static bool                  g_startup_worker_exception = false;
+static std::atomic<bool>     g_startup_result_ready{false};
+static std::atomic<bool>     g_startup_result{false};
 
 static HWND g_hwnd          = nullptr;
 static HWND g_btn_start     = nullptr;
@@ -479,19 +489,29 @@ void UpdateUI()
         case sr::SessionState::Paused:    SetWindowTextIfChanged(g_lbl_status, L"Paused");    break;
         case sr::SessionState::Stopping:  SetWindowTextIfChanged(g_lbl_status, L"Stopping");  break;
     }
+    if (g_startup_pending) {
+        SetWindowTextIfChanged(g_lbl_status,
+            g_startup_cancel_requested ? L"Cancelling start…" : L"Connecting…");
+    }
     if (g_camera_shutdown_pending) SetWindowTextIfChanged(g_lbl_status, L"Closing camera…");
 
     bool can_start = (state == sr::SessionState::Idle) && !stop_in_progress &&
                      !g_camera_shutdown_pending;
-    bool can_stop  = (state == sr::SessionState::Recording || state == sr::SessionState::Paused) &&
-                     !stop_in_progress;
+    bool can_stop  = ((state == sr::SessionState::Recording || state == sr::SessionState::Paused) &&
+                      !stop_in_progress) || g_startup_pending;
+    const bool can_control_recording = can_stop && !g_startup_pending;
 
     EnableWindowIfChanged(g_btn_start, can_start);
     EnableWindowIfChanged(g_btn_stop, can_stop);
-    EnableWindowIfChanged(g_btn_pause, can_stop);
-    EnableWindowIfChanged(g_btn_mute, can_stop);
-    EnableWindowIfChanged(g_btn_camera, !g_camera_shutdown_pending);
-    if (g_btn_settings) EnableWindowIfChanged(g_btn_settings, !g_camera_shutdown_pending);
+    SetWindowTextIfChanged(g_btn_stop,
+        g_startup_pending
+            ? (g_startup_cancel_requested ? L"Cancelling…" : L"Cancel start")
+            : L"Stop");
+    EnableWindowIfChanged(g_btn_pause, can_control_recording);
+    EnableWindowIfChanged(g_btn_mute, can_control_recording);
+    EnableWindowIfChanged(g_btn_camera, !g_camera_shutdown_pending && !g_startup_pending);
+    if (g_btn_settings) EnableWindowIfChanged(g_btn_settings,
+        !g_camera_shutdown_pending && !g_startup_pending);
     SetWindowTextIfChanged(g_btn_camera,
         g_camera_overlay.is_visible() && g_camera_overlay.capture_failed()
             ? L"Retry camera access"
@@ -1080,6 +1100,45 @@ static void DrawStatusPill(HDC hdc, const RECT& bounds, sr::SessionState state,
 }
 
 // ----------------------------------------------------------------------------
+static void CompleteCloudStartup(HWND hwnd)
+{
+    if (!g_startup_pending ||
+        !g_startup_result_ready.exchange(false, std::memory_order_acq_rel)) return;
+    if (g_startup_thread.joinable()) g_startup_thread.join();
+    const bool started = g_startup_result.load(std::memory_order_acquire);
+    const bool cancel_requested = g_startup_cancel_requested;
+    const bool close_after = g_startup_close_pending;
+    g_startup_pending = false;
+    g_startup_cancel_requested = false;
+    g_startup_close_pending = false;
+
+    if (started) {
+        RemoveTooltipFor(g_lbl_status);
+        RemoveTooltipFor(g_lbl_path);
+        g_saved_warning_message.clear();
+        g_saved_diagnostics_path.clear();
+        g_status_tooltip_text.clear();
+        g_path_tooltip_text.clear();
+        g_record_start_ms = static_cast<int64_t>(sr::QPCClock::instance().now_ms());
+        g_paused_total_ms = 0;
+        SR_LOG_INFO(L"YouTube recording startup completed");
+    }
+    if (started && cancel_requested) {
+        BeginStopAsync(hwnd, close_after);
+        return;
+    }
+    if (g_startup_worker_exception && !close_after) {
+        MessageBoxW(hwnd, L"YouTube startup failed unexpectedly. See the application log for details.",
+                    L"YouTube destination", MB_ICONERROR | MB_OK);
+    }
+    g_startup_worker_exception = false;
+    if (close_after) {
+        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        return;
+    }
+    UpdateUI();
+}
+
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
     switch (msg) {
@@ -1370,6 +1429,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
     case WM_TIMER:
         if (wParam == ID_TIMER_UPDATE) {
+            if (g_startup_pending && g_startup_result_ready.load(std::memory_order_acquire))
+                CompleteCloudStartup(hwnd);
             UpdateUI();
             const auto state = g_controller.state();
             const bool active = state != sr::SessionState::Idle || g_stop_flow.stop_in_progress();
@@ -1428,9 +1489,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
     case WM_SR_STATUS: {
         auto* s = reinterpret_cast<wchar_t*>(lParam);
-        if (s) { SetWindowTextW(g_lbl_status, s); delete[] s; }
+        if (s) {
+            if (!g_startup_pending) SetWindowTextW(g_lbl_status, s);
+            delete[] s;
+        }
         break;
     }
+    case WM_SR_START_COMPLETE:
+        CompleteCloudStartup(hwnd);
+        return 0;
     case WM_SR_ERROR: {
         auto* s = reinterpret_cast<wchar_t*>(lParam);
         if (s) {
@@ -1567,7 +1634,78 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             break;
 
         case ID_BTN_START:
-            if (g_controller.start()) {
+        {
+            if (g_startup_pending || g_startup_thread.joinable()) break;
+#ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
+            if (g_settings.youtube_destination) {
+                wchar_t configured_url[2]{};
+                const DWORD configured_url_length = GetEnvironmentVariableW(
+                    L"SR_YOUTUBE_RTMPS_URL", configured_url,
+                    static_cast<DWORD>(std::size(configured_url)));
+                if (configured_url_length == 0) {
+                    MessageBoxW(hwnd,
+                        L"YouTube cloud recording is selected. For the current manual prototype, run scripts\\manual\\run_youtube_cloud_test.ps1 first. Automatic account and broadcast setup is still being integrated.",
+                        L"YouTube destination", MB_ICONINFORMATION | MB_OK);
+                    break;
+                }
+            }
+#endif
+            const auto selected_destination =
+#ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
+                g_settings.youtube_destination ? sr::RecordingDestination::YouTube
+                                               : sr::RecordingDestination::Local;
+#else
+                sr::RecordingDestination::Local;
+#endif
+            if (selected_destination == sr::RecordingDestination::YouTube) {
+                g_startup_pending = true;
+                g_startup_close_pending = false;
+                g_startup_cancel_requested = false;
+                g_startup_worker_exception = false;
+                g_startup_result_ready.store(false, std::memory_order_release);
+                g_startup_result.store(false, std::memory_order_release);
+                UpdateUI();
+                try {
+                    g_startup_thread = std::thread([hwnd] {
+                        bool started = false;
+                        try {
+                            started = g_controller.start(sr::RecordingDestination::YouTube);
+                        } catch (const std::exception& error) {
+                            g_startup_worker_exception = true;
+                            SR_LOG_ERROR(L"YouTube startup worker failed: %S", error.what());
+                        } catch (...) {
+                            g_startup_worker_exception = true;
+                            SR_LOG_ERROR(L"YouTube startup worker failed with an unknown exception");
+                        }
+                        g_startup_result.store(started, std::memory_order_release);
+                        g_startup_result_ready.store(true, std::memory_order_release);
+                        if (!PostMessageW(hwnd, WM_SR_START_COMPLETE, 0, 0)) {
+                            SR_LOG_WARN(L"Cloud-start completion message was not queued; UI timer will collect the result.");
+                        }
+                    });
+                } catch (const std::system_error& error) {
+                    g_startup_pending = false;
+                    g_startup_result_ready.store(false, std::memory_order_release);
+                    SR_LOG_ERROR(L"Could not create cloud startup worker: %S", error.what());
+                    MessageBoxW(hwnd, L"Could not start the YouTube connection worker.",
+                                L"YouTube destination", MB_ICONERROR | MB_OK);
+                    UpdateUI();
+                }
+                break;
+            }
+            bool local_started = false;
+            try {
+                local_started = g_controller.start(selected_destination);
+            } catch (const std::exception& error) {
+                SR_LOG_ERROR(L"Recording startup failed with an exception: %S", error.what());
+                MessageBoxW(hwnd, L"Recording startup failed unexpectedly. See the application log for details.",
+                            L"Screen Recorder", MB_ICONERROR | MB_OK);
+            } catch (...) {
+                SR_LOG_ERROR(L"Recording startup failed with an unknown exception");
+                MessageBoxW(hwnd, L"Recording startup failed unexpectedly. See the application log for details.",
+                            L"Screen Recorder", MB_ICONERROR | MB_OK);
+            }
+            if (local_started) {
                 RemoveTooltipFor(g_lbl_status);
                 RemoveTooltipFor(g_lbl_path);
                 g_saved_warning_message.clear();
@@ -1580,8 +1718,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             }
             UpdateUI();
             break;
+        }
 
         case ID_BTN_STOP:
+            if (g_startup_pending) {
+                if (!g_startup_cancel_requested) {
+                    g_startup_cancel_requested = true;
+                    (void)g_controller.request_startup_cancel();
+                }
+                UpdateUI();
+                break;
+            }
             BeginStopAsync(hwnd, false);
             break;
 
@@ -1699,6 +1846,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         break;
 
     case WM_CLOSE:
+        if (g_startup_pending) {
+            g_startup_close_pending = true;
+            if (!g_startup_cancel_requested) {
+                g_startup_cancel_requested = true;
+                (void)g_controller.request_startup_cancel();
+            }
+            UpdateUI();
+            return 0;
+        }
         if (!g_controller.state_is_idle() || g_stop_flow.stop_in_progress()) {
             BeginStopAsync(hwnd, true);
             return 0;
@@ -1714,6 +1870,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     case WM_DESTROY:
         KillTimer(hwnd, ID_TIMER_UPDATE);
         JoinStopThreadIfFinished();
+        if (g_startup_thread.joinable()) {
+            (void)g_controller.request_startup_cancel();
+            g_startup_thread.join();
+        }
         if (!g_controller.state_is_idle()) g_controller.stop();
         if (g_font_ui) {
             DeleteObject(g_font_ui);

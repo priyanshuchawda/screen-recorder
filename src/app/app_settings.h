@@ -28,6 +28,10 @@ struct AppSettings {
     bool camera_overlay_enabled = false;
     // Experimental adaptive cadence is opt-in; fixed FPS remains the default.
     bool adaptive_recording_enabled = false;
+    // Opt-in cloud destination preference. The existing manual RTMPS launcher
+    // remains the active streaming credential path while API integration is
+    // developed separately.
+    bool youtube_destination = false;
 
     bool is_high_quality() const noexcept { return resolution_height >= 720; }
 
@@ -63,6 +67,8 @@ struct AppSettings {
             L"Camera", L"overlay_enabled", 0, ini.c_str()) != 0;
         adaptive_recording_enabled = GetPrivateProfileIntW(
             L"Video", L"adaptive_recording", 0, ini.c_str()) != 0;
+        youtube_destination = GetPrivateProfileIntW(
+            L"Recording", L"youtube_destination", 0, ini.c_str()) != 0;
 
         SR_LOG_INFO(L"Settings loaded: fps=%u, resolution=%up, bitrate=%u, output_dir=%s, camera_overlay=%s",
                     fps, resolution_height, bitrate_bps,
@@ -92,6 +98,8 @@ struct AppSettings {
                                    camera_overlay_enabled ? L"1" : L"0", ini.c_str());
         WritePrivateProfileStringW(L"Video", L"adaptive_recording",
                                    adaptive_recording_enabled ? L"1" : L"0", ini.c_str());
+        WritePrivateProfileStringW(L"Recording", L"youtube_destination",
+                                   youtube_destination ? L"1" : L"0", ini.c_str());
 
         SR_LOG_INFO(L"Settings saved: fps=%u, resolution=%up, output_dir=%s, camera_overlay=%s",
                     fps, resolution_height,

@@ -1,6 +1,7 @@
 #pragma once
 // video_encoder.h — Media Foundation H.264 hardware encoder with 3-step fallback chain
-// T013: CBR, 2s GOP, low-latency, no B-frames. Baseline/Main profile.
+// CBR, low-latency, no B-frames. Local default GOP is ~1s; cloud callers may
+// request a streaming-specific GOP without changing local recording behavior.
 // Fallback chain: HW MFT -> SW MFT (same res) -> 720p30 SW
 
 #include <windows.h>
@@ -10,6 +11,7 @@
 #include <mftransform.h>
 #include <wrl/client.h>
 #include <atomic>
+#include <cstddef>
 #include <deque>
 #include <memory>
 #include <cstdint>
@@ -31,6 +33,11 @@ enum class EncoderMode {
     HardwareMFT,        // Intel Quick Sync or other HW MFT
     SoftwareMFT,        // SW MFT, original resolution
     SoftwareMFT720p,    // SW MFT, 720p30 degraded fallback
+};
+
+struct VideoEncoderInitOptions {
+    bool require_hardware = false;
+    uint32_t gop_frames = 0; // 0 keeps the normal profile default.
 };
 
 class VideoEncoder {
@@ -76,7 +83,8 @@ public:
     // Initialize with an EncoderProfile and an optional DXGI device manager for HW path.
     // If dxgi_mgr is null, skips HW encoder attempt.
     bool initialize(const EncoderProfile& profile, IMFDXGIDeviceManager* dxgi_mgr,
-                    ID3D11Device* d3d_device, ID3D11DeviceContext* d3d_context);
+                    ID3D11Device* d3d_device, ID3D11DeviceContext* d3d_context,
+                    VideoEncoderInitOptions options = {});
 
     // Encode one NV12 frame.  pts is in 100ns units.
     // Encoded bytes are appended to out_samples (as IMFSample AddRef'd pointers).
@@ -126,6 +134,9 @@ public:
     uint32_t     output_height()const { return published_height_.load(std::memory_order_acquire); }
     uint32_t     output_fps()   const { return published_fps_.load(std::memory_order_acquire); }
     uint32_t     output_bitrate() const { return published_bitrate_.load(std::memory_order_acquire); }
+    std::vector<std::byte> output_h264_sequence_header() const {
+        return h264_sequence_header_;
+    }
     DiagnosticsSnapshot diagnostics_snapshot() const {
         DiagnosticsSnapshot snapshot{
             input_samples_offered_.load(std::memory_order_relaxed),
@@ -214,7 +225,8 @@ private:
     };
     using AsyncScheduler = AsyncMftScheduler<DeferredInput, AsyncEncodedOutput>;
 
-    bool try_init_hw(const EncoderProfile& profile, IMFDXGIDeviceManager* dxgi_mgr);
+    bool try_init_hw(const EncoderProfile& profile, IMFDXGIDeviceManager* dxgi_mgr,
+                     uint32_t gop_frames = 0);
     bool try_init_sw(const EncoderProfile& profile, uint32_t width, uint32_t height, uint32_t fps);
     bool configure_encoder(IMFTransform* mft, uint32_t width, uint32_t height,
                            uint32_t fps, uint32_t bitrate_bps, bool use_hw);
@@ -254,6 +266,8 @@ private:
     uint32_t    mft_output_sample_size_      = 1 << 20;
     uint32_t    mft_output_sample_alignment_ = MF_1_BYTE_ALIGNMENT;
     uint32_t    active_bitrate_bps_          = 4'000'000;
+    // Captured after output-type negotiation and before the async MFT worker starts.
+    std::vector<std::byte> h264_sequence_header_;
 
     // For HW path: need staging texture to share with MFT
     bool        hw_path_     = false;

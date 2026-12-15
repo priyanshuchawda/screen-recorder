@@ -56,6 +56,9 @@ struct CaptureEngineImpl {
     winrt::com_ptr<ID3D11VideoContext>             video_context;
     winrt::com_ptr<ID3D11VideoProcessorEnumerator> vp_enum;
     winrt::com_ptr<ID3D11VideoProcessor>           vp;
+    ComPtr<ID3D11DeviceContext4> producer_context4;
+    ComPtr<ID3D11Fence> producer_fence;
+    uint64_t producer_fence_value = 0;
     // Independent surfaces keep WGC from overwriting frames queued for or
     // still being consumed by the asynchronous hardware encoder.
     // Bound every surface that can be leased simultaneously: queued capture
@@ -67,6 +70,7 @@ struct CaptureEngineImpl {
     std::array<winrt::com_ptr<ID3D11VideoProcessorOutputView>, kNv12TextureCount> vp_out_view{};
     std::array<std::shared_ptr<TextureSurfaceSlot>, kNv12TextureCount> nv12_slots{};
     std::shared_ptr<Nv12SurfacePoolTelemetry> surface_pool_telemetry;
+    bool shareable_nv12_surfaces_for_experiment = false;
     uint32_t write_idx_ = 0;
 
     // Cache VP input views for rotating frame-pool textures (usually 2).
@@ -299,6 +303,9 @@ struct CaptureEngineImpl {
         td.SampleDesc.Count = 1;
         td.Usage            = D3D11_USAGE_DEFAULT;
         td.BindFlags        = D3D11_BIND_RENDER_TARGET | D3D11_BIND_VIDEO_ENCODER;
+        if (shareable_nv12_surfaces_for_experiment) {
+            td.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+        }
 
         D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovd{};
         ovd.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
@@ -656,6 +663,16 @@ struct CaptureEngineImpl {
         // Build RenderFrame
         RenderFrame rf;
         rf.texture = nv12_tex[out_idx].get();
+        if (producer_fence && producer_context4) {
+            const uint64_t value = ++producer_fence_value;
+            const HRESULT signal_hr = producer_context4->Signal(producer_fence.Get(), value);
+            if (FAILED(signal_hr)) {
+                SR_LOG_ERROR(L"D3D11 producer fence signal failed: 0x%08X", signal_hr);
+                parent->frames_dropped_.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            rf.producer_fence_value = value;
+        }
         rf.surface_lease = std::move(surface_lease);
         rf.width   = out_width_;   // T034: always report fixed output dimensions
         rf.height  = out_height_;
@@ -727,11 +744,13 @@ bool CaptureEngine::initialize(ID3D11Device* device,
                                 ID3D11DeviceContext* context,
                                 FrameQueue* queue,
                                 RecordingResolution max_resolution,
-                                uint32_t target_fps)
+                               uint32_t target_fps,
+                               bool shareable_nv12_surfaces_for_experiment)
 {
     stop();
     try {
-        if (initialize_impl(device, context, queue, max_resolution, target_fps)) return true;
+        if (initialize_impl(device, context, queue, max_resolution, target_fps,
+                            shareable_nv12_surfaces_for_experiment)) return true;
     } catch (const winrt::hresult_error& e) {
         SR_LOG_ERROR(L"Capture engine initialization threw HRESULT 0x%08X", e.code().value);
     } catch (...) {
@@ -745,7 +764,8 @@ bool CaptureEngine::initialize_impl(ID3D11Device* device,
                                     ID3D11DeviceContext* context,
                                     FrameQueue* queue,
                                     RecordingResolution max_resolution,
-                                    uint32_t target_fps)
+                                    uint32_t target_fps,
+                                    bool shareable_nv12_surfaces_for_experiment)
 {
     // WinRT apartment: multi-threaded (matches COM init in wWinMain)
     try { winrt::init_apartment(winrt::apartment_type::multi_threaded); }
@@ -764,6 +784,7 @@ bool CaptureEngine::initialize_impl(ID3D11Device* device,
     }
     impl_->d3d_device  = device;
     impl_->d3d_context = context;
+    impl_->shareable_nv12_surfaces_for_experiment = shareable_nv12_surfaces_for_experiment;
     impl_->queue       = queue;
     impl_->parent      = this;
     target_fps = (std::max)(1u, target_fps);
@@ -862,6 +883,17 @@ bool CaptureEngine::initialize_impl(ID3D11Device* device,
         }
     );
 
+    return true;
+}
+
+bool CaptureEngine::configure_experimental_d3d12_producer_fence(ID3D11Fence* fence) {
+    if (!impl_ || running_.load(std::memory_order_acquire) ||
+        !impl_->shareable_nv12_surfaces_for_experiment || !fence) return false;
+    ComPtr<ID3D11DeviceContext4> context4;
+    if (FAILED(impl_->d3d_context->QueryInterface(IID_PPV_ARGS(&context4)))) return false;
+    impl_->producer_context4 = std::move(context4);
+    impl_->producer_fence = fence;
+    impl_->producer_fence_value = 0;
     return true;
 }
 
