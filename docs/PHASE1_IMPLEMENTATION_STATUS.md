@@ -180,3 +180,16 @@ The 1080p30 motion run remains below its 30 FPS unique-frame target. The earlier
 The complete current local CTest matrix was rerun after preserving the reference: FFmpeg-disabled Debug and Release passed 553/553 each; FFmpeg-enabled Debug and Release passed 570/570 each (2246 test executions total). The local RTMP midstream disconnect script was also rerun against a local FFmpeg listener; it killed the listener after 6 seconds, observed a visible sender failure, and reconciled accounting (169 video accepted / 168 muxed / 1 abandoned; 264 audio accepted / 264 muxed / 0 abandoned). This verifies local failure detection only.
 
 Bounded reconnect, replay of queued compressed packets and keyframe-aware restart are implemented in the FFmpeg sink. The local listener restart test decoded 720 frames from the restarted listener, but it does not prove that all source frames survived across both listener generations. Per-packet `muxed` means the FFmpeg mux/write call accepted a packet; RTMP provides no packet-level remote delivery acknowledgement here, so it must not be interpreted as YouTube receipt. The current reconnect queue defaults to 64 MiB and 2,048 packets; accepted data is bounded/accounted, while submissions that exceed either limit are rejected and reported as loss. The configured retry budget is finite and cancellation remains cooperative. RTMPS/TLS, YouTube auto-stop behavior, real archive continuity, audio/video sync over a reconnect, and long/repeated outage soak tests remain open. No YouTube broadcast was started. No CI/CD workflow was changed or run, and no changes were pushed.
+
+### Matched WGC motion-capture spot check (2026-12-15)
+
+Using the same generated full-screen motion workload (60 scheduled updates/sec, 1,320/1,320 paints over 22 seconds), 1920x1080 capture, Intel Iris Xe and rebuilt Release probes, one exploratory run per configuration produced:
+
+| Backend / target | Captured or encoded | Elapsed | Reported unique/output rate | Capture/queue drops |
+| --- | ---: | ---: | ---: | ---: |
+| Media Foundation / 30 FPS | 396 captured, 396 output | 15.033 s | 26 output FPS | 0 / 0 |
+| Native D3D12 / 30 FPS | 450 captured, submitted and encoded | 16.694 s | 26 encoded FPS; source PTS span 16.665 s (26.94 unique FPS) | 0 / 0 |
+| Media Foundation / 60 FPS | 883 captured, 883 output | 15.023 s | 58 output FPS | 0 / 0 |
+| Native D3D12 / 60 FPS | 900-frame bitstream | probe timing output was not captured | not measured in this run | not established |
+
+All three timed bitstreams were fully decodable; the native 60 FPS bitstream also decoded all 900 frames. The workload itself generated every scheduled update with no missed paint deadlines. This single-trial spot check suggests that the shared 1080p30 shortfall is before or at unique-frame acquisition/scheduling rather than proof of an encoder throughput limit. It does not isolate WGC cadence from probe timing, and the Native D3D12 60 FPS output has no recoverable timing metric in this run. These are exploratory observations, not a matched performance conclusion: no repeated/alternated trials, CPU/GPU counters, power mode, thermals, or quality-matched bitrate comparison were captured. Do not infer a backend winner from these data.
