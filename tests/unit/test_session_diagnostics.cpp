@@ -112,7 +112,9 @@ TEST(SessionDiagnosticsTest, StopSummaryMarksIncompleteEncoderDrain) {
 }
 
 TEST(SessionDiagnosticsTest, WritesStructuredRecordingTimingSidecarWithPauseIntervals) {
-    const auto root = std::filesystem::temp_directory_path() / L"screen_recorder_timing_sidecar_test";
+    const auto root = std::filesystem::temp_directory_path() /
+        (L"screen_recorder_timing_sidecar_test_" +
+         std::to_wstring(GetCurrentProcessId()));
     std::error_code ec;
     std::filesystem::remove_all(root, ec);
     std::filesystem::create_directories(root, ec);

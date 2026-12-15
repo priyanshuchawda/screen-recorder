@@ -62,8 +62,8 @@ The worker processes at most 120 seconds per segment, emits JSON progress
 events, and atomically writes `.txt` and `.json` transcript exports beside the
 input WAV. It writes `.srt` and `.vtt` only when every segment has valid
 forced-alignment timings. It does not load the model during recording. The
-worker still accepts a prepared WAV: AAC packet extraction/decoding and
-automatic post-stop launch from the desktop app remain to be connected. The
+worker accepts a prepared WAV, and the desktop integration now retains bounded
+AAC packets and launches this worker after a clean stop. The
 public 15-second sample ran on Intel Iris Xe and returned transcription text.
 The installed forced-aligner directory contains a single generic converted
 graph; OpenVINO GenAI 2026.5 requires a split export with
@@ -80,3 +80,33 @@ uv run --no-project --python C:\Python314\python.exe -- python -m unittest disco
 ```
 
 No GitHub Actions or hosted CI is involved.
+
+## Desktop post-recording integration (Windows)
+
+Set `SR_AUTO_TRANSCRIBE=1` before launching ScreenRecorder. Set `SR_ASR_PYTHON`
+to the Python interpreter in the existing `uv` inference environment, and
+optionally set `SR_UV_EXECUTABLE`, `SR_ASR_FFMPEG`, and `SR_QWEN_ASR_MODEL` when
+those tools or the model are not discoverable through defaults. The app retains
+a bounded 256 MiB AAC stream for local and cloud recordings, writes
+`<recording>.asr.aac` after a clean stop, then launches `uv run` asynchronously.
+The worker converts that sidecar to 16 kHz mono PCM with FFmpeg and writes
+`.asr.txt` and `.asr.json`; `.asr.srt` and `.asr.vtt` are written only when all
+segment timings are valid. The AAC sidecar remains available for retry. If the
+retained timeline has a gap or exceeds its budget, transcription is skipped
+rather than presenting an incomplete transcript as complete. Application
+shutdown terminates the owned worker process group; an interrupted job can be
+retried by rerunning the documented worker command.
+
+For a retry from the application directory:
+
+```powershell
+uv run --no-project --python $env:SR_ASR_PYTHON -- python -m tools.youtube_worker.postprocess_worker --audio-aac '<recording>.asr.aac'
+```
+
+Example PowerShell setup using the existing environment:
+
+```powershell
+$env:SR_AUTO_TRANSCRIBE = '1'
+$env:SR_ASR_PYTHON = 'C:\Tools\python-stack\environments\inference\.venv\Scripts\python.exe'
+$env:SR_QWEN_ASR_MODEL = 'C:\Tools\models\asr\Qwen3-ASR-1.7B-FP16-OV'
+```

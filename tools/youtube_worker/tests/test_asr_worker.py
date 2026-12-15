@@ -8,10 +8,22 @@ from tools.youtube_worker.asr_worker import (
     _is_genai_aligner_bundle,
     write_transcript_exports,
 )
+from tools.youtube_worker.postprocess_worker import build_audio_prepare_command
 from tools.youtube_worker.subtitles import SubtitleCue, write_vtt
 
 
 class AsrWorkerTests(unittest.TestCase):
+    def test_postprocess_command_prepares_mono_16khz_pcm_with_spaced_paths(self):
+        command = build_audio_prepare_command(
+            r"C:\Program Files\FFmpeg\ffmpeg.exe",
+            Path(r"C:\Recordings\Lecture 1.asr.aac"),
+            Path(r"C:\Recordings\Lecture 1.asr.wav"),
+        )
+        self.assertEqual(command[0], r"C:\Program Files\FFmpeg\ffmpeg.exe")
+        self.assertIn("16000", command)
+        self.assertIn("1", command)
+        self.assertEqual(command[-1], r"C:\Recordings\Lecture 1.asr.wav")
+
     def test_language_names_and_codes_map_to_aligner_languages(self):
         self.assertEqual(_aligner_language("English"), "English")
         self.assertEqual(_aligner_language("en"), "English")

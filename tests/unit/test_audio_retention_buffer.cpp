@@ -1,6 +1,10 @@
 #include "streaming/audio_retention_buffer.h"
+#include "streaming/aac_adts_writer.h"
 
 #include <gtest/gtest.h>
+
+#include <filesystem>
+#include <fstream>
 
 namespace sr {
 namespace {
@@ -96,6 +100,51 @@ TEST(AudioRetentionBuffer, ClearRestoresFreshBoundedState) {
     buffer.clear();
     EXPECT_EQ(buffer.append(make_packet(0, 0, 8)), AudioRetentionAppendResult::Accepted);
     EXPECT_TRUE(buffer.snapshot().complete);
+}
+
+TEST(AudioRetentionBuffer, WritesRawAacAsAdtsWithValidatedConfiguration) {
+    AudioRetentionBuffer buffer(64);
+    auto packet = make_packet(0, 0, 8);
+    ASSERT_EQ(buffer.append(packet), AudioRetentionAppendResult::Accepted);
+    EncodedTrackFormat format{};
+    format.kind = EncodedTrackKind::Audio;
+    format.codec = EncodedCodec::AacLc;
+    format.framing = EncodedFraming::AacRaw;
+    format.sample_rate = 48'000;
+    format.channels = 2;
+    format.codec_data = std::make_shared<const std::vector<std::byte>>(
+        std::vector<std::byte>{std::byte{0x11}, std::byte{0x90}});
+    const auto path = std::filesystem::temp_directory_path() / L"sr-retained-audio-test.aac";
+    std::string error;
+    ASSERT_TRUE(write_aac_adts(path, buffer.snapshot(), format, &error)) << error;
+    std::ifstream input(path, std::ios::binary);
+    std::vector<unsigned char> bytes((std::istreambuf_iterator<char>(input)), {});
+    ASSERT_EQ(bytes.size(), 15u);
+    EXPECT_EQ(bytes[0], 0xff);
+    EXPECT_EQ(bytes[1], 0xf1);
+    EXPECT_EQ(bytes[2] >> 6, 1u); // AAC-LC profile
+    EXPECT_EQ(bytes[2] & 0x3c, 0x0c); // 48 kHz frequency index
+    EXPECT_EQ((bytes[2] & 1u) << 2 | (bytes[3] >> 6), 2u); // stereo
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(AudioRetentionBuffer, RefusesToWriteIncompleteAudioTimeline) {
+    AudioRetentionBuffer buffer(64);
+    ASSERT_EQ(buffer.append(make_packet(0, 0)), AudioRetentionAppendResult::Accepted);
+    EXPECT_EQ(buffer.append(make_packet(2, 426'667)), AudioRetentionAppendResult::InvalidPacket);
+    EncodedTrackFormat format{};
+    format.kind = EncodedTrackKind::Audio;
+    format.codec = EncodedCodec::AacLc;
+    format.framing = EncodedFraming::AacRaw;
+    format.sample_rate = 48'000;
+    format.channels = 2;
+    format.codec_data = std::make_shared<const std::vector<std::byte>>(
+        std::vector<std::byte>{std::byte{0x11}, std::byte{0x90}});
+    const auto path = std::filesystem::temp_directory_path() / L"sr-retained-audio-incomplete.aac";
+    std::string error;
+    EXPECT_FALSE(write_aac_adts(path, buffer.snapshot(), format, &error));
+    EXPECT_FALSE(std::filesystem::exists(path));
 }
 
 } // namespace

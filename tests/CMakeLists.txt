@@ -77,8 +77,7 @@ if(SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING)
     add_executable(mf_aac_packet_tests unit/test_mf_aac_encoder.cpp)
     target_include_directories(mf_aac_packet_tests PRIVATE ${CMAKE_SOURCE_DIR}/src)
     target_link_libraries(mf_aac_packet_tests PRIVATE
-        GTest::gtest_main sr_ffmpeg_streaming)
-    sr_copy_ffmpeg_runtime(mf_aac_packet_tests)
+        GTest::gtest_main screen_recorder_core)
     gtest_discover_tests(mf_aac_packet_tests DISCOVERY_TIMEOUT 30)
 
     add_executable(mf_h264_packetizer_tests unit/test_mf_h264_packetizer.cpp)

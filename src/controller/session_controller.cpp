@@ -19,8 +19,10 @@
 #include "utils/qpc_clock.h"
 #include "audio/audio_sample_factory.h"
 #include "utils/resource_metrics.h"
-#ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
 #include "streaming/mf_aac_encoder.h"
+#include "streaming/aac_adts_writer.h"
+#include "streaming/transcription_job.h"
+#ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
 #include "streaming/mf_h264_packetizer.h"
 #endif
 
@@ -39,6 +41,13 @@
 namespace sr {
 
 namespace {
+
+bool automatic_transcription_requested() {
+    wchar_t value[8]{};
+    const DWORD length = GetEnvironmentVariableW(L"SR_AUTO_TRANSCRIBE", value,
+                                                  static_cast<DWORD>(std::size(value)));
+    return length == 1 && value[0] == L'1';
+}
 
 #ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
 std::string consume_stream_url_from_environment(bool& requested) {
@@ -197,6 +206,7 @@ SessionController::SessionController()
 }
 
 SessionController::~SessionController() {
+    transcription_job_.shutdown();
     stop_diagnostics_monitor();
     if (!machine_.is_idle()) {
         encode_running_.store(false, std::memory_order_release);
@@ -392,6 +402,13 @@ bool SessionController::start(RecordingDestination destination) {
     adaptive_resume_requested_.store(false, std::memory_order_release);
     adaptive_encoder_drain_state_.reset();
     recording_stop_boundary_.reset();
+    automatic_transcription_enabled_ = automatic_transcription_requested();
+    if (automatic_transcription_enabled_ && adaptive_recording_enabled_) {
+        automatic_transcription_enabled_ = false;
+        notify_status(L"Automatic transcription is disabled for experimental adaptive recordings.");
+    }
+    retained_audio_.clear();
+    retained_audio_format_ = {};
 
     diagnostics_stage_.store(DiagnosticsStage::Starting, std::memory_order_relaxed);
 
@@ -462,6 +479,16 @@ bool SessionController::start(RecordingDestination destination) {
     } else {
         current_partial_path_.clear();
         current_output_path_.clear();
+    }
+    retained_audio_path_.clear();
+    if (automatic_transcription_enabled_ && storage_) {
+        std::wstring base_path = cloud_streaming_active_
+            ? StorageManager::partialToFinal(storage_->generateFilename())
+            : current_output_path_;
+        if (!base_path.empty()) {
+            retained_audio_path_ = base_path;
+            retained_audio_path_.replace_extension(L".asr.aac");
+        }
     }
     diagnostic_log_dropped_at_start_ = persistent_log_dropped_count();
     incident_history_.clear();
@@ -1577,7 +1604,23 @@ bool SessionController::stop() {
     clear_persistent_log_path();
     machine_.transition(SessionEvent::Finalized);
     stopping_from_pause_.store(false, std::memory_order_release);
-    notify_status(L"Idle");
+    bool transcription_started = false;
+    if (automatic_transcription_enabled_ && finalized && !retained_audio_path_.empty()) {
+        const auto retained = retained_audio_.snapshot();
+        std::string retention_error;
+        if (!write_aac_adts(retained_audio_path_, retained, retained_audio_format_,
+                            &retention_error)) {
+            notify_status(L"Transcription unavailable: retained AAC is incomplete or could not be written.");
+            SR_LOG_WARN(L"ASR audio sidecar not created: %S", retention_error.c_str());
+        } else {
+            transcription_started = transcription_job_.start(retained_audio_path_,
+                [this](const std::wstring& status) { notify_status(status); });
+            if (!transcription_started)
+                notify_status(L"Transcription is already running; retained AAC is ready for retry.");
+        }
+    }
+    if (!transcription_started && !automatic_transcription_enabled_)
+        notify_status(L"Idle");
     return true;
 }
 
@@ -2173,20 +2216,27 @@ void SessionController::encode_loop() {
     // Register this thread with MMCSS for higher priority
     // (same priority class as capture)
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
-#ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
     struct ComApartmentGuard {
         HRESULT result = E_FAIL;
         ~ComApartmentGuard() { if (SUCCEEDED(result)) CoUninitialize(); }
     } com_apartment;
     MfAacEncoder streaming_aac;
-    if (cloud_streaming_active_) {
-        retained_stream_audio_.clear();
+    MfAacEncoder transcription_aac;
+    bool transcription_aac_ready = false;
+    const bool needs_aac_encoder = automatic_transcription_enabled_
+#ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
+        || cloud_streaming_active_
+#endif
+        ;
+    if (needs_aac_encoder) {
         com_apartment.result = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         if (FAILED(com_apartment.result)) {
-            notify_error(L"Could not initialize COM for the streaming AAC encoder.");
-            report_recording_loss(L"youtube_aac_com_initialization");
-            return;
+            SR_LOG_WARN(L"Post-recording AAC retention is unavailable: COM initialization failed.");
+            automatic_transcription_enabled_ = false;
         }
+    }
+#ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
+    if (cloud_streaming_active_) {
         std::string aac_error;
         if (!streaming_aac.initialize(48'000, 2, 128'000, &aac_error)) {
             notify_error(L"Could not initialize the Media Foundation AAC stream encoder.");
@@ -2194,6 +2244,7 @@ void SessionController::encode_loop() {
             report_recording_loss(L"youtube_aac_initialization");
             return;
         }
+        retained_audio_format_ = streaming_aac.format();
         const auto& actual_audio_format = streaming_aac.format();
         if (!actual_audio_format.codec_data || !streaming_audio_format_.codec_data ||
             *actual_audio_format.codec_data != *streaming_audio_format_.codec_data) {
@@ -2203,7 +2254,21 @@ void SessionController::encode_loop() {
         }
     }
 #endif
-
+    if (automatic_transcription_enabled_ &&
+#ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
+        !cloud_streaming_active_
+#else
+        true
+#endif
+       ) {
+        std::string aac_error;
+        transcription_aac_ready = transcription_aac.initialize(48'000, 2, 128'000, &aac_error);
+        if (transcription_aac_ready) retained_audio_format_ = transcription_aac.format();
+        else {
+            automatic_transcription_enabled_ = false;
+            SR_LOG_WARN(L"Automatic transcription audio retention unavailable: %S", aac_error.c_str());
+        }
+    }
     // T038: keep a copy of the last encoded frame's texture for duplicate insertion.
     // RenderFrame is move-only; store the texture ComPtr separately (AddRef on copy).
     ComPtr<ID3D11Texture2D> last_texture;
@@ -2589,7 +2654,8 @@ void SessionController::encode_loop() {
     };
 
     auto write_mixed_audio = [this, &acquire_audio_sample, &write_audio_timed,
-                              &set_encode_diagnostics_stage
+                              &set_encode_diagnostics_stage,
+                              &transcription_aac, &transcription_aac_ready
 #ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
                               , &streaming_aac
 #endif
@@ -2615,7 +2681,7 @@ void SessionController::encode_loop() {
                     report_recording_loss(L"youtube_audio_sink");
                     return false;
                 }
-                const auto retained = retained_stream_audio_.append(packet);
+                const auto retained = retained_audio_.append(packet);
                 if (retained != AudioRetentionAppendResult::Accepted) {
                     static std::atomic<bool> retention_warning_reported{false};
                     if (!retention_warning_reported.exchange(true, std::memory_order_relaxed)) {
@@ -2629,6 +2695,24 @@ void SessionController::encode_loop() {
             return true;
         }
 #endif
+        if (transcription_aac_ready) {
+            std::vector<EncodedPacket> retained_packets;
+            std::string error;
+            if (!transcription_aac.encode(mixed.stereo, mixed.pts, retained_packets, &error)) {
+                SR_LOG_WARN(L"Local transcription audio encode failed: %S", error.c_str());
+                automatic_transcription_enabled_ = false;
+                transcription_aac_ready = false;
+            } else {
+                for (const auto& packet : retained_packets) {
+                    if (retained_audio_.append(packet) != AudioRetentionAppendResult::Accepted) {
+                        SR_LOG_WARN(L"Retained transcription audio reached its byte budget or has a timeline gap.");
+                        automatic_transcription_enabled_ = false;
+                        transcription_aac_ready = false;
+                        break;
+                    }
+                }
+            }
+        }
         const auto preparation_failed = [this] {
             audio_write_failures_.fetch_add(1, std::memory_order_relaxed);
             report_recording_loss(L"audio_sample_preparation");
@@ -3632,7 +3716,7 @@ void SessionController::encode_loop() {
                     report_recording_loss(L"youtube_audio_drain_submit");
                     break;
                 }
-                const auto retained = retained_stream_audio_.append(packet);
+                const auto retained = retained_audio_.append(packet);
                 if (retained != AudioRetentionAppendResult::Accepted) {
                     SR_LOG_WARN(L"Cloud AAC retention reached its limit while draining the encoder.");
                 }
@@ -3643,6 +3727,21 @@ void SessionController::encode_loop() {
         }
     }
 #endif
+    if (transcription_aac_ready) {
+        std::vector<EncodedPacket> final_audio_packets;
+        std::string error;
+        if (!transcription_aac.finalize(final_audio_packets, &error)) {
+            SR_LOG_WARN(L"Could not finalize local transcription AAC: %S", error.c_str());
+            automatic_transcription_enabled_ = false;
+        } else {
+            for (const auto& packet : final_audio_packets) {
+                if (retained_audio_.append(packet) != AudioRetentionAppendResult::Accepted) {
+                    automatic_transcription_enabled_ = false;
+                    break;
+                }
+            }
+        }
+    }
     audio_mixer_stats_ = audio_mixer.stats();
     diagnostics_.write_event(L"event=audio_timeline_final generated_silence_blocks=" +
         std::to_wstring(audio_mixer_stats_.generated_silence_blocks) +

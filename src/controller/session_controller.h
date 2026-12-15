@@ -42,6 +42,9 @@
 #include "audio/audio_engine.h"     // for AudioQueue typedef
 #include "audio/audio_mixer.h"
 #include "audio/audio_mixer_loss_policy.h"
+#include "streaming/audio_retention_buffer.h"
+#include "streaming/mf_aac_encoder.h"
+#include "streaming/transcription_job.h"
 #ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
 #include "streaming/ffmpeg_flv_sink.h"
 #include "streaming/encoded_packet.h"
@@ -87,6 +90,10 @@ public:
     RecordingOutcome last_recording_outcome() const {
         return last_recording_outcome_.load(std::memory_order_acquire);
     }
+    bool wait_for_transcription(std::chrono::milliseconds timeout) const noexcept {
+        return transcription_job_.wait_for(timeout);
+    }
+    void cancel_transcription() noexcept { transcription_job_.cancel(); }
 
     // Pause — Recording->Paused
     bool pause();
@@ -137,11 +144,9 @@ public:
 
     // T037: Rich telemetry snapshot for debug overlay
     TelemetrySnapshot telemetry_snapshot() const;
- #ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
     AudioRetentionSnapshot retained_audio_snapshot() const {
-        return retained_stream_audio_.snapshot();
+        return retained_audio_.snapshot();
     }
- #endif
     PowerStateSnapshot power_state_snapshot() const { return power_state_monitor_.snapshot(); }
 
     std::wstring output_path() const {
@@ -246,6 +251,7 @@ private:
     std::unique_ptr<VideoEncoder>  encoder_;
     std::unique_ptr<MuxWriter>     muxer_;
     bool cloud_streaming_active_ = false;
+    bool automatic_transcription_enabled_ = false;
 #ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
     std::unique_ptr<FfmpegFlvSink> streaming_sink_;
     std::mutex streaming_startup_mutex_;
@@ -255,11 +261,14 @@ private:
     std::atomic<uint64_t> streaming_video_sequence_{0};
     std::atomic<uint64_t> streaming_video_packets_{0};
     std::atomic<uint64_t> streaming_audio_packets_{0};
-    // Retain the same AAC payload allocations submitted to RTMPS for a later
-    // local transcription job. Memory is bounded and incomplete retention is
-    // reported without interrupting a live stream.
-    AudioRetentionBuffer retained_stream_audio_{256U * 1024U * 1024U};
 #endif
+    // A shared AAC sidecar is retained for post-recording transcription in
+    // local and cloud sessions. Retention is byte-bounded and never evicts a
+    // prefix silently.
+    AudioRetentionBuffer retained_audio_{256U * 1024U * 1024U};
+    EncodedTrackFormat retained_audio_format_{};
+    TranscriptionJob transcription_job_;
+    std::filesystem::path retained_audio_path_;
     std::atomic<bool> startup_in_progress_{false};
     std::atomic<bool> startup_cancel_requested_{false};
     StorageManager*                storage_ = nullptr;

@@ -7,6 +7,7 @@
 #include <atomic>
 #include <charconv>
 #include <cctype>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -461,6 +462,16 @@ int wmain(int argc, wchar_t** argv) {
             result = 11;
         }
         if (!controller.stop()) result = 8;
+        wchar_t wait_asr[8]{};
+        const DWORD wait_asr_length = GetEnvironmentVariableW(
+            L"SR_PROBE_WAIT_FOR_TRANSCRIPTION", wait_asr,
+            static_cast<DWORD>(std::size(wait_asr)));
+        if (wait_asr_length == 1 && wait_asr[0] == L'1') {
+            const bool finished = controller.wait_for_transcription(std::chrono::minutes(5));
+            std::fwprintf(stdout, L"event=probe_transcription_wait completed=%u\n",
+                          finished ? 1u : 0u);
+            if (!finished) result = 13;
+        }
         const auto outcome = controller.last_recording_outcome();
         const auto expected = expect_drain_timeout
             ? sr::RecordingOutcome::FailedPartialKept

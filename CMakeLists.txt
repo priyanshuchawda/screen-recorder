@@ -123,6 +123,9 @@ set(SCREEN_RECORDER_CORE_SOURCES
     ${STORAGE_SRC}
     ${UTIL_SRC}
     src/streaming/audio_retention_buffer.cpp
+    src/streaming/aac_adts_writer.cpp
+    src/streaming/mf_aac_encoder.cpp
+    src/streaming/transcription_job.cpp
 )
 
 add_library(screen_recorder_core STATIC ${SCREEN_RECORDER_CORE_SOURCES})
@@ -137,6 +140,20 @@ add_executable(ScreenRecorder WIN32
 target_include_directories(ScreenRecorder PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(ScreenRecorder PRIVATE screen_recorder_core)
 screen_recorder_embed_dpi_manifest(ScreenRecorder)
+function(sr_copy_asr_worker target_name)
+    set(worker_dir "$<TARGET_FILE_DIR:${target_name}>/tools/youtube_worker")
+    add_custom_command(TARGET ${target_name} POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${worker_dir}"
+        VERBATIM)
+    foreach(module __init__.py asr_worker.py postprocess_worker.py subtitles.py)
+        add_custom_command(TARGET ${target_name} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${CMAKE_SOURCE_DIR}/tools/youtube_worker/${module}"
+                "${worker_dir}/${module}"
+            VERBATIM)
+    endforeach()
+endfunction()
+sr_copy_asr_worker(ScreenRecorder)
 
 # Local-only desktop UI smoke target. It exercises the real Win32 controls and
 # recording controller while overriding camera/audio/output settings only in
@@ -351,6 +368,12 @@ install(FILES
     ${CMAKE_SOURCE_DIR}/LICENSE
     DESTINATION .
 )
+install(FILES
+    tools/youtube_worker/__init__.py
+    tools/youtube_worker/asr_worker.py
+    tools/youtube_worker/postprocess_worker.py
+    tools/youtube_worker/subtitles.py
+    DESTINATION tools/youtube_worker)
 
 # Tests
 enable_testing()
@@ -398,7 +421,6 @@ if(SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING)
         sr_ffmpeg_avcodec sr_ffmpeg_avutil)
     add_library(sr_ffmpeg_streaming STATIC
         src/streaming/ffmpeg_flv_sink.cpp
-        src/streaming/mf_aac_encoder.cpp
         src/streaming/mf_h264_packetizer.cpp)
     target_include_directories(sr_ffmpeg_streaming PUBLIC ${CMAKE_SOURCE_DIR}/src)
     target_link_libraries(sr_ffmpeg_streaming PUBLIC
@@ -461,6 +483,7 @@ target_link_libraries(screen_recorder_probe_core PUBLIC ${WIN_LIBS})
 target_compile_definitions(screen_recorder_probe_core PRIVATE SR_LOCAL_RECORDING_PROBE)
 target_include_directories(recording_probe PRIVATE ${SCREEN_RECORDER_GENERATED_DIR})
 target_link_libraries(recording_probe PRIVATE screen_recorder_probe_core psapi)
+sr_copy_asr_worker(recording_probe)
 
 # Independent synthetic desktop workload. It is built separately from the
 # recorder so benchmark process CPU samples can exclude GDI drawing work.
