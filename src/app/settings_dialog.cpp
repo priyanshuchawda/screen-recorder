@@ -42,17 +42,19 @@ constexpr int IDC_RESOLUTION_HELP = 2019;
 constexpr int IDC_OUTPUT_HELP = 2020;
 constexpr int IDC_COMBO_DEST = 2022;
 constexpr int IDC_BTN_YT_CONNECT = 2024;
+constexpr int IDC_CHK_TRANSCRIBE = 2025;
+constexpr int IDC_TRANSCRIBE_HELP = 2026;
 constexpr int IDM_RESOLUTION_FIRST = 2101;
 constexpr int IDM_DEST_LOCAL = 2110;
 constexpr int IDM_DEST_YOUTUBE = 2111;
 #ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
-constexpr int kSettingsFooterDip = 542;
-constexpr int kSettingsHeightDip = 640;
-constexpr int kSettingsFooterRuleDip = 538;
+constexpr int kSettingsFooterDip = 642;
+constexpr int kSettingsHeightDip = 740;
+constexpr int kSettingsFooterRuleDip = 638;
 #else
-constexpr int kSettingsFooterDip = 542;
-constexpr int kSettingsHeightDip = 640;
-constexpr int kSettingsFooterRuleDip = 538;
+constexpr int kSettingsFooterDip = 642;
+constexpr int kSettingsHeightDip = 740;
+constexpr int kSettingsFooterRuleDip = 638;
 #endif
 
 constexpr COLORREF kCard = RGB(19, 23, 28);
@@ -162,6 +164,10 @@ void LayoutSettings(HWND hwnd) noexcept {
     place(IDC_BTN_YT_CONNECT, m + inner + px(hwnd, 410), px(hwnd, 476),
           px(hwnd, 150), px(hwnd, 34));
 #endif
+    place(IDC_CHK_TRANSCRIBE, m + inner, px(hwnd, 552),
+          card_w - inner * 2, px(hwnd, 28));
+    place(IDC_TRANSCRIBE_HELP, m + inner + px(hwnd, 26), px(hwnd, 580),
+          card_w - inner * 2 - px(hwnd, 26), px(hwnd, 36));
 
     const int buttons_w = px(hwnd, 208);
     const int buttons_x = w - m - buttons_w;
@@ -513,7 +519,8 @@ void RecreateFonts(DlgState* state, UINT dpi) noexcept {
                        IDC_BTN_OK, IDC_BTN_CANCEL, IDC_CHK_CAMERA, IDC_COMBO_RES,
                        IDC_CHK_ADAPTIVE, IDC_RESOLUTION_LABEL, IDC_RESOLUTION_HELP,
                        IDC_ADAPTIVE_HELP, IDC_CAMERA_HELP, IDC_OUTPUT_HELP,
-                       IDC_SUBTITLE, IDC_COMBO_DEST, IDC_BTN_YT_CONNECT})
+                       IDC_SUBTITLE, IDC_COMBO_DEST, IDC_BTN_YT_CONNECT,
+                       IDC_CHK_TRANSCRIBE, IDC_TRANSCRIBE_HELP})
             SetChildFont(state->hwnd, id, state->ui_font);
         for (int id : {IDC_VIDEO_HEADING, IDC_OUTPUT_HEADING})
             SetChildFont(state->hwnd, id, state->heading_font);
@@ -577,6 +584,15 @@ void CreateControls(HWND hwnd, DlgState* state) {
         state->settings->camera_overlay_enabled ? BST_CHECKED : BST_UNCHECKED);
     AddControl(hwnd, L"STATIC", L"You can still control the camera while recording.",
                SS_LEFT, IDC_CAMERA_HELP);
+    HWND transcribe = AddControl(hwnd, L"BUTTON",
+        L"Automatically transcribe completed recordings (English)",
+        BS_AUTOCHECKBOX | WS_TABSTOP, IDC_CHK_TRANSCRIBE);
+    SetWindowSubclass(transcribe, SettingsChoiceSubclassProc, 1, 0);
+    CheckDlgButton(hwnd, IDC_CHK_TRANSCRIBE,
+        state->settings->automatic_transcription_enabled ? BST_CHECKED : BST_UNCHECKED);
+    AddControl(hwnd, L"STATIC",
+        L"Runs the local OpenVINO model after recording. Configure your existing uv Python and model paths if needed.",
+        SS_LEFT, IDC_TRANSCRIBE_HELP);
 #ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
     state->youtube_destination = state->settings->youtube_destination;
     AddControl(hwnd, L"BUTTON", state->youtube_destination ? L"YouTube" : L"Local",
@@ -620,7 +636,8 @@ LRESULT CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         const int radius = px(hwnd, 12);
         for (const RECT card : {RECT{m, px(hwnd, 86), m + card_w, px(hwnd, 340)},
                                 RECT{m, px(hwnd, 354), m + card_w, px(hwnd, 456)},
-                                RECT{m, px(hwnd, 466), m + card_w, px(hwnd, 526)}})
+                                RECT{m, px(hwnd, 466), m + card_w, px(hwnd, 526)},
+                                RECT{m, px(hwnd, 536), m + card_w, px(hwnd, 626)}})
             DrawRoundRect(dc, card, kCard, kCardBorder, radius, px(hwnd, 1));
         RECT rule{m, px(hwnd, 78), client.right - m, px(hwnd, 79)};
         HBRUSH rule_brush = CreateSolidBrush(ui::kBorder);
@@ -640,7 +657,8 @@ LRESULT CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         const int id = GetDlgCtrlID(control);
         SetTextColor(dc, id == IDC_SUBTITLE || id == IDC_ADAPTIVE_HELP ||
                             id == IDC_CAMERA_HELP || id == IDC_OUTPUT_HELP ||
-                            id == IDC_RESOLUTION_HELP ? ui::kTextMuted : ui::kText);
+                            id == IDC_RESOLUTION_HELP || id == IDC_TRANSCRIBE_HELP
+                            ? ui::kTextMuted : ui::kText);
         if (id != IDC_TITLE && id != IDC_SUBTITLE) {
             SetBkMode(dc, OPAQUE);
             SetBkColor(dc, kCard);
@@ -718,6 +736,8 @@ LRESULT CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 state->settings->adaptive_recording_enabled =
                     IsDlgButtonChecked(hwnd, IDC_CHK_ADAPTIVE) == BST_CHECKED;
                 state->settings->youtube_destination = state->youtube_destination;
+                state->settings->automatic_transcription_enabled =
+                    IsDlgButtonChecked(hwnd, IDC_CHK_TRANSCRIBE) == BST_CHECKED;
                 state->ok = true;
             }
             DestroyWindow(hwnd);

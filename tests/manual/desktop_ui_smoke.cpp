@@ -348,10 +348,12 @@ bool settings_cancel_discards_draft(HWND main) {
         wcscmp(class_name, L"Button") == 0 && wcsncmp(initial_choice, original_resolution, 4) == 0;
     HWND fps_60 = GetDlgItem(dialog, 2002);
     HWND camera = GetDlgItem(dialog, 2009);
-    const bool draft_controls_present = fps_60 && camera;
+    HWND automatic_transcription = GetDlgItem(dialog, 2025);
+    const bool draft_controls_present = fps_60 && camera && automatic_transcription;
     if (draft_controls_present) {
         SendMessageW(fps_60, BM_CLICK, 0, 0);
         SendMessageW(camera, BM_CLICK, 0, 0);
+        SendMessageW(automatic_transcription, BM_CLICK, 0, 0);
     }
     HWND cancel = GetDlgItem(dialog, 2006);
     DWORD_PTR ignored = 0;

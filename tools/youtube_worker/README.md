@@ -83,10 +83,12 @@ No GitHub Actions or hosted CI is involved.
 
 ## Desktop post-recording integration (Windows)
 
-Set `SR_AUTO_TRANSCRIBE=1` before launching ScreenRecorder. Set `SR_ASR_PYTHON`
-to the Python interpreter in the existing `uv` inference environment, and
-optionally set `SR_UV_EXECUTABLE`, `SR_ASR_FFMPEG`, and `SR_QWEN_ASR_MODEL` when
-those tools or the model are not discoverable through defaults. The app retains
+Enable **Automatically transcribe completed recordings (English)** in Settings.
+The legacy `SR_AUTO_TRANSCRIBE=1` environment switch remains available. Set
+`SR_ASR_PYTHON` to the Python interpreter in the existing `uv` inference
+environment and `SR_QWEN_ASR_MODEL` to the model directory. `SR_UV_EXECUTABLE`
+and `SR_ASR_FFMPEG` can override their PATH lookups. There is no machine-specific
+model-path default. The app retains
 a bounded 256 MiB AAC stream for local and cloud recordings, writes
 `<recording>.asr.aac` after a clean stop, then launches `uv run` asynchronously.
 The worker converts that sidecar to 16 kHz mono PCM with FFmpeg and writes
@@ -95,7 +97,8 @@ segment timings are valid. The AAC sidecar remains available for retry. If the
 retained timeline has a gap or exceeds its budget, transcription is skipped
 rather than presenting an incomplete transcript as complete. Application
 shutdown terminates the owned worker process group; an interrupted job can be
-retried by rerunning the documented worker command.
+retried by clicking the transcription status in ScreenRecorder or by rerunning
+the documented worker command.
 
 For a retry from the application directory:
 

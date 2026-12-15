@@ -402,7 +402,9 @@ bool SessionController::start(RecordingDestination destination) {
     adaptive_resume_requested_.store(false, std::memory_order_release);
     adaptive_encoder_drain_state_.reset();
     recording_stop_boundary_.reset();
-    automatic_transcription_enabled_ = automatic_transcription_requested();
+    automatic_transcription_enabled_ =
+        automatic_transcription_setting_.load(std::memory_order_acquire) ||
+        automatic_transcription_requested();
     if (automatic_transcription_enabled_ && adaptive_recording_enabled_) {
         automatic_transcription_enabled_ = false;
         notify_status(L"Automatic transcription is disabled for experimental adaptive recordings.");
@@ -2681,11 +2683,14 @@ void SessionController::encode_loop() {
                     report_recording_loss(L"youtube_audio_sink");
                     return false;
                 }
-                const auto retained = retained_audio_.append(packet);
-                if (retained != AudioRetentionAppendResult::Accepted) {
-                    static std::atomic<bool> retention_warning_reported{false};
-                    if (!retention_warning_reported.exchange(true, std::memory_order_relaxed)) {
-                        SR_LOG_WARN(L"Cloud AAC retention is incomplete; RTMPS streaming continues.");
+                if (automatic_transcription_enabled_) {
+                    const auto retained = retained_audio_.append(packet);
+                    if (retained != AudioRetentionAppendResult::Accepted) {
+                        static std::atomic<bool> retention_warning_reported{false};
+                        if (!retention_warning_reported.exchange(true, std::memory_order_relaxed)) {
+                            SR_LOG_WARN(L"Cloud AAC retention is incomplete; RTMPS streaming continues.");
+                        }
+                        automatic_transcription_enabled_ = false;
                     }
                 }
                 audio_written_.fetch_add(1, std::memory_order_relaxed);
@@ -3716,9 +3721,10 @@ void SessionController::encode_loop() {
                     report_recording_loss(L"youtube_audio_drain_submit");
                     break;
                 }
-                const auto retained = retained_audio_.append(packet);
-                if (retained != AudioRetentionAppendResult::Accepted) {
+                if (automatic_transcription_enabled_ &&
+                    retained_audio_.append(packet) != AudioRetentionAppendResult::Accepted) {
                     SR_LOG_WARN(L"Cloud AAC retention reached its limit while draining the encoder.");
+                    automatic_transcription_enabled_ = false;
                 }
                 audio_written_.fetch_add(1, std::memory_order_relaxed);
                 streaming_audio_packets_.fetch_add(1, std::memory_order_relaxed);

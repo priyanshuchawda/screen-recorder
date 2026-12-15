@@ -10,6 +10,7 @@
 #include <dwmapi.h>
 #include <array>
 #include <string>
+#include <string_view>
 #include <algorithm>
 #include <cwchar>
 #include <cstdio>
@@ -135,6 +136,7 @@ static bool   g_motion_enabled = true;
 static bool   g_camera_shutdown_pending = false;
 static sr::SessionState g_last_ui_state = sr::SessionState::Idle;
 static std::wstring g_saved_warning_message;
+static std::wstring g_transcription_status;
 static std::wstring g_saved_diagnostics_path;
 static std::wstring g_status_tooltip_text;
 static std::wstring g_path_tooltip_text;
@@ -482,8 +484,11 @@ void UpdateUI()
 
     switch (display_state) {
         case sr::SessionState::Idle:
-            SetWindowTextIfChanged(g_lbl_status,
-                sr::ui::result_status_label(g_controller.last_recording_outcome()));
+            if (g_transcription_status.empty())
+                SetWindowTextIfChanged(g_lbl_status,
+                    sr::ui::result_status_label(g_controller.last_recording_outcome()));
+            else
+                SetWindowTextIfChanged(g_lbl_status, g_transcription_status.c_str());
             break;
         case sr::SessionState::Recording: SetWindowTextIfChanged(g_lbl_status, L"Recording"); break;
         case sr::SessionState::Paused:    SetWindowTextIfChanged(g_lbl_status, L"Paused");    break;
@@ -495,18 +500,22 @@ void UpdateUI()
     }
     if (g_camera_shutdown_pending) SetWindowTextIfChanged(g_lbl_status, L"Closing camera…");
 
-    bool can_start = (state == sr::SessionState::Idle) && !stop_in_progress &&
+    const bool transcription_active = g_controller.transcription_running();
+    bool can_start = (state == sr::SessionState::Idle) && !transcription_active && !stop_in_progress &&
                      !g_camera_shutdown_pending;
-    bool can_stop  = ((state == sr::SessionState::Recording || state == sr::SessionState::Paused) &&
-                      !stop_in_progress) || g_startup_pending;
-    const bool can_control_recording = can_stop && !g_startup_pending;
+    const bool can_stop_recording =
+        ((state == sr::SessionState::Recording || state == sr::SessionState::Paused) &&
+         !stop_in_progress) || g_startup_pending;
+    const bool can_cancel_transcription = state == sr::SessionState::Idle && transcription_active;
+    const bool can_stop = can_stop_recording || can_cancel_transcription;
+    const bool can_control_recording = can_stop_recording && !g_startup_pending;
 
     EnableWindowIfChanged(g_btn_start, can_start);
     EnableWindowIfChanged(g_btn_stop, can_stop);
     SetWindowTextIfChanged(g_btn_stop,
         g_startup_pending
             ? (g_startup_cancel_requested ? L"Cancelling…" : L"Cancel start")
-            : L"Stop");
+            : (can_cancel_transcription ? L"Cancel transcription" : L"Stop"));
     EnableWindowIfChanged(g_btn_pause, can_control_recording);
     EnableWindowIfChanged(g_btn_mute, can_control_recording);
     EnableWindowIfChanged(g_btn_camera, !g_camera_shutdown_pending && !g_startup_pending);
@@ -533,11 +542,11 @@ void UpdateUI()
     EnableWindowIfChanged(g_btn_resolution, can_start);
     EnableWindowIfChanged(g_btn_path_picker, can_start);
 
-    if (state_changed) {
+    {
         ShowWindow(g_btn_start, can_start ? SW_SHOW : SW_HIDE);
         ShowWindow(g_btn_stop, can_stop ? SW_SHOW : SW_HIDE);
-        ShowWindow(g_btn_pause, can_stop ? SW_SHOW : SW_HIDE);
-        LayoutMainWindow(g_hwnd);
+        ShowWindow(g_btn_pause, can_control_recording ? SW_SHOW : SW_HIDE);
+        if (state_changed || transcription_active) LayoutMainWindow(g_hwnd);
     }
 
     SetWindowTextIfChanged(g_btn_pause, (state == sr::SessionState::Paused) ? L"Resume" : L"Pause");
@@ -1490,7 +1499,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     case WM_SR_STATUS: {
         auto* s = reinterpret_cast<wchar_t*>(lParam);
         if (s) {
-            if (!g_startup_pending) SetWindowTextW(g_lbl_status, s);
+            if (std::wstring_view(s).find(L"ranscri") != std::wstring_view::npos) {
+                g_transcription_status = s;
+                UpdateUI();
+            } else if (!g_startup_pending) {
+                SetWindowTextW(g_lbl_status, s);
+            }
             delete[] s;
         }
         break;
@@ -1578,6 +1592,19 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         switch (LOWORD(wParam)) {
 
         case ID_LABEL_STATUS:
+            if (HIWORD(wParam) == STN_CLICKED &&
+                g_controller.transcription_retry_available()) {
+                const int retry = MessageBoxW(hwnd,
+                    L"The retained AAC audio is available. Retry local English transcription now?",
+                    L"Retry transcription", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON1);
+                if (retry == IDYES) {
+                    g_transcription_status = L"Preparing transcription retry…";
+                    if (!g_controller.retry_transcription())
+                        g_transcription_status = L"Could not queue transcription retry.";
+                    UpdateUI();
+                }
+                break;
+            }
             if (HIWORD(wParam) == STN_CLICKED && !g_saved_warning_message.empty()) {
                 const auto outcome = g_controller.last_recording_outcome();
                 const UINT icon = outcome == sr::RecordingOutcome::Incomplete ||
@@ -1706,6 +1733,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                             L"Screen Recorder", MB_ICONERROR | MB_OK);
             }
             if (local_started) {
+                g_transcription_status.clear();
                 RemoveTooltipFor(g_lbl_status);
                 RemoveTooltipFor(g_lbl_path);
                 g_saved_warning_message.clear();
@@ -1726,6 +1754,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                     g_startup_cancel_requested = true;
                     (void)g_controller.request_startup_cancel();
                 }
+                UpdateUI();
+                break;
+            }
+            if (g_controller.state_is_idle() && g_controller.transcription_running()) {
+                g_controller.cancel_transcription();
+                g_transcription_status = L"Cancelling transcription…";
                 UpdateUI();
                 break;
             }
@@ -1802,6 +1836,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 }
                 ApplyEncoderProfileFromSettings();
                 ApplyCameraProfileFromSettings();
+                g_controller.set_automatic_transcription_enabled(
+                    g_settings.automatic_transcription_enabled);
                 // Persist
                 g_settings.save();
 
@@ -2025,6 +2061,8 @@ int WINAPI wWinMain(
             }
         }
     );
+    g_controller.set_automatic_transcription_enabled(
+        g_settings.automatic_transcription_enabled);
 #if !defined(SR_LOCAL_DESKTOP_UI_SMOKE)
     wchar_t audio_trace_mode[8]{};
     wchar_t audio_trace_loopback_only[8]{};

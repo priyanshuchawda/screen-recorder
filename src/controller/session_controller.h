@@ -94,6 +94,17 @@ public:
         return transcription_job_.wait_for(timeout);
     }
     void cancel_transcription() noexcept { transcription_job_.cancel(); }
+    bool transcription_running() const noexcept { return transcription_job_.is_running(); }
+    bool transcription_retry_available() const noexcept {
+        return transcription_job_.retry_available();
+    }
+    bool retry_transcription() {
+        return transcription_job_.retry_last(
+            [this](const std::wstring& status) { notify_status(status); });
+    }
+    void set_automatic_transcription_enabled(bool enabled) noexcept {
+        automatic_transcription_setting_.store(enabled, std::memory_order_release);
+    }
 
     // Pause — Recording->Paused
     bool pause();
@@ -252,6 +263,7 @@ private:
     std::unique_ptr<MuxWriter>     muxer_;
     bool cloud_streaming_active_ = false;
     bool automatic_transcription_enabled_ = false;
+    std::atomic<bool> automatic_transcription_setting_{false};
 #ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
     std::unique_ptr<FfmpegFlvSink> streaming_sink_;
     std::mutex streaming_startup_mutex_;

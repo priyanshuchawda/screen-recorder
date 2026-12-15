@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <mutex>
@@ -14,6 +15,7 @@ namespace sr {
 
 class TranscriptionJob {
 public:
+    enum class Outcome : uint8_t { NotStarted, Running, Completed, Failed, Cancelled };
     using Status = std::function<void(const std::wstring&)>;
 
     ~TranscriptionJob();
@@ -22,8 +24,12 @@ public:
     TranscriptionJob() = default;
 
     bool start(const std::filesystem::path& audio_path, Status status);
+    bool retry_last(Status status);
+    bool retry_available() const noexcept;
     void cancel() noexcept;
     void shutdown() noexcept;
+    bool is_running() const noexcept { return running_.load(std::memory_order_acquire); }
+    Outcome outcome() const noexcept { return outcome_.load(std::memory_order_acquire); }
     bool wait_for(std::chrono::milliseconds timeout) const noexcept;
 
 private:
@@ -31,11 +37,13 @@ private:
     static std::wstring environment(const wchar_t* name);
 
     std::thread thread_;
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     HANDLE process_ = nullptr;
     HANDLE job_ = nullptr;
     std::atomic<bool> running_{false};
     std::atomic<bool> cancel_requested_{false};
+    std::atomic<Outcome> outcome_{Outcome::NotStarted};
+    std::filesystem::path last_audio_path_;
 };
 
 } // namespace sr

@@ -52,6 +52,8 @@ protected:
         s.output_dir = buf;
         s.adaptive_recording_enabled = GetPrivateProfileIntW(
             L"Video", L"adaptive_recording", 0, test_ini_.c_str()) != 0;
+        s.automatic_transcription_enabled = GetPrivateProfileIntW(
+            L"AI", L"automatic_transcription_enabled", 0, test_ini_.c_str()) != 0;
         return s;
     }
 
@@ -65,6 +67,8 @@ protected:
         WritePrivateProfileStringW(L"Storage", L"output_dir",   s.output_dir.c_str(), test_ini_.c_str());
         WritePrivateProfileStringW(L"Video", L"adaptive_recording",
                                    s.adaptive_recording_enabled ? L"1" : L"0", test_ini_.c_str());
+        WritePrivateProfileStringW(L"AI", L"automatic_transcription_enabled",
+                                   s.automatic_transcription_enabled ? L"1" : L"0", test_ini_.c_str());
     }
 };
 
@@ -83,6 +87,14 @@ TEST_F(AppSettingsTest, AdaptiveModeDefaultsToDisabledAndCanBeOptedIn) {
     s.adaptive_recording_enabled = true;
     SaveToIni(s);
     EXPECT_TRUE(LoadFromIni().adaptive_recording_enabled);
+}
+
+TEST_F(AppSettingsTest, AutomaticTranscriptionDefaultsOffAndPersists) {
+    auto s = LoadFromIni();
+    EXPECT_FALSE(s.automatic_transcription_enabled);
+    s.automatic_transcription_enabled = true;
+    SaveToIni(s);
+    EXPECT_TRUE(LoadFromIni().automatic_transcription_enabled);
 }
 
 // Round-trip: save 60fps, reload and confirm

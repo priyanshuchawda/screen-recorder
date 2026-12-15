@@ -22,6 +22,12 @@ def main() -> int:
     parser.add_argument("--model", type=Path, default=None)
     args = parser.parse_args()
 
+    model = args.model or (Path(os.environ["SR_QWEN_ASR_MODEL"])
+                           if os.environ.get("SR_QWEN_ASR_MODEL") else None)
+    if model is None:
+        print(json.dumps({"event": "error", "error": "model_path_not_configured"}), flush=True)
+        return 2
+
     ffmpeg = os.environ.get("SR_ASR_FFMPEG") or shutil.which("ffmpeg")
     if not ffmpeg:
         print(json.dumps({"event": "error", "error": "ffmpeg_not_found"}), flush=True)
@@ -45,8 +51,7 @@ def main() -> int:
     try:
         texts, timestamped = transcribe_wav(
             wav_path,
-            args.model or Path(os.environ.get("SR_QWEN_ASR_MODEL",
-                r"C:\Tools\models\asr\Qwen3-ASR-1.7B-FP16-OV")),
+            model,
             language="English",
             srt_output=srt_path,
             vtt_output=vtt_path,

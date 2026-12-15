@@ -142,16 +142,14 @@ target_link_libraries(ScreenRecorder PRIVATE screen_recorder_core)
 screen_recorder_embed_dpi_manifest(ScreenRecorder)
 function(sr_copy_asr_worker target_name)
     set(worker_dir "$<TARGET_FILE_DIR:${target_name}>/tools/youtube_worker")
-    add_custom_command(TARGET ${target_name} POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E make_directory "${worker_dir}"
-        VERBATIM)
+    set(asset_commands COMMAND ${CMAKE_COMMAND} -E make_directory "${worker_dir}")
     foreach(module __init__.py asr_worker.py postprocess_worker.py subtitles.py)
-        add_custom_command(TARGET ${target_name} POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${CMAKE_SOURCE_DIR}/tools/youtube_worker/${module}"
-                "${worker_dir}/${module}"
-            VERBATIM)
+        list(APPEND asset_commands COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_SOURCE_DIR}/tools/youtube_worker/${module}"
+            "${worker_dir}/${module}")
     endforeach()
+    add_custom_target(${target_name}_asr_worker_assets ${asset_commands} VERBATIM)
+    add_dependencies(${target_name} ${target_name}_asr_worker_assets)
 endfunction()
 sr_copy_asr_worker(ScreenRecorder)
 
@@ -170,6 +168,7 @@ if(SCREEN_RECORDER_ENABLE_D2D_UI_PILOT)
     target_link_libraries(ScreenRecorderUiSmoke PRIVATE d2d1 dwrite)
 endif()
 screen_recorder_embed_dpi_manifest(ScreenRecorderUiSmoke)
+sr_copy_asr_worker(ScreenRecorderUiSmoke)
 
 # Local-only performance runner build. It is the full desktop app and core,
 # with a test-only settings-file override so matched runs never edit user INI.
@@ -180,6 +179,7 @@ target_include_directories(ScreenRecorderPerfTest PRIVATE ${CMAKE_SOURCE_DIR}/sr
 target_compile_definitions(ScreenRecorderPerfTest PRIVATE SR_LOCAL_DESKTOP_PERF_TEST)
 target_link_libraries(ScreenRecorderPerfTest PRIVATE screen_recorder_core)
 screen_recorder_embed_dpi_manifest(ScreenRecorderPerfTest)
+sr_copy_asr_worker(ScreenRecorderPerfTest)
 
 # Native Win32 driver for the isolated desktop UI smoke. It covers every
 # display with a synthetic topmost surface before launching the smoke target.
