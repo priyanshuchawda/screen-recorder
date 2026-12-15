@@ -4,6 +4,7 @@
 #include <memory>
 #include <string>
 #include <cstdint>
+#include <chrono>
 
 #include "streaming/encoded_packet.h"
 
@@ -44,6 +45,15 @@ struct EncodedSinkSnapshot {
     }
 };
 
+struct FfmpegFlvSinkOptions {
+    std::size_t max_queued_bytes = 64 * 1024 * 1024;
+    std::size_t max_queued_packets = 2048;
+    std::chrono::milliseconds startup_timeout{20'000};
+    std::chrono::milliseconds network_io_timeout{10'000};
+    std::chrono::milliseconds finalize_timeout{10'000};
+    std::chrono::milliseconds cancellation_grace{2'000};
+};
+
 // Optional FFmpeg-backed FLV mux/RTMPS sink. The caller's submit path only
 // queues immutable packets; muxing and network I/O run on an owned worker.
 // Initial support is intentionally limited to H.264 AVCC and AAC-LC raw
@@ -52,6 +62,7 @@ class FfmpegFlvSink final : public EncodedPacketSink {
 public:
     explicit FfmpegFlvSink(std::string output_url,
                            std::size_t max_queued_bytes = 64 * 1024 * 1024);
+    FfmpegFlvSink(std::string output_url, FfmpegFlvSinkOptions options);
     ~FfmpegFlvSink() override;
 
     FfmpegFlvSink(const FfmpegFlvSink&) = delete;
@@ -61,6 +72,9 @@ public:
                    const EncodedTrackFormat& audio) override;
     EncodedSinkResult submit(const EncodedPacket& packet) override;
     bool finalize() override;
+    // Requests interruption without joining the worker; useful for responsive
+    // UI cancellation while configure() is waiting for a network handshake.
+    void request_cancel() noexcept;
     void abort() noexcept override;
 
     std::string last_error() const;

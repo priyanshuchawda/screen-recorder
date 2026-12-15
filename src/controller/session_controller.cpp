@@ -257,6 +257,10 @@ void SessionController::rollback_startup(const wchar_t* reason) {
     encoder_->shutdown();
     muxer_->abort(); // Keep any partial file; never relabel an unvalidated startup output.
 #ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
+    {
+        std::lock_guard lock(streaming_startup_mutex_);
+        streaming_sink_startup_target_ = nullptr;
+    }
     if (streaming_sink_) streaming_sink_->abort();
 #endif
 
@@ -344,9 +348,41 @@ bool SessionController::initialize(StorageManager* storage,
 }
 
 bool SessionController::start(RecordingDestination destination) {
+    bool expected_not_starting = false;
+    if (!startup_in_progress_.compare_exchange_strong(expected_not_starting, true,
+                                                       std::memory_order_acq_rel)) {
+        return false;
+    }
+    struct StartupActivityReset {
+        std::atomic<bool>& active;
+        std::atomic<bool>& cancellation;
+        ~StartupActivityReset() {
+            active.store(false, std::memory_order_release);
+            cancellation.store(false, std::memory_order_release);
+        }
+    } startup_activity_reset{startup_in_progress_, startup_cancel_requested_};
+
     // Join any completed prior-session monitor before allowing a new session.
     if (machine_.is_idle()) stop_diagnostics_monitor();
     if (!machine_.transition(SessionEvent::Start)) return false;
+    bool startup_committed = false;
+    const auto rollback_on_exception = [this, &startup_committed](SessionController*) noexcept {
+        if (startup_committed || machine_.is_idle()) return;
+        try {
+            rollback_startup(L"recording_startup_exception");
+        } catch (...) {
+            // Preserve the original exception if rollback itself encounters a failure.
+        }
+    };
+    std::unique_ptr<SessionController, decltype(rollback_on_exception)> startup_guard(
+        this, rollback_on_exception);
+    const auto cancel_startup_if_requested = [this] {
+        if (!startup_cancel_requested_.load(std::memory_order_acquire)) return false;
+        notify_status(L"Startup cancelled");
+        rollback_startup(L"startup_cancelled_by_user");
+        return true;
+    };
+    if (cancel_startup_if_requested()) return false;
     LARGE_INTEGER recording_request{};
     QueryPerformanceCounter(&recording_request);
     recording_request_qpc_.store(recording_request.QuadPart, std::memory_order_release);
@@ -362,6 +398,10 @@ bool SessionController::start(RecordingDestination destination) {
     notify_status(L"Starting...");
 
 #ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
+    {
+        std::lock_guard lock(streaming_startup_mutex_);
+        streaming_sink_startup_target_ = nullptr;
+    }
     streaming_sink_.reset();
     cloud_streaming_active_ = false;
     streaming_video_format_ = {};
@@ -398,8 +438,12 @@ bool SessionController::start(RecordingDestination destination) {
         rollback_startup(L"youtube_adaptive_cadence_unsupported");
         return false;
     }
-    if (cloud_streaming_active_)
+    if (cloud_streaming_active_) {
         streaming_sink_ = std::make_unique<FfmpegFlvSink>(std::move(stream_url));
+        std::lock_guard lock(streaming_startup_mutex_);
+        streaming_sink_startup_target_ = streaming_sink_.get();
+    }
+    if (cancel_startup_if_requested()) return false;
 #else
     if (destination == RecordingDestination::YouTube) {
         notify_error(L"YouTube streaming is not available in this build. No recording was started.");
@@ -489,6 +533,7 @@ bool SessionController::start(RecordingDestination destination) {
         rollback_startup(L"capture_engine_initialization_failed");
         return false;
     }
+    if (cancel_startup_if_requested()) return false;
     capture_->set_sync_anchor_100ns(sync_.anchor_100ns());
 
     // ---------------------------------------------------------------
@@ -537,6 +582,7 @@ bool SessionController::start(RecordingDestination destination) {
         rollback_startup(L"video_encoder_initialization_failed");
         return false;
     }
+    if (cancel_startup_if_requested()) return false;
     if (adaptive_recording_enabled_ && !encoder_->supports_adaptive_submission()) {
         notify_error(L"Adaptive recording requires the asynchronous hardware encoder; no recording was started.");
         rollback_startup(L"adaptive_encoder_identity_unavailable");
@@ -566,11 +612,20 @@ bool SessionController::start(RecordingDestination destination) {
             rollback_startup(L"youtube_aac_configuration_invalid");
             return false;
         }
-        if (!streaming_sink_->configure(streaming_video_format_, streaming_audio_format_)) {
+        if (cancel_startup_if_requested()) return false;
+        const bool stream_configured =
+            streaming_sink_->configure(streaming_video_format_, streaming_audio_format_);
+        {
+            std::lock_guard lock(streaming_startup_mutex_);
+            streaming_sink_startup_target_ = nullptr;
+        }
+        if (!stream_configured) {
+            if (cancel_startup_if_requested()) return false;
             notify_error(L"Could not connect to the YouTube RTMPS ingest endpoint. Check the stream URL/key and try again.");
             rollback_startup(L"youtube_rtmps_startup_failed");
             return false;
         }
+        if (cancel_startup_if_requested()) return false;
         SR_LOG_INFO(L"YouTube RTMPS output connected; stream URL and key were omitted from logs.");
     }
 #endif
@@ -594,6 +649,7 @@ bool SessionController::start(RecordingDestination destination) {
         rollback_startup(L"mux_writer_initialization_failed");
         return false;
     }
+    if (cancel_startup_if_requested()) return false;
 
     SessionDiagnostics::StartInfo diagnostics_start;
     diagnostics_start.build_commit = SR_BUILD_COMMIT;
@@ -670,6 +726,7 @@ bool SessionController::start(RecordingDestination destination) {
     // ---------------------------------------------------------------
     // Start engines
     // ---------------------------------------------------------------
+    if (cancel_startup_if_requested()) return false;
     frames_encoded_.store(0, std::memory_order_relaxed);
     video_write_failures_.store(0, std::memory_order_relaxed);
     audio_write_failures_.store(0, std::memory_order_relaxed);
@@ -777,6 +834,7 @@ bool SessionController::start(RecordingDestination destination) {
         rollback_startup(L"capture_start_failed");
         return false;
     }
+    if (cancel_startup_if_requested()) return false;
     diagnostics_.write_event(L"event=start_stage stage=capture state=complete");
 
     try {
@@ -796,6 +854,7 @@ bool SessionController::start(RecordingDestination destination) {
         return false;
     }
     diagnostics_.write_event(L"event=recording_started");
+    if (cancel_startup_if_requested()) return false;
     if (incident_trace_enabled)
         diagnostics_.write_event(L"event=incident_trace mode=enabled opt_in=SR_RECORDING_INCIDENT_TRACE");
 #ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
@@ -803,6 +862,21 @@ bool SessionController::start(RecordingDestination destination) {
     else SR_LOG_INFO(L"Recording started -> %s", current_output_path_.c_str());
 #else
     SR_LOG_INFO(L"Recording started -> %s", current_output_path_.c_str());
+#endif
+    startup_committed = true;
+    return true;
+}
+
+bool SessionController::request_startup_cancel() noexcept {
+    startup_cancel_requested_.store(true, std::memory_order_release);
+#ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
+    try {
+        std::lock_guard lock(streaming_startup_mutex_);
+        if (streaming_sink_startup_target_)
+            streaming_sink_startup_target_->request_cancel();
+    } catch (...) {
+        // The atomic request is still observed at the next startup boundary.
+    }
 #endif
     return true;
 }

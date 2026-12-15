@@ -68,6 +68,7 @@ if(SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING)
     target_link_libraries(ffmpeg_sink_tests PRIVATE
         GTest::gtest_main
         sr_ffmpeg_streaming
+        ws2_32
     )
     sr_copy_ffmpeg_runtime(ffmpeg_sink_tests)
     include(GoogleTest)

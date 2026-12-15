@@ -77,6 +77,9 @@ public:
 
     // Start recording — transitions state machine Idle->Recording
     bool start(RecordingDestination destination = RecordingDestination::Local);
+    // Non-blocking request used by the UI while cloud transport startup waits
+    // for RTMPS. Startup checks the request at stage boundaries and rolls back.
+    bool request_startup_cancel() noexcept;
 
     // Stop recording — transitions Recording/Paused->Stopping->Idle
     bool stop();
@@ -245,6 +248,8 @@ private:
     bool cloud_streaming_active_ = false;
 #ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
     std::unique_ptr<FfmpegFlvSink> streaming_sink_;
+    std::mutex streaming_startup_mutex_;
+    FfmpegFlvSink* streaming_sink_startup_target_ = nullptr;
     EncodedTrackFormat streaming_video_format_{};
     EncodedTrackFormat streaming_audio_format_{};
     std::atomic<uint64_t> streaming_video_sequence_{0};
@@ -255,6 +260,8 @@ private:
     // reported without interrupting a live stream.
     AudioRetentionBuffer retained_stream_audio_{256U * 1024U * 1024U};
 #endif
+    std::atomic<bool> startup_in_progress_{false};
+    std::atomic<bool> startup_cancel_requested_{false};
     StorageManager*                storage_ = nullptr;
 
     // Queues shared between capture/audio producers and encode consumer

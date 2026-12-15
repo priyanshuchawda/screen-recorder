@@ -25,11 +25,7 @@ namespace sr {
 namespace {
 
 constexpr AVRational kMediaTimeBase{1, 10'000'000};
-constexpr auto kOpenTimeout = std::chrono::seconds(20);
-constexpr auto kWriteTimeout = std::chrono::seconds(10);
-constexpr auto kFinalizeTimeout = std::chrono::seconds(10);
-constexpr auto kFinalizeWaitGrace = std::chrono::seconds(2);
-constexpr std::size_t kMaxQueuedPackets = 2048;
+constexpr auto kMinimumTimeout = std::chrono::milliseconds(1);
 
 std::string ffmpeg_error(int error) {
     char buffer[AV_ERROR_MAX_STRING_SIZE]{};
@@ -74,7 +70,7 @@ struct FfmpegFlvSink::Impl {
     };
 
     std::string url;
-    std::size_t queue_limit;
+    FfmpegFlvSinkOptions options;
     mutable std::mutex mutex;
     std::mutex join_mutex;
     std::condition_variable changed;
@@ -102,8 +98,15 @@ struct FfmpegFlvSink::Impl {
     AVStream* video_stream = nullptr;
     AVStream* audio_stream = nullptr;
 
-    Impl(std::string output, std::size_t limit)
-        : url(std::move(output)), queue_limit(limit) {}
+    Impl(std::string output, FfmpegFlvSinkOptions sink_options)
+        : url(std::move(output)), options(std::move(sink_options)) {
+        options.startup_timeout = (std::max)(options.startup_timeout, kMinimumTimeout);
+        options.network_io_timeout = (std::max)(options.network_io_timeout, kMinimumTimeout);
+        options.finalize_timeout = (std::max)(options.finalize_timeout, kMinimumTimeout);
+        options.cancellation_grace = (std::max)(options.cancellation_grace,
+                                                 std::chrono::milliseconds(0));
+        options.max_queued_packets = (std::max)(options.max_queued_packets, std::size_t{1});
+    }
 
     ~Impl() {
         close_format();
@@ -202,22 +205,24 @@ struct FfmpegFlvSink::Impl {
         }
 
         interrupt.overall_deadline_ns.store(
-            InterruptState::deadline_after(kOpenTimeout), std::memory_order_relaxed);
+            InterruptState::deadline_after(options.startup_timeout), std::memory_order_relaxed);
         if (!(format->oformat->flags & AVFMT_NOFILE)) {
-            AVDictionary* options = nullptr;
-            result = av_dict_set(&options, "rw_timeout", "10000000", 0);
+            AVDictionary* transport_options = nullptr;
+            const auto io_timeout_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                options.network_io_timeout).count();
+            result = av_dict_set_int(&transport_options, "rw_timeout", io_timeout_us, 0);
             if (result >= 0 && url.rfind("rtmps://", 0) == 0)
-                result = av_dict_set(&options, "tls_verify", "1", 0);
+                result = av_dict_set(&transport_options, "tls_verify", "1", 0);
             if (result < 0) {
-                av_dict_free(&options);
+                av_dict_free(&transport_options);
                 interrupt.overall_deadline_ns.store(0, std::memory_order_relaxed);
                 std::lock_guard lock(mutex);
                 set_error_locked("configure output transport: " + ffmpeg_error(result));
                 return false;
             }
             result = avio_open2(&format->pb, url.c_str(), AVIO_FLAG_WRITE,
-                                &format->interrupt_callback, &options);
-            av_dict_free(&options);
+                                &format->interrupt_callback, &transport_options);
+            av_dict_free(&transport_options);
             if (result < 0) {
                 interrupt.overall_deadline_ns.store(0, std::memory_order_relaxed);
                 std::lock_guard lock(mutex);
@@ -265,7 +270,7 @@ struct FfmpegFlvSink::Impl {
         packet->pos = -1;
         if (source.keyframe) packet->flags |= AV_PKT_FLAG_KEY;
         interrupt.operation_deadline_ns.store(
-            InterruptState::deadline_after(kWriteTimeout), std::memory_order_relaxed);
+            InterruptState::deadline_after(options.network_io_timeout), std::memory_order_relaxed);
         const int result = av_interleaved_write_frame(format, packet);
         interrupt.operation_deadline_ns.store(0, std::memory_order_relaxed);
         av_packet_free(&packet);
@@ -376,7 +381,14 @@ struct FfmpegFlvSink::Impl {
 };
 
 FfmpegFlvSink::FfmpegFlvSink(std::string output_url, std::size_t max_queued_bytes)
-    : impl_(std::make_unique<Impl>(std::move(output_url), max_queued_bytes)) {}
+    : FfmpegFlvSink(std::move(output_url), [&] {
+          FfmpegFlvSinkOptions options;
+          options.max_queued_bytes = max_queued_bytes;
+          return options;
+      }()) {}
+
+FfmpegFlvSink::FfmpegFlvSink(std::string output_url, FfmpegFlvSinkOptions options)
+    : impl_(std::make_unique<Impl>(std::move(output_url), std::move(options))) {}
 
 FfmpegFlvSink::~FfmpegFlvSink() { abort(); }
 
@@ -399,9 +411,9 @@ bool FfmpegFlvSink::supports(const EncodedTrackFormat& video,
 
 bool FfmpegFlvSink::configure(const EncodedTrackFormat& video,
                               const EncodedTrackFormat& audio) {
-    if (!supports(video, audio) || impl_->url.empty() || impl_->queue_limit == 0) return false;
+    if (!supports(video, audio) || impl_->url.empty() || impl_->options.max_queued_bytes == 0) return false;
     std::unique_lock lock(impl_->mutex);
-    if (impl_->configured || impl_->worker.joinable()) return false;
+    if (impl_->configured || impl_->worker.joinable() || impl_->aborted) return false;
     impl_->configured = true;
     impl_->video_format = video;
     impl_->audio_format = audio;
@@ -417,13 +429,13 @@ bool FfmpegFlvSink::configure(const EncodedTrackFormat& video,
         impl_->clear_url();
         return false;
     }
-    const bool signaled = impl_->changed.wait_for(lock, kOpenTimeout + std::chrono::seconds(2), [&] {
-        return impl_->open_done;
-    });
+    const bool signaled = impl_->changed.wait_for(
+        lock, impl_->options.startup_timeout + impl_->options.cancellation_grace,
+        [&] { return impl_->open_done; });
     if (!signaled) {
         impl_->interrupt.cancelled.store(true, std::memory_order_relaxed);
         impl_->aborted = true;
-        impl_->set_error_locked("stream startup exceeded its 22-second cancellation deadline");
+        impl_->set_error_locked("stream startup exceeded its configured cancellation deadline");
         lock.unlock();
         impl_->changed.notify_all();
         std::lock_guard join_lock(impl_->join_mutex);
@@ -432,7 +444,7 @@ bool FfmpegFlvSink::configure(const EncodedTrackFormat& video,
         return false;
     }
     impl_->clear_url();
-    return impl_->open_ok;
+    return impl_->open_ok && !impl_->aborted && !impl_->failed;
 }
 
 EncodedSinkResult FfmpegFlvSink::submit(const EncodedPacket& packet) {
@@ -449,7 +461,7 @@ EncodedSinkResult FfmpegFlvSink::submit(const EncodedPacket& packet) {
         return EncodedSinkResult::Failed;
     }
     const auto packet_bytes = static_cast<std::size_t>(packet.allocated_payload_bytes());
-    if (packet_bytes > impl_->queue_limit) {
+    if (packet_bytes > impl_->options.max_queued_bytes) {
         impl_->set_error_locked("encoded packet exceeds the sink byte budget");
         return EncodedSinkResult::Failed;
     }
@@ -461,8 +473,8 @@ EncodedSinkResult FfmpegFlvSink::submit(const EncodedPacket& packet) {
             return EncodedSinkResult::Failed;
         }
     }
-    if (impl_->queue.size() + (impl_->has_in_flight ? 1U : 0U) >= kMaxQueuedPackets ||
-        impl_->pending_bytes > impl_->queue_limit - packet_bytes) {
+    if (impl_->queue.size() + (impl_->has_in_flight ? 1U : 0U) >= impl_->options.max_queued_packets ||
+        impl_->pending_bytes > impl_->options.max_queued_bytes - packet_bytes) {
         return EncodedSinkResult::Backpressure;
     }
     impl_->pending_bytes += packet_bytes;
@@ -492,17 +504,17 @@ bool FfmpegFlvSink::finalize() {
             impl_->abandon_queued_locked();
         }
         impl_->interrupt.overall_deadline_ns.store(
-            Impl::InterruptState::deadline_after(kFinalizeTimeout),
+            Impl::InterruptState::deadline_after(impl_->options.finalize_timeout),
             std::memory_order_relaxed);
         impl_->finalizing = true;
     }
     impl_->changed.notify_all();
     {
         std::unique_lock lock(impl_->mutex);
-        if (!impl_->changed.wait_for(lock, kFinalizeTimeout + kFinalizeWaitGrace,
+        if (!impl_->changed.wait_for(lock,
+                                     impl_->options.finalize_timeout + impl_->options.cancellation_grace,
                                      [&] { return impl_->finished; })) {
-            impl_->set_error_locked(
-                "stream finalization exceeded its 10-second I/O deadline and cancellation grace");
+            impl_->set_error_locked("stream finalization exceeded its configured I/O deadline and cancellation grace");
             impl_->aborted = true;
             impl_->interrupt.cancelled.store(true, std::memory_order_relaxed);
             impl_->abandon_queued_locked();
@@ -517,17 +529,29 @@ bool FfmpegFlvSink::finalize() {
     return impl_->finished && !impl_->failed && !impl_->aborted;
 }
 
+void FfmpegFlvSink::request_cancel() noexcept {
+    if (!impl_) return;
+    impl_->interrupt.cancelled.store(true, std::memory_order_relaxed);
+    impl_->changed.notify_all();
+    try {
+        {
+            std::lock_guard lock(impl_->mutex);
+            if (!impl_->finished) {
+                impl_->aborted = true;
+                impl_->abandon_queued_locked();
+            }
+        }
+        impl_->changed.notify_all();
+    } catch (...) {
+        // The interrupt flag is set before locking so a blocking FFmpeg call
+        // can still observe cancellation even if bookkeeping cannot acquire
+        // the sink mutex.
+    }
+}
+
 void FfmpegFlvSink::abort() noexcept {
     if (!impl_) return;
-    {
-        std::lock_guard lock(impl_->mutex);
-        if (!impl_->finished) {
-            impl_->aborted = true;
-            impl_->interrupt.cancelled.store(true, std::memory_order_relaxed);
-            impl_->abandon_queued_locked();
-        }
-    }
-    impl_->changed.notify_all();
+    request_cancel();
     {
         std::lock_guard join_lock(impl_->join_mutex);
         if (impl_->worker.joinable()) impl_->worker.join();

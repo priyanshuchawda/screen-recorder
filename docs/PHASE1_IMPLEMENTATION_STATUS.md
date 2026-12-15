@@ -47,7 +47,9 @@ The harness reports per-process CPU/memory, counters, PTS and decode validation,
 | AAC retention continuity and timestamp cadence | Implemented and unit-tested |
 | Encoder media-type HRESULTs and negotiated output readback | Implemented; actual per-MFT property/bitstream characterization remains |
 | AAC configuration preflight before RTMPS open | Implemented; FFmpeg-on tests passed; no network open/live broadcast tested |
-| Startup cancellation, transport deadlines, reconnect, per-packet terminal accounting, safe concurrent stop | Remain separate reliability work; this pass did not redesign the network sink lifecycle |
+| Startup cancellation | Asynchronous/cancellable UI path implemented; local stalled-handshake cancellation test passes. UI interaction itself has not yet been exercised end-to-end. |
+| Transport deadlines and per-packet terminal accounting | Implemented and locally fault-tested for stalled/disconnected startup and cancellation; same-process deadlines remain cooperative. |
+| Mid-stream failure injection, reconnect, replay buffering, keyframe/header recovery | Not implemented. Failures still stop visibly and accepted packets are reported as muxed or abandoned; no recovery is claimed. |
 | Actual GPU engine, SSD, battery-energy and thermal benchmark | Not measured; smoke run is not a performance campaign |
 
 ## Experiment boundaries for next-generation paths
@@ -65,7 +67,7 @@ For comparisons, freeze the driver/build, power mode, source content, resolution
 
 ## Remaining issues and next milestone
 
-The implementation does not prove an end-to-end YouTube stream, archive, or audio/video synchronization over RTMPS. Unit tests cover accounting and concurrent stop, but stalled-network protocol fault injection, a UI-cancellable startup path, automatic reconnect, and hard process-level cancellation are still open. Next, capture actual MF H.264 samples and perform a real authorized YouTube test when the channel is active; then establish a clean repeated hardware baseline with GPU and disk telemetry before running the isolated encoder experiments.
+The implementation does not prove an end-to-end YouTube stream, archive, or audio/video synchronization over RTMPS. Stalled/disconnected startup and cancellation are locally fault-tested; mid-stream fault injection, automatic reconnect, outage replay, hard process-level cancellation, and UI automation remain open. The raw MFT output-sample framing still needs direct inspection; the muxed MP4 bitstream confirms codec configuration and decodability but may have been rewritten by the MP4 muxer. Next, test mid-stream failure/accounting and UI-cancellable startup against a local RTMP fault peer, then perform an authorized YouTube test when the channel is active. Continue isolated encoder experiments with an equivalent D3D11 GPU-resident input and MF control plus GPU/SSD/power telemetry before making backend comparisons.
 
 ## Phase 1B transport reliability update
 
@@ -80,17 +82,23 @@ The queue remains bounded to 64 MiB and 2,048 packets. At 14 Mbps, 64 MiB is abo
 
 The deadlines are cooperative. FFmpeg's callback can interrupt operations that check it, but a same-process `std::thread::join()` cannot forcibly stop a protocol/close implementation that ignores cancellation. Therefore the configured deadline is not yet a hard wall-clock guarantee for every failure mode. If local fault injection demonstrates a blocking path that ignores the callback, isolate the transport in a worker process before promising a hard stop bound.
 
-The FFmpeg-enabled sink test target now has 6 tests and passes in Debug and Release. Full local Windows results after this 1B follow-up:
+The FFmpeg-enabled sink test target now has 9 tests, including a local stalled RTMP handshake, an immediate peer disconnect, and a non-joining cancellation request during handshake. All three fault-injection cases pass. The desktop YouTube start path now runs on a worker; Stop requests cancellation while the UI remains responsive, and closing the window waits for bounded cooperative startup cancellation. Session startup has an exception rollback guard so an allocation/setup exception does not leave the state machine recording. These UI interactions have been compiled but not exercised with a live UI automation test.
+
+An actual local Media Foundation recording was inspected on the laptop (Release build, AC, Intel Iris Xe, Intel Quick Sync H.264 MFT, 1920x1080 at 30 FPS, requested 8 Mbps, 15 seconds, no audio sources, static fine-text desktop). The MFT negotiated H.264 Main, 1920x1080, 30/1, 8,000,000 bps; encoder property set/readback succeeded for bitrate, low latency, B frames and the requested local GOP. The produced MP4 was 14.999967 seconds, 450 frames, 7,464,172 bps average, H.264 Main, level 4.0, 53-byte codec extradata; FFmpeg `trace_headers` found SPS, PPS and IDR NAL units, and keyframes occurred once per second for this local profile. The run had 0 missed deadline slots, 0 dropped frames, 0 queue drops, 0 encoder errors and a complete drain. Peak sampled working set was 146 MiB and private bytes 204 MiB; this single static-content smoke test is not a comparative benchmark. Because the MP4 muxer can convert framing, this does not prove the raw MFT `IMFSample` byte framing used by the streaming packetizer. No YouTube connection or broadcast was made.
+
+The FFmpeg-enabled and disabled Windows configurations were rebuilt in Debug and Release after these changes. Direct execution of all test executables yielded:
 
 | FFmpeg streaming | Configuration | Tests |
 | --- | --- | ---: |
-| Off | Debug | 553/553 passed |
-| Off | Release | 553/553 passed |
-| On | Debug | 567/567 passed |
-| On | Release | 567/567 passed |
+| Off | Debug | 552/552 passed |
+| Off | Release | 552/552 passed |
+| On | Debug | 568/568 passed |
+| On | Release | 568/568 passed |
 
-Streaming-disabled builds emitted existing C4324 aligned-queue padding warnings and a C4100 unused fallback timestamp parameter warning; no build errors occurred. No CI job or live YouTube stream was used. These are regression results, not transport performance measurements.
+Streaming-disabled builds emitted existing C4324 aligned-queue padding warnings and a C4100 unused fallback timestamp parameter warning; no build errors occurred. No CI job or live YouTube stream was used. These are regression results, not transport performance measurements. Totals are from the test executables present in this checkout and differ by one from the preceding report; each current executable exited successfully.
+
+The local startup fault tests use an in-process loopback RTMP peer that stalls or disconnects during handshake. They verify the configured cooperative startup deadline, prompt failure, accounting reconciliation and cancellation without caller-thread joining. They do not exercise a mid-stream outage, TLS/RTMPS timeout behavior, retry/backoff, recovery at an IDR, or a YouTube ingest/archive. No replay buffer or reconnect loop has been added: resuming the same YouTube broadcast safely requires proving timestamp continuity, codec configuration, keyframe resynchronization and archive behavior. The existing 64 MiB sink queue bounds in-flight transport memory but is not an outage-retention/replay buffer.
 
 ## Experimental backend harness preparation
 
-The existing benchmark harness is a useful workload/resource collector, but it does not yet provide a controlled common GPU-resident input adapter for Media Foundation, oneVPL, FFmpeg D3D12VA, or native D3D12 Video Encode. The prior synthetic encoder throughput figures are therefore motivation only. `docs/GPU_BACKEND_EXPERIMENT_HARNESS_PLAN.md` defines isolated executable boundaries and the matched-input evidence required before backend comparisons. No production encoder was changed and no backend experiment is reported as run in this milestone.
+`tools/experimental/Invoke-GpuEncoderProbe.ps1` now runs isolated FFmpeg D3D12VA and QSV (FFmpeg built with libvpl) H.264/HEVC encode/decode trials on the Iris Xe. At 1080p30, three alternating-order synthetic trials per mode all produced 300 decoded frames; medians are in `docs/GPU_BACKEND_EXPERIMENT_HARNESS_PLAN.md`. A single 1080p60 feasibility pass also succeeded for all four modes (300 frames decoded): H.264 D3D12VA 247.19 FPS, HEVC D3D12VA 122.13 FPS, H.264 QSV 160.44 FPS and HEVC QSV 105.23 FPS. These numbers measure CPU-generated frames uploaded to the GPU, one run per 60 FPS mode, backend-specific controls and synthetic decode validation. They are not matched-quality results and do not justify replacing MF. They exclude WGC interop, the real-time capture path, GPU engine utilization, power, thermals, multi-hour operation, audio/video synchronization and YouTube archive quality. JSON and logs are preserved under `%TEMP%`; generated media was removed after decode and frame-count verification. This is not a native D3D12 Video API integration and the FFmpeg QSV path is not a standalone oneVPL integration.
