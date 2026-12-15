@@ -3,10 +3,46 @@
 #include <cstddef>
 #include <memory>
 #include <string>
+#include <cstdint>
 
 #include "streaming/encoded_packet.h"
 
 namespace sr {
+
+struct EncodedSinkTrackSnapshot {
+    uint64_t accepted = 0;
+    uint64_t queued = 0;
+    uint64_t in_flight = 0;
+    uint64_t muxed = 0;
+    uint64_t abandoned = 0;
+
+    bool reconciles() const noexcept {
+        return accepted == queued + in_flight + muxed + abandoned;
+    }
+};
+
+struct EncodedSinkSnapshot {
+    EncodedSinkTrackSnapshot video;
+    EncodedSinkTrackSnapshot audio;
+    uint64_t pending_bytes = 0; // queued plus the one packet currently in FFmpeg
+    uint64_t pending_bytes_high_watermark = 0;
+    uint64_t pending_packets_high_watermark = 0;
+    bool open = false;
+    bool finalizing = false;
+    bool finished = false;
+    bool aborted = false;
+    bool failed = false;
+
+    bool reconciles() const noexcept {
+        return video.reconciles() && audio.reconciles();
+    }
+    bool transport_finalized_cleanly() const noexcept {
+        return finished && !aborted && !failed && video.queued == 0 &&
+               audio.queued == 0 && video.in_flight == 0 && audio.in_flight == 0 &&
+               video.abandoned == 0 && audio.abandoned == 0 &&
+               video.accepted == video.muxed && audio.accepted == audio.muxed;
+    }
+};
 
 // Optional FFmpeg-backed FLV mux/RTMPS sink. The caller's submit path only
 // queues immutable packets; muxing and network I/O run on an owned worker.
@@ -28,6 +64,7 @@ public:
     void abort() noexcept override;
 
     std::string last_error() const;
+    EncodedSinkSnapshot snapshot() const;
 
     static bool supports(const EncodedTrackFormat& video,
                          const EncodedTrackFormat& audio) noexcept;

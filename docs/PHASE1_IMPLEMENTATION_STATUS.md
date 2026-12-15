@@ -65,4 +65,32 @@ For comparisons, freeze the driver/build, power mode, source content, resolution
 
 ## Remaining issues and next milestone
 
-The implementation does not prove an end-to-end YouTube stream, archive, or audio/video synchronization over RTMPS. The next milestone should be a focused failure-injection and measurement pass for sink cancellation/deadlines and per-track packet accounting, followed by capturing actual MF H.264 samples and a real authorized YouTube test when the channel is active. Then establish a clean repeated hardware baseline with GPU and disk telemetry before starting encoder-backend experiments.
+The implementation does not prove an end-to-end YouTube stream, archive, or audio/video synchronization over RTMPS. Unit tests cover accounting and concurrent stop, but stalled-network protocol fault injection, a UI-cancellable startup path, automatic reconnect, and hard process-level cancellation are still open. Next, capture actual MF H.264 samples and perform a real authorized YouTube test when the channel is active; then establish a clean repeated hardware baseline with GPU and disk telemetry before running the isolated encoder experiments.
+
+## Phase 1B transport reliability update
+
+The follow-up implementation adds:
+
+- One atomic absolute deadline spanning RTMPS open plus FLV header writing, and another spanning accepted-queue drain, trailer writing and transport close. Individual network writes retain a 10-second operation deadline; FFmpeg `rw_timeout` is also configured. FFmpeg documents `rw_timeout` as the maximum wait for network reads/writes and its interrupt callback as the mechanism for aborting supported blocking operations ([protocol options](https://www.ffmpeg.org/ffmpeg-protocols.html), [AVIO interrupt callback](https://www.ffmpeg.org/doxygen/8.1/structAVIOInterruptCB.html)).
+- Checked `avio_closep` results, explicit thread-creation errors, startup timeout reporting, and idempotent `abort()` after successful completion.
+- Per-track accepted, queued, in-flight, muxed and abandoned packet counters, byte/packet high-water marks, and final reconciliation. The controller requires reconciled, fully muxed sink accounting before reporting transport finalization; diagnostics explicitly say `archive_verified=0` because YouTube archive receipt/processing is a separate state.
+- Local FLV tests for successful finalization, abort accounting and concurrent finalize/abort.
+
+The queue remains bounded to 64 MiB and 2,048 packets. At 14 Mbps, 64 MiB is about 38 seconds of compressed video before audio and packet overhead; it cannot cover long outages. `muxed` means the FFmpeg mux call succeeded locally, not that YouTube acknowledged or archived that packet. A failed stream currently stops visibly after bounded buffering is exhausted. There is no automatic reconnect or silent local-file fallback. Reconnecting without a real ingest validation could introduce a discontinuity, duplicate/split archive, or incorrect timestamps, so it remains gated on protocol fault-injection and an authorized YouTube test.
+
+The deadlines are cooperative. FFmpeg's callback can interrupt operations that check it, but a same-process `std::thread::join()` cannot forcibly stop a protocol/close implementation that ignores cancellation. Therefore the configured deadline is not yet a hard wall-clock guarantee for every failure mode. If local fault injection demonstrates a blocking path that ignores the callback, isolate the transport in a worker process before promising a hard stop bound.
+
+The FFmpeg-enabled sink test target now has 6 tests and passes in Debug and Release. Full local Windows results after this 1B follow-up:
+
+| FFmpeg streaming | Configuration | Tests |
+| --- | --- | ---: |
+| Off | Debug | 553/553 passed |
+| Off | Release | 553/553 passed |
+| On | Debug | 567/567 passed |
+| On | Release | 567/567 passed |
+
+Streaming-disabled builds emitted existing C4324 aligned-queue padding warnings and a C4100 unused fallback timestamp parameter warning; no build errors occurred. No CI job or live YouTube stream was used. These are regression results, not transport performance measurements.
+
+## Experimental backend harness preparation
+
+The existing benchmark harness is a useful workload/resource collector, but it does not yet provide a controlled common GPU-resident input adapter for Media Foundation, oneVPL, FFmpeg D3D12VA, or native D3D12 Video Encode. The prior synthetic encoder throughput figures are therefore motivation only. `docs/GPU_BACKEND_EXPERIMENT_HARNESS_PLAN.md` defines isolated executable boundaries and the matched-input evidence required before backend comparisons. No production encoder was changed and no backend experiment is reported as run in this milestone.

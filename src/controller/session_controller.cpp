@@ -1133,9 +1133,24 @@ bool SessionController::stop() {
     diagnostics_.write_event(L"event=stop_stage stage=finalize_mp4 state=begin");
     const auto finalize_started = std::chrono::steady_clock::now();
 #ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
-    const bool finalized = cloud_streaming_active_
+    bool finalized = cloud_streaming_active_
         ? (streaming_sink_ && streaming_sink_->finalize())
         : muxer_->finalize();
+    EncodedSinkSnapshot cloud_sink_final{};
+    bool cloud_packet_accounting_valid = true;
+    if (cloud_streaming_active_ && streaming_sink_) {
+        cloud_sink_final = streaming_sink_->snapshot();
+        cloud_packet_accounting_valid = cloud_sink_final.reconciles() &&
+            cloud_sink_final.transport_finalized_cleanly() &&
+            cloud_sink_final.video.accepted ==
+                streaming_video_packets_.load(std::memory_order_relaxed) &&
+            cloud_sink_final.audio.accepted ==
+                streaming_audio_packets_.load(std::memory_order_relaxed);
+        if (!cloud_packet_accounting_valid) {
+            finalized = false;
+            diagnostics_.write_event(L"event=youtube_packet_accounting state=incomplete");
+        }
+    }
     if (cloud_streaming_active_ && !finalized) {
         const auto stream_error = streaming_sink_ ? streaming_sink_->last_error() : std::string{};
         if (!stream_error.empty())
@@ -1218,12 +1233,25 @@ bool SessionController::stop() {
         L" last_error_hr=" + std::to_wstring(static_cast<uint32_t>(writer_final.last_error)));
 #ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
     if (cloud_streaming_active_) {
-        diagnostics_.write_event(L"event=youtube_stream_final video_packets=" +
-            std::to_wstring(streaming_video_packets_.load(std::memory_order_relaxed)) +
-            L" audio_packets=" +
-            std::to_wstring(streaming_audio_packets_.load(std::memory_order_relaxed)) +
+        diagnostics_.write_event(L"event=youtube_stream_transport_final accepted_video=" +
+            std::to_wstring(cloud_sink_final.video.accepted) +
+            L" queued_video=" + std::to_wstring(cloud_sink_final.video.queued) +
+            L" in_flight_video=" + std::to_wstring(cloud_sink_final.video.in_flight) +
+            L" muxed_video=" + std::to_wstring(cloud_sink_final.video.muxed) +
+            L" abandoned_video=" + std::to_wstring(cloud_sink_final.video.abandoned) +
+            L" accepted_audio=" + std::to_wstring(cloud_sink_final.audio.accepted) +
+            L" queued_audio=" + std::to_wstring(cloud_sink_final.audio.queued) +
+            L" in_flight_audio=" + std::to_wstring(cloud_sink_final.audio.in_flight) +
+            L" muxed_audio=" + std::to_wstring(cloud_sink_final.audio.muxed) +
+            L" abandoned_audio=" + std::to_wstring(cloud_sink_final.audio.abandoned) +
+            L" pending_bytes=" + std::to_wstring(cloud_sink_final.pending_bytes) +
+            L" pending_bytes_high_water=" +
+                std::to_wstring(cloud_sink_final.pending_bytes_high_watermark) +
+            L" pending_packets_high_water=" +
+                std::to_wstring(cloud_sink_final.pending_packets_high_watermark) +
+            L" accounting_valid=" + std::to_wstring(cloud_packet_accounting_valid ? 1 : 0) +
             L" finalized=" + std::to_wstring(finalized ? 1 : 0) +
-            L" local_video_file=0");
+            L" archive_verified=0 local_video_file=0");
     }
 #endif
     diagnostics_.write_event(

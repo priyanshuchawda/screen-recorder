@@ -8,6 +8,7 @@
 #include <deque>
 #include <limits>
 #include <mutex>
+#include <system_error>
 #include <thread>
 #include <utility>
 
@@ -27,6 +28,7 @@ constexpr AVRational kMediaTimeBase{1, 10'000'000};
 constexpr auto kOpenTimeout = std::chrono::seconds(20);
 constexpr auto kWriteTimeout = std::chrono::seconds(10);
 constexpr auto kFinalizeTimeout = std::chrono::seconds(10);
+constexpr auto kFinalizeWaitGrace = std::chrono::seconds(2);
 constexpr std::size_t kMaxQueuedPackets = 2048;
 
 std::string ffmpeg_error(int error) {
@@ -54,7 +56,21 @@ bool copy_extradata(AVCodecParameters* parameters,
 struct FfmpegFlvSink::Impl {
     struct InterruptState {
         std::atomic<bool> cancelled{false};
-        std::chrono::steady_clock::time_point deadline{};
+        std::atomic<int64_t> operation_deadline_ns{0};
+        std::atomic<int64_t> overall_deadline_ns{0};
+
+        static int64_t now_ns() noexcept {
+            return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+        }
+
+        static int64_t deadline_after(std::chrono::steady_clock::duration duration) noexcept {
+            const int64_t now = now_ns();
+            const int64_t delta = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                duration).count();
+            return delta > 0 && now > (std::numeric_limits<int64_t>::max)() - delta
+                ? (std::numeric_limits<int64_t>::max)() : now + delta;
+        }
     };
 
     std::string url;
@@ -63,8 +79,12 @@ struct FfmpegFlvSink::Impl {
     std::mutex join_mutex;
     std::condition_variable changed;
     std::deque<EncodedPacket> queue;
-    std::size_t queued_bytes = 0;
-    bool in_flight = false;
+    std::size_t pending_bytes = 0;
+    std::size_t pending_bytes_high_watermark = 0;
+    std::size_t pending_packets_high_watermark = 0;
+    EncodedSinkTrackSnapshot video_packets;
+    EncodedSinkTrackSnapshot audio_packets;
+    bool has_in_flight = false;
     EncodedTrackFormat video_format;
     EncodedTrackFormat audio_format;
     std::thread worker;
@@ -98,14 +118,38 @@ struct FfmpegFlvSink::Impl {
 
     static int should_interrupt(void* opaque) {
         const auto* state = static_cast<const InterruptState*>(opaque);
-        return state->cancelled.load(std::memory_order_relaxed) ||
-               (state->deadline != std::chrono::steady_clock::time_point{} &&
-                std::chrono::steady_clock::now() >= state->deadline);
+        if (state->cancelled.load(std::memory_order_relaxed)) return 1;
+        const int64_t now = InterruptState::now_ns();
+        const int64_t operation = state->operation_deadline_ns.load(std::memory_order_relaxed);
+        const int64_t overall = state->overall_deadline_ns.load(std::memory_order_relaxed);
+        return (operation != 0 && now >= operation) || (overall != 0 && now >= overall);
     }
 
     void set_error_locked(std::string message) {
         failed = true;
         if (error.empty()) error = std::move(message);
+    }
+
+    EncodedSinkTrackSnapshot& stats_for(EncodedTrackKind kind) noexcept {
+        return kind == EncodedTrackKind::Video ? video_packets : audio_packets;
+    }
+
+    void abandon_queued_locked() noexcept {
+        std::size_t abandoned_bytes = 0;
+        for (const auto& packet : queue) {
+            auto& stats = stats_for(packet.kind);
+            if (stats.queued > 0) --stats.queued;
+            ++stats.abandoned;
+            const auto packet_bytes = static_cast<std::size_t>(
+                packet.allocated_payload_bytes());
+            abandoned_bytes = abandoned_bytes <=
+                    (std::numeric_limits<std::size_t>::max)() - packet_bytes
+                ? abandoned_bytes + packet_bytes
+                : (std::numeric_limits<std::size_t>::max)();
+        }
+        queue.clear();
+        pending_bytes = pending_bytes >= abandoned_bytes
+            ? pending_bytes - abandoned_bytes : (has_in_flight ? pending_bytes : 0);
     }
 
     bool setup_format(const EncodedTrackFormat& video,
@@ -157,17 +201,25 @@ struct FfmpegFlvSink::Impl {
             return false;
         }
 
+        interrupt.overall_deadline_ns.store(
+            InterruptState::deadline_after(kOpenTimeout), std::memory_order_relaxed);
         if (!(format->oformat->flags & AVFMT_NOFILE)) {
             AVDictionary* options = nullptr;
-            av_dict_set(&options, "rw_timeout", "10000000", 0);
-            if (url.rfind("rtmps://", 0) == 0)
-                av_dict_set(&options, "tls_verify", "1", 0);
-            interrupt.deadline = std::chrono::steady_clock::now() + kOpenTimeout;
+            result = av_dict_set(&options, "rw_timeout", "10000000", 0);
+            if (result >= 0 && url.rfind("rtmps://", 0) == 0)
+                result = av_dict_set(&options, "tls_verify", "1", 0);
+            if (result < 0) {
+                av_dict_free(&options);
+                interrupt.overall_deadline_ns.store(0, std::memory_order_relaxed);
+                std::lock_guard lock(mutex);
+                set_error_locked("configure output transport: " + ffmpeg_error(result));
+                return false;
+            }
             result = avio_open2(&format->pb, url.c_str(), AVIO_FLAG_WRITE,
                                 &format->interrupt_callback, &options);
             av_dict_free(&options);
-            interrupt.deadline = {};
             if (result < 0) {
+                interrupt.overall_deadline_ns.store(0, std::memory_order_relaxed);
                 std::lock_guard lock(mutex);
                 set_error_locked("open output transport: " + ffmpeg_error(result));
                 return false;
@@ -175,6 +227,7 @@ struct FfmpegFlvSink::Impl {
         }
 
         result = avformat_write_header(format, nullptr);
+        interrupt.overall_deadline_ns.store(0, std::memory_order_relaxed);
         if (result < 0) {
             std::lock_guard lock(mutex);
             set_error_locked("write FLV header: " + ffmpeg_error(result));
@@ -211,9 +264,10 @@ struct FfmpegFlvSink::Impl {
                                         output_stream->time_base);
         packet->pos = -1;
         if (source.keyframe) packet->flags |= AV_PKT_FLAG_KEY;
-        interrupt.deadline = std::chrono::steady_clock::now() + kWriteTimeout;
+        interrupt.operation_deadline_ns.store(
+            InterruptState::deadline_after(kWriteTimeout), std::memory_order_relaxed);
         const int result = av_interleaved_write_frame(format, packet);
-        interrupt.deadline = {};
+        interrupt.operation_deadline_ns.store(0, std::memory_order_relaxed);
         av_packet_free(&packet);
         if (result < 0) {
             std::lock_guard lock(mutex);
@@ -226,7 +280,11 @@ struct FfmpegFlvSink::Impl {
     void close_format() noexcept {
         if (!format) return;
         if (format->pb && !(format->oformat->flags & AVFMT_NOFILE)) {
-            avio_closep(&format->pb);
+            const int result = avio_closep(&format->pb);
+            if (result < 0) {
+                std::lock_guard lock(mutex);
+                set_error_locked("close output transport: " + ffmpeg_error(result));
+            }
         }
         avformat_free_context(format);
         format = nullptr;
@@ -244,6 +302,7 @@ struct FfmpegFlvSink::Impl {
         }
         changed.notify_all();
         if (!opened) {
+            interrupt.cancelled.store(true, std::memory_order_relaxed);
             close_format();
             return;
         }
@@ -259,13 +318,15 @@ struct FfmpegFlvSink::Impl {
                 });
                 if (aborted) {
                     interrupt.cancelled.store(true, std::memory_order_relaxed);
-                    queue.clear();
-                    queued_bytes = 0;
+                    abandon_queued_locked();
                     finish = true;
                 } else if (!queue.empty()) {
                     packet = std::move(queue.front());
                     queue.pop_front();
-                    in_flight = true;
+                    auto& stats = stats_for(packet.kind);
+                    if (stats.queued > 0) --stats.queued;
+                    ++stats.in_flight;
+                    has_in_flight = true;
                     have_packet = true;
                 } else if (finalizing) {
                     finish = true;
@@ -276,11 +337,14 @@ struct FfmpegFlvSink::Impl {
                 std::lock_guard lock(mutex);
                 const auto packet_bytes = static_cast<std::size_t>(
                     packet.allocated_payload_bytes());
-                queued_bytes = queued_bytes >= packet_bytes ? queued_bytes - packet_bytes : 0;
-                in_flight = false;
+                pending_bytes = pending_bytes >= packet_bytes ? pending_bytes - packet_bytes : 0;
+                auto& stats = stats_for(packet.kind);
+                if (stats.in_flight > 0) --stats.in_flight;
+                has_in_flight = false;
+                if (packet_written) ++stats.muxed;
+                else ++stats.abandoned;
                 if (!packet_written) {
-                    queue.clear();
-                    queued_bytes = 0;
+                    abandon_queued_locked();
                     finalizing = true;
                     interrupt.cancelled.store(true, std::memory_order_relaxed);
                 }
@@ -294,15 +358,15 @@ struct FfmpegFlvSink::Impl {
             write_trailer = !aborted && !failed;
         }
         if (write_trailer) {
-            interrupt.deadline = std::chrono::steady_clock::now() + kFinalizeTimeout;
             const int result = av_write_trailer(format);
-            interrupt.deadline = {};
             if (result < 0) {
                 std::lock_guard lock(mutex);
                 set_error_locked("finalize FLV output: " + ffmpeg_error(result));
             }
         }
         close_format();
+        interrupt.operation_deadline_ns.store(0, std::memory_order_relaxed);
+        interrupt.overall_deadline_ns.store(0, std::memory_order_relaxed);
         {
             std::lock_guard lock(mutex);
             finished = true;
@@ -341,15 +405,25 @@ bool FfmpegFlvSink::configure(const EncodedTrackFormat& video,
     impl_->configured = true;
     impl_->video_format = video;
     impl_->audio_format = audio;
-    impl_->worker = std::thread([impl = impl_.get(), video, audio] {
-        impl->run(video, audio);
-    });
+    try {
+        impl_->worker = std::thread([impl = impl_.get(), video, audio] {
+            impl->run(video, audio);
+        });
+    } catch (const std::system_error& exception) {
+        impl_->set_error_locked(std::string("create stream worker: ") + exception.what());
+        impl_->open_done = true;
+        impl_->finished = true;
+        impl_->aborted = true;
+        impl_->clear_url();
+        return false;
+    }
     const bool signaled = impl_->changed.wait_for(lock, kOpenTimeout + std::chrono::seconds(2), [&] {
         return impl_->open_done;
     });
     if (!signaled) {
         impl_->interrupt.cancelled.store(true, std::memory_order_relaxed);
         impl_->aborted = true;
+        impl_->set_error_locked("stream startup exceeded its 22-second cancellation deadline");
         lock.unlock();
         impl_->changed.notify_all();
         std::lock_guard join_lock(impl_->join_mutex);
@@ -387,12 +461,20 @@ EncodedSinkResult FfmpegFlvSink::submit(const EncodedPacket& packet) {
             return EncodedSinkResult::Failed;
         }
     }
-    if (impl_->queue.size() + (impl_->in_flight ? 1U : 0U) >= kMaxQueuedPackets ||
-        impl_->queued_bytes > impl_->queue_limit - packet_bytes) {
+    if (impl_->queue.size() + (impl_->has_in_flight ? 1U : 0U) >= kMaxQueuedPackets ||
+        impl_->pending_bytes > impl_->queue_limit - packet_bytes) {
         return EncodedSinkResult::Backpressure;
     }
-    impl_->queued_bytes += packet_bytes;
+    impl_->pending_bytes += packet_bytes;
     impl_->queue.push_back(packet);
+    auto& stats = impl_->stats_for(packet.kind);
+    ++stats.accepted;
+    ++stats.queued;
+    impl_->pending_bytes_high_watermark = (std::max)(
+        impl_->pending_bytes_high_watermark, impl_->pending_bytes);
+    impl_->pending_packets_high_watermark = (std::max)(
+        impl_->pending_packets_high_watermark, impl_->queue.size() +
+            (impl_->has_in_flight ? 1U : 0U));
     if (starting_keyframe) impl_->saw_video_keyframe = true;
     impl_->changed.notify_one();
     return EncodedSinkResult::Accepted;
@@ -407,20 +489,23 @@ bool FfmpegFlvSink::finalize() {
             impl_->set_error_locked("stream ended before the first H.264 keyframe");
             impl_->aborted = true;
             impl_->interrupt.cancelled.store(true, std::memory_order_relaxed);
-            impl_->queue.clear();
-            impl_->queued_bytes = 0;
+            impl_->abandon_queued_locked();
         }
+        impl_->interrupt.overall_deadline_ns.store(
+            Impl::InterruptState::deadline_after(kFinalizeTimeout),
+            std::memory_order_relaxed);
         impl_->finalizing = true;
     }
     impl_->changed.notify_all();
     {
         std::unique_lock lock(impl_->mutex);
-        if (!impl_->changed.wait_for(lock, kFinalizeTimeout, [&] { return impl_->finished; })) {
-            impl_->set_error_locked("stream finalization exceeded its 10-second deadline");
+        if (!impl_->changed.wait_for(lock, kFinalizeTimeout + kFinalizeWaitGrace,
+                                     [&] { return impl_->finished; })) {
+            impl_->set_error_locked(
+                "stream finalization exceeded its 10-second I/O deadline and cancellation grace");
             impl_->aborted = true;
             impl_->interrupt.cancelled.store(true, std::memory_order_relaxed);
-            impl_->queue.clear();
-            impl_->queued_bytes = 0;
+            impl_->abandon_queued_locked();
         }
     }
     impl_->changed.notify_all();
@@ -436,10 +521,11 @@ void FfmpegFlvSink::abort() noexcept {
     if (!impl_) return;
     {
         std::lock_guard lock(impl_->mutex);
-        impl_->aborted = true;
-        impl_->interrupt.cancelled.store(true, std::memory_order_relaxed);
-        impl_->queue.clear();
-        impl_->queued_bytes = 0;
+        if (!impl_->finished) {
+            impl_->aborted = true;
+            impl_->interrupt.cancelled.store(true, std::memory_order_relaxed);
+            impl_->abandon_queued_locked();
+        }
     }
     impl_->changed.notify_all();
     {
@@ -452,6 +538,22 @@ void FfmpegFlvSink::abort() noexcept {
 std::string FfmpegFlvSink::last_error() const {
     std::lock_guard lock(impl_->mutex);
     return impl_->error;
+}
+
+EncodedSinkSnapshot FfmpegFlvSink::snapshot() const {
+    std::lock_guard lock(impl_->mutex);
+    EncodedSinkSnapshot result;
+    result.video = impl_->video_packets;
+    result.audio = impl_->audio_packets;
+    result.pending_bytes = impl_->pending_bytes;
+    result.pending_bytes_high_watermark = impl_->pending_bytes_high_watermark;
+    result.pending_packets_high_watermark = impl_->pending_packets_high_watermark;
+    result.open = impl_->open_ok;
+    result.finalizing = impl_->finalizing;
+    result.finished = impl_->finished;
+    result.aborted = impl_->aborted;
+    result.failed = impl_->failed;
+    return result;
 }
 
 } // namespace sr
