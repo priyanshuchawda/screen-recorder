@@ -211,6 +211,43 @@ target_include_directories(d3d11_conversion_timing_probe PRIVATE
     ${CMAKE_SOURCE_DIR}/src ${SCREEN_RECORDER_GENERATED_DIR})
 target_link_libraries(d3d11_conversion_timing_probe PRIVATE screen_recorder_core)
 
+# Local-only GPU-resident baseline: real Windows Graphics Capture NV12
+# surfaces are passed directly into the production Media Foundation encoder.
+# It writes no media file and never initializes network streaming.
+add_executable(gpu_resident_capture_mf_probe EXCLUDE_FROM_ALL
+    tools/experimental/gpu_resident_capture_mf_probe.cpp
+)
+add_dependencies(gpu_resident_capture_mf_probe refresh_build_info)
+target_include_directories(gpu_resident_capture_mf_probe PRIVATE
+    ${CMAKE_SOURCE_DIR}/src ${SCREEN_RECORDER_GENERATED_DIR})
+target_compile_definitions(gpu_resident_capture_mf_probe PRIVATE
+    WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
+target_link_libraries(gpu_resident_capture_mf_probe PRIVATE screen_recorder_core)
+
+# Driver capability inventory for native D3D12 video encoding. This only
+# queries support; it does not allocate encode resources or affect production.
+add_executable(d3d12_video_encoder_capability_probe EXCLUDE_FROM_ALL
+    tools/experimental/d3d12_video_encoder_capability_probe.cpp
+)
+add_dependencies(d3d12_video_encoder_capability_probe refresh_build_info)
+target_include_directories(d3d12_video_encoder_capability_probe PRIVATE
+    ${CMAKE_SOURCE_DIR}/src ${SCREEN_RECORDER_GENERATED_DIR})
+target_compile_definitions(d3d12_video_encoder_capability_probe PRIVATE
+    WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
+target_link_libraries(d3d12_video_encoder_capability_probe PRIVATE screen_recorder_core d3d12)
+
+# Feasibility-only import test for a D3D11 NV12 texture shared with D3D12.
+# It allocates one throwaway texture and performs no readback or encoding.
+add_executable(d3d11_d3d12_shared_texture_probe EXCLUDE_FROM_ALL
+    tools/experimental/d3d11_d3d12_shared_texture_probe.cpp
+)
+add_dependencies(d3d11_d3d12_shared_texture_probe refresh_build_info)
+target_include_directories(d3d11_d3d12_shared_texture_probe PRIVATE
+    ${CMAKE_SOURCE_DIR}/src ${SCREEN_RECORDER_GENERATED_DIR})
+target_compile_definitions(d3d11_d3d12_shared_texture_probe PRIVATE
+    WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
+target_link_libraries(d3d11_d3d12_shared_texture_probe PRIVATE screen_recorder_core d3d12)
+
 # Local-only M4.2 feasibility experiment. This duplicates the core only for
 # probe diagnostics and the explicit-duration feasibility helper. The desktop
 # app now exposes adaptive submission behind a persisted opt-in; CFR remains

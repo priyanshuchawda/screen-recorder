@@ -14,6 +14,7 @@ param(
     [ValidateSet(1080,720,480)] [int] $Height = 1080,
     [ValidateRange(120,36000)] [int] $Frames = 300,
     [ValidateRange(1000000,50000000)] [int] $Bitrate = 8000000,
+    [ValidateSet('backend-default','CBR')] [string] $RateControl = 'backend-default',
     [ValidateRange(1,10)] [int] $Repetitions = 3,
     [switch] $KeepMedia
 )
@@ -90,9 +91,11 @@ foreach ($encoder in $encoderOrder) {
     foreach ($arg in @('-hide_banner','-y','-init_hw_device',"$backend=hw",'-filter_hw_device','hw',
         '-f','lavfi','-i',"testsrc2=size=${Width}x${Height}:rate=$Fps",'-vf',"format=nv12,hwupload=derive_device=$backend",
         '-frames:v',"$Frames",'-an','-c:v',$encoder,'-profile:v','main','-b:v',"$Bitrate",'-g',"$gop",'-bf','0')) { $args.Add($arg) }
-    # Keep only shared options that the installed D3D12VA encoder actually
-    # accepts. Its Intel H.264 path rejects a forced CBR/maxrate configuration
-    # on this driver; encoder-specific defaults remain recorded in each log.
+    if ($RateControl -eq 'CBR') {
+        $args.Add('-rc_mode'); $args.Add('CBR')
+        $args.Add('-maxrate'); $args.Add([string]$Bitrate)
+        $args.Add('-bufsize'); $args.Add([string]([long]$Bitrate * 2))
+    }
     if ($backend -eq 'qsv') { $args.Add('-preset'); $args.Add('veryfast') }
     $args.Add('-benchmark'); $args.Add($outFile)
 
@@ -145,10 +148,11 @@ $aggregates = foreach ($group in ($rows | Where-Object { $_.status -eq 'passed' 
 
 $summary = [pscustomobject]@{
     schema='screen-recorder-gpu-encoder-probe/v1'; created_utc=[DateTime]::UtcNow.ToString('o')
-    note='Synthetic CPU-generated testsrc2 frames are uploaded to each encoder. Shared bitrate/GOP are requested, but rate control and presets are encoder-specific. Results measure this probe path only; they do not represent WGC, shared-texture zero-copy, full recording, matched perceptual quality, power or YouTube behavior.'
+    note='Synthetic CPU-generated testsrc2 frames are uploaded to each encoder. Results measure this probe path only; they do not represent WGC, shared-texture zero-copy, full recording, matched perceptual quality, power or YouTube behavior.'
     ffmpeg_version=($version -split "`r?`n" | Select-Object -First 1)
     ffmpeg_libvpl_enabled=($buildconf.Stdout -match '--enable-libvpl')
-    width=$Width; height=$Height; fps=$Fps; frames=$Frames; target_bitrate=$Bitrate; gop_frames=$gop
+    width=$Width; height=$Height; fps=$Fps; frames=$Frames; target_bitrate=$Bitrate
+    requested_rate_control=$RateControl; gop_frames=$gop
     repetitions=$Repetitions; media_retained=[bool]$KeepMedia
     results=@($rows); aggregates=@($aggregates)
 }

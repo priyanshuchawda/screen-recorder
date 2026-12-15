@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -6,6 +7,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "streaming/ffmpeg_flv_sink.h"
@@ -41,9 +43,10 @@ int64_t to_recorder_time(int64_t value, AVRational time_base) {
 
 int main(int argc, char** argv) {
     using namespace sr;
-    if (argc != 3) {
+    const bool pace_realtime = argc == 4 && std::string(argv[3]) == "--pace-realtime";
+    if ((argc != 3 && !pace_realtime) || (argc == 4 && !pace_realtime)) {
         std::cerr << "usage: ffmpeg_packet_passthrough_probe <input-h264-aac.mp4> "
-                     "<output.flv-or-rtmps-url>\n";
+                     "<output.flv-or-rtmps-url> [--pace-realtime]\n";
         return 2;
     }
 
@@ -112,6 +115,9 @@ int main(int argc, char** argv) {
 
     uint64_t video_packets = 0;
     uint64_t audio_packets = 0;
+    int64_t realtime_origin_dts = AV_NOPTS_VALUE;
+    int64_t timeline_shift_100ns = AV_NOPTS_VALUE;
+    const auto realtime_origin = std::chrono::steady_clock::now();
     AVPacket* packet = av_packet_alloc();
     if (!packet) {
         sink.abort();
@@ -138,6 +144,28 @@ int main(int argc, char** argv) {
             avformat_close_input(&input);
             return 8;
         }
+        // AAC encoders commonly emit a priming packet before media time zero.
+        // The sink contract requires nonnegative timestamps, so shift the whole
+        // packet timeline once, preserving all inter-track offsets and gaps.
+        if (timeline_shift_100ns == AV_NOPTS_VALUE) {
+            const int64_t earliest = (std::min)(pts, dts);
+            timeline_shift_100ns = earliest < 0 ? -earliest : 0;
+        }
+        if (pts < -timeline_shift_100ns || dts < -timeline_shift_100ns) {
+            std::cerr << "packet timestamp precedes the normalized common media origin\n";
+            av_packet_free(&packet);
+            sink.abort();
+            avformat_close_input(&input);
+            return 8;
+        }
+        pts += timeline_shift_100ns;
+        dts += timeline_shift_100ns;
+        if (pace_realtime) {
+            if (realtime_origin_dts == AV_NOPTS_VALUE) realtime_origin_dts = dts;
+            const int64_t relative_dts = (std::max)(int64_t{0}, dts - realtime_origin_dts);
+            std::this_thread::sleep_until(realtime_origin +
+                std::chrono::nanoseconds(relative_dts * 100));
+        }
 
         auto payload = std::make_shared<std::vector<std::byte>>(
             static_cast<std::size_t>(packet->size));
@@ -155,10 +183,18 @@ int main(int argc, char** argv) {
         encoded.payload = std::move(payload);
         const auto submitted = sink.submit(encoded);
         if (submitted != EncodedSinkResult::Accepted) {
-            std::cerr << "packet submit failed: " << static_cast<int>(submitted)
-                      << " " << sink.last_error() << '\n';
-            av_packet_free(&packet);
             sink.abort();
+            const auto accounting = sink.snapshot();
+            std::cerr << "packet submit failed: " << static_cast<int>(submitted)
+                      << " " << sink.last_error()
+                      << " video_accepted=" << accounting.video.accepted
+                      << " video_muxed=" << accounting.video.muxed
+                      << " video_abandoned=" << accounting.video.abandoned
+                      << " audio_accepted=" << accounting.audio.accepted
+                      << " audio_muxed=" << accounting.audio.muxed
+                      << " audio_abandoned=" << accounting.audio.abandoned
+                      << " accounting_reconciles=" << accounting.reconciles() << '\n';
+            av_packet_free(&packet);
             avformat_close_input(&input);
             return 9;
         }
@@ -174,7 +210,15 @@ int main(int argc, char** argv) {
         return 10;
     }
     if (!sink.finalize()) {
-        std::cerr << "finalize failed: " << sink.last_error() << '\n';
+        const auto accounting = sink.snapshot();
+        std::cerr << "finalize failed: " << sink.last_error()
+                  << " video_accepted=" << accounting.video.accepted
+                  << " video_muxed=" << accounting.video.muxed
+                  << " video_abandoned=" << accounting.video.abandoned
+                  << " audio_accepted=" << accounting.audio.accepted
+                  << " audio_muxed=" << accounting.audio.muxed
+                  << " audio_abandoned=" << accounting.audio.abandoned
+                  << " accounting_reconciles=" << accounting.reconciles() << '\n';
         return 11;
     }
     std::cout << "remuxed H.264 packets=" << video_packets

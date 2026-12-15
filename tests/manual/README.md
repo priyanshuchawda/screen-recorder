@@ -117,3 +117,11 @@ This verifies the queue-drain timeout, packet accounting, and best-effort
 partial-file recovery after the injected active write returns. It does not test safely interrupting a
 permanently hung operating-system or vendor-driver call; the worker remains
 joined and retains its COM resources until that call returns.
+
+## Local RTMP midstream failure injection
+
+Build the FFmpeg-enabled manual packet passthrough probe, ensure `ffmpeg.exe` is on PATH, then run this loopback-only script. It creates a short H.264/AAC source under TEMP, starts an FFmpeg RTMP listener on localhost, terminates that listener after packet delivery begins, and verifies visible failure plus reconciled accepted-packet accounting. Temporary source and logs are removed on exit. This tests local RTMP failure handling; it does not test reconnect, RTMPS/TLS, or YouTube archive recovery.
+
+```powershell
+pwsh -NoProfile -File .\tests\manual\run_rtmp_midstream_disconnect.ps1
+```

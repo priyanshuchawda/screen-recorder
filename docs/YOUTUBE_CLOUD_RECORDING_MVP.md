@@ -37,7 +37,7 @@ Locally built: direct MFT H.264 sample extraction and Annex-B/AVCC conversion, S
 
 The prototype reuses the selected ScreenRecorder bitrate and hardware encoder, but requests a streaming-only GOP size of `2 × fps` frames. This follows YouTube's current recommendation of a two-second keyframe interval; the local recording profile is unchanged. The Media Foundation transform may ignore or reinterpret the request, so the actual Iris Xe keyframe interval still needs verification in YouTube's stream-health panel. Bitrate suitability also depends on the selected resolution/FPS and actual upload stability.
 
-Not yet verified: a real YouTube publish/archive, actual Media Foundation video framing from the target Iris Xe encoder, stream playback audio/video sync, upload interruption behavior, or CPU/GPU/RAM/network and disk-I/O measurements. Those require the user's authorized live channel and must not be inferred from local unit tests. Initial connection failures and stream failures stop visibly; reconnect is deliberately deferred.
+Not yet verified: a real YouTube publish/archive, stream playback audio/video sync, upload interruption recovery, or CPU/GPU/RAM/network and disk-I/O measurements. A raw sample from the tested Intel Iris Xe Media Foundation H.264 configuration was inspected and begins with Annex-B start codes, including AUD/SPS/PPS/SEI; alternate encoder configurations still need validation. A local RTMP receiver termination was exercised and the sender failed visibly with reconciled packet accounting. Initial and midstream failures stop visibly; reconnect is deliberately deferred.
 
 No GitHub Actions or other CI/CD workflow changes are part of this prototype.
 
