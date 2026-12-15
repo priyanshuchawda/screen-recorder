@@ -46,7 +46,8 @@ TEST_F(MfAacEncoderTest, EmitsRawAacFramesWithCodecConfigurationAndTimeline) {
     }
 
     std::vector<sr::EncodedPacket> packets;
-    ASSERT_TRUE(encoder.encode(pcm, 0, packets, &error)) << error;
+    constexpr int64_t input_origin_100ns = 15'000'000LL;
+    ASSERT_TRUE(encoder.encode(pcm, input_origin_100ns, packets, &error)) << error;
     ASSERT_TRUE(encoder.finalize(packets, &error)) << error;
     ASSERT_TRUE(encoder.format().is_valid());
     EXPECT_EQ(encoder.format().framing, sr::EncodedFraming::AacRaw);
@@ -55,6 +56,8 @@ TEST_F(MfAacEncoderTest, EmitsRawAacFramesWithCodecConfigurationAndTimeline) {
 
     int64_t previous_pts = -1;
     int64_t last_end = 0;
+    ASSERT_FALSE(packets.empty());
+    EXPECT_GE(packets.front().pts_100ns, input_origin_100ns);
     for (const auto& packet : packets) {
         ASSERT_TRUE(encoder.format().accepts(packet));
         EXPECT_GT(packet.pts_100ns, previous_pts);
@@ -64,8 +67,8 @@ TEST_F(MfAacEncoderTest, EmitsRawAacFramesWithCodecConfigurationAndTimeline) {
         previous_pts = packet.pts_100ns;
         last_end = packet.pts_100ns + packet.duration_100ns;
     }
-    EXPECT_GE(last_end, 9'500'000LL);
-    EXPECT_LE(last_end, 11'000'000LL);
+    EXPECT_GE(last_end, input_origin_100ns + 9'500'000LL);
+    EXPECT_LE(last_end, input_origin_100ns + 11'000'000LL);
 }
 
 } // namespace

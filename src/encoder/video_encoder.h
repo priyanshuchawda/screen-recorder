@@ -10,6 +10,7 @@
 #include <mftransform.h>
 #include <wrl/client.h>
 #include <atomic>
+#include <cstddef>
 #include <deque>
 #include <memory>
 #include <cstdint>
@@ -126,6 +127,9 @@ public:
     uint32_t     output_height()const { return published_height_.load(std::memory_order_acquire); }
     uint32_t     output_fps()   const { return published_fps_.load(std::memory_order_acquire); }
     uint32_t     output_bitrate() const { return published_bitrate_.load(std::memory_order_acquire); }
+    std::vector<std::byte> output_h264_sequence_header() const {
+        return h264_sequence_header_;
+    }
     DiagnosticsSnapshot diagnostics_snapshot() const {
         DiagnosticsSnapshot snapshot{
             input_samples_offered_.load(std::memory_order_relaxed),
@@ -254,6 +258,8 @@ private:
     uint32_t    mft_output_sample_size_      = 1 << 20;
     uint32_t    mft_output_sample_alignment_ = MF_1_BYTE_ALIGNMENT;
     uint32_t    active_bitrate_bps_          = 4'000'000;
+    // Captured after output-type negotiation and before the async MFT worker starts.
+    std::vector<std::byte> h264_sequence_header_;
 
     // For HW path: need staging texture to share with MFT
     bool        hw_path_     = false;

@@ -466,6 +466,21 @@ bool VideoEncoder::try_init_hw(const EncoderProfile& profile,
         }
 
         ApplyEncoderAttributes(mft.Get(), profile.fps, profile.bitrate_bps, true);
+        ComPtr<IMFMediaType> negotiated_output;
+        UINT32 sequence_header_size = 0;
+        if (SUCCEEDED(mft->GetOutputCurrentType(0, &negotiated_output)) &&
+            negotiated_output &&
+            SUCCEEDED(negotiated_output->GetBlobSize(MF_MT_MPEG_SEQUENCE_HEADER,
+                                                     &sequence_header_size)) &&
+            sequence_header_size != 0) {
+            std::vector<std::byte> sequence_header(sequence_header_size);
+            if (SUCCEEDED(negotiated_output->GetBlob(
+                    MF_MT_MPEG_SEQUENCE_HEADER,
+                    reinterpret_cast<UINT8*>(sequence_header.data()),
+                    sequence_header_size, nullptr))) {
+                h264_sequence_header_ = std::move(sequence_header);
+            }
+        }
 #ifdef SR_LOCAL_VFR_PROBE
         LogProbeOutputType(mft.Get());
 #endif
@@ -1031,6 +1046,7 @@ bool VideoEncoder::initialize(const EncoderProfile& profile,
                                ID3D11DeviceContext* d3d_context)
 {
     shutdown();
+    h264_sequence_header_.clear();
     try {
         // Never reset a scheduler that a timed-out callback may still own.
         async_scheduler_ = std::make_shared<AsyncScheduler>(

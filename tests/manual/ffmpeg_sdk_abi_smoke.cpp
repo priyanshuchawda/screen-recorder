@@ -12,6 +12,7 @@ int main() {
     const unsigned avcodec = avcodec_version();
     const unsigned avutil = avutil_version();
     const unsigned swresample = swresample_version();
+    const char* configuration = avformat_configuration();
 
     std::printf("libavformat=%u.%u.%u libavcodec=%u.%u.%u "
                 "libavutil=%u.%u.%u libswresample=%u.%u.%u\n",
@@ -21,6 +22,8 @@ int main() {
                 AV_VERSION_MAJOR(avutil), AV_VERSION_MINOR(avutil),
                 AV_VERSION_MICRO(avutil), AV_VERSION_MAJOR(swresample),
                 AV_VERSION_MINOR(swresample), AV_VERSION_MICRO(swresample));
+    std::printf("libavformat configuration: %s\n",
+                configuration ? configuration : "unavailable");
 
     return AV_VERSION_MAJOR(avformat) == 63 &&
                    AV_VERSION_MAJOR(avcodec) == 63 &&

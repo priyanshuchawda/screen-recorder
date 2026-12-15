@@ -41,6 +41,10 @@
 #include "audio/audio_engine.h"     // for AudioQueue typedef
 #include "audio/audio_mixer.h"
 #include "audio/audio_mixer_loss_policy.h"
+#ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
+#include "streaming/ffmpeg_flv_sink.h"
+#include "streaming/encoded_packet.h"
+#endif
 
 namespace sr {
 
@@ -130,7 +134,10 @@ public:
     TelemetrySnapshot telemetry_snapshot() const;
     PowerStateSnapshot power_state_snapshot() const { return power_state_monitor_.snapshot(); }
 
-    std::wstring output_path() const { return current_output_path_; }
+    std::wstring output_path() const {
+        return cloud_streaming_active_ ? L"YouTube cloud stream (no local video file)"
+                                       : current_output_path_;
+    }
 
 private:
     struct StageTimingSnapshot {
@@ -199,6 +206,9 @@ private:
     void diagnostics_monitor_loop();
     void rollback_startup(const wchar_t* reason);
     void apply_power_state_change();
+#ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
+    bool write_encoded_video_destination(IMFSample* sample, int64_t fallback_pts_100ns);
+#endif
 
     // Shared state
     SessionMachine  machine_;
@@ -225,6 +235,15 @@ private:
     std::unique_ptr<AudioEngine>   loopback_audio_;  // system/desktop audio
     std::unique_ptr<VideoEncoder>  encoder_;
     std::unique_ptr<MuxWriter>     muxer_;
+    bool cloud_streaming_active_ = false;
+#ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
+    std::unique_ptr<FfmpegFlvSink> streaming_sink_;
+    EncodedTrackFormat streaming_video_format_{};
+    EncodedTrackFormat streaming_audio_format_{};
+    std::atomic<uint64_t> streaming_video_sequence_{0};
+    std::atomic<uint64_t> streaming_video_packets_{0};
+    std::atomic<uint64_t> streaming_audio_packets_{0};
+#endif
     StorageManager*                storage_ = nullptr;
 
     // Queues shared between capture/audio producers and encode consumer

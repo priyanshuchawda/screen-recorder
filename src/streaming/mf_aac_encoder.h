@@ -55,6 +55,7 @@ private:
     uint64_t next_sequence_ = 0;
     bool initialized_ = false;
     bool finalized_ = false;
+    bool timeline_seeded_ = false;
 };
 
 } // namespace sr

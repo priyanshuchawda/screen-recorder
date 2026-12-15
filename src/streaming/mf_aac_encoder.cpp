@@ -122,6 +122,7 @@ bool MfAacEncoder::initialize(uint32_t sample_rate, uint16_t channels,
     channels_ = channels;
     next_output_pts_100ns_ = 0;
     next_sequence_ = 0;
+    timeline_seeded_ = false;
     initialized_ = true;
     return true;
 }
@@ -178,6 +179,12 @@ bool MfAacEncoder::encode(std::span<const float> interleaved_pcm,
     }
     ComPtr<IMFSample> sample;
     if (!make_input_sample(interleaved_pcm, pts_100ns, sample, error)) return false;
+    if (!timeline_seeded_) {
+        // MF AAC normally stamps output access units. If it omits the first
+        // stamp, preserve the real mixed-stream origin rather than inventing 0.
+        next_output_pts_100ns_ = pts_100ns;
+        timeline_seeded_ = true;
+    }
     HRESULT hr = transform_->ProcessInput(0, sample.Get(), 0);
     if (hr == MF_E_NOTACCEPTING) {
         if (!drain(output, error)) return false;
@@ -295,6 +302,7 @@ void MfAacEncoder::abort() noexcept {
     next_sequence_ = 0;
     initialized_ = false;
     finalized_ = false;
+    timeline_seeded_ = false;
 }
 
 } // namespace sr

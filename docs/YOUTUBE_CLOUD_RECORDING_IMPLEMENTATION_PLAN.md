@@ -239,11 +239,36 @@ keyframe/configuration before resuming. YouTube archive readiness and caption
 upload are asynchronous and must not be represented as complete prematurely.
 
 No OAuth client, account authorization, live YouTube broadcast, successful
-RTMPS media publish, recorder packet passthrough, caption upload,
-forced-aligner model or hardware/network benchmark has been configured or
-tested yet. Do not describe the feature as implemented
-until its actual end-to-end acceptance flow passes on the target Windows
-hardware and an authorized YouTube test channel.
+RTMPS media publish, caption upload, forced-aligner model or hardware/network
+benchmark has been configured or tested yet. The manual cloud-only vertical
+slice is now wired in the feature branch, but the real encoder-to-YouTube
+acceptance gate is still pending. Do not describe the feature as complete
+until it passes on the target Windows hardware and an authorized YouTube test
+channel.
+
+### 2026-12-14 — Manual cloud-only vertical slice
+
+- Added an opt-in `SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING` path to the native
+  application. It reads one process-scoped `SR_YOUTUBE_RTMPS_URL`, accepts
+  only RTMPS, removes the variable from the app process after reading it, and
+  omits the URL/key from application diagnostics.
+- Reuses the existing hardware H.264 MFT samples, converts Annex-B or
+  four-byte length-prefixed NAL units to AVCC, and uses the negotiated
+  sequence-header SPS/PPS. It rejects software encoder fallback and adaptive
+  cadence for this prototype.
+- Encodes the existing mixed audio timeline with the Media Foundation AAC
+  encoder and queues H.264/AAC packets to the bounded FFmpeg FLV sink. Cloud
+  mode skips output filename generation and `MuxWriter` initialization, so it
+  does not create a local video recording.
+- Added TLS peer verification, per-I/O timeouts, bounded sink finalization,
+  stream-specific error/status handling, and local H.264 packetizer tests.
+- The FFmpeg-enabled Release application and focused tests compiled locally;
+  focused streaming tests passed 8/8. These results do not verify actual
+  Media Foundation output from the Iris Xe encoder or a live YouTube archive.
+- Next acceptance step: user launches the opt-in build with their own
+  unlisted/private stream key entered locally, confirms preview and playback,
+  and reports whether the archived stream and audio are correct. No key is to
+  be sent through chat. No CI/CD workflows were changed.
 
 ## Research references (checked 2026-12-14)
 

@@ -331,19 +331,31 @@ if(SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING)
         sr_ffmpeg_avcodec sr_ffmpeg_avutil)
     add_library(sr_ffmpeg_streaming STATIC
         src/streaming/ffmpeg_flv_sink.cpp
-        src/streaming/mf_aac_encoder.cpp)
+        src/streaming/mf_aac_encoder.cpp
+        src/streaming/mf_h264_packetizer.cpp)
     target_include_directories(sr_ffmpeg_streaming PUBLIC ${CMAKE_SOURCE_DIR}/src)
     target_link_libraries(sr_ffmpeg_streaming PUBLIC
         sr_ffmpeg_avformat mfplat mfuuid wmcodecdspuuid ole32)
+    target_link_libraries(screen_recorder_core PRIVATE sr_ffmpeg_streaming)
+    target_compile_definitions(screen_recorder_core PUBLIC
+        SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING=1)
 
     function(sr_copy_ffmpeg_runtime target_name)
         add_custom_command(TARGET ${target_name} POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 $<TARGET_RUNTIME_DLLS:${target_name}>
                 $<TARGET_FILE_DIR:${target_name}>
+            # avcodec-63.dll imports swresample-7.dll directly. CMake's
+            # TARGET_RUNTIME_DLLS does not traverse this imported-target edge
+            # through the static streaming library on all generators.
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "$<TARGET_FILE:sr_ffmpeg_swresample>"
+                "$<TARGET_FILE_DIR:${target_name}>"
             COMMAND_EXPAND_LISTS
             VERBATIM)
     endfunction()
+
+    sr_copy_ffmpeg_runtime(ScreenRecorder)
 
     add_executable(ffmpeg_sdk_abi_smoke tests/manual/ffmpeg_sdk_abi_smoke.cpp)
     target_link_libraries(ffmpeg_sdk_abi_smoke PRIVATE sr_ffmpeg_streaming)

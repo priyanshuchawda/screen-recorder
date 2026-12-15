@@ -19,6 +19,10 @@
 #include "utils/qpc_clock.h"
 #include "audio/audio_sample_factory.h"
 #include "utils/resource_metrics.h"
+#ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
+#include "streaming/mf_aac_encoder.h"
+#include "streaming/mf_h264_packetizer.h"
+#endif
 
 #include <mfapi.h>
 #include <thread>
@@ -30,10 +34,39 @@
 #include <memory>
 #include <dxgi1_4.h>
 #include <psapi.h>
+#include <cstring>
 
 namespace sr {
 
 namespace {
+
+#ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
+std::string consume_stream_url_from_environment(bool& requested) {
+    constexpr wchar_t kVariable[] = L"SR_YOUTUBE_RTMPS_URL";
+    wchar_t value[4096]{};
+    const DWORD length = GetEnvironmentVariableW(kVariable, value,
+                                                 static_cast<DWORD>(std::size(value)));
+    requested = length != 0;
+    if (!requested) return {};
+    SetEnvironmentVariableW(kVariable, nullptr);
+    if (length >= std::size(value)) return {};
+    const int bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value,
+        static_cast<int>(length), nullptr, 0, nullptr, nullptr);
+    if (bytes <= 0) {
+        SecureZeroMemory(value, sizeof(value));
+        return {};
+    }
+    std::string url(static_cast<size_t>(bytes), '\0');
+    if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value,
+        static_cast<int>(length), url.data(), bytes, nullptr, nullptr) != bytes) {
+        SecureZeroMemory(value, sizeof(value));
+        SecureZeroMemory(url.data(), url.size());
+        return {};
+    }
+    SecureZeroMemory(value, sizeof(value));
+    return url;
+}
+#endif
 
 const wchar_t* encoder_mode_label(EncoderMode mode) {
     switch (mode) {
@@ -87,6 +120,36 @@ const wchar_t* battery_state_label(BYTE battery_flag) {
 
 } // namespace
 
+#ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
+bool SessionController::write_encoded_video_destination(IMFSample* sample,
+                                                        int64_t fallback_pts_100ns) {
+    if (!cloud_streaming_active_) return muxer_->write_video(sample);
+    if (!streaming_sink_ || !sample) return false;
+    const int64_t fallback_duration = 10'000'000LL /
+        static_cast<int64_t>((std::max)(1u, encoder_->output_fps()));
+    EncodedPacket packet{};
+    std::string error;
+    if (!packetize_mf_h264_sample(sample, streaming_video_format_,
+            fallback_pts_100ns, fallback_duration,
+            streaming_video_sequence_.fetch_add(1, std::memory_order_relaxed),
+            packet, &error)) {
+        SR_LOG_ERROR(L"Could not packetize encoded H.264 sample: %S", error.c_str());
+        return false;
+    }
+    const auto result = streaming_sink_->submit(packet);
+    if (result != EncodedSinkResult::Accepted) {
+        const std::string sink_error = streaming_sink_->last_error();
+        if (!sink_error.empty())
+            SR_LOG_ERROR(L"YouTube stream sink failed: %S", sink_error.c_str());
+        else
+            SR_LOG_ERROR(L"YouTube stream queue reached its bounded backpressure limit");
+        return false;
+    }
+    streaming_video_packets_.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+#endif
+
 SessionController::SessionController()
     : capture_(std::make_unique<CaptureEngine>())
     , audio_  (std::make_unique<AudioEngine>())
@@ -120,12 +183,18 @@ SessionController::~SessionController() {
         if (encode_thread_.joinable()) encode_thread_.join();
         encoder_->shutdown();
         muxer_->abort();
+#ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
+        if (streaming_sink_) streaming_sink_->abort();
+#endif
     } else {
         capture_->stop();
         audio_->shutdown();
         loopback_audio_->shutdown();
         encoder_->shutdown();
         muxer_->abort();
+#ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
+        if (streaming_sink_) streaming_sink_->abort();
+#endif
     }
     const auto surface_pool_after_encoder_shutdown = capture_->nv12_surface_pool_snapshot();
     diagnostics_.write_event(L"event=surface_pool_after_controller_loop_and_encoder_shutdown leased=" +
@@ -163,6 +232,9 @@ void SessionController::rollback_startup(const wchar_t* reason) {
     if (encode_thread_.joinable()) encode_thread_.join();
     encoder_->shutdown();
     muxer_->abort(); // Keep any partial file; never relabel an unvalidated startup output.
+#ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
+    if (streaming_sink_) streaming_sink_->abort();
+#endif
 
     while (frame_queue_ && frame_queue_->try_pop()) {}
     while (audio_queue_ && audio_queue_->try_pop()) {}
@@ -265,12 +337,48 @@ bool SessionController::start() {
 
     notify_status(L"Starting...");
 
+#ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
+    streaming_sink_.reset();
+    cloud_streaming_active_ = false;
+    streaming_video_format_ = {};
+    streaming_audio_format_ = {};
+    streaming_video_sequence_.store(0, std::memory_order_relaxed);
+    streaming_video_packets_.store(0, std::memory_order_relaxed);
+    streaming_audio_packets_.store(0, std::memory_order_relaxed);
+    bool stream_requested = false;
+    std::string stream_url = consume_stream_url_from_environment(stream_requested);
+    cloud_streaming_active_ = stream_requested;
+    if (stream_requested && stream_url.empty()) {
+        notify_error(L"YouTube stream configuration is invalid. Set SR_YOUTUBE_RTMPS_URL in this process and start again.");
+        rollback_startup(L"youtube_stream_url_invalid");
+        return false;
+    }
+    if (stream_requested && stream_url.rfind("rtmps://", 0) != 0) {
+        SecureZeroMemory(stream_url.data(), stream_url.size());
+        notify_error(L"The manual YouTube destination must use an rtmps:// URL.");
+        rollback_startup(L"youtube_rtmps_required");
+        return false;
+    }
+    if (stream_requested && adaptive_recording_enabled_) {
+        notify_error(L"YouTube streaming currently requires fixed frame cadence. Disable experimental adaptive cadence and retry.");
+        rollback_startup(L"youtube_adaptive_cadence_unsupported");
+        return false;
+    }
+    if (stream_requested)
+        streaming_sink_ = std::make_unique<FfmpegFlvSink>(std::move(stream_url));
+#endif
+
     // ---------------------------------------------------------------
     // Determine output paths
     // generateFilename() returns the .partial.mp4 path
     // ---------------------------------------------------------------
-    current_partial_path_ = storage_ ? storage_->generateFilename() : L"ScreenRec.partial.mp4";
-    current_output_path_  = StorageManager::partialToFinal(current_partial_path_);
+    if (!cloud_streaming_active_) {
+        current_partial_path_ = storage_ ? storage_->generateFilename() : L"ScreenRec.partial.mp4";
+        current_output_path_  = StorageManager::partialToFinal(current_partial_path_);
+    } else {
+        current_partial_path_.clear();
+        current_output_path_.clear();
+    }
     diagnostic_log_dropped_at_start_ = persistent_log_dropped_count();
     incident_history_.clear();
     wchar_t incident_trace_setting[8]{};
@@ -280,9 +388,9 @@ bool SessionController::start() {
     const bool incident_trace_enabled = incident_trace_setting_length == 1 &&
                                         incident_trace_setting[0] == L'1';
     incident_history_.set_enabled(incident_trace_enabled);
-    if (diagnostics_.open_for_output(current_output_path_)) {
+    if (!cloud_streaming_active_ && diagnostics_.open_for_output(current_output_path_)) {
         SR_LOG_INFO(L"Diagnostics log -> %s", diagnostics_.path().c_str());
-    } else {
+    } else if (!cloud_streaming_active_) {
         SR_LOG_WARN(L"Diagnostics log could not be opened for: %s", current_output_path_.c_str());
     }
 
@@ -388,6 +496,43 @@ bool SessionController::start() {
         return false;
     }
 
+#ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
+    if (cloud_streaming_active_) {
+        if (encoder_->mode() != EncoderMode::HardwareMFT) {
+            notify_error(L"YouTube cloud-only streaming requires the hardware H.264 encoder; software fallback was not started.");
+            rollback_startup(L"youtube_hardware_encoder_required");
+            return false;
+        }
+        const auto sequence_header = encoder_->output_h264_sequence_header();
+        if (!make_h264_avcc_format(sequence_header, encoder_->output_width(),
+                encoder_->output_height(), encoder_->output_fps(), 1,
+                streaming_video_format_)) {
+            SecureZeroMemory(stream_url.data(), stream_url.size());
+            notify_error(L"The hardware encoder did not provide a usable H.264 SPS/PPS sequence header.");
+            rollback_startup(L"youtube_h264_configuration_unavailable");
+            return false;
+        }
+        streaming_audio_format_.kind = EncodedTrackKind::Audio;
+        streaming_audio_format_.codec = EncodedCodec::AacLc;
+        streaming_audio_format_.framing = EncodedFraming::AacRaw;
+        streaming_audio_format_.codec_data = std::make_shared<const std::vector<std::byte>>(
+            std::vector<std::byte>{std::byte{0x11}, std::byte{0x90}});
+        streaming_audio_format_.sample_rate = 48'000;
+        streaming_audio_format_.channels = 2;
+        if (!streaming_audio_format_.is_valid()) {
+            notify_error(L"Could not prepare the 48 kHz stereo AAC stream format.");
+            rollback_startup(L"youtube_aac_configuration_invalid");
+            return false;
+        }
+        if (!streaming_sink_->configure(streaming_video_format_, streaming_audio_format_)) {
+            notify_error(L"Could not connect to the YouTube RTMPS ingest endpoint. Check the stream URL/key and try again.");
+            rollback_startup(L"youtube_rtmps_startup_failed");
+            return false;
+        }
+        SR_LOG_INFO(L"YouTube RTMPS output connected; stream URL and key were omitted from logs.");
+    }
+#endif
+
     // ---------------------------------------------------------------
     // Initialize MuxWriter
     // ---------------------------------------------------------------
@@ -401,7 +546,8 @@ bool SessionController::start() {
     mux_cfg.audio_bits_per_sample  = 32;
     mux_cfg.audio_is_float         = true;
 
-    if (!muxer_->initialize(current_partial_path_, current_output_path_, mux_cfg)) {
+    if (!cloud_streaming_active_ &&
+        !muxer_->initialize(current_partial_path_, current_output_path_, mux_cfg)) {
         notify_error(L"Mux writer initialization failed");
         rollback_startup(L"mux_writer_initialization_failed");
         return false;
@@ -409,7 +555,8 @@ bool SessionController::start() {
 
     SessionDiagnostics::StartInfo diagnostics_start;
     diagnostics_start.build_commit = SR_BUILD_COMMIT;
-    diagnostics_start.output_path = current_output_path_;
+    diagnostics_start.output_path = cloud_streaming_active_
+        ? L"YouTube RTMPS (cloud-only; no local video file)" : current_output_path_;
     diagnostics_start.adapter_name = probe_.adapter_name;
     diagnostics_start.probed_encoder_name =
         probe_.hw_encoder_available ? probe_.encoder_name : L"not available";
@@ -609,7 +756,12 @@ bool SessionController::start() {
     diagnostics_.write_event(L"event=recording_started");
     if (incident_trace_enabled)
         diagnostics_.write_event(L"event=incident_trace mode=enabled opt_in=SR_RECORDING_INCIDENT_TRACE");
+#ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
+    if (cloud_streaming_active_) SR_LOG_INFO(L"YouTube stream started");
+    else SR_LOG_INFO(L"Recording started -> %s", current_output_path_.c_str());
+#else
     SR_LOG_INFO(L"Recording started -> %s", current_output_path_.c_str());
+#endif
     return true;
 }
 
@@ -891,7 +1043,14 @@ bool SessionController::stop() {
                 continue;
             }
             const auto mux_write_started = std::chrono::steady_clock::now();
-            if (muxer_->write_video(output.sample.Get())) {
+#ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
+            const bool output_written = cloud_streaming_active_
+                ? write_encoded_video_destination(output.sample.Get(), output.pts)
+                : muxer_->write_video(output.sample.Get());
+#else
+            const bool output_written = muxer_->write_video(output.sample.Get());
+#endif
+            if (output_written) {
                 frames_encoded_.fetch_add(1, std::memory_order_relaxed);
                 telemetry_.on_frame_encoded();
                 if (output.synthetic) telemetry_.on_duplicate_inserted();
@@ -931,7 +1090,18 @@ bool SessionController::stop() {
     diagnostics_stage_.store(DiagnosticsStage::FinalizingMp4, std::memory_order_relaxed);
     diagnostics_.write_event(L"event=stop_stage stage=finalize_mp4 state=begin");
     const auto finalize_started = std::chrono::steady_clock::now();
+#ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
+    const bool finalized = cloud_streaming_active_
+        ? (streaming_sink_ && streaming_sink_->finalize())
+        : muxer_->finalize();
+    if (cloud_streaming_active_ && !finalized) {
+        const auto stream_error = streaming_sink_ ? streaming_sink_->last_error() : std::string{};
+        if (!stream_error.empty())
+            SR_LOG_ERROR(L"YouTube stream finalization failed: %S", stream_error.c_str());
+    }
+#else
     const bool finalized = muxer_->finalize();
+#endif
     const uint64_t finalize_ms = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - finalize_started).count());
     const auto surface_pool_after_writer_finalize = capture_->nv12_surface_pool_snapshot();
@@ -941,8 +1111,10 @@ bool SessionController::stop() {
         L" capacity=" + std::to_wstring(surface_pool_after_writer_finalize.capacity) +
         L" active=" + std::to_wstring(surface_pool_after_writer_finalize.active ? 1 : 0));
     diagnostics_.write_event(finalized
-        ? L"event=stop_stage stage=finalize_mp4 state=complete"
-        : L"event=stop_stage stage=finalize_mp4 state=failed");
+        ? (cloud_streaming_active_ ? L"event=stop_stage stage=finalize_rtmps state=complete"
+                                   : L"event=stop_stage stage=finalize_mp4 state=complete")
+        : (cloud_streaming_active_ ? L"event=stop_stage stage=finalize_rtmps state=failed"
+                                   : L"event=stop_stage stage=finalize_mp4 state=failed"));
     const auto writer_final = muxer_->snapshot();
     export_incident_trace();
     if (!adaptive_recording_enabled_) {
@@ -1002,6 +1174,16 @@ bool SessionController::stop() {
         L" sink_payload_bytes_written=" + std::to_wstring(writer_final.bytes_written) +
         L" final_file_bytes=" + std::to_wstring(writer_final.final_file_bytes) +
         L" last_error_hr=" + std::to_wstring(static_cast<uint32_t>(writer_final.last_error)));
+#ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
+    if (cloud_streaming_active_) {
+        diagnostics_.write_event(L"event=youtube_stream_final video_packets=" +
+            std::to_wstring(streaming_video_packets_.load(std::memory_order_relaxed)) +
+            L" audio_packets=" +
+            std::to_wstring(streaming_audio_packets_.load(std::memory_order_relaxed)) +
+            L" finalized=" + std::to_wstring(finalized ? 1 : 0) +
+            L" local_video_file=0");
+    }
+#endif
     diagnostics_.write_event(
         L"event=capture_timing system_relative_frames=" +
         std::to_wstring(capture_->system_relative_timestamp_frames()) +
@@ -1048,8 +1230,15 @@ bool SessionController::stop() {
     SessionDiagnostics::StopInfo diagnostics_stop;
     diagnostics_stop.encoder_mode = encoder_mode_label(encoder_->mode());
     diagnostics_stop.frames_captured = capture_->frames_captured();
+#ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
+    diagnostics_stop.frames_encoded = static_cast<uint32_t>((std::min<uint64_t>)(
+        cloud_streaming_active_ ? streaming_video_packets_.load(std::memory_order_relaxed)
+                                : writer_final.video_samples_written,
+        (std::numeric_limits<uint32_t>::max)()));
+#else
     diagnostics_stop.frames_encoded = static_cast<uint32_t>((std::min<uint64_t>)(
         writer_final.video_samples_written, (std::numeric_limits<uint32_t>::max)()));
+#endif
     diagnostics_stop.frames_dropped = capture_->frames_dropped();
     diagnostics_stop.video_scheduled_frame_drops = pacer_.skipped_slots();
     diagnostics_stop.video_unsubmitted_frames = video_unsubmitted_frames_.load(std::memory_order_relaxed);
@@ -1103,8 +1292,15 @@ bool SessionController::stop() {
     diagnostics_stop.audio_mixer_high_water_duration_100ns = (std::max)(
         audio_mixer_stats_.microphone_high_water_duration_100ns,
         audio_mixer_stats_.loopback_high_water_duration_100ns);
+#ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
+    diagnostics_stop.audio_packets = static_cast<uint32_t>((std::min<uint64_t>)(
+        cloud_streaming_active_ ? streaming_audio_packets_.load(std::memory_order_relaxed)
+                                : writer_final.audio_samples_written,
+        (std::numeric_limits<uint32_t>::max)()));
+#else
     diagnostics_stop.audio_packets = static_cast<uint32_t>((std::min<uint64_t>)(
         writer_final.audio_samples_written, (std::numeric_limits<uint32_t>::max)()));
+#endif
     diagnostics_stop.encoder_drain_complete = encoder_drain_ok;
     diagnostics_stop.encoder_pending_inputs = encoder_pending_inputs;
     diagnostics_stop.encoder_deferred_inputs_pending = encoder_final_state.deferred_inputs_pending;
@@ -1185,6 +1381,14 @@ bool SessionController::stop() {
     last_recording_outcome_.store(outcome, std::memory_order_release);
     diagnostics_stop.status = recording_outcome_name(outcome);
     if (outcome == RecordingOutcome::Incomplete) {
+#ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
+        if (cloud_streaming_active_) {
+            notify_warning(finalized
+                ? L"YouTube received a stream with media loss. Review the live archive before relying on it."
+                : L"The YouTube stream stopped with an error; check YouTube Studio for any recoverable archive.");
+        } else
+#endif
+        {
         if (finalized && has_only_scheduled_video_deadline_misses(outcome_input)) {
             const uint64_t missed = diagnostics_stop.video_scheduled_frame_drops;
             notify_warning(L"The MP4 was saved, but " + std::to_wstring(missed) +
@@ -1202,9 +1406,17 @@ bool SessionController::stop() {
             notify_warning(L"Recording saved with media loss; review before relying on it. File: " +
                 current_output_path_ + L" Diagnostics: " + diagnostics_.path());
         }
+        }
     } else if (outcome == RecordingOutcome::FailedPartialKept) {
+#ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
+        if (cloud_streaming_active_) {
+            notify_error(L"The YouTube stream did not finalize. Check YouTube Studio for a recoverable archive.");
+        } else
+#endif
+        {
         notify_error(L"Recording could not be fully finalized. Partial file retained for inspection; it may be empty or unplayable: " +
             current_partial_path_ + L" Diagnostics: " + diagnostics_.path());
+        }
     }
 
     diagnostics_.write_stop(diagnostics_stop);
@@ -1813,6 +2025,35 @@ void SessionController::encode_loop() {
     // Register this thread with MMCSS for higher priority
     // (same priority class as capture)
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+#ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
+    struct ComApartmentGuard {
+        HRESULT result = E_FAIL;
+        ~ComApartmentGuard() { if (SUCCEEDED(result)) CoUninitialize(); }
+    } com_apartment;
+    MfAacEncoder streaming_aac;
+    if (cloud_streaming_active_) {
+        com_apartment.result = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        if (FAILED(com_apartment.result)) {
+            notify_error(L"Could not initialize COM for the streaming AAC encoder.");
+            report_recording_loss(L"youtube_aac_com_initialization");
+            return;
+        }
+        std::string aac_error;
+        if (!streaming_aac.initialize(48'000, 2, 128'000, &aac_error)) {
+            notify_error(L"Could not initialize the Media Foundation AAC stream encoder.");
+            SR_LOG_ERROR(L"Streaming AAC encoder initialization failed: %S", aac_error.c_str());
+            report_recording_loss(L"youtube_aac_initialization");
+            return;
+        }
+        const auto& actual_audio_format = streaming_aac.format();
+        if (!actual_audio_format.codec_data || !streaming_audio_format_.codec_data ||
+            *actual_audio_format.codec_data != *streaming_audio_format_.codec_data) {
+            notify_error(L"Media Foundation AAC format differs from the configured YouTube stream format.");
+            report_recording_loss(L"youtube_aac_format_mismatch");
+            return;
+        }
+    }
+#endif
 
     // T038: keep a copy of the last encoded frame's texture for duplicate insertion.
     // RenderFrame is move-only; store the texture ComPtr separately (AddRef on copy).
@@ -2077,19 +2318,24 @@ void SessionController::encode_loop() {
         }
         return produced;
     };
-    auto write_video_timed = [this](IMFSample* sample) {
+    auto write_video_timed = [this](IMFSample* sample, int64_t fallback_pts_100ns) {
         const auto started = std::chrono::steady_clock::now();
+#ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
+        const bool written = write_encoded_video_destination(sample, fallback_pts_100ns);
+#else
         const bool written = muxer_->write_video(sample);
+#endif
         const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - started).count();
         video_mux_timing_.record(static_cast<uint64_t>((std::max)(0LL, elapsed_us)));
         return written;
     };
     auto account_video_write = [this, &write_video_timed](IMFSample* sample, bool synthetic,
-                                                           uint64_t frame_id = 0) {
+                                                           uint64_t frame_id,
+                                                           int64_t fallback_pts_100ns) {
         if (!recording_drain_policy_.can_drain_accepted_output()) return false;
         if (!sample) return false;
-        if (write_video_timed(sample)) {
+        if (write_video_timed(sample, fallback_pts_100ns)) {
             frames_encoded_.fetch_add(1, std::memory_order_relaxed);
             telemetry_.on_frame_encoded();
             if (synthetic) telemetry_.on_duplicate_inserted();
@@ -2117,7 +2363,8 @@ void SessionController::encode_loop() {
                 video_unsubmitted_frames_.fetch_add(1, std::memory_order_relaxed);
                 continue;
             }
-            account_video_write(output.sample.Get(), output.synthetic, output.frame_id);
+            account_video_write(output.sample.Get(), output.synthetic, output.frame_id,
+                                output.pts);
         }
         if (encoder_->async_worker_failed() && !async_encoder_failure_reported) {
             async_encoder_failure_reported = true;
@@ -2143,7 +2390,8 @@ void SessionController::encode_loop() {
                 std::to_wstring(static_cast<uint32_t>(encoder_->async_worker_failure_reason())));
             report_recording_loss(L"encoder_async_worker");
         }
-        if (muxer_ && !muxer_->healthy() && !async_writer_failure_reported) {
+        if (!cloud_streaming_active_ && muxer_ && !muxer_->healthy() &&
+            !async_writer_failure_reported) {
             async_writer_failure_reported = true;
             diagnostics_.write_event(L"event=media_writer_worker_failed");
             report_recording_loss(L"media_writer_worker");
@@ -2192,9 +2440,39 @@ void SessionController::encode_loop() {
     };
 
     auto write_mixed_audio = [this, &acquire_audio_sample, &write_audio_timed,
-                              &set_encode_diagnostics_stage](
+                              &set_encode_diagnostics_stage
+#ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
+                              , &streaming_aac
+#endif
+                              ](
                                  const MixedAudioBlock& mixed) {
         if (!recording_drain_policy_.can_drain_accepted_output()) return false;
+#ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
+        if (cloud_streaming_active_) {
+            std::vector<EncodedPacket> packets;
+            std::string error;
+            set_encode_diagnostics_stage(DiagnosticsStage::MuxingAudio);
+            if (!streaming_aac.encode(mixed.stereo, mixed.pts, packets, &error)) {
+                SR_LOG_ERROR(L"Could not encode mixed audio for YouTube: %S", error.c_str());
+                report_recording_loss(L"youtube_aac_encode");
+                return false;
+            }
+            for (const auto& packet : packets) {
+                const auto result = streaming_sink_->submit(packet);
+                if (result != EncodedSinkResult::Accepted) {
+                    const auto sink_error = streaming_sink_->last_error();
+                    if (!sink_error.empty())
+                        SR_LOG_ERROR(L"YouTube audio queue failed: %S", sink_error.c_str());
+                    report_recording_loss(L"youtube_audio_sink");
+                    return false;
+                }
+                audio_written_.fetch_add(1, std::memory_order_relaxed);
+                streaming_audio_packets_.fetch_add(1, std::memory_order_relaxed);
+                telemetry_.on_audio_written();
+            }
+            return true;
+        }
+#endif
         const auto preparation_failed = [this] {
             audio_write_failures_.fetch_add(1, std::memory_order_relaxed);
             report_recording_loss(L"audio_sample_preparation");
@@ -2716,7 +2994,7 @@ void SessionController::encode_loop() {
                 if (encode_frame_timed(frame.texture.Get(), output_pts, frame.surface_lease,
                                        encoded, false) && encoded) {
                     set_encode_diagnostics_stage(DiagnosticsStage::MuxingVideo);
-                    account_video_write(encoded.Get(), false, 0);
+                    account_video_write(encoded.Get(), false, 0, output_pts);
                 }
                 drain_async_outputs();
             } else if (have_last_frame && last_texture) {
@@ -2725,7 +3003,7 @@ void SessionController::encode_loop() {
                 if (encode_frame_timed(last_texture.Get(), output_pts, last_surface_lease,
                                        encoded, true) && encoded) {
                     set_encode_diagnostics_stage(DiagnosticsStage::MuxingVideo);
-                    account_video_write(encoded.Get(), true, 0);
+                    account_video_write(encoded.Get(), true, 0, output_pts);
                 }
                 drain_async_outputs();
             }
@@ -3185,6 +3463,26 @@ void SessionController::encode_loop() {
             }
         }
     }
+#ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
+    if (cloud_streaming_active_) {
+        std::vector<EncodedPacket> final_audio_packets;
+        std::string error;
+        if (!streaming_aac.finalize(final_audio_packets, &error)) {
+            SR_LOG_ERROR(L"Could not drain the YouTube AAC encoder: %S", error.c_str());
+            report_recording_loss(L"youtube_aac_finalize");
+        } else {
+            for (const auto& packet : final_audio_packets) {
+                if (streaming_sink_->submit(packet) != EncodedSinkResult::Accepted) {
+                    report_recording_loss(L"youtube_audio_drain_submit");
+                    break;
+                }
+                audio_written_.fetch_add(1, std::memory_order_relaxed);
+                streaming_audio_packets_.fetch_add(1, std::memory_order_relaxed);
+                telemetry_.on_audio_written();
+            }
+        }
+    }
+#endif
     audio_mixer_stats_ = audio_mixer.stats();
     diagnostics_.write_event(L"event=audio_timeline_final generated_silence_blocks=" +
         std::to_wstring(audio_mixer_stats_.generated_silence_blocks) +
@@ -3246,7 +3544,13 @@ void SessionController::report_recording_loss(const wchar_t* stage, const std::w
                              (detail.empty() ? L"" : L" detail=" + detail));
     // Do not show a modal dialog while the recoverable queue is being drained.
     // The final stop result reports the actual saved/partial path exactly once.
+#ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
+    notify_status(cloud_streaming_active_
+        ? L"Stream interrupted. Stopping the YouTube session..."
+        : L"Media loss detected. Stopping and saving the recoverable recording...");
+#else
     notify_status(L"Media loss detected. Stopping and saving the recoverable recording...");
+#endif
     encode_running_.store(false, std::memory_order_release);
     pipeline_wake_->notify(PipelineWakeSource::Lifecycle);
     if ((machine_.is_recording() || machine_.is_paused()) && on_stop_requested_) {
