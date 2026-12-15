@@ -207,7 +207,8 @@ void query_combined_encoder_support(ID3D12VideoDevice* device,
                                     const ProfileCase& profile_case,
                                     DXGI_FORMAT format,
                                     UINT frame_rate,
-                                    bool& any_seh) {
+                                    bool& any_seh,
+                                    const D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_SUPPORT_HEVC* hevc_candidate = nullptr) {
     // Check whether the codec/input format, codec configuration, GOP, CBR
     // settings, subregion mode and 1080p resolution work together. The support
     // structure does not take a requested profile; SuggestedProfile is output.
@@ -223,13 +224,42 @@ void query_combined_encoder_support(ID3D12VideoDevice* device,
         codec_config.DataSize = sizeof(h264_config);
         codec_config.pH264Config = &h264_config;
     } else {
+        // Keep combined support validation aligned with the candidate accepted
+        // by the codec-configuration query. A previous probe hardcoded 64x64
+        // CUs and hierarchy depth 2 here, even when that combination was not
+        // supported by the adapter.
+        if (hevc_candidate == nullptr) {
+            return;
+        }
         hevc_config.ConfigurationFlags = D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_FLAG_NONE;
-        hevc_config.MinLumaCodingUnitSize = D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_CUSIZE_8x8;
-        hevc_config.MaxLumaCodingUnitSize = D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_CUSIZE_64x64;
-        hevc_config.MinLumaTransformUnitSize = D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_TUSIZE_4x4;
-        hevc_config.MaxLumaTransformUnitSize = D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_TUSIZE_32x32;
-        hevc_config.max_transform_hierarchy_depth_inter = 2;
-        hevc_config.max_transform_hierarchy_depth_intra = 2;
+        hevc_config.MinLumaCodingUnitSize = hevc_candidate->MinLumaCodingUnitSize;
+        hevc_config.MaxLumaCodingUnitSize = hevc_candidate->MaxLumaCodingUnitSize;
+        hevc_config.MinLumaTransformUnitSize = hevc_candidate->MinLumaTransformUnitSize;
+        hevc_config.MaxLumaTransformUnitSize = hevc_candidate->MaxLumaTransformUnitSize;
+        hevc_config.max_transform_hierarchy_depth_inter =
+            hevc_candidate->max_transform_hierarchy_depth_inter;
+        hevc_config.max_transform_hierarchy_depth_intra =
+            hevc_candidate->max_transform_hierarchy_depth_intra;
+        if (hevc_candidate->SupportFlags &
+            D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_SUPPORT_HEVC_FLAG_ASYMETRIC_MOTION_PARTITION_SUPPORT) {
+            hevc_config.ConfigurationFlags |=
+                D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_FLAG_USE_ASYMETRIC_MOTION_PARTITION;
+        }
+        if (hevc_candidate->SupportFlags &
+            D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_SUPPORT_HEVC_FLAG_SAO_FILTER_SUPPORT) {
+            hevc_config.ConfigurationFlags |=
+                D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_FLAG_ENABLE_SAO_FILTER;
+        }
+        if (hevc_candidate->SupportFlags &
+            D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_SUPPORT_HEVC_FLAG_DISABLING_LOOP_FILTER_ACROSS_SLICES_SUPPORT) {
+            hevc_config.ConfigurationFlags |=
+                D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_FLAG_DISABLE_LOOP_FILTER_ACROSS_SLICES;
+        }
+        if (hevc_candidate->SupportFlags &
+            D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_SUPPORT_HEVC_FLAG_TRANSFORM_SKIP_SUPPORT) {
+            hevc_config.ConfigurationFlags |=
+                D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_FLAG_ENABLE_TRANSFORM_SKIPPING;
+        }
         codec_config.DataSize = sizeof(hevc_config);
         codec_config.pHEVCConfig = &hevc_config;
     }
@@ -309,6 +339,14 @@ void query_combined_encoder_support(ID3D12VideoDevice* device,
                << L" resolution=1920x1080 fps=" << frame_rate
                << L" rate_control=cbr target_bps=" << target_bitrate
                << L" gop_frames=" << frame_rate * 2
+               << (hevc_candidate
+                   ? L" cu_min=" + std::to_wstring(static_cast<unsigned>(hevc_candidate->MinLumaCodingUnitSize))
+                     + L" cu_max=" + std::to_wstring(static_cast<unsigned>(hevc_candidate->MaxLumaCodingUnitSize))
+                     + L" tu_min=" + std::to_wstring(static_cast<unsigned>(hevc_candidate->MinLumaTransformUnitSize))
+                     + L" tu_max=" + std::to_wstring(static_cast<unsigned>(hevc_candidate->MaxLumaTransformUnitSize))
+                     + L" hierarchy_inter=" + std::to_wstring(hevc_candidate->max_transform_hierarchy_depth_inter)
+                     + L" hierarchy_intra=" + std::to_wstring(hevc_candidate->max_transform_hierarchy_depth_intra)
+                   : std::wstring{})
                << L" query_hr=0x" << std::hex << static_cast<unsigned>(hr) << std::dec
                << L" support_flags=0x" << std::hex << static_cast<unsigned>(support.SupportFlags)
                << L" validation_flags=0x" << static_cast<unsigned>(support.ValidationFlags) << std::dec
@@ -322,9 +360,7 @@ void query_combined_encoder_support(ID3D12VideoDevice* device,
                << L" supported=" << (!seh && SUCCEEDED(hr) && general_support_ok ? 1 : 0)
                << L" seh_fault_caught=" << (seh ? 1 : 0) << L"\n";
 
-    if (profile_case.codec != D3D12_VIDEO_ENCODER_CODEC_H264 || frame_rate != 30 ||
-        profile_case.profile_value != D3D12_VIDEO_ENCODER_PROFILE_H264_MAIN ||
-        seh || FAILED(hr) || !general_support_ok) {
+    if (frame_rate != 30 || seh || FAILED(hr) || !general_support_ok) {
         return;
     }
 
@@ -339,7 +375,8 @@ void query_combined_encoder_support(ID3D12VideoDevice* device,
         device, D3D12_FEATURE_VIDEO_ENCODER_RESOURCE_REQUIREMENTS,
         &requirements, sizeof(requirements), &seh);
     any_seh = any_seh || seh;
-    std::wcout << L"event=d3d12_encoder_resource_requirements codec=h264 format="
+    std::wcout << L"event=d3d12_encoder_resource_requirements codec=" << codec_name(profile_case.codec)
+               << L" format="
                << format_name(format) << L" resolution=1920x1080 query_hr=0x"
                << std::hex << static_cast<unsigned>(requirements_hr) << std::dec
                << L" supported=" << (!seh && SUCCEEDED(requirements_hr) && requirements.IsSupported ? 1 : 0)
@@ -388,13 +425,71 @@ void query_combined_encoder_support(ID3D12VideoDevice* device,
         heap_hr = device3->CreateVideoEncoderHeap(
             &heap_desc, IID_PPV_ARGS(&encoder_heap));
     }
-    std::wcout << L"event=d3d12_encoder_object_creation codec=h264 profile="
-               << static_cast<unsigned>(suggested_storage.h264) << L" format=nv12"
+    std::wcout << L"event=d3d12_encoder_object_creation codec=" << codec_name(profile_case.codec)
+               << L" profile=" << suggested_profile_value << L" format=" << format_name(format)
                << L" resolution=1920x1080 fps=30 encoder_hr=0x" << std::hex
                << static_cast<unsigned>(encoder_hr) << L" heap_hr="
                << static_cast<unsigned>(heap_hr) << std::dec
                << L" encoder_created=" << (encoder ? 1 : 0)
                << L" heap_created=" << (encoder_heap ? 1 : 0) << L"\n";
+}
+
+void query_combined_hevc_configurations(ID3D12VideoDevice* device,
+                                        const ProfileCase& profile_case,
+                                        DXGI_FORMAT format,
+                                        UINT frame_rate,
+                                        bool& any_seh) {
+    constexpr std::array<D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_SUPPORT_HEVC, 5> candidates{{
+        {D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_SUPPORT_HEVC_FLAG_NONE,
+         D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_CUSIZE_8x8,
+         D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_CUSIZE_32x32,
+         D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_TUSIZE_4x4,
+         D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_TUSIZE_32x32, 3, 3},
+        {D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_SUPPORT_HEVC_FLAG_NONE,
+         D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_CUSIZE_8x8,
+         D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_CUSIZE_32x32,
+         D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_TUSIZE_4x4,
+         D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_TUSIZE_32x32, 0, 0},
+        {D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_SUPPORT_HEVC_FLAG_NONE,
+         D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_CUSIZE_8x8,
+         D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_CUSIZE_32x32,
+         D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_TUSIZE_4x4,
+         D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_TUSIZE_32x32, 2, 2},
+        {D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_SUPPORT_HEVC_FLAG_NONE,
+         D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_CUSIZE_8x8,
+         D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_CUSIZE_64x64,
+         D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_TUSIZE_4x4,
+         D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_TUSIZE_32x32, 2, 2},
+        {D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_SUPPORT_HEVC_FLAG_NONE,
+         D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_CUSIZE_8x8,
+         D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_CUSIZE_64x64,
+         D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_TUSIZE_4x4,
+         D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_TUSIZE_32x32, 4, 4}
+    }};
+    for (const auto& candidate : candidates) {
+        auto candidate_with_caps = candidate;
+        ProfileStorage profile_storage;
+        profile_storage.hevc = static_cast<D3D12_VIDEO_ENCODER_PROFILE_HEVC>(
+            profile_case.profile_value);
+        D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_SUPPORT codec_support{};
+        codec_support.DataSize = sizeof(candidate_with_caps);
+        codec_support.pHEVCSupport = &candidate_with_caps;
+        D3D12_FEATURE_DATA_VIDEO_ENCODER_CODEC_CONFIGURATION_SUPPORT config_support{};
+        config_support.NodeIndex = 0;
+        config_support.Codec = D3D12_VIDEO_ENCODER_CODEC_HEVC;
+        config_support.Profile = profile_storage.descriptor(D3D12_VIDEO_ENCODER_CODEC_HEVC);
+        config_support.CodecSupportLimits = codec_support;
+        bool seh = false;
+        const HRESULT config_hr = check_video_feature_safely(device,
+            D3D12_FEATURE_VIDEO_ENCODER_CODEC_CONFIGURATION_SUPPORT,
+            &config_support, sizeof(config_support), &seh);
+        any_seh = any_seh || seh;
+        if (seh || FAILED(config_hr) || !config_support.IsSupported) {
+            continue;
+        }
+        query_combined_encoder_support(device, profile_case, format, frame_rate,
+                                       any_seh, &candidate_with_caps);
+    }
 }
 
 
@@ -475,10 +570,10 @@ int wmain() {
                                        frame_rate, any_seh);
         query_combined_encoder_support(video_device.Get(), profiles[1], DXGI_FORMAT_NV12,
                                        frame_rate, any_seh);
-        query_combined_encoder_support(video_device.Get(), profiles[2], DXGI_FORMAT_NV12,
-                                       frame_rate, any_seh);
-        query_combined_encoder_support(video_device.Get(), profiles[3], DXGI_FORMAT_P010,
-                                       frame_rate, any_seh);
+        query_combined_hevc_configurations(video_device.Get(), profiles[2], DXGI_FORMAT_NV12,
+                                           frame_rate, any_seh);
+        query_combined_hevc_configurations(video_device.Get(), profiles[3], DXGI_FORMAT_P010,
+                                           frame_rate, any_seh);
     }
     MFShutdown();
     CoUninitialize();
