@@ -50,8 +50,49 @@ The harness reports per-process CPU/memory, counters, PTS and decode validation,
 | Startup cancellation | Asynchronous/cancellable UI path implemented; local stalled-handshake cancellation test passes. UI interaction itself has not yet been exercised end-to-end. |
 | Transport deadlines and per-packet terminal accounting | Implemented and locally fault-tested for stalled/disconnected startup and cancellation; same-process deadlines remain cooperative. |
 | Mid-stream failure injection | Verified with a local RTMP listener reset; sink fails visibly and packet accounting reconciles. |
-| Reconnect, outage replay, keyframe/header recovery | Not implemented or verified; failures stop visibly and no recovery is claimed. |
+| Reconnect, outage replay, keyframe/header recovery | Local reconnect is implemented. A later 20-second loopback test resumed and decoded output, but the restarted receiver decoded 480 of 600 source frames; recovery is not lossless. |
 | Actual GPU engine, SSD, battery-energy and thermal benchmark | Not measured; smoke run is not a performance campaign |
+
+## Cross-workstream follow-up (2026-12-15)
+
+The merged `main` revision `8295664` includes the shared D3D11/D3D12 producer
+fence experiment. The WGC-to-native-D3D12 probe remains serial: the capture
+loop calls `WaitForEncodedFrame` before it submits another frame. A safe
+multi-frame pipeline requires independent input leases, allocators, bitstream
+and metadata resources, ordered DPB updates, and per-slot completion tracking;
+no asynchronous slot implementation or promotion to the production encoder
+has been made.
+
+The latest local 1080p results from the fence experiment were 26.23 unique FPS
+at a 30 FPS target and 58.44 unique FPS at a 60 FPS target. The 60 FPS run
+decoded 900/900 frames from its own run. These were not a matched before/after
+comparison against Media Foundation and do not include camera or audio.
+
+The cloud recovery harness was updated to count source and restarted-receiver
+frames. In a 20-second 720p30 local RTMP test, the source had 600 video frames;
+after one listener interruption and reconnect, the restarted listener decoded
+480. The sink reported 600 accepted, 598 locally muxed and 2 abandoned video
+packets, plus 939 accepted, 937 locally muxed and 2 abandoned audio packets.
+Local mux accounting is not proof of remote receipt. Frame identity, duplicate
+ordering, audio continuity and A/V synchronization across the interruption
+remain unverified.
+
+The ASR worker now defaults to English and can atomically export TXT and
+structured JSON, plus SRT/VTT only when all chunks have validated forced
+alignment. The local Python test suite passed 12/12 via `uv`. One 15.05-second
+public English sample ran on the installed Iris Xe OpenVINO GPU in 9.75 seconds
+of inference and produced non-empty TXT/JSON files. This is a worker test, not
+automatic desktop-app integration or an accuracy benchmark. The application
+still does not decode its retained AAC snapshot or launch the ASR worker after
+stop.
+
+The camera overlay still requests RGB32 and copies camera samples to a CPU
+bitmap for its GDI preview. No GPU-native camera path has been implemented or
+measured. The installed machine's FFmpeg 9.1 full build exposes D3D12VA
+H.264/HEVC encoders, QSV encoders, D3D12VA hardware acceleration and
+`scale_d3d12`; direct import of WGC-derived surfaces into FFmpeg frames remains
+unverified. This installation is only a local experiment reference, not the
+project's pinned LGPL runtime.
 
 ## Experiment boundaries for next-generation paths
 

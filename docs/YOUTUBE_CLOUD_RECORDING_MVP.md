@@ -83,11 +83,12 @@ worker handoff.
 
 `tools.youtube_worker.asr_worker` calls the existing OpenVINO GenAI
 `ASRPipeline` with the already-installed Qwen3-ASR FP16 IR model, loads it only
-when invoked, and caps segments at 120 seconds. A 15-second public English WAV
-ran locally on the Intel Iris Xe and returned text in 15.75 seconds of measured
-inference time (after model initialization); this does not establish accuracy
-on the user's recordings. It currently accepts a prepared mono 16 kHz PCM16
-WAV; AAC-in-memory IPC and automatic post-stop launch are not connected yet.
+when invoked, defaults to English, and caps segments at 120 seconds. A 15.05-
+second public English WAV ran locally on the Intel Iris Xe in 9.75 seconds of
+measured inference time and produced verified TXT and JSON exports; this does
+not establish accuracy on the user's recordings. The worker currently accepts
+a prepared mono 16 kHz PCM16 WAV; AAC-in-memory decoding and automatic post-stop
+launch are not connected yet.
 
 The installed Qwen3 forced-aligner material is not a compatible OpenVINO GenAI
 runtime bundle: it has a single generic `model.xml`, while GenAI 2026.5 requires

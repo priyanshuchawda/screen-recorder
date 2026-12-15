@@ -50,6 +50,14 @@ try {
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $source)) {
         throw 'Could not create the local H.264/AAC reconnect test source.'
     }
+    $sourceProbe = & $ffprobe -v error -count_frames -select_streams v:0 `
+        -show_entries stream=nb_read_frames -of default=nw=1 $source 2>&1
+    $sourceProbeText = $sourceProbe -join "`n"
+    $sourceFrameMatch = [regex]::Match($sourceProbeText, 'nb_read_frames=(\d+)')
+    if ($LASTEXITCODE -ne 0 -or -not $sourceFrameMatch.Success) {
+        throw "Could not determine the generated source frame count: $($sourceProbe -join ' ')"
+    }
+    $expectedFrames = [uint64]$sourceFrameMatch.Groups[1].Value
 
     $port = Get-FreeTcpPort
     $url = "rtmp://127.0.0.1:$port/live/reconnect"
@@ -90,10 +98,14 @@ try {
     $probeOutput = & $ffprobe -v error -count_frames -select_streams v:0 `
         -show_entries stream=codec_name,profile,width,height,nb_read_frames `
         -of default=nw=1 $recoveredStream 2>&1
-    if ($LASTEXITCODE -ne 0 -or ($probeOutput -join "`n") -notmatch 'codec_name=h264' -or
-        ($probeOutput -join "`n") -notmatch 'nb_read_frames=([3-9][0-9]{2,}|[1-9][0-9]{3,})') {
+    $probeOutputText = $probeOutput -join "`n"
+    $receivedFrameMatch = [regex]::Match($probeOutputText, 'nb_read_frames=(\d+)')
+    if ($LASTEXITCODE -ne 0 -or $probeOutputText -notmatch 'codec_name=h264' -or
+        -not $receivedFrameMatch.Success -or [uint64]$receivedFrameMatch.Groups[1].Value -lt 300) {
         throw "Recovered receiver stream did not contain a decodable H.264 sequence: $($probeOutput -join ' ')"
     }
+    $receivedFrames = [uint64]$receivedFrameMatch.Groups[1].Value
+    $frameCountDifference = [int64]$expectedFrames - [int64]$receivedFrames
     $decodeOutput = & $ffmpeg -v error -i $recoveredStream -f null NUL 2>&1
     if ($LASTEXITCODE -ne 0) { throw "Recovered FLV failed full decode: $($decodeOutput -join ' ')" }
     $received = if (Test-Path -LiteralPath $listener2Log) { Get-Content -Raw $listener2Log } else { '' }
@@ -103,8 +115,9 @@ try {
 
     Write-Output 'event=local_rtmp_reconnect_verified'
     Write-Output $summary.Trim()
-    Write-Output "Recovered listener output decoded: $($probeOutput -join ' ')"
-    Write-Output 'The restarted local listener received FLV and the sender completed. This does not verify YouTube ingest or archive continuity.'
+    Write-Output "source_video_frames=$expectedFrames recovered_listener_video_frames=$receivedFrames frame_count_difference=$frameCountDifference"
+    Write-Output "Recovered listener stream: $($probeOutput -join ' ')"
+    Write-Output 'The restarted local listener received a decodable FLV and the sender completed. Frame count difference is reported, not interpreted as exact missing-frame identity; packet counts do not prove remote receipt, and this does not verify YouTube ingest or archive continuity.'
     $passed = $true
 }
 finally {

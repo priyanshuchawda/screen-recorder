@@ -1,4 +1,4 @@
-"""Validated conversion of forced-aligned words to readable SRT cues."""
+"""Validated conversion of forced-aligned words to readable subtitle cues."""
 
 from __future__ import annotations
 
@@ -59,6 +59,10 @@ def _srt_time(seconds: float) -> str:
     return f"{hours:02}:{minutes:02}:{secs:02},{millis:03}"
 
 
+def _vtt_time(seconds: float) -> str:
+    return _srt_time(seconds).replace(",", ".")
+
+
 def write_cues(stream, cues: list[SubtitleCue], first_index: int = 1) -> int:
     index = first_index
     for cue in cues:
@@ -68,3 +72,12 @@ def write_cues(stream, cues: list[SubtitleCue], first_index: int = 1) -> int:
         stream.write(cue.text.strip() + "\n\n")
         index += 1
     return index
+
+
+def write_vtt(stream, cues: list[SubtitleCue]) -> None:
+    stream.write("WEBVTT\n\n")
+    for cue in cues:
+        if cue.start < 0 or cue.end <= cue.start or not cue.text.strip():
+            raise ValueError("Refusing to write invalid subtitle cue")
+        stream.write(f"{_vtt_time(cue.start)} --> {_vtt_time(cue.end)}\n")
+        stream.write(cue.text.strip() + "\n\n")

@@ -1,8 +1,14 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
 
-from tools.youtube_worker.asr_worker import _aligner_language, _is_genai_aligner_bundle
+from tools.youtube_worker.asr_worker import (
+    _aligner_language,
+    _is_genai_aligner_bundle,
+    write_transcript_exports,
+)
+from tools.youtube_worker.subtitles import SubtitleCue, write_vtt
 
 
 class AsrWorkerTests(unittest.TestCase):
@@ -26,6 +32,34 @@ class AsrWorkerTests(unittest.TestCase):
                          "openvino_language_model.xml"):
                 (model_dir / name).touch()
             self.assertTrue(_is_genai_aligner_bundle(model_dir))
+
+    def test_transcript_exports_are_utf8_and_include_timeline_metadata(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            text_path = root / "lecture.txt"
+            json_path = root / "lecture.json"
+            write_transcript_exports(
+                text_path=text_path,
+                json_path=json_path,
+                segments=[{"index": 1, "start_seconds": 0.0, "end_seconds": 2.0,
+                           "language": "English", "text": "GPU encoding works.", "words": []}],
+                transcript="GPU encoding works.",
+                audio_path=root / "lecture.wav",
+                language="English",
+            )
+            self.assertEqual(text_path.read_text(encoding="utf-8"), "GPU encoding works.\n")
+            document = json.loads(json_path.read_text(encoding="utf-8"))
+            self.assertEqual(document["schema_version"], 1)
+            self.assertEqual(document["language"], "English")
+            self.assertEqual(document["segments"][0]["start_seconds"], 0.0)
+            self.assertEqual(list(root.glob("*.partial")), [])
+
+    def test_vtt_export_uses_webvtt_header_and_valid_millisecond_format(self):
+        with tempfile.TemporaryFile(mode="w+", encoding="utf-8", newline="\n") as output:
+            write_vtt(output, [SubtitleCue(1.25, 2.5, "Readable lecture text")])
+            output.seek(0)
+            self.assertEqual(output.read(),
+                "WEBVTT\n\n00:00:01.250 --> 00:00:02.500\nReadable lecture text\n\n")
 
 
 if __name__ == "__main__":

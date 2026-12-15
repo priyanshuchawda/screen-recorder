@@ -50,17 +50,24 @@ OpenVINO path returns text without proven timestamps, so caption generation
 is intentionally unavailable until a compatible forced aligner is approved
 and validated.
 
-`asr_worker.py` reuses the existing OpenVINO GenAI `ASRPipeline` and a local
-Qwen3-ASR FP16 IR model. Run it with `uv run --project
-C:\Tools\python-stack\environments\inference -- python -m
-tools.youtube_worker.asr_worker --audio-wav <mono-16k-pcm16.wav>`.
-It processes at most 120 seconds per segment and emits JSON progress events.
-It does not load the model during recording. This worker currently accepts a
-prepared WAV; AAC packet IPC/decoding and automatic post-stop orchestration
-remain to be connected. The public 15-second sample ran on Intel Iris Xe and
-returned transcription text. The installed forced-aligner directory contains
-a single generic converted graph; OpenVINO GenAI 2026.5 requires a split export
-with `openvino_audio_encoder_model.xml`, `openvino_text_embeddings_model.xml`,
+`asr_worker.py` reuses the existing OpenVINO GenAI `ASRPipeline` and local
+Qwen3-ASR FP16 IR model. English is the default language. Run it with `uv` and
+the existing inference environment:
+
+```powershell
+uv run --no-project --python C:\Tools\python-stack\environments\inference\.venv\Scripts\python.exe -- python -m tools.youtube_worker.asr_worker --audio-wav <mono-16k-pcm16.wav>
+```
+
+The worker processes at most 120 seconds per segment, emits JSON progress
+events, and atomically writes `.txt` and `.json` transcript exports beside the
+input WAV. It writes `.srt` and `.vtt` only when every segment has valid
+forced-alignment timings. It does not load the model during recording. The
+worker still accepts a prepared WAV: AAC packet extraction/decoding and
+automatic post-stop launch from the desktop app remain to be connected. The
+public 15-second sample ran on Intel Iris Xe and returned transcription text.
+The installed forced-aligner directory contains a single generic converted
+graph; OpenVINO GenAI 2026.5 requires a split export with
+`openvino_audio_encoder_model.xml`, `openvino_text_embeddings_model.xml`,
 `openvino_language_model.xml`, and its configuration. The worker detects this
 mismatch, continues transcription without timestamps, and never creates or
 uploads guessed captions. A compatible aligner export is still required before
