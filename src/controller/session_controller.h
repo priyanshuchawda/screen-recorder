@@ -18,6 +18,7 @@
 #include <memory>
 #include <string>
 #include "controller/session_machine.h"
+#include "controller/recording_destination.h"
 #include "controller/adaptive_encoder_drain_state.h"
 #include "controller/recording_outcome.h"
 #include "controller/recording_drain_policy.h"
@@ -75,7 +76,7 @@ public:
                     WarningCallback on_warning = nullptr);
 
     // Start recording — transitions state machine Idle->Recording
-    bool start();
+    bool start(RecordingDestination destination = RecordingDestination::Local);
 
     // Stop recording — transitions Recording/Paused->Stopping->Idle
     bool stop();

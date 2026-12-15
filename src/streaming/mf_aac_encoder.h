@@ -51,7 +51,7 @@ private:
     EncodedTrackFormat format_{};
     uint32_t sample_rate_ = 0;
     uint16_t channels_ = 0;
-    int64_t next_output_pts_100ns_ = 0;
+    int64_t timeline_origin_pts_100ns_ = 0;
     uint64_t next_sequence_ = 0;
     bool initialized_ = false;
     bool finalized_ = false;

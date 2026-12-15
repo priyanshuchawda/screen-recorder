@@ -66,6 +66,30 @@ std::string consume_stream_url_from_environment(bool& requested) {
     SecureZeroMemory(value, sizeof(value));
     return url;
 }
+
+bool probe_streaming_aac_format(EncodedTrackFormat& format, std::string& error) {
+    bool initialized = false;
+    try {
+        std::thread probe([&] {
+            const HRESULT apartment_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            if (FAILED(apartment_hr)) {
+                error = "Could not initialize COM for AAC format validation";
+                return;
+            }
+            {
+                MfAacEncoder encoder;
+                initialized = encoder.initialize(48'000, 2, 128'000, &error);
+                if (initialized) format = encoder.format();
+            }
+            CoUninitialize();
+        });
+        probe.join();
+    } catch (const std::system_error&) {
+        error = "Could not create the AAC format validation thread";
+        return false;
+    }
+    return initialized && format.is_valid();
+}
 #endif
 
 const wchar_t* encoder_mode_label(EncoderMode mode) {
@@ -130,7 +154,7 @@ bool SessionController::write_encoded_video_destination(IMFSample* sample,
     EncodedPacket packet{};
     std::string error;
     if (!packetize_mf_h264_sample(sample, streaming_video_format_,
-            fallback_pts_100ns, fallback_duration,
+            MfH264SampleFraming::AnnexB, fallback_pts_100ns, fallback_duration,
             streaming_video_sequence_.fetch_add(1, std::memory_order_relaxed),
             packet, &error)) {
         SR_LOG_ERROR(L"Could not packetize encoded H.264 sample: %S", error.c_str());
@@ -319,7 +343,7 @@ bool SessionController::initialize(StorageManager* storage,
     return true;
 }
 
-bool SessionController::start() {
+bool SessionController::start(RecordingDestination destination) {
     // Join any completed prior-session monitor before allowing a new session.
     if (machine_.is_idle()) stop_diagnostics_monitor();
     if (!machine_.transition(SessionEvent::Start)) return false;
@@ -345,27 +369,43 @@ bool SessionController::start() {
     streaming_video_sequence_.store(0, std::memory_order_relaxed);
     streaming_video_packets_.store(0, std::memory_order_relaxed);
     streaming_audio_packets_.store(0, std::memory_order_relaxed);
-    bool stream_requested = false;
-    std::string stream_url = consume_stream_url_from_environment(stream_requested);
-    cloud_streaming_active_ = stream_requested;
-    if (stream_requested && stream_url.empty()) {
+    bool stream_configuration_present = false;
+    std::string stream_url = consume_stream_url_from_environment(stream_configuration_present);
+    cloud_streaming_active_ = should_start_cloud_output(destination,
+                                                         stream_configuration_present);
+    if (destination == RecordingDestination::YouTube && !stream_configuration_present) {
+        notify_error(L"YouTube destination is selected, but no RTMPS URL is configured. Start the manual test launcher and try again.");
+        rollback_startup(L"youtube_configuration_missing");
+        return false;
+    }
+    if (destination == RecordingDestination::Local && !stream_url.empty()) {
+        SecureZeroMemory(stream_url.data(), stream_url.size());
+        stream_url.clear();
+    }
+    if (cloud_streaming_active_ && stream_url.empty()) {
         notify_error(L"YouTube stream configuration is invalid. Set SR_YOUTUBE_RTMPS_URL in this process and start again.");
         rollback_startup(L"youtube_stream_url_invalid");
         return false;
     }
-    if (stream_requested && stream_url.rfind("rtmps://", 0) != 0) {
+    if (cloud_streaming_active_ && stream_url.rfind("rtmps://", 0) != 0) {
         SecureZeroMemory(stream_url.data(), stream_url.size());
         notify_error(L"The manual YouTube destination must use an rtmps:// URL.");
         rollback_startup(L"youtube_rtmps_required");
         return false;
     }
-    if (stream_requested && adaptive_recording_enabled_) {
+    if (cloud_streaming_active_ && adaptive_recording_enabled_) {
         notify_error(L"YouTube streaming currently requires fixed frame cadence. Disable experimental adaptive cadence and retry.");
         rollback_startup(L"youtube_adaptive_cadence_unsupported");
         return false;
     }
-    if (stream_requested)
+    if (cloud_streaming_active_)
         streaming_sink_ = std::make_unique<FfmpegFlvSink>(std::move(stream_url));
+#else
+    if (destination == RecordingDestination::YouTube) {
+        notify_error(L"YouTube streaming is not available in this build. No recording was started.");
+        rollback_startup(L"youtube_streaming_not_built");
+        return false;
+    }
 #endif
 
     // ---------------------------------------------------------------
@@ -519,15 +559,10 @@ bool SessionController::start() {
             rollback_startup(L"youtube_h264_configuration_unavailable");
             return false;
         }
-        streaming_audio_format_.kind = EncodedTrackKind::Audio;
-        streaming_audio_format_.codec = EncodedCodec::AacLc;
-        streaming_audio_format_.framing = EncodedFraming::AacRaw;
-        streaming_audio_format_.codec_data = std::make_shared<const std::vector<std::byte>>(
-            std::vector<std::byte>{std::byte{0x11}, std::byte{0x90}});
-        streaming_audio_format_.sample_rate = 48'000;
-        streaming_audio_format_.channels = 2;
-        if (!streaming_audio_format_.is_valid()) {
-            notify_error(L"Could not prepare the 48 kHz stereo AAC stream format.");
+        std::string aac_probe_error;
+        if (!probe_streaming_aac_format(streaming_audio_format_, aac_probe_error)) {
+            notify_error(L"Could not validate the Media Foundation AAC stream format.");
+            SR_LOG_ERROR(L"Streaming AAC format validation failed: %S", aac_probe_error.c_str());
             rollback_startup(L"youtube_aac_configuration_invalid");
             return false;
         }

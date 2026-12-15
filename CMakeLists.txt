@@ -73,6 +73,7 @@ set(WIN_LIBS
     mf
     wmcodecdspuuid
     ole32
+    oleaut32
     windowsapp
     Shlwapi
     shell32

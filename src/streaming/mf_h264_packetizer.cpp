@@ -31,7 +31,14 @@ size_t start_code_size(std::span<const std::byte> bytes, size_t at) {
     return 0;
 }
 
-bool split_nals(std::span<const std::byte> bytes, std::vector<NalSpan>& nals) {
+bool valid_nal_header(const std::byte* data, size_t size) {
+    if (!data || size == 0) return false;
+    const uint8_t header = std::to_integer<uint8_t>(data[0]);
+    const uint8_t type = header & 0x1f;
+    return (header & 0x80) == 0 && type != 0 && type < 24;
+}
+
+bool split_annex_b(std::span<const std::byte> bytes, std::vector<NalSpan>& nals) {
     size_t marker = 0;
     size_t marker_size = 0;
     for (size_t i = 0; i < bytes.size(); ++i) {
@@ -53,7 +60,8 @@ bool split_nals(std::span<const std::byte> bytes, std::vector<NalSpan>& nals) {
             }
             size_t nal_end = next;
             while (nal_end > nal_start && bytes[nal_end - 1] == std::byte{0}) --nal_end;
-            if (nal_end <= nal_start) return false;
+            if (nal_end <= nal_start ||
+                !valid_nal_header(bytes.data() + nal_start, nal_end - nal_start)) return false;
             nals.push_back({bytes.data() + nal_start, nal_end - nal_start});
             if (next == bytes.size()) break;
             nal_start = next + next_size;
@@ -61,8 +69,11 @@ bool split_nals(std::span<const std::byte> bytes, std::vector<NalSpan>& nals) {
         return !nals.empty();
     }
 
-    // Media Foundation transforms may expose a length-prefixed sample on some
-    // drivers. Accept a well-formed 4-byte NAL length stream only.
+    return false;
+}
+
+bool split_length_prefixed4(std::span<const std::byte> bytes,
+                            std::vector<NalSpan>& nals) {
     size_t offset = 0;
     while (offset + 4 <= bytes.size()) {
         const uint32_t length =
@@ -71,7 +82,8 @@ bool split_nals(std::span<const std::byte> bytes, std::vector<NalSpan>& nals) {
             (std::to_integer<uint32_t>(bytes[offset + 2]) << 8) |
             std::to_integer<uint32_t>(bytes[offset + 3]);
         offset += 4;
-        if (length == 0 || length > bytes.size() - offset) return false;
+        if (length == 0 || length > bytes.size() - offset ||
+            !valid_nal_header(bytes.data() + offset, length)) return false;
         nals.push_back({bytes.data() + offset, length});
         offset += length;
     }
@@ -125,7 +137,7 @@ bool make_h264_avcc_format(std::span<const std::byte> sequence_header_annex_b,
                            std::string* error) {
     std::vector<NalSpan> nals;
     if (width == 0 || height == 0 || fps_num == 0 || fps_den == 0 ||
-        !split_nals(sequence_header_annex_b, nals)) {
+        !split_annex_b(sequence_header_annex_b, nals)) {
         return fail("Invalid H.264 sequence header or track dimensions", error);
     }
     std::vector<NalSpan> sps;
@@ -177,6 +189,7 @@ bool make_h264_avcc_format(std::span<const std::byte> sequence_header_annex_b,
 
 bool packetize_mf_h264_sample(IMFSample* sample,
                               const EncodedTrackFormat& format,
+                              MfH264SampleFraming source_framing,
                               int64_t fallback_pts_100ns,
                               int64_t fallback_duration_100ns,
                               uint64_t sequence,
@@ -190,7 +203,10 @@ bool packetize_mf_h264_sample(IMFSample* sample,
     std::vector<std::byte> bytes;
     if (!read_sample(sample, bytes, error)) return false;
     std::vector<NalSpan> nals;
-    if (!split_nals(bytes, nals)) return fail("Unsupported H.264 sample framing", error);
+    const bool parsed = source_framing == MfH264SampleFraming::AnnexB
+        ? split_annex_b(bytes, nals)
+        : split_length_prefixed4(bytes, nals);
+    if (!parsed) return fail("H.264 sample did not match its declared source framing", error);
     auto payload = std::make_shared<std::vector<std::byte>>();
     payload->reserve(bytes.size() + nals.size() * 4);
     bool idr = false;

@@ -10,6 +10,10 @@
 
 namespace {
 
+int64_t expected_boundary(uint64_t packet_index) {
+    return static_cast<int64_t>(packet_index * 1024ULL * 10'000'000ULL / 48'000ULL);
+}
+
 class MfAacEncoderTest : public ::testing::Test {
 protected:
     void SetUp() override {
@@ -58,12 +62,19 @@ TEST_F(MfAacEncoderTest, EmitsRawAacFramesWithCodecConfigurationAndTimeline) {
     int64_t last_end = 0;
     ASSERT_FALSE(packets.empty());
     EXPECT_GE(packets.front().pts_100ns, input_origin_100ns);
-    for (const auto& packet : packets) {
+    const int64_t first_packet_pts = packets.front().pts_100ns;
+    for (size_t index = 0; index < packets.size(); ++index) {
+        const auto& packet = packets[index];
         ASSERT_TRUE(encoder.format().accepts(packet));
         EXPECT_GT(packet.pts_100ns, previous_pts);
         EXPECT_EQ(packet.dts_100ns, packet.pts_100ns);
         EXPECT_GT(packet.duration_100ns, 0);
         EXPECT_GT(packet.payload->size(), 0u);
+        const int64_t expected_pts = first_packet_pts + expected_boundary(index);
+        const int64_t expected_duration = expected_boundary(index + 1) -
+                                          expected_boundary(index);
+        EXPECT_LE(std::llabs(packet.pts_100ns - expected_pts), 1);
+        EXPECT_LE(std::llabs(packet.duration_100ns - expected_duration), 1);
         previous_pts = packet.pts_100ns;
         last_end = packet.pts_100ns + packet.duration_100ns;
     }

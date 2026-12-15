@@ -1567,6 +1567,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             break;
 
         case ID_BTN_START:
+        {
 #ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
             if (g_settings.youtube_destination) {
                 wchar_t configured_url[2]{};
@@ -1581,7 +1582,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 }
             }
 #endif
-            if (g_controller.start()) {
+            const auto selected_destination =
+#ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
+                g_settings.youtube_destination ? sr::RecordingDestination::YouTube
+                                               : sr::RecordingDestination::Local;
+#else
+                sr::RecordingDestination::Local;
+#endif
+            if (g_controller.start(selected_destination)) {
                 RemoveTooltipFor(g_lbl_status);
                 RemoveTooltipFor(g_lbl_path);
                 g_saved_warning_message.clear();
@@ -1594,6 +1602,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             }
             UpdateUI();
             break;
+        }
 
         case ID_BTN_STOP:
             BeginStopAsync(hwnd, false);

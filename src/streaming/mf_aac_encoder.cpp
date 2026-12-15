@@ -16,6 +16,14 @@ namespace {
 constexpr int64_t kHnsPerSecond = 10'000'000;
 constexpr uint32_t kAacSamplesPerFrame = 1024;
 
+int64_t aac_packet_boundary_100ns(uint64_t packet_index, uint32_t sample_rate) {
+    const uint64_t samples = packet_index * kAacSamplesPerFrame;
+    const uint64_t whole_seconds = samples / sample_rate;
+    const uint64_t remainder = samples % sample_rate;
+    return static_cast<int64_t>(whole_seconds * kHnsPerSecond +
+        remainder * kHnsPerSecond / sample_rate);
+}
+
 std::string hr_text(HRESULT hr) {
     std::ostringstream text;
     text << "HRESULT 0x" << std::hex << static_cast<uint32_t>(hr);
@@ -120,7 +128,7 @@ bool MfAacEncoder::initialize(uint32_t sample_rate, uint16_t channels,
 
     sample_rate_ = sample_rate;
     channels_ = channels;
-    next_output_pts_100ns_ = 0;
+    timeline_origin_pts_100ns_ = 0;
     next_sequence_ = 0;
     timeline_seeded_ = false;
     initialized_ = true;
@@ -182,7 +190,7 @@ bool MfAacEncoder::encode(std::span<const float> interleaved_pcm,
     if (!timeline_seeded_) {
         // MF AAC normally stamps output access units. If it omits the first
         // stamp, preserve the real mixed-stream origin rather than inventing 0.
-        next_output_pts_100ns_ = pts_100ns;
+        timeline_origin_pts_100ns_ = pts_100ns;
         timeline_seeded_ = true;
     }
     HRESULT hr = transform_->ProcessInput(0, sample.Get(), 0);
@@ -255,10 +263,19 @@ bool MfAacEncoder::drain(std::vector<EncodedPacket>& output, std::string* error)
         LONGLONG duration = 0;
         const HRESULT pts_hr = encoded->GetSampleTime(&pts);
         const HRESULT duration_hr = encoded->GetSampleDuration(&duration);
-        if (FAILED(pts_hr)) pts = next_output_pts_100ns_;
+        if (FAILED(pts_hr)) {
+            const int64_t offset = aac_packet_boundary_100ns(next_sequence_, sample_rate_);
+            if (timeline_origin_pts_100ns_ >
+                (std::numeric_limits<int64_t>::max)() - offset) {
+                if (error) *error = "AAC fallback timestamp exceeds the media timeline range";
+                return false;
+            }
+            pts = timeline_origin_pts_100ns_ + offset;
+        }
         if (FAILED(duration_hr) || duration <= 0) {
-            duration = static_cast<int64_t>(kAacSamplesPerFrame) * kHnsPerSecond /
-                       sample_rate_;
+            const int64_t start = aac_packet_boundary_100ns(next_sequence_, sample_rate_);
+            const int64_t end = aac_packet_boundary_100ns(next_sequence_ + 1, sample_rate_);
+            duration = end - start;
         }
         if (pts < 0 || duration <= 0 ||
             pts > (std::numeric_limits<int64_t>::max)() - duration) {
@@ -277,7 +294,6 @@ bool MfAacEncoder::drain(std::vector<EncodedPacket>& output, std::string* error)
             if (error) *error = "AAC encoder produced a packet inconsistent with its format";
             return false;
         }
-        next_output_pts_100ns_ = pts + duration;
         output.push_back(std::move(packet));
     }
 }
@@ -298,7 +314,7 @@ void MfAacEncoder::abort() noexcept {
     format_ = {};
     sample_rate_ = 0;
     channels_ = 0;
-    next_output_pts_100ns_ = 0;
+    timeline_origin_pts_100ns_ = 0;
     next_sequence_ = 0;
     initialized_ = false;
     finalized_ = false;

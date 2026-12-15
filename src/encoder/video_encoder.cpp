@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <atomic>
+#include <limits>
 #ifdef SR_LOCAL_VFR_PROBE
 #include <cstdio>
 #include <string>
@@ -111,17 +112,16 @@ static HRESULT ConfigureOutputType(IMFTransform* mft,
     HRESULT hr = MFCreateMediaType(&out_type);
     if (FAILED(hr)) return hr;
 
-    out_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-    out_type->SetGUID(MF_MT_SUBTYPE,    MFVideoFormat_H264);
-    MFSetAttributeSize(out_type.Get(), MF_MT_FRAME_SIZE, w, h);
-    MFSetAttributeRatio(out_type.Get(), MF_MT_FRAME_RATE, fps_num, fps_den);
-    MFSetAttributeRatio(out_type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
-    out_type->SetUINT32(MF_MT_AVG_BITRATE,            bitrate);
-    out_type->SetUINT32(MF_MT_INTERLACE_MODE,         MFVideoInterlace_Progressive);
-    out_type->SetUINT32(MF_MT_MPEG2_PROFILE,          eAVEncH264VProfile_Main);
-    out_type->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE,    MFNominalRange_16_235);
-
-    return mft->SetOutputType(0, out_type.Get(), 0);
+    hr = out_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+    if (SUCCEEDED(hr)) hr = out_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+    if (SUCCEEDED(hr)) hr = MFSetAttributeSize(out_type.Get(), MF_MT_FRAME_SIZE, w, h);
+    if (SUCCEEDED(hr)) hr = MFSetAttributeRatio(out_type.Get(), MF_MT_FRAME_RATE, fps_num, fps_den);
+    if (SUCCEEDED(hr)) hr = MFSetAttributeRatio(out_type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+    if (SUCCEEDED(hr)) hr = out_type->SetUINT32(MF_MT_AVG_BITRATE, bitrate);
+    if (SUCCEEDED(hr)) hr = out_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+    if (SUCCEEDED(hr)) hr = out_type->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main);
+    if (SUCCEEDED(hr)) hr = out_type->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
+    return SUCCEEDED(hr) ? mft->SetOutputType(0, out_type.Get(), 0) : hr;
 }
 
 // Configure input NV12 media type on the MFT
@@ -133,16 +133,49 @@ static HRESULT ConfigureInputType(IMFTransform* mft,
     HRESULT hr = MFCreateMediaType(&in_type);
     if (FAILED(hr)) return hr;
 
-    in_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-    in_type->SetGUID(MF_MT_SUBTYPE,    MFVideoFormat_NV12);
-    MFSetAttributeSize(in_type.Get(), MF_MT_FRAME_SIZE, w, h);
-    MFSetAttributeRatio(in_type.Get(), MF_MT_FRAME_RATE, fps_num, fps_den);
-    MFSetAttributeRatio(in_type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
-    in_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-    in_type->SetUINT32(MF_MT_DEFAULT_STRIDE, w);
-    in_type->SetUINT32(MF_MT_SAMPLE_SIZE, (w * h * 3) / 2);
+    const uint64_t sample_size = static_cast<uint64_t>(w) * h * 3 / 2;
+    if (sample_size > (std::numeric_limits<uint32_t>::max)()) return E_INVALIDARG;
+    hr = in_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+    if (SUCCEEDED(hr)) hr = in_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
+    if (SUCCEEDED(hr)) hr = MFSetAttributeSize(in_type.Get(), MF_MT_FRAME_SIZE, w, h);
+    if (SUCCEEDED(hr)) hr = MFSetAttributeRatio(in_type.Get(), MF_MT_FRAME_RATE, fps_num, fps_den);
+    if (SUCCEEDED(hr)) hr = MFSetAttributeRatio(in_type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+    if (SUCCEEDED(hr)) hr = in_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+    if (SUCCEEDED(hr)) hr = in_type->SetUINT32(MF_MT_DEFAULT_STRIDE, w);
+    if (SUCCEEDED(hr)) hr = in_type->SetUINT32(MF_MT_SAMPLE_SIZE, static_cast<uint32_t>(sample_size));
+    return SUCCEEDED(hr) ? mft->SetInputType(0, in_type.Get(), 0) : hr;
+}
 
-    return mft->SetInputType(0, in_type.Get(), 0);
+static HRESULT VerifyNegotiatedOutputType(IMFTransform* mft,
+                                          uint32_t width, uint32_t height,
+                                          uint32_t fps_num, uint32_t fps_den,
+                                          uint32_t requested_bitrate,
+                                          bool is_hw) {
+    ComPtr<IMFMediaType> actual;
+    HRESULT hr = mft->GetOutputCurrentType(0, &actual);
+    GUID subtype{};
+    if (SUCCEEDED(hr)) hr = actual->GetGUID(MF_MT_SUBTYPE, &subtype);
+    UINT32 actual_width = 0, actual_height = 0;
+    if (SUCCEEDED(hr)) hr = MFGetAttributeSize(actual.Get(), MF_MT_FRAME_SIZE,
+                                                &actual_width, &actual_height);
+    UINT32 actual_fps_num = 0, actual_fps_den = 0;
+    if (SUCCEEDED(hr)) hr = MFGetAttributeRatio(actual.Get(), MF_MT_FRAME_RATE,
+                                                &actual_fps_num, &actual_fps_den);
+    UINT32 actual_bitrate = 0;
+    const HRESULT bitrate_hr = SUCCEEDED(hr)
+        ? actual->GetUINT32(MF_MT_AVG_BITRATE, &actual_bitrate) : hr;
+    const bool is_h264 = IsEqualGUID(subtype, MFVideoFormat_H264) != 0;
+    const bool matches = SUCCEEDED(hr) && is_h264 &&
+        actual_width == width && actual_height == height &&
+        actual_fps_num == fps_num && actual_fps_den == fps_den;
+    SR_LOG_INFO(L"event=encoder_output_type_readback is_hw=%u hr=0x%08X subtype_h264=%u width=%u height=%u fps_num=%u fps_den=%u bitrate_hr=0x%08X requested_bitrate=%u actual_bitrate=%u matches=%u",
+        is_hw ? 1u : 0u, static_cast<unsigned>(hr),
+        SUCCEEDED(hr) && is_h264 ? 1u : 0u,
+        actual_width, actual_height, actual_fps_num, actual_fps_den,
+        static_cast<unsigned>(bitrate_hr), requested_bitrate, actual_bitrate,
+        matches ? 1u : 0u);
+    if (FAILED(hr)) return hr;
+    return matches ? S_OK : MF_E_INVALIDMEDIATYPE;
 }
 
 #ifdef SR_LOCAL_VFR_PROBE
@@ -299,8 +332,43 @@ static void ApplyEncoderAttributes(IMFTransform* mft, uint32_t fps,
         LogCodecProperty(codec_api.Get(), key, name, &value, is_hw);
     };
 #else
-    auto set_value = [&](REFGUID key, const wchar_t*, VARIANT& value) {
-        codec_api->SetValue(&key, &value);
+    auto set_value = [&](REFGUID key, const wchar_t* name, VARIANT& value) {
+        const HRESULT supported_hr = codec_api->IsSupported(&key);
+        const HRESULT modifiable_hr = codec_api->IsModifiable(&key);
+        if (supported_hr == S_FALSE || modifiable_hr == S_FALSE) {
+            SR_LOG_WARN(L"Encoder property %s unavailable (supported_hr=0x%08X modifiable_hr=0x%08X)",
+                        name, static_cast<unsigned>(supported_hr),
+                        static_cast<unsigned>(modifiable_hr));
+            return;
+        }
+        VARIANT before{};
+        const HRESULT before_hr = codec_api->GetValue(&key, &before);
+        const HRESULT set_hr = codec_api->SetValue(&key, &value);
+        VARIANT actual{};
+        const HRESULT actual_hr = codec_api->GetValue(&key, &actual);
+        auto numeric = [](const VARIANT& v) -> LONGLONG {
+            switch (v.vt) {
+            case VT_BOOL: return v.boolVal == VARIANT_TRUE ? 1 : 0;
+            case VT_I2: return v.iVal;
+            case VT_UI2: return v.uiVal;
+            case VT_I4: return v.lVal;
+            case VT_UI4: return v.ulVal;
+            case VT_I8: return v.llVal;
+            case VT_UI8: return static_cast<LONGLONG>(v.ullVal);
+            default: return 0;
+            }
+        };
+        const bool verified = SUCCEEDED(set_hr) && SUCCEEDED(actual_hr) &&
+                              actual.vt == value.vt && numeric(actual) == numeric(value);
+        SR_LOG_INFO(L"event=encoder_property name=%s supported_hr=0x%08X modifiable_hr=0x%08X before_hr=0x%08X before_type=%u before=%lld set_hr=0x%08X readback_hr=0x%08X readback_type=%u readback=%lld verified=%u",
+            name, static_cast<unsigned>(supported_hr), static_cast<unsigned>(modifiable_hr),
+            static_cast<unsigned>(before_hr), before.vt, numeric(before),
+            static_cast<unsigned>(set_hr), static_cast<unsigned>(actual_hr), actual.vt,
+            numeric(actual), verified ? 1u : 0u);
+        if (!verified)
+            SR_LOG_WARN(L"Encoder property %s did not read back as requested", name);
+        VariantClear(&before);
+        VariantClear(&actual);
     };
 #endif
 
@@ -470,6 +538,14 @@ bool VideoEncoder::try_init_hw(const EncoderProfile& profile,
 
         ApplyEncoderAttributes(mft.Get(), profile.fps, profile.bitrate_bps, true,
                                gop_frames);
+        hr = VerifyNegotiatedOutputType(mft.Get(), profile.width, profile.height,
+                                        profile.fps, 1, profile.bitrate_bps, true);
+        if (FAILED(hr)) {
+            SR_LOG_WARN(L"HW MFT '%s': negotiated H.264 output does not match requested profile (0x%08X)",
+                        name, hr);
+            activates[i]->ShutdownObject();
+            continue;
+        }
         ComPtr<IMFMediaType> negotiated_output;
         UINT32 sequence_header_size = 0;
         if (SUCCEEDED(mft->GetOutputCurrentType(0, &negotiated_output)) &&
@@ -998,6 +1074,14 @@ bool VideoEncoder::try_init_sw(const EncoderProfile& profile,
         if (FAILED(hr)) { activates[i]->ShutdownObject(); continue; }
 
         ApplyEncoderAttributes(mft.Get(), fps, profile.bitrate_bps, false);
+        hr = VerifyNegotiatedOutputType(mft.Get(), width, height, fps, 1,
+                                        profile.bitrate_bps, false);
+        if (FAILED(hr)) {
+            SR_LOG_WARN(L"Software MFT '%s': negotiated H.264 output does not match requested profile (0x%08X)",
+                        name, hr);
+            activates[i]->ShutdownObject();
+            continue;
+        }
 
         hr = mft->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
         hr = mft->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
