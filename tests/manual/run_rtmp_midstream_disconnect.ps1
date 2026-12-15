@@ -50,7 +50,7 @@ try {
     if ($listener.HasExited) { throw "Local RTMP listener exited before accepting a client. See $serverLog" }
 
     $sender = Start-Process -FilePath $resolvedProbe -WindowStyle Hidden -PassThru `
-        -ArgumentList @($sourcePath, $url, '--pace-realtime') `
+        -ArgumentList @($sourcePath, $url, '--pace-realtime', '--no-reconnect') `
         -RedirectStandardOutput $senderOut -RedirectStandardError $senderErr
     Start-Sleep -Seconds $DisconnectAfterSeconds
     if (-not $listener.HasExited) { Stop-Process -Id $listener.Id -Force }
@@ -64,7 +64,7 @@ try {
     }
     Write-Output "event=local_rtmp_midstream_disconnect_verified listener_killed_after_seconds=$DisconnectAfterSeconds sender_exit=$($sender.ExitCode)"
     Write-Output ($errorText.Trim())
-    Write-Output 'This confirms visible local RTMP failure and accounting only; it does not test reconnect or YouTube archive behavior.'
+    Write-Output 'This confirms visible local RTMP failure and accounting with retries disabled; reconnect and YouTube archive behavior are covered separately.'
 }
 finally {
     foreach ($process in @($listener, $sender)) {

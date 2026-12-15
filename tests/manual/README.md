@@ -120,8 +120,18 @@ joined and retains its COM resources until that call returns.
 
 ## Local RTMP midstream failure injection
 
-Build the FFmpeg-enabled manual packet passthrough probe, ensure `ffmpeg.exe` is on PATH, then run this loopback-only script. It creates a short H.264/AAC source under TEMP, starts an FFmpeg RTMP listener on localhost, terminates that listener after packet delivery begins, and verifies visible failure plus reconciled accepted-packet accounting. Temporary source and logs are removed on exit. This tests local RTMP failure handling; it does not test reconnect, RTMPS/TLS, or YouTube archive recovery.
+Build the FFmpeg-enabled manual packet passthrough probe, ensure `ffmpeg.exe` is on PATH, then run this loopback-only script. It creates a short H.264/AAC source under TEMP, starts an FFmpeg RTMP listener on localhost, terminates that listener after packet delivery begins, and verifies visible failure plus reconciled accepted-packet accounting with reconnect explicitly disabled. Temporary source and logs are removed on exit. This tests local RTMP failure handling; it does not test RTMPS/TLS or YouTube archive recovery.
 
 ```powershell
 pwsh -NoProfile -File .\tests\manual\run_rtmp_midstream_disconnect.ps1
 ```
+
+## Local RTMP reconnect and keyframe recovery
+
+Build the same FFmpeg-enabled probe and ensure `ffmpeg.exe` is on PATH. This loopback test stops the RTMP listener during a paced stream, restarts it on the same port, and checks that the sender reconnects, resumes from a queued video keyframe, completes and reconciles packet accounting.
+
+```powershell
+pwsh -NoProfile -File .\tests\manual\run_rtmp_reconnect.ps1
+```
+
+The test validates a local RTMP listener restart only. It does not validate RTMPS/TLS, YouTube ingest behavior, or remote archive continuity.

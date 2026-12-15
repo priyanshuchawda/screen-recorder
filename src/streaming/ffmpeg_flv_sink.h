@@ -33,6 +33,9 @@ struct EncodedSinkSnapshot {
     bool finished = false;
     bool aborted = false;
     bool failed = false;
+    bool reconnecting = false;
+    uint64_t reconnect_attempts = 0;
+    uint64_t reconnect_successes = 0;
 
     bool reconciles() const noexcept {
         return video.reconciles() && audio.reconciles();
@@ -52,6 +55,10 @@ struct FfmpegFlvSinkOptions {
     std::chrono::milliseconds network_io_timeout{10'000};
     std::chrono::milliseconds finalize_timeout{10'000};
     std::chrono::milliseconds cancellation_grace{2'000};
+    uint32_t max_reconnect_attempts = 8;
+    std::chrono::milliseconds reconnect_initial_delay{500};
+    std::chrono::milliseconds reconnect_max_delay{4'000};
+    bool restart_with_keyframe = true;
 };
 
 // Optional FFmpeg-backed FLV mux/RTMPS sink. The caller's submit path only

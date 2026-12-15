@@ -43,10 +43,14 @@ int64_t to_recorder_time(int64_t value, AVRational time_base) {
 
 int main(int argc, char** argv) {
     using namespace sr;
-    const bool pace_realtime = argc == 4 && std::string(argv[3]) == "--pace-realtime";
-    if ((argc != 3 && !pace_realtime) || (argc == 4 && !pace_realtime)) {
+    const bool pace_realtime = argc >= 4 && std::string(argv[3]) == "--pace-realtime";
+    const bool disable_reconnect = argc == 5 && std::string(argv[4]) == "--no-reconnect";
+    const bool valid_arguments = argc == 3 ||
+        (argc == 4 && pace_realtime) ||
+        (argc == 5 && pace_realtime && disable_reconnect);
+    if (!valid_arguments) {
         std::cerr << "usage: ffmpeg_packet_passthrough_probe <input-h264-aac.mp4> "
-                     "<output.flv-or-rtmps-url> [--pace-realtime]\n";
+                     "<output.flv-or-rtmps-url> [--pace-realtime [--no-reconnect]]\n";
         return 2;
     }
 
@@ -106,7 +110,9 @@ int main(int argc, char** argv) {
     audio.channels = static_cast<uint16_t>(std::clamp(
         audio_parameters->ch_layout.nb_channels, 0, 65'535));
 
-    FfmpegFlvSink sink(argv[2]);
+    FfmpegFlvSinkOptions sink_options;
+    if (disable_reconnect) sink_options.max_reconnect_attempts = 0;
+    FfmpegFlvSink sink(argv[2], sink_options);
     if (!sink.configure(video, audio)) {
         std::cerr << "configure output failed: " << sink.last_error() << '\n';
         avformat_close_input(&input);
@@ -221,7 +227,17 @@ int main(int argc, char** argv) {
                   << " accounting_reconciles=" << accounting.reconciles() << '\n';
         return 11;
     }
+    const auto accounting = sink.snapshot();
     std::cout << "remuxed H.264 packets=" << video_packets
-              << " AAC packets=" << audio_packets << " without re-encoding\n";
+              << " AAC packets=" << audio_packets << " without re-encoding"
+              << " reconnect_attempts=" << accounting.reconnect_attempts
+              << " reconnect_successes=" << accounting.reconnect_successes
+              << " video_accepted=" << accounting.video.accepted
+              << " video_muxed=" << accounting.video.muxed
+              << " video_abandoned=" << accounting.video.abandoned
+              << " audio_accepted=" << accounting.audio.accepted
+              << " audio_muxed=" << accounting.audio.muxed
+              << " audio_abandoned=" << accounting.audio.abandoned
+              << " accounting_reconciles=" << accounting.reconciles() << '\n';
     return 0;
 }

@@ -1323,6 +1323,10 @@ bool SessionController::stop() {
                 std::to_wstring(cloud_sink_final.pending_bytes_high_watermark) +
             L" pending_packets_high_water=" +
                 std::to_wstring(cloud_sink_final.pending_packets_high_watermark) +
+            L" reconnect_attempts=" +
+                std::to_wstring(cloud_sink_final.reconnect_attempts) +
+            L" reconnect_successes=" +
+                std::to_wstring(cloud_sink_final.reconnect_successes) +
             L" accounting_valid=" + std::to_wstring(cloud_packet_accounting_valid ? 1 : 0) +
             L" finalized=" + std::to_wstring(finalized ? 1 : 0) +
             L" archive_verified=0 local_video_file=0");

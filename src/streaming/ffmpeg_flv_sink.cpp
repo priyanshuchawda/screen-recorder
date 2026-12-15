@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -70,6 +71,7 @@ struct FfmpegFlvSink::Impl {
     };
 
     std::string url;
+    std::mutex url_mutex;
     FfmpegFlvSinkOptions options;
     mutable std::mutex mutex;
     std::mutex join_mutex;
@@ -92,11 +94,16 @@ struct FfmpegFlvSink::Impl {
     bool finished = false;
     bool failed = false;
     bool saw_video_keyframe = false;
+    bool reconnecting = false;
+    bool recovery_waiting_for_keyframe = false;
+    uint64_t reconnect_attempts = 0;
+    uint64_t reconnect_successes = 0;
     std::string error;
     InterruptState interrupt;
     AVFormatContext* format = nullptr;
     AVStream* video_stream = nullptr;
     AVStream* audio_stream = nullptr;
+    int last_ffmpeg_error = 0; // worker-thread-only recovery classification
 
     Impl(std::string output, FfmpegFlvSinkOptions sink_options)
         : url(std::move(output)), options(std::move(sink_options)) {
@@ -106,6 +113,10 @@ struct FfmpegFlvSink::Impl {
         options.cancellation_grace = (std::max)(options.cancellation_grace,
                                                  std::chrono::milliseconds(0));
         options.max_queued_packets = (std::max)(options.max_queued_packets, std::size_t{1});
+        options.reconnect_initial_delay = (std::max)(options.reconnect_initial_delay,
+                                                       std::chrono::milliseconds(1));
+        options.reconnect_max_delay = (std::max)(options.reconnect_max_delay,
+                                                   options.reconnect_initial_delay);
     }
 
     ~Impl() {
@@ -114,6 +125,7 @@ struct FfmpegFlvSink::Impl {
     }
 
     void clear_url() noexcept {
+        std::lock_guard lock(url_mutex);
         volatile char* bytes = url.empty() ? nullptr : url.data();
         for (std::size_t i = 0; i < url.size(); ++i) bytes[i] = 0;
         url.clear();
@@ -128,9 +140,24 @@ struct FfmpegFlvSink::Impl {
         return (operation != 0 && now >= operation) || (overall != 0 && now >= overall);
     }
 
-    void set_error_locked(std::string message) {
-        failed = true;
+    void set_error_locked(std::string message, bool terminal = true) {
+        if (terminal) failed = true;
         if (error.empty()) error = std::move(message);
+    }
+
+    static bool is_recoverable_ffmpeg_error(int code) noexcept {
+        switch (code) {
+        case 0:
+        case AVERROR(EINVAL):
+        case AVERROR(ENOMEM):
+        case AVERROR(ENOSYS):
+        case AVERROR_EOF:
+        case AVERROR_EXIT:
+        case AVERROR_PATCHWELCOME:
+            return false;
+        default:
+            return true;
+        }
     }
 
     EncodedSinkTrackSnapshot& stats_for(EncodedTrackKind kind) noexcept {
@@ -157,11 +184,13 @@ struct FfmpegFlvSink::Impl {
 
     bool setup_format(const EncodedTrackFormat& video,
                       const EncodedTrackFormat& audio) {
+        last_ffmpeg_error = 0;
         int result = avformat_alloc_output_context2(&format, nullptr, "flv", url.c_str());
         if (result < 0 || !format) {
+            last_ffmpeg_error = result < 0 ? result : AVERROR(EINVAL);
             std::lock_guard lock(mutex);
             set_error_locked(result < 0 ? "allocate FLV output: " + ffmpeg_error(result)
-                                        : "allocate FLV output returned no context");
+                                        : "allocate FLV output returned no context", false);
             return false;
         }
         format->interrupt_callback = {&Impl::should_interrupt, &interrupt};
@@ -172,8 +201,9 @@ struct FfmpegFlvSink::Impl {
         video_stream = avformat_new_stream(format, nullptr);
         audio_stream = avformat_new_stream(format, nullptr);
         if (!video_stream || !audio_stream) {
+            last_ffmpeg_error = AVERROR(ENOMEM);
             std::lock_guard lock(mutex);
-            set_error_locked("allocate FLV streams failed");
+            set_error_locked("allocate FLV streams failed", false);
             return false;
         }
 
@@ -187,8 +217,9 @@ struct FfmpegFlvSink::Impl {
             static_cast<int>(video.frame_rate_num),
             static_cast<int>(video.frame_rate_den)};
         if (!copy_extradata(video_parameters, video.codec_data)) {
+            last_ffmpeg_error = AVERROR(ENOMEM);
             std::lock_guard lock(mutex);
-            set_error_locked("copy H.264 AVCC configuration failed");
+            set_error_locked("copy H.264 AVCC configuration failed", false);
             return false;
         }
 
@@ -199,8 +230,9 @@ struct FfmpegFlvSink::Impl {
         av_channel_layout_default(&audio_parameters->ch_layout, audio.channels);
         audio_stream->time_base = kMediaTimeBase;
         if (!copy_extradata(audio_parameters, audio.codec_data)) {
+            last_ffmpeg_error = AVERROR(ENOMEM);
             std::lock_guard lock(mutex);
-            set_error_locked("copy AAC-LC AudioSpecificConfig failed");
+            set_error_locked("copy AAC-LC AudioSpecificConfig failed", false);
             return false;
         }
 
@@ -214,19 +246,21 @@ struct FfmpegFlvSink::Impl {
             if (result >= 0 && url.rfind("rtmps://", 0) == 0)
                 result = av_dict_set(&transport_options, "tls_verify", "1", 0);
             if (result < 0) {
+                last_ffmpeg_error = result;
                 av_dict_free(&transport_options);
                 interrupt.overall_deadline_ns.store(0, std::memory_order_relaxed);
                 std::lock_guard lock(mutex);
-                set_error_locked("configure output transport: " + ffmpeg_error(result));
+                set_error_locked("configure output transport: " + ffmpeg_error(result), false);
                 return false;
             }
             result = avio_open2(&format->pb, url.c_str(), AVIO_FLAG_WRITE,
                                 &format->interrupt_callback, &transport_options);
             av_dict_free(&transport_options);
             if (result < 0) {
+                last_ffmpeg_error = result;
                 interrupt.overall_deadline_ns.store(0, std::memory_order_relaxed);
                 std::lock_guard lock(mutex);
-                set_error_locked("open output transport: " + ffmpeg_error(result));
+                set_error_locked("open output transport: " + ffmpeg_error(result), false);
                 return false;
             }
         }
@@ -234,25 +268,37 @@ struct FfmpegFlvSink::Impl {
         result = avformat_write_header(format, nullptr);
         interrupt.overall_deadline_ns.store(0, std::memory_order_relaxed);
         if (result < 0) {
+            last_ffmpeg_error = result;
             std::lock_guard lock(mutex);
-            set_error_locked("write FLV header: " + ffmpeg_error(result));
+            set_error_locked("write FLV header: " + ffmpeg_error(result), false);
             return false;
         }
         return true;
     }
 
-    bool write_packet(const EncodedPacket& source) {
+    bool write_packet(const EncodedPacket& source, bool& recoverable) {
+        recoverable = false;
         AVPacket* packet = av_packet_alloc();
         if (!packet) {
+            last_ffmpeg_error = AVERROR(ENOMEM);
             std::lock_guard lock(mutex);
-            set_error_locked("allocate FFmpeg packet failed");
+            set_error_locked("allocate FFmpeg packet failed", false);
             return false;
         }
-        if (source.payload->size() > static_cast<std::size_t>((std::numeric_limits<int>::max)()) ||
-            av_new_packet(packet, static_cast<int>(source.payload->size())) < 0) {
+        if (source.payload->size() > static_cast<std::size_t>((std::numeric_limits<int>::max)())) {
+            last_ffmpeg_error = AVERROR(EINVAL);
             av_packet_free(&packet);
             std::lock_guard lock(mutex);
-            set_error_locked("allocate FFmpeg packet payload failed");
+            set_error_locked("allocate FFmpeg packet payload failed", false);
+            return false;
+        }
+        const int allocation_result = av_new_packet(packet,
+            static_cast<int>(source.payload->size()));
+        if (allocation_result < 0) {
+            last_ffmpeg_error = allocation_result;
+            av_packet_free(&packet);
+            std::lock_guard lock(mutex);
+            set_error_locked("allocate FFmpeg packet payload failed", false);
             return false;
         }
         std::memcpy(packet->data, source.payload->data(), source.payload->size());
@@ -275,20 +321,22 @@ struct FfmpegFlvSink::Impl {
         interrupt.operation_deadline_ns.store(0, std::memory_order_relaxed);
         av_packet_free(&packet);
         if (result < 0) {
+            last_ffmpeg_error = result;
+            recoverable = is_recoverable_ffmpeg_error(result);
             std::lock_guard lock(mutex);
-            set_error_locked("write encoded packet: " + ffmpeg_error(result));
+            set_error_locked("write encoded packet: " + ffmpeg_error(result), false);
             return false;
         }
         return true;
     }
 
-    void close_format() noexcept {
+    void close_format(bool terminal_error = true) noexcept {
         if (!format) return;
         if (format->pb && !(format->oformat->flags & AVFMT_NOFILE)) {
             const int result = avio_closep(&format->pb);
             if (result < 0) {
                 std::lock_guard lock(mutex);
-                set_error_locked("close output transport: " + ffmpeg_error(result));
+                set_error_locked("close output transport: " + ffmpeg_error(result), terminal_error);
             }
         }
         avformat_free_context(format);
@@ -297,13 +345,122 @@ struct FfmpegFlvSink::Impl {
         audio_stream = nullptr;
     }
 
+    bool queue_has_keyframe_locked() const noexcept {
+        return std::any_of(queue.begin(), queue.end(), [](const EncodedPacket& packet) {
+            return packet.kind == EncodedTrackKind::Video && packet.keyframe;
+        });
+    }
+
+    bool restart_queue_at_keyframe_locked() noexcept {
+        const auto keyframe = std::find_if(queue.begin(), queue.end(), [](const EncodedPacket& packet) {
+            return packet.kind == EncodedTrackKind::Video && packet.keyframe;
+        });
+        if (keyframe == queue.end()) return false;
+        const int64_t restart_pts = keyframe->pts_100ns;
+        bool before_video_keyframe = true;
+        for (auto it = queue.begin(); it != queue.end();) {
+            if (it == keyframe) before_video_keyframe = false;
+            bool drop = it->kind == EncodedTrackKind::Video && before_video_keyframe;
+            if (it->kind == EncodedTrackKind::Audio && it->pts_100ns < restart_pts &&
+                it->duration_100ns > 0 &&
+                it->pts_100ns <= (std::numeric_limits<int64_t>::max)() - it->duration_100ns &&
+                it->pts_100ns + it->duration_100ns > restart_pts) {
+                // Keep the AAC access unit that straddles the first recovered
+                // video keyframe so audio can resume without an extra gap.
+                drop = false;
+            } else if (it->kind == EncodedTrackKind::Audio &&
+                       it->pts_100ns < restart_pts) {
+                drop = true;
+            }
+            if (!drop) {
+                ++it;
+                continue;
+            }
+            auto& stats = stats_for(it->kind);
+            if (stats.queued > 0) --stats.queued;
+            ++stats.abandoned;
+            const auto bytes = static_cast<std::size_t>(it->allocated_payload_bytes());
+            pending_bytes = pending_bytes >= bytes ? pending_bytes - bytes : 0;
+            it = queue.erase(it);
+        }
+        return true;
+    }
+
+    bool reconnect_output(const EncodedTrackFormat& video,
+                         const EncodedTrackFormat& audio) {
+        close_format(false);
+        {
+            std::lock_guard lock(mutex);
+            if (aborted) return false;
+            reconnecting = true;
+        }
+        auto delay = options.reconnect_initial_delay;
+        for (uint32_t attempt = 0; attempt < options.max_reconnect_attempts; ++attempt) {
+            {
+                std::unique_lock lock(mutex);
+                if (aborted) {
+                    reconnecting = false;
+                    return false;
+                }
+                if (changed.wait_for(lock, delay, [&] { return aborted; })) {
+                    reconnecting = false;
+                    return false;
+                }
+                ++reconnect_attempts;
+                error.clear();
+                failed = false;
+            }
+
+            if (setup_format(video, audio)) {
+                std::lock_guard lock(mutex);
+                ++reconnect_successes;
+                reconnecting = false;
+                recovery_waiting_for_keyframe = options.restart_with_keyframe;
+                error.clear();
+                failed = false;
+                changed.notify_all();
+                return true;
+            }
+
+            close_format(false);
+            if (!is_recoverable_ffmpeg_error(last_ffmpeg_error)) {
+                std::lock_guard lock(mutex);
+                reconnecting = false;
+                failed = true;
+                abandon_queued_locked();
+                finalizing = true;
+                changed.notify_all();
+                return false;
+            }
+            delay = delay >= options.reconnect_max_delay / 2
+                ? options.reconnect_max_delay
+                : delay * 2;
+        }
+
+        std::lock_guard lock(mutex);
+        reconnecting = false;
+        failed = true;
+        const char* failure_prefix = options.max_reconnect_attempts == 0
+            ? "automatic stream reconnection is disabled"
+            : "stream reconnection attempts exhausted";
+        if (error.empty()) error = failure_prefix;
+        else error = std::string(failure_prefix) + ": " + error;
+        abandon_queued_locked();
+        finalizing = true;
+        changed.notify_all();
+        return false;
+    }
+
     void run(EncodedTrackFormat video, EncodedTrackFormat audio) {
         const bool opened = setup_format(video, audio);
         {
             std::lock_guard lock(mutex);
             open_ok = opened;
             open_done = true;
-            if (!opened) finished = true;
+            if (!opened) {
+                failed = true;
+                finished = true;
+            }
         }
         changed.notify_all();
         if (!opened) {
@@ -318,40 +475,85 @@ struct FfmpegFlvSink::Impl {
             bool finish = false;
             {
                 std::unique_lock lock(mutex);
-                changed.wait(lock, [&] {
-                    return aborted || !queue.empty() || finalizing;
-                });
-                if (aborted) {
-                    interrupt.cancelled.store(true, std::memory_order_relaxed);
-                    abandon_queued_locked();
-                    finish = true;
-                } else if (!queue.empty()) {
-                    packet = std::move(queue.front());
-                    queue.pop_front();
-                    auto& stats = stats_for(packet.kind);
-                    if (stats.queued > 0) --stats.queued;
-                    ++stats.in_flight;
-                    has_in_flight = true;
-                    have_packet = true;
-                } else if (finalizing) {
-                    finish = true;
+                while (recovery_waiting_for_keyframe && !aborted) {
+                    if (restart_queue_at_keyframe_locked()) {
+                        recovery_waiting_for_keyframe = false;
+                        break;
+                    }
+                    if (finalizing) {
+                        failed = true;
+                        set_error_locked("stream ended before a recovery keyframe arrived");
+                        abandon_queued_locked();
+                        finish = true;
+                        break;
+                    }
+                    changed.wait(lock, [&] {
+                        return aborted || finalizing || queue_has_keyframe_locked();
+                    });
+                }
+                if (!finish) {
+                    changed.wait(lock, [&] {
+                        return aborted || !queue.empty() || finalizing;
+                    });
+                    if (aborted) {
+                        interrupt.cancelled.store(true, std::memory_order_relaxed);
+                        abandon_queued_locked();
+                        finish = true;
+                    } else if (!queue.empty()) {
+                        packet = std::move(queue.front());
+                        queue.pop_front();
+                        auto& stats = stats_for(packet.kind);
+                        if (stats.queued > 0) --stats.queued;
+                        ++stats.in_flight;
+                        has_in_flight = true;
+                        have_packet = true;
+                    } else if (finalizing) {
+                        finish = true;
+                    }
                 }
             }
-            const bool packet_written = !have_packet || write_packet(packet);
+            bool recoverable_write_error = false;
+            const bool packet_written = !have_packet ||
+                write_packet(packet, recoverable_write_error);
+            bool should_reconnect = false;
             if (have_packet) {
-                std::lock_guard lock(mutex);
-                const auto packet_bytes = static_cast<std::size_t>(
-                    packet.allocated_payload_bytes());
-                pending_bytes = pending_bytes >= packet_bytes ? pending_bytes - packet_bytes : 0;
-                auto& stats = stats_for(packet.kind);
-                if (stats.in_flight > 0) --stats.in_flight;
-                has_in_flight = false;
-                if (packet_written) ++stats.muxed;
-                else ++stats.abandoned;
-                if (!packet_written) {
-                    abandon_queued_locked();
-                    finalizing = true;
-                    interrupt.cancelled.store(true, std::memory_order_relaxed);
+                {
+                    std::lock_guard lock(mutex);
+                    auto& stats = stats_for(packet.kind);
+                    if (stats.in_flight > 0) --stats.in_flight;
+                    has_in_flight = false;
+                    if (packet_written) {
+                        const auto packet_bytes = static_cast<std::size_t>(
+                            packet.allocated_payload_bytes());
+                        pending_bytes = pending_bytes >= packet_bytes
+                            ? pending_bytes - packet_bytes : 0;
+                        ++stats.muxed;
+                    } else if (!aborted && recoverable_write_error) {
+                        ++stats.queued;
+                        queue.push_front(std::move(packet));
+                        reconnecting = true;
+                        should_reconnect = true;
+                    } else {
+                        const auto packet_bytes = static_cast<std::size_t>(
+                            packet.allocated_payload_bytes());
+                        pending_bytes = pending_bytes >= packet_bytes
+                            ? pending_bytes - packet_bytes : 0;
+                        ++stats.abandoned;
+                        if (!aborted) {
+                            failed = true;
+                            abandon_queued_locked();
+                            finalizing = true;
+                        }
+                    }
+                }
+                if (should_reconnect && !reconnect_output(video, audio)) {
+                    std::lock_guard lock(mutex);
+                    if (!aborted && !failed) {
+                        failed = true;
+                        set_error_locked("stream reconnection failed");
+                        abandon_queued_locked();
+                        finalizing = true;
+                    }
                 }
             }
             if (finish) break;
@@ -443,8 +645,11 @@ bool FfmpegFlvSink::configure(const EncodedTrackFormat& video,
         impl_->clear_url();
         return false;
     }
-    impl_->clear_url();
-    return impl_->open_ok && !impl_->aborted && !impl_->failed;
+    const bool ready = impl_->open_ok && !impl_->aborted && !impl_->failed;
+    if (!ready) impl_->clear_url();
+    // Keep the destination only while this active sink may need to reconnect.
+    // It is never included in diagnostics and is erased after finalize/abort.
+    return ready;
 }
 
 EncodedSinkResult FfmpegFlvSink::submit(const EncodedPacket& packet) {
@@ -525,8 +730,13 @@ bool FfmpegFlvSink::finalize() {
         std::lock_guard join_lock(impl_->join_mutex);
         if (impl_->worker.joinable()) impl_->worker.join();
     }
-    std::lock_guard lock(impl_->mutex);
-    return impl_->finished && !impl_->failed && !impl_->aborted;
+    bool success = false;
+    {
+        std::lock_guard lock(impl_->mutex);
+        success = impl_->finished && !impl_->failed && !impl_->aborted;
+    }
+    impl_->clear_url();
+    return success;
 }
 
 void FfmpegFlvSink::request_cancel() noexcept {
@@ -577,6 +787,9 @@ EncodedSinkSnapshot FfmpegFlvSink::snapshot() const {
     result.finished = impl_->finished;
     result.aborted = impl_->aborted;
     result.failed = impl_->failed;
+    result.reconnecting = impl_->reconnecting;
+    result.reconnect_attempts = impl_->reconnect_attempts;
+    result.reconnect_successes = impl_->reconnect_successes;
     return result;
 }
 
