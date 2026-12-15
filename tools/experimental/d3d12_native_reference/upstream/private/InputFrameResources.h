@@ -19,7 +19,9 @@ public:
 
     void SetFrameData(const RawFrameData& rawFrameData);
     void UploadTexture();
-    ID3D12Resource* GetInputTextureRawPtr() const { return m_inputTexture.Get(); }
+    ID3D12Resource* GetInputTextureRawPtr() const {
+        return m_externalInputTexture ? m_externalInputTexture : m_inputTexture.Get();
+    }
     void WaitForUploadingCPU();
     void WaitForUploadingGPU(ID3D12CommandQueue* commandQueue) const;
     void ResetCommands();
@@ -36,6 +38,7 @@ private:
     RawFrameData m_rawFrameData;
     ComPtr<ID3D12Resource> m_frameUploadBuffer;
     ComPtr<ID3D12Resource> m_inputTexture;
+    ID3D12Resource* m_externalInputTexture = nullptr; // owned by m_rawFrameData
 
     ComPtr<ID3D12CommandQueue> m_inputTextureCommandQueue;
     ComPtr<ID3D12CommandAllocator> m_inputTextureCommandAllocator;

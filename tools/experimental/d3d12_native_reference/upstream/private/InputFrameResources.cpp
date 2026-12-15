@@ -19,10 +19,15 @@ void InputFrameResources::SetFrameData(const RawFrameData& rawFrameData)
     // Ensure previous frame is uploaded.
     assert(m_rawFrameData == nullptr);
     m_rawFrameData = rawFrameData;
+    m_externalInputTexture = rawFrameData ? rawFrameData->GetD3D12Texture() : nullptr;
 }
 
 void InputFrameResources::UploadTexture()
 {
+    // A GPU-resident frame is already imported into this D3D12 device. The
+    // caller has synchronized the D3D11 producer before Submit/EncodeFrame.
+    if (m_externalInputTexture) return;
+
     // Starts copying the frame to input texture.
 
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint[2];
@@ -77,16 +82,20 @@ void InputFrameResources::WaitForUploadingCPU()
 
 void InputFrameResources::WaitForUploadingGPU(ID3D12CommandQueue* commandQueue) const
 {
+    if (m_externalInputTexture) return;
     ThrowIfFailed(commandQueue->Wait(m_inputTextureFence.Get(), m_inputTextureFenceValue));
 }
 
 void InputFrameResources::ResetCommands()
 {
-    ThrowIfFailed(m_inputTextureCommandAllocator->Reset());
-    ThrowIfFailed(m_inputTextureCommandList->Reset(m_inputTextureCommandAllocator.Get(), nullptr));
-    ++m_inputTextureFenceValue;
+    if (!m_externalInputTexture) {
+        ThrowIfFailed(m_inputTextureCommandAllocator->Reset());
+        ThrowIfFailed(m_inputTextureCommandList->Reset(m_inputTextureCommandAllocator.Get(), nullptr));
+        ++m_inputTextureFenceValue;
+    }
 
     m_rawFrameData.reset();
+    m_externalInputTexture = nullptr;
 }
 
 void InputFrameResources::CreateCommandResources()

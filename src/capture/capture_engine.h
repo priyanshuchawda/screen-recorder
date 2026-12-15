@@ -66,7 +66,8 @@ public:
                     ID3D11DeviceContext* context,
                     FrameQueue* queue,
                     RecordingResolution max_resolution = kEfficiencyRecordingResolution,
-                    uint32_t target_fps = 30);
+                    uint32_t target_fps = 30,
+                    bool shareable_nv12_surfaces_for_experiment = false);
     void set_target_fps(uint32_t fps);
     uint32_t target_fps() const { return target_fps_.load(std::memory_order_relaxed); }
 
@@ -176,7 +177,8 @@ private:
                          ID3D11DeviceContext* context,
                          FrameQueue* queue,
                          RecordingResolution max_resolution,
-                         uint32_t target_fps);
+                         uint32_t target_fps,
+                         bool shareable_nv12_surfaces_for_experiment);
     void set_frame_callback_stage(FrameCallbackStage stage) {
         if (stage != FrameCallbackStage::Idle) {
             frame_callback_started_ms_.store(GetTickCount64(), std::memory_order_relaxed);

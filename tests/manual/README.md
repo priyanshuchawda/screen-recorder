@@ -135,3 +135,19 @@ pwsh -NoProfile -File .\tests\manual\run_rtmp_reconnect.ps1
 ```
 
 The test validates a local RTMP listener restart only. It does not validate RTMPS/TLS, YouTube ingest behavior, or remote archive continuity.
+
+## WGC surfaces through native D3D12 H.264
+
+Build the opt-in native probe with the repository's CMake 4.5.1 toolchain. It captures the current display, converts frames through the normal D3D11 video processor, imports the shareable NV12 pool resources into D3D12, and encodes them through the isolated native D3D12 H.264 experiment. The required output is a short compressed test bitstream; use TEMP and remove it after validation.
+
+```powershell
+& 'C:\Tools\cmake\4.5.1\cmake-4.5.1-windows-x86_64\bin\cmake.exe' --build .\build_ffmpeg_aac --config Release --target wgc_native_d3d12_probe
+.\build_ffmpeg_aac\Release\wgc_native_d3d12_probe.exe "$env:TEMP\sr-wgc-native-d3d12.h264"
+ffprobe -v error -f h264 -framerate 30 -count_frames -select_streams v:0 `
+  -show_entries stream=codec_name,profile,width,height,nb_read_frames -of default=nw=1 `
+  "$env:TEMP\sr-wgc-native-d3d12.h264"
+ffmpeg -v error -f h264 -framerate 30 -i "$env:TEMP\sr-wgc-native-d3d12.h264" -f null -
+Remove-Item "$env:TEMP\sr-wgc-native-d3d12.h264"
+```
+
+This validates actual WGC-derived GPU resources through native D3D12 H.264, not production readiness. The current prototype waits for D3D11 work on the CPU and encodes one frame at a time; measure performance only after adding asynchronous shared-fence scheduling. Do not run while sensitive desktop content is visible because captured frames are encoded into the temporary bitstream.

@@ -222,7 +222,35 @@ target_include_directories(gpu_resident_capture_mf_probe PRIVATE
     ${CMAKE_SOURCE_DIR}/src ${SCREEN_RECORDER_GENERATED_DIR})
 target_compile_definitions(gpu_resident_capture_mf_probe PRIVATE
     WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
-target_link_libraries(gpu_resident_capture_mf_probe PRIVATE screen_recorder_core)
+target_link_libraries(gpu_resident_capture_mf_probe PRIVATE screen_recorder_core d3d12)
+
+# Isolated end-to-end WGC -> shareable D3D11 NV12 -> native D3D12 H.264 path.
+# This opt-in probe does not alter the production Media Foundation backend.
+set(D3D12_NATIVE_H264_UPSTREAM "${CMAKE_SOURCE_DIR}/tools/experimental/d3d12_native_reference/upstream")
+add_executable(wgc_native_d3d12_probe EXCLUDE_FROM_ALL
+    tools/experimental/wgc_native_d3d12_probe.cpp
+    ${D3D12_NATIVE_H264_UPSTREAM}/private/EncoderH264.cpp
+    ${D3D12_NATIVE_H264_UPSTREAM}/private/EncoderH264DX12.cpp
+    ${D3D12_NATIVE_H264_UPSTREAM}/private/GalliumHelpers.cpp
+    ${D3D12_NATIVE_H264_UPSTREAM}/private/InputFrameResources.cpp
+    ${D3D12_NATIVE_H264_UPSTREAM}/private/ReferenceFramesManager.cpp
+    ${D3D12_NATIVE_H264_UPSTREAM}/private/Utils.cpp
+    ${D3D12_NATIVE_H264_UPSTREAM}/thirdparty/gallium/d3d12_video_encoder_bitstream.cpp
+    ${D3D12_NATIVE_H264_UPSTREAM}/thirdparty/gallium/d3d12_video_encoder_bitstream_builder_h264.cpp
+    ${D3D12_NATIVE_H264_UPSTREAM}/thirdparty/gallium/d3d12_video_encoder_nalu_writer_h264.cpp
+)
+add_dependencies(wgc_native_d3d12_probe refresh_build_info)
+target_include_directories(wgc_native_d3d12_probe PRIVATE
+    ${CMAKE_SOURCE_DIR}/src
+    ${SCREEN_RECORDER_GENERATED_DIR}
+    ${D3D12_NATIVE_H264_UPSTREAM}
+    ${D3D12_NATIVE_H264_UPSTREAM}/private
+    ${D3D12_NATIVE_H264_UPSTREAM}/thirdparty
+)
+target_compile_definitions(wgc_native_d3d12_probe PRIVATE
+    NOMINMAX UNICODE _UNICODE)
+target_compile_features(wgc_native_d3d12_probe PRIVATE cxx_std_23)
+target_link_libraries(wgc_native_d3d12_probe PRIVATE screen_recorder_core d3d12 dxgi dxguid)
 
 # Driver capability inventory for native D3D12 video encoding. This only
 # queries support; it does not allocate encode resources or affect production.

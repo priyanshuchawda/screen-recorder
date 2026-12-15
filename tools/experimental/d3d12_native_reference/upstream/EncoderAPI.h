@@ -17,6 +17,9 @@ public:
     virtual size_t GetLinesizeUV() const = 0;
     virtual uint32_t GetWidth() const = 0;
     virtual uint32_t GetHeight() const = 0;
+    // Optional GPU-resident input. The caller must ensure producer work is
+    // complete before submitting the frame to the encoder.
+    virtual ID3D12Resource* GetD3D12Texture() const { return nullptr; }
 };
 
 using RawFrameData = std::shared_ptr<IRawFrameData>;

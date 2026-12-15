@@ -67,6 +67,7 @@ struct CaptureEngineImpl {
     std::array<winrt::com_ptr<ID3D11VideoProcessorOutputView>, kNv12TextureCount> vp_out_view{};
     std::array<std::shared_ptr<TextureSurfaceSlot>, kNv12TextureCount> nv12_slots{};
     std::shared_ptr<Nv12SurfacePoolTelemetry> surface_pool_telemetry;
+    bool shareable_nv12_surfaces_for_experiment = false;
     uint32_t write_idx_ = 0;
 
     // Cache VP input views for rotating frame-pool textures (usually 2).
@@ -299,6 +300,9 @@ struct CaptureEngineImpl {
         td.SampleDesc.Count = 1;
         td.Usage            = D3D11_USAGE_DEFAULT;
         td.BindFlags        = D3D11_BIND_RENDER_TARGET | D3D11_BIND_VIDEO_ENCODER;
+        if (shareable_nv12_surfaces_for_experiment) {
+            td.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+        }
 
         D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovd{};
         ovd.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
@@ -727,11 +731,13 @@ bool CaptureEngine::initialize(ID3D11Device* device,
                                 ID3D11DeviceContext* context,
                                 FrameQueue* queue,
                                 RecordingResolution max_resolution,
-                                uint32_t target_fps)
+                               uint32_t target_fps,
+                               bool shareable_nv12_surfaces_for_experiment)
 {
     stop();
     try {
-        if (initialize_impl(device, context, queue, max_resolution, target_fps)) return true;
+        if (initialize_impl(device, context, queue, max_resolution, target_fps,
+                            shareable_nv12_surfaces_for_experiment)) return true;
     } catch (const winrt::hresult_error& e) {
         SR_LOG_ERROR(L"Capture engine initialization threw HRESULT 0x%08X", e.code().value);
     } catch (...) {
@@ -745,7 +751,8 @@ bool CaptureEngine::initialize_impl(ID3D11Device* device,
                                     ID3D11DeviceContext* context,
                                     FrameQueue* queue,
                                     RecordingResolution max_resolution,
-                                    uint32_t target_fps)
+                                    uint32_t target_fps,
+                                    bool shareable_nv12_surfaces_for_experiment)
 {
     // WinRT apartment: multi-threaded (matches COM init in wWinMain)
     try { winrt::init_apartment(winrt::apartment_type::multi_threaded); }
@@ -764,6 +771,7 @@ bool CaptureEngine::initialize_impl(ID3D11Device* device,
     }
     impl_->d3d_device  = device;
     impl_->d3d_context = context;
+    impl_->shareable_nv12_surfaces_for_experiment = shareable_nv12_surfaces_for_experiment;
     impl_->queue       = queue;
     impl_->parent      = this;
     target_fps = (std::max)(1u, target_fps);
