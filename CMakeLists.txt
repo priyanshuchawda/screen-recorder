@@ -121,6 +121,7 @@ set(SCREEN_RECORDER_CORE_SOURCES
     ${SYNC_SRC}
     ${STORAGE_SRC}
     ${UTIL_SRC}
+    src/streaming/audio_retention_buffer.cpp
 )
 
 add_library(screen_recorder_core STATIC ${SCREEN_RECORDER_CORE_SOURCES})

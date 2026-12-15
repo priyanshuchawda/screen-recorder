@@ -44,6 +44,7 @@
 #ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
 #include "streaming/ffmpeg_flv_sink.h"
 #include "streaming/encoded_packet.h"
+#include "streaming/audio_retention_buffer.h"
 #endif
 
 namespace sr {
@@ -132,6 +133,11 @@ public:
 
     // T037: Rich telemetry snapshot for debug overlay
     TelemetrySnapshot telemetry_snapshot() const;
+ #ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
+    AudioRetentionSnapshot retained_audio_snapshot() const {
+        return retained_stream_audio_.snapshot();
+    }
+ #endif
     PowerStateSnapshot power_state_snapshot() const { return power_state_monitor_.snapshot(); }
 
     std::wstring output_path() const {
@@ -243,6 +249,10 @@ private:
     std::atomic<uint64_t> streaming_video_sequence_{0};
     std::atomic<uint64_t> streaming_video_packets_{0};
     std::atomic<uint64_t> streaming_audio_packets_{0};
+    // Retain the same AAC payload allocations submitted to RTMPS for a later
+    // local transcription job. Memory is bounded and incomplete retention is
+    // reported without interrupting a live stream.
+    AudioRetentionBuffer retained_stream_audio_{256U * 1024U * 1024U};
 #endif
     StorageManager*                storage_ = nullptr;
 

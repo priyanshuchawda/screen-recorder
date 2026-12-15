@@ -1,0 +1,75 @@
+# YouTube worker components
+
+Python code in this directory is optional and is always launched through
+`uv`. It keeps Google API dependencies separate from the OpenVINO/Qwen Python
+environment. The API wrapper accepts an injected Google discovery service so
+unit tests use mocked responses and never consume YouTube quota.
+
+## Existing machine setup
+
+The uploader directory contains an installed-app OAuth client file and a
+plaintext token used by the separate uploader. The ScreenRecorder worker reads
+only the client JSON; it never reads or copies that token. The existing client
+has a loopback redirect URI, which fits the installed-app browser flow. For
+development, point `SR_GOOGLE_OAUTH_CLIENT_FILE` at the existing desktop client
+JSON. The app creates a separate DPAPI-protected token
+under `%APPDATA%\ScreenRecorder\YouTube\oauth.dpapi` and requests only the
+`youtube.force-ssl` scope needed by Live and captions operations.
+
+Run commands from the repository root:
+
+```powershell
+$env:SR_GOOGLE_OAUTH_CLIENT_FILE = 'C:\Users\Admin\Videos\Recordings\_uploader\credentials.json'
+uv run --no-project --python C:\Python314\python.exe -- python -m tools.youtube_worker connect
+uv run --no-project --python C:\Python314\python.exe -- python -m tools.youtube_worker status
+```
+
+The Settings dialog also launches `connect` when both values are present. It
+uses `uv` from PATH and sends worker stdout/stderr to the null device.
+
+The Google Cloud desktop OAuth client, consent screen, test-user registration,
+API enablement and YouTube channel activation remain account-owner setup. The
+connect command opens the default browser; it does not collect passwords in
+ScreenRecorder. Do not put the client JSON or returned stream key in Git,
+command-line arguments, or logs.
+
+For an ASR command, use the dedicated existing inference environment through
+uv, without mixing Google packages into it:
+
+```powershell
+uv run --no-project --python C:\Tools\python-stack\environments\inference\.venv\Scripts\python.exe -- python -m tools.youtube_worker.asr_worker --audio-wav .\prepared-mono-16k.wav
+```
+
+## API components
+
+`youtube_api.py` implements channel lookup, broadcast/stream creation and
+binding, stream-active checks, explicit state transitions, and timed SRT/VTT
+caption upload. Visibility defaults to unlisted; public is never implicit.
+It rejects subtitle files with no valid cue timing. Qwen's current validated
+OpenVINO path returns text without proven timestamps, so caption generation
+is intentionally unavailable until a compatible forced aligner is approved
+and validated.
+
+`asr_worker.py` reuses the existing OpenVINO GenAI `ASRPipeline` and a local
+Qwen3-ASR FP16 IR model. Run it with `uv run --project
+C:\Tools\python-stack\environments\inference -- python -m
+tools.youtube_worker.asr_worker --audio-wav <mono-16k-pcm16.wav>`.
+It processes at most 120 seconds per segment and emits JSON progress events.
+It does not load the model during recording. This worker currently accepts a
+prepared WAV; AAC packet IPC/decoding and automatic post-stop orchestration
+remain to be connected. The public 15-second sample ran on Intel Iris Xe and
+returned transcription text. The installed forced-aligner directory contains
+a single generic converted graph; OpenVINO GenAI 2026.5 requires a split export
+with `openvino_audio_encoder_model.xml`, `openvino_text_embeddings_model.xml`,
+`openvino_language_model.xml`, and its configuration. The worker detects this
+mismatch, continues transcription without timestamps, and never creates or
+uploads guessed captions. A compatible aligner export is still required before
+timed caption generation can be enabled.
+
+## Local mocked tests
+
+```powershell
+uv run --no-project --python C:\Python314\python.exe -- python -m unittest discover -s .\tools\youtube_worker\tests
+```
+
+No GitHub Actions or hosted CI is involved.

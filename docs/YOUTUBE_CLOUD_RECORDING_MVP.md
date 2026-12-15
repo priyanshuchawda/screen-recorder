@@ -1,6 +1,6 @@
 # Manual YouTube RTMPS prototype
 
-This is an opt-in Windows prototype on `feat/youtube-cloud-recording`. It connects the existing capture and hardware H.264 encoder to the optional FFmpeg FLV/RTMPS sink, and feeds the existing mixed 48 kHz stereo audio timeline through Media Foundation AAC. It does not add OAuth, YouTube API broadcast creation, a new settings page, reconnect, local+cloud mode, transcription, or captions.
+This is an opt-in Windows prototype on `feat/youtube-cloud-recording`. It connects the existing capture and hardware H.264 encoder to the optional FFmpeg FLV/RTMPS sink, and feeds the existing mixed 48 kHz stereo audio timeline through Media Foundation AAC. The native settings now include a Local/YouTube preference and a browser-based account connect action in the FFmpeg-enabled build. The manual RTMPS launcher remains the only path wired into the recorder's session start; account-created broadcasts are managed by the separate worker commands and are not yet automatically started from the main Start button.
 
 ## Build
 
@@ -40,3 +40,61 @@ The prototype reuses the selected ScreenRecorder bitrate and hardware encoder, b
 Not yet verified: a real YouTube publish/archive, actual Media Foundation video framing from the target Iris Xe encoder, stream playback audio/video sync, upload interruption behavior, or CPU/GPU/RAM/network and disk-I/O measurements. Those require the user's authorized live channel and must not be inferred from local unit tests. Initial connection failures and stream failures stop visibly; reconnect is deliberately deferred.
 
 No GitHub Actions or other CI/CD workflow changes are part of this prototype.
+
+## OAuth and API worker prototype
+
+The opt-in UI's Connect YouTube account action uses `uv` to launch
+`tools.youtube_worker` with the existing Python 3.14 installation. Before
+using it, set these process environment values:
+
+```powershell
+$env:SR_GOOGLE_OAUTH_CLIENT_FILE = 'C:\path\to\desktop-oauth-client.json'
+$env:SR_YOUTUBE_WORKER_PYTHON = 'C:\Python314\python.exe'
+```
+
+The OAuth client JSON is read in place, never copied or committed. Google
+opens its own browser page, and the resulting OAuth token is encrypted with
+Windows DPAPI under `%APPDATA%\ScreenRecorder\YouTube`. The worker requests
+`youtube.force-ssl`, uses an ephemeral loopback redirect, and does not print
+token values. If the existing uploader OAuth client is still in Google's
+testing mode, its refresh token may expire after seven days; production
+publishing requires the appropriate Google verification and channel setup.
+
+The worker supports `status`, `create-broadcast`, `stream-active`, `go-live`,
+`complete-broadcast`, and timed SRT/VTT `upload-captions` operations. Broadcast
+creation defaults to unlisted and stores its RTMPS key only in a second DPAPI
+file. A transition to live is refused until YouTube reports the bound stream
+active. These API operations are locally mock-tested but are not wired into
+the app's recording start/stop lifecycle. Actual API authorization and channel
+activation are still required for real broadcast calls.
+
+The worker specifically uses YouTube's `rtmpsIngestionAddress` field; it
+rejects an absent secure endpoint instead of falling back to the cleartext
+`ingestionAddress`. The RTMPS endpoint uses TLS on port 443 with server-name
+authentication as described in [YouTube RTMPS ingestion](https://developers.google.com/youtube/data/live/guides/rtmps-ingestion).
+
+## Compressed audio and local transcription progress
+
+Cloud AAC access units are now shared into a 256 MiB bounded in-memory
+retention buffer. It preserves the captured prefix and marks the retained
+source incomplete at its byte or packet limit; streaming continues. No audio
+is written to a recovery file. The snapshot is exposed for a future post-stop
+worker handoff.
+
+`tools.youtube_worker.asr_worker` calls the existing OpenVINO GenAI
+`ASRPipeline` with the already-installed Qwen3-ASR FP16 IR model, loads it only
+when invoked, and caps segments at 120 seconds. A 15-second public English WAV
+ran locally on the Intel Iris Xe and returned text in 15.75 seconds of measured
+inference time (after model initialization); this does not establish accuracy
+on the user's recordings. It currently accepts a prepared mono 16 kHz PCM16
+WAV; AAC-in-memory IPC and automatic post-stop launch are not connected yet.
+
+The installed Qwen3 forced-aligner material is not a compatible OpenVINO GenAI
+runtime bundle: it has a single generic `model.xml`, while GenAI 2026.5 requires
+the split audio-encoder, text-embeddings, language-model XMLs and a config file.
+The worker now detects this and continues ASR without timestamps; it does not
+create a subtitle file or synthesize timestamps. We did not download or convert
+another model. OpenVINO currently lists forced-aligner timestamp support for
+Chinese, Cantonese, English, German, Spanish, French, Italian, Portuguese and
+Russian; Hindi is not in that list. Caption upload accepts only validated,
+ordered SRT/VTT cues, and no subtitle upload has been performed.

@@ -2039,6 +2039,7 @@ void SessionController::encode_loop() {
     } com_apartment;
     MfAacEncoder streaming_aac;
     if (cloud_streaming_active_) {
+        retained_stream_audio_.clear();
         com_apartment.result = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         if (FAILED(com_apartment.result)) {
             notify_error(L"Could not initialize COM for the streaming AAC encoder.");
@@ -2472,6 +2473,13 @@ void SessionController::encode_loop() {
                         SR_LOG_ERROR(L"YouTube audio queue failed: %S", sink_error.c_str());
                     report_recording_loss(L"youtube_audio_sink");
                     return false;
+                }
+                const auto retained = retained_stream_audio_.append(packet);
+                if (retained != AudioRetentionAppendResult::Accepted) {
+                    static std::atomic<bool> retention_warning_reported{false};
+                    if (!retention_warning_reported.exchange(true, std::memory_order_relaxed)) {
+                        SR_LOG_WARN(L"Cloud AAC retention is incomplete; RTMPS streaming continues.");
+                    }
                 }
                 audio_written_.fetch_add(1, std::memory_order_relaxed);
                 streaming_audio_packets_.fetch_add(1, std::memory_order_relaxed);
@@ -3482,6 +3490,10 @@ void SessionController::encode_loop() {
                 if (streaming_sink_->submit(packet) != EncodedSinkResult::Accepted) {
                     report_recording_loss(L"youtube_audio_drain_submit");
                     break;
+                }
+                const auto retained = retained_stream_audio_.append(packet);
+                if (retained != AudioRetentionAppendResult::Accepted) {
+                    SR_LOG_WARN(L"Cloud AAC retention reached its limit while draining the encoder.");
                 }
                 audio_written_.fetch_add(1, std::memory_order_relaxed);
                 streaming_audio_packets_.fetch_add(1, std::memory_order_relaxed);

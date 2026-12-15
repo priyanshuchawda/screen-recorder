@@ -1567,6 +1567,20 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             break;
 
         case ID_BTN_START:
+#ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
+            if (g_settings.youtube_destination) {
+                wchar_t configured_url[2]{};
+                const DWORD configured_url_length = GetEnvironmentVariableW(
+                    L"SR_YOUTUBE_RTMPS_URL", configured_url,
+                    static_cast<DWORD>(std::size(configured_url)));
+                if (configured_url_length == 0) {
+                    MessageBoxW(hwnd,
+                        L"YouTube cloud recording is selected. For the current manual prototype, run scripts\\manual\\run_youtube_cloud_test.ps1 first. Automatic account and broadcast setup is still being integrated.",
+                        L"YouTube destination", MB_ICONINFORMATION | MB_OK);
+                    break;
+                }
+            }
+#endif
             if (g_controller.start()) {
                 RemoveTooltipFor(g_lbl_status);
                 RemoveTooltipFor(g_lbl_path);

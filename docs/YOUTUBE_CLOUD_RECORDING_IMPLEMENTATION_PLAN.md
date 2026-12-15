@@ -282,3 +282,37 @@ channel.
 - [FFmpeg licensing guidance](https://www.ffmpeg.org/legal.html)
 - [FFmpeg protocol documentation](https://ffmpeg.org/ffmpeg-protocols.html)
 - [YouTube RTMPS ingestion requirements](https://developers.google.com/youtube/data/live/guides/rtmps-ingestion)
+
+### 2026-12-15 — OAuth/UI, bounded AAC retention, and local ASR progress
+
+- Added an opt-in native Local/YouTube selector and Connect/Disconnect account
+  action. The action launches the Python helper using the machine's existing
+  `uv` and Python 3.14; account tokens remain DPAPI-protected and separate from
+  the uploader's plaintext token. The uploader's installed-app flow was
+  reviewed without reading token contents; its OAuth client has a loopback
+  redirect and can be reused by path.
+- Added mockable official Live API operations for channel lookup, broadcast and
+  stream creation/binding, active-state checks, transitions, and caption upload.
+  YouTube's current API requires the bound stream to be `active` before a live
+  transition, and provides a dedicated `rtmpsIngestionAddress`; these are
+  enforced by the worker.
+- AAC packets accepted by the cloud sink are shared into a 256 MiB bounded RAM
+  retention buffer. It preserves the earliest audio and records incomplete
+  retention on overflow. The snapshot is not yet handed to the transcription
+  worker, and no AAC-to-WAV decode path or post-stop orchestration is connected.
+- The local Qwen3-ASR FP16 worker ran one existing public 15-second English WAV
+  on Intel Iris Xe and returned text (15.75 s measured inference). This is an
+  API/device smoke check, not an accuracy benchmark or user-recording test.
+- A timestamp investigation found the installed forced-aligner graph is not a
+  GenAI-compatible split export. GenAI 2026.5 needs separate audio encoder,
+  text embeddings and language-model XMLs plus config. The worker now detects
+  the mismatch and refuses to create timed subtitles; it does not fabricate
+  timestamps. No new model was downloaded. The worker unit tests cover bundle
+  detection, language mapping, cue grouping, cue bounds, and mocked Live API
+  calls. Caption upload has not been exercised against a live channel.
+- The build option remains opt-in. Manual RTMPS remains available. The API
+  worker and settings do not yet orchestrate broadcast creation, hand the
+  protected key into the recorder, mark the broadcast live after ingestion, or
+  complete it on Stop. A genuine live YouTube session remains unverified while
+  the channel activation period is pending. No CI/CD files were modified or
+  run.
