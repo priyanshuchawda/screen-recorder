@@ -18,31 +18,24 @@ The required FFmpeg DLLs are copied beside that build's executable. The normal b
 
 ## Run a manual cloud-only test
 
-1. In YouTube Studio, create or open a private/unlisted live stream, copy its RTMPS server URL and stream key, and keep the Studio page open. Livestreaming must already be enabled for the channel.
-2. In a fresh PowerShell window, run the following. `Read-Host -AsSecureString` avoids echoing the key or placing it in shell history:
+1. In YouTube Studio, create or open a private/unlisted live stream and keep the Studio page open. Livestreaming must already be enabled for the channel.
+2. From the repository root, launch the helper below. It prompts for the stream key without echoing it, passes the RTMPS URL only to the ScreenRecorder child process, and clears its parent-side key references immediately after launch. The key is not placed in command-line arguments, PowerShell history, or this process's environment:
 
 ```powershell
-$secureKey = Read-Host 'YouTube stream key' -AsSecureString
-$keyPointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secureKey)
-try {
-    $streamKey = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($keyPointer)
-    $env:SR_YOUTUBE_RTMPS_URL = "rtmps://a.rtmps.youtube.com:443/live2/$streamKey"
-    Remove-Variable streamKey
-    & '.\build_youtube_check\Release\ScreenRecorder.exe'
-} finally {
-    [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($keyPointer)
-    Remove-Item Env:SR_YOUTUBE_RTMPS_URL -ErrorAction SilentlyContinue
-    Remove-Variable secureKey,keyPointer -ErrorAction SilentlyContinue
-}
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\manual\run_youtube_cloud_test.ps1
 ```
+
+For a different YouTube RTMPS ingest base URL or executable path, supply `-IngestBaseUrl` or `-ExecutablePath`. Do not include the stream key in either argument.
 
 In ScreenRecorder, use the existing Start control. A valid RTMPS environment value selects cloud-only mode for that launch. The value is removed from the application process environment as it is read, and application log messages do not include it. Only `rtmps://` is accepted. The prototype requires the hardware H.264 MFT and fixed cadence; it fails visibly instead of silently switching to local video or software encoding. No MP4 writer or local video filename is created in this mode. Stop when the preview is live, then use YouTube Studio's Go Live/End Live controls and verify the resulting archive there.
 
-The PowerShell variable remains available only for the lifetime of that launched process and is removed by the `finally` block when the application exits. Do not paste the key into chat, a source file, a diagnostic log, or a command line.
+The app removes `SR_YOUTUBE_RTMPS_URL` from its own environment as it reads it. As with any local process, the key briefly exists in process memory while the child environment is constructed; this development helper minimizes that lifetime but is not a replacement for a credential vault. Do not paste the key into chat, a source file, a diagnostic log, or a command line.
 
 ## Scope and acceptance status
 
 Locally built: direct MFT H.264 sample extraction and Annex-B/AVCC conversion, SPS/PPS AVC configuration, AAC encoding of actual mixed audio, shared 100 ns timestamps, bounded queue admission, RTMPS open/write timeouts, TLS peer verification enabled, and bounded sink finalization. Network writes run on the FFmpeg sink worker and never occur on the capture callback.
+
+The prototype reuses the selected ScreenRecorder bitrate and hardware encoder, but requests a streaming-only GOP size of `2 × fps` frames. This follows YouTube's current recommendation of a two-second keyframe interval; the local recording profile is unchanged. The Media Foundation transform may ignore or reinterpret the request, so the actual Iris Xe keyframe interval still needs verification in YouTube's stream-health panel. Bitrate suitability also depends on the selected resolution/FPS and actual upload stability.
 
 Not yet verified: a real YouTube publish/archive, actual Media Foundation video framing from the target Iris Xe encoder, stream playback audio/video sync, upload interruption behavior, or CPU/GPU/RAM/network and disk-I/O measurements. Those require the user's authorized live channel and must not be inferred from local unit tests. Initial connection failures and stream failures stop visibly; reconnect is deliberately deferred.
 

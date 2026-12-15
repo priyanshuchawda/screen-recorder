@@ -280,7 +280,8 @@ static std::wstring LocalCodecExperiment() {
 
 // Apply encoder codec attributes (CBR, low-latency, no B-frames, ~1s GOP)
 static void ApplyEncoderAttributes(IMFTransform* mft, uint32_t fps,
-                                   uint32_t bitrate, bool is_hw)
+                                   uint32_t bitrate, bool is_hw,
+                                   uint32_t gop_frames_override = 0)
 {
     ComPtr<ICodecAPI> codec_api;
     const HRESULT codec_api_hr = mft->QueryInterface(IID_PPV_ARGS(&codec_api));
@@ -330,11 +331,12 @@ static void ApplyEncoderAttributes(IMFTransform* mft, uint32_t fps,
 #endif
     set_value(CODECAPI_AVEncMPVDefaultBPictureCount, L"b_frames", v);
 
-    // GOP size = 1 * fps (about 1 second)
+    // Local default GOP is about one second. Streaming callers can provide an
+    // explicit GOP length while keeping the local recording profile unchanged.
     v.vt   = VT_UI4;
-    v.ulVal = fps;
+    v.ulVal = gop_frames_override != 0 ? gop_frames_override : fps;
 #ifdef SR_LOCAL_VFR_PROBE
-    if (experiment == L"gop_2s") v.ulVal = fps * 2;
+    if (gop_frames_override == 0 && experiment == L"gop_2s") v.ulVal = fps * 2;
 #endif
     set_value(CODECAPI_AVEncMPVGOPSize, L"gop_frames", v);
 
@@ -366,7 +368,8 @@ static void ApplyEncoderAttributes(IMFTransform* mft, uint32_t fps,
 // VideoEncoder::try_init_hw
 // ---------------------------------------------------------------------------
 bool VideoEncoder::try_init_hw(const EncoderProfile& profile,
-                                IMFDXGIDeviceManager* dxgi_mgr)
+                                IMFDXGIDeviceManager* dxgi_mgr,
+                                uint32_t gop_frames)
 {
     if (!dxgi_mgr) return false;
     hw_event_callback_.Reset();
@@ -465,7 +468,8 @@ bool VideoEncoder::try_init_hw(const EncoderProfile& profile,
             continue;
         }
 
-        ApplyEncoderAttributes(mft.Get(), profile.fps, profile.bitrate_bps, true);
+        ApplyEncoderAttributes(mft.Get(), profile.fps, profile.bitrate_bps, true,
+                               gop_frames);
         ComPtr<IMFMediaType> negotiated_output;
         UINT32 sequence_header_size = 0;
         if (SUCCEEDED(mft->GetOutputCurrentType(0, &negotiated_output)) &&
@@ -1043,7 +1047,8 @@ bool VideoEncoder::try_init_sw(const EncoderProfile& profile,
 bool VideoEncoder::initialize(const EncoderProfile& profile,
                                IMFDXGIDeviceManager* dxgi_mgr,
                                ID3D11Device* d3d_device,
-                               ID3D11DeviceContext* d3d_context)
+                               ID3D11DeviceContext* d3d_context,
+                               VideoEncoderInitOptions options)
 {
     shutdown();
     h264_sequence_header_.clear();
@@ -1099,6 +1104,19 @@ bool VideoEncoder::initialize(const EncoderProfile& profile,
     hw_output_fail_count_ = 0;
     switched_to_sw_due_to_hw_errors_ = false;
 
+    if (options.require_hardware) {
+        SR_LOG_INFO(L"[Encoder] Streaming profile requires hardware H.264, GOP=%u frames",
+                    options.gop_frames);
+        if (try_init_hw(profile, dxgi_mgr, options.gop_frames)) {
+            initialized_ = true;
+            publish_configuration();
+            return true;
+        }
+        SR_LOG_ERROR(L"[Encoder] Required hardware encoder initialization failed; software fallback is disabled for this session");
+        shutdown();
+        return false;
+    }
+
     wchar_t* order_env = nullptr;
     size_t order_env_len = 0;
     _wdupenv_s(&order_env, &order_env_len, L"SR_ENCODER_ORDER");
@@ -1120,7 +1138,7 @@ bool VideoEncoder::initialize(const EncoderProfile& profile,
         SR_LOG_INFO(L"[Encoder Fallback Chain] Mode: HW-first (default)");
 
         SR_LOG_INFO(L"[Encoder Fallback Chain] Step 1: Hardware MFT...");
-        if (try_init_hw(profile, dxgi_mgr)) {
+        if (try_init_hw(profile, dxgi_mgr, options.gop_frames)) {
             SR_LOG_INFO(L"[Encoder Fallback Chain] Step 1 SUCCESS — using HW encoder");
             initialized_ = true;
             publish_configuration();
@@ -1165,7 +1183,7 @@ bool VideoEncoder::initialize(const EncoderProfile& profile,
 
     // ─── Attempt 2: Hardware MFT (Intel Quick Sync / AMD VCE / NVIDIA NVENC) ───
     SR_LOG_INFO(L"[Encoder Fallback Chain] Step 2: Hardware MFT...");
-    if (try_init_hw(profile, dxgi_mgr)) {
+    if (try_init_hw(profile, dxgi_mgr, options.gop_frames)) {
         SR_LOG_INFO(L"[Encoder Fallback Chain] Step 2 SUCCESS — using HW encoder");
         initialized_ = true;
         publish_configuration();

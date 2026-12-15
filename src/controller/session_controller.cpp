@@ -481,10 +481,17 @@ bool SessionController::start() {
     enc_prof.width  = capture_->width()  ? capture_->width()  : 1920;
     enc_prof.height = capture_->height() ? capture_->height() : 1080;
 
+    VideoEncoderInitOptions encoder_options{};
+#ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
+    encoder_options.require_hardware = cloud_streaming_active_;
+    if (cloud_streaming_active_)
+        encoder_options.gop_frames = (std::max)(1u, enc_prof.fps) * 2u;
+#endif
     if (!encoder_->initialize(enc_prof,
                                probe_.dxgi_device_manager.Get(),
                                probe_.d3d_device.Get(),
-                               probe_.d3d_context.Get()))
+                               probe_.d3d_context.Get(),
+                               encoder_options))
     {
         notify_error(L"Video encoder initialization failed");
         rollback_startup(L"video_encoder_initialization_failed");

@@ -1,6 +1,7 @@
 #pragma once
 // video_encoder.h — Media Foundation H.264 hardware encoder with 3-step fallback chain
-// T013: CBR, 2s GOP, low-latency, no B-frames. Baseline/Main profile.
+// CBR, low-latency, no B-frames. Local default GOP is ~1s; cloud callers may
+// request a streaming-specific GOP without changing local recording behavior.
 // Fallback chain: HW MFT -> SW MFT (same res) -> 720p30 SW
 
 #include <windows.h>
@@ -32,6 +33,11 @@ enum class EncoderMode {
     HardwareMFT,        // Intel Quick Sync or other HW MFT
     SoftwareMFT,        // SW MFT, original resolution
     SoftwareMFT720p,    // SW MFT, 720p30 degraded fallback
+};
+
+struct VideoEncoderInitOptions {
+    bool require_hardware = false;
+    uint32_t gop_frames = 0; // 0 keeps the normal profile default.
 };
 
 class VideoEncoder {
@@ -77,7 +83,8 @@ public:
     // Initialize with an EncoderProfile and an optional DXGI device manager for HW path.
     // If dxgi_mgr is null, skips HW encoder attempt.
     bool initialize(const EncoderProfile& profile, IMFDXGIDeviceManager* dxgi_mgr,
-                    ID3D11Device* d3d_device, ID3D11DeviceContext* d3d_context);
+                    ID3D11Device* d3d_device, ID3D11DeviceContext* d3d_context,
+                    VideoEncoderInitOptions options = {});
 
     // Encode one NV12 frame.  pts is in 100ns units.
     // Encoded bytes are appended to out_samples (as IMFSample AddRef'd pointers).
@@ -218,7 +225,8 @@ private:
     };
     using AsyncScheduler = AsyncMftScheduler<DeferredInput, AsyncEncodedOutput>;
 
-    bool try_init_hw(const EncoderProfile& profile, IMFDXGIDeviceManager* dxgi_mgr);
+    bool try_init_hw(const EncoderProfile& profile, IMFDXGIDeviceManager* dxgi_mgr,
+                     uint32_t gop_frames = 0);
     bool try_init_sw(const EncoderProfile& profile, uint32_t width, uint32_t height, uint32_t fps);
     bool configure_encoder(IMFTransform* mft, uint32_t width, uint32_t height,
                            uint32_t fps, uint32_t bitrate_bps, bool use_hw);
