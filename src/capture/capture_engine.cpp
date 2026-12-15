@@ -56,6 +56,9 @@ struct CaptureEngineImpl {
     winrt::com_ptr<ID3D11VideoContext>             video_context;
     winrt::com_ptr<ID3D11VideoProcessorEnumerator> vp_enum;
     winrt::com_ptr<ID3D11VideoProcessor>           vp;
+    ComPtr<ID3D11DeviceContext4> producer_context4;
+    ComPtr<ID3D11Fence> producer_fence;
+    uint64_t producer_fence_value = 0;
     // Independent surfaces keep WGC from overwriting frames queued for or
     // still being consumed by the asynchronous hardware encoder.
     // Bound every surface that can be leased simultaneously: queued capture
@@ -660,6 +663,16 @@ struct CaptureEngineImpl {
         // Build RenderFrame
         RenderFrame rf;
         rf.texture = nv12_tex[out_idx].get();
+        if (producer_fence && producer_context4) {
+            const uint64_t value = ++producer_fence_value;
+            const HRESULT signal_hr = producer_context4->Signal(producer_fence.Get(), value);
+            if (FAILED(signal_hr)) {
+                SR_LOG_ERROR(L"D3D11 producer fence signal failed: 0x%08X", signal_hr);
+                parent->frames_dropped_.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            rf.producer_fence_value = value;
+        }
         rf.surface_lease = std::move(surface_lease);
         rf.width   = out_width_;   // T034: always report fixed output dimensions
         rf.height  = out_height_;
@@ -870,6 +883,17 @@ bool CaptureEngine::initialize_impl(ID3D11Device* device,
         }
     );
 
+    return true;
+}
+
+bool CaptureEngine::configure_experimental_d3d12_producer_fence(ID3D11Fence* fence) {
+    if (!impl_ || running_.load(std::memory_order_acquire) ||
+        !impl_->shareable_nv12_surfaces_for_experiment || !fence) return false;
+    ComPtr<ID3D11DeviceContext4> context4;
+    if (FAILED(impl_->d3d_context->QueryInterface(IID_PPV_ARGS(&context4)))) return false;
+    impl_->producer_context4 = std::move(context4);
+    impl_->producer_fence = fence;
+    impl_->producer_fence_value = 0;
     return true;
 }
 

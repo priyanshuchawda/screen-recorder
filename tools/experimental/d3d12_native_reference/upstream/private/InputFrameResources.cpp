@@ -20,12 +20,13 @@ void InputFrameResources::SetFrameData(const RawFrameData& rawFrameData)
     assert(m_rawFrameData == nullptr);
     m_rawFrameData = rawFrameData;
     m_externalInputTexture = rawFrameData ? rawFrameData->GetD3D12Texture() : nullptr;
+    m_externalProducerFence = rawFrameData ? rawFrameData->GetD3D12ProducerFence() : nullptr;
+    m_externalProducerFenceValue = rawFrameData ? rawFrameData->GetD3D12ProducerFenceValue() : 0;
 }
 
 void InputFrameResources::UploadTexture()
 {
-    // A GPU-resident frame is already imported into this D3D12 device. The
-    // caller has synchronized the D3D11 producer before Submit/EncodeFrame.
+    // A GPU-resident frame is already imported into this D3D12 device.
     if (m_externalInputTexture) return;
 
     // Starts copying the frame to input texture.
@@ -82,7 +83,13 @@ void InputFrameResources::WaitForUploadingCPU()
 
 void InputFrameResources::WaitForUploadingGPU(ID3D12CommandQueue* commandQueue) const
 {
-    if (m_externalInputTexture) return;
+    // Queue-side wait orders D3D12 encode after D3D11 conversion without
+    // blocking the CPU thread or calling Flush/GetData per captured frame.
+    if (m_externalInputTexture) {
+        if (m_externalProducerFence && m_externalProducerFenceValue != 0)
+            ThrowIfFailed(commandQueue->Wait(m_externalProducerFence.Get(), m_externalProducerFenceValue));
+        return;
+    }
     ThrowIfFailed(commandQueue->Wait(m_inputTextureFence.Get(), m_inputTextureFenceValue));
 }
 
@@ -96,6 +103,8 @@ void InputFrameResources::ResetCommands()
 
     m_rawFrameData.reset();
     m_externalInputTexture = nullptr;
+    m_externalProducerFence.Reset();
+    m_externalProducerFenceValue = 0;
 }
 
 void InputFrameResources::CreateCommandResources()

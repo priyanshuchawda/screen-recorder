@@ -7,6 +7,7 @@
 
 #include <windows.h>
 #include <d3d11.h>
+#include <d3d11_4.h>
 #include <wrl/client.h>
 #include <atomic>
 #include <cstddef>
@@ -68,6 +69,9 @@ public:
                     RecordingResolution max_resolution = kEfficiencyRecordingResolution,
                     uint32_t target_fps = 30,
                     bool shareable_nv12_surfaces_for_experiment = false);
+    // Experimental only: signals a shared D3D11/D3D12 fence after the NV12
+    // video-processor work. The consuming D3D12 queue waits asynchronously.
+    bool configure_experimental_d3d12_producer_fence(ID3D11Fence* fence);
     void set_target_fps(uint32_t fps);
     uint32_t target_fps() const { return target_fps_.load(std::memory_order_relaxed); }
 

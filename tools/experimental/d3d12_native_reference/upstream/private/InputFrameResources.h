@@ -39,6 +39,8 @@ private:
     ComPtr<ID3D12Resource> m_frameUploadBuffer;
     ComPtr<ID3D12Resource> m_inputTexture;
     ID3D12Resource* m_externalInputTexture = nullptr; // owned by m_rawFrameData
+    ComPtr<ID3D12Fence> m_externalProducerFence;
+    UINT64 m_externalProducerFenceValue = 0;
 
     ComPtr<ID3D12CommandQueue> m_inputTextureCommandQueue;
     ComPtr<ID3D12CommandAllocator> m_inputTextureCommandAllocator;

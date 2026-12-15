@@ -17,9 +17,12 @@ public:
     virtual size_t GetLinesizeUV() const = 0;
     virtual uint32_t GetWidth() const = 0;
     virtual uint32_t GetHeight() const = 0;
-    // Optional GPU-resident input. The caller must ensure producer work is
-    // complete before submitting the frame to the encoder.
+    // Optional GPU-resident input. When supplied, the encoder queue waits for
+    // this producer fence value before reading the texture; without a fence,
+    // the caller must ensure producer work has completed.
     virtual ID3D12Resource* GetD3D12Texture() const { return nullptr; }
+    virtual ID3D12Fence* GetD3D12ProducerFence() const { return nullptr; }
+    virtual UINT64 GetD3D12ProducerFenceValue() const { return 0; }
 };
 
 using RawFrameData = std::shared_ptr<IRawFrameData>;

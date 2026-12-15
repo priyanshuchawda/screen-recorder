@@ -17,5 +17,9 @@ void LogMessage(LogLevel level, std::string_view message) {
     std::lock_guard guard(g_logMutex);
     std::cout << message << std::endl;
 }
+void SetLogLevel(LogLevel level) {
+    std::lock_guard guard(g_logMutex);
+    g_currentLogLevel = level;
+}
 } // namespace DX12VideoEncoding
 

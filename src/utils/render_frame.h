@@ -87,6 +87,11 @@ inline std::shared_ptr<TextureSurfaceLease> make_texture_surface_lease(
 // Video frame from capture engine, GPU-backed
 struct RenderFrame {
     ComPtr<ID3D11Texture2D> texture;
+    // Experimental D3D11 -> D3D12 shared-fence handoff. The native D3D12
+    // encoder waits on this fence in its queue, without blocking the CPU.
+    // Set only by the opt-in native D3D12 capture experiment; the fence itself
+    // is owned by CaptureEngine and shared across all frames.
+    uint64_t                producer_fence_value = 0;
     std::shared_ptr<TextureSurfaceLease> surface_lease;
     int64_t                 pts = 0;          // QPC ticks mapped to 100ns units
     uint32_t                width = 0;
