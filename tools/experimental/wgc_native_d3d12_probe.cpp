@@ -90,8 +90,8 @@ ComPtr<ID3D12Resource> import_shared_texture(ID3D11Texture2D* texture,
 }
 
 int wmain(int argc, wchar_t** argv) {
-    if (argc < 2 || argc > 4) {
-        std::wcerr << L"Usage: wgc_native_d3d12_probe.exe <output.h264> [frame-count] [target-fps]\n";
+    if (argc < 2 || argc > 5) {
+        std::wcerr << L"Usage: wgc_native_d3d12_probe.exe <output.h264> [frame-count] [target-fps] [async-depth]\n";
         return 2;
     }
     const std::wstring output_path = argv[1];
@@ -103,11 +103,18 @@ int wmain(int argc, wchar_t** argv) {
         frame_limit = static_cast<uint32_t>(requested);
     }
     uint32_t target_fps = 30;
-    if (argc == 4) {
+    if (argc >= 4) {
         wchar_t* end = nullptr;
         const unsigned long requested = std::wcstoul(argv[3], &end, 10);
         if (!end || *end != L'\0' || requested < 15 || requested > 60) return 2;
         target_fps = static_cast<uint32_t>(requested);
+    }
+    uint32_t async_depth = kNativeEncoderFrameSlotCount;
+    if (argc >= 5) {
+        wchar_t* end = nullptr;
+        const unsigned long requested = std::wcstoul(argv[4], &end, 10);
+        if (!end || *end != L'\0' || requested < 1 || requested > kNativeEncoderFrameSlotCount) return 2;
+        async_depth = static_cast<uint32_t>(requested);
     }
     if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) return 3;
     const HRESULT mf_hr = MFStartup(MF_VERSION, MFSTARTUP_FULL);
@@ -164,11 +171,27 @@ int wmain(int argc, wchar_t** argv) {
 
         uint32_t submitted = 0;
         uint32_t encoded = 0;
+        uint32_t in_flight = 0;
         uint64_t encoded_bytes = 0;
         int64_t first_frame_pts = -1;
         int64_t last_frame_pts = -1;
         std::chrono::steady_clock::time_point first_frame_at{};
         StageTime capture_wait_time, import_time, submit_time, encode_wait_time, write_time;
+        auto collect_oldest = [&]() {
+            EncodedFrame encoded_frame;
+            const auto encode_wait_started = std::chrono::steady_clock::now();
+            if (!encoder->WaitForEncodedFrame(encoded_frame) || encoded_frame.encodedData.empty())
+                throw std::runtime_error("native D3D12 encoder returned no captured frame");
+            encode_wait_time.add(std::chrono::steady_clock::now() - encode_wait_started);
+            const auto write_started = std::chrono::steady_clock::now();
+            output.write(reinterpret_cast<const char*>(encoded_frame.encodedData.data()),
+                         static_cast<std::streamsize>(encoded_frame.encodedData.size()));
+            if (!output) throw std::runtime_error("could not write encoded frame");
+            write_time.add(std::chrono::steady_clock::now() - write_started);
+            encoded_bytes += encoded_frame.encodedData.size();
+            ++encoded;
+            --in_flight;
+        };
         const auto started_at = std::chrono::steady_clock::now();
         const auto deadline = std::chrono::steady_clock::now() + 30s;
         while (submitted < frame_limit && std::chrono::steady_clock::now() < deadline) {
@@ -176,6 +199,10 @@ int wmain(int argc, wchar_t** argv) {
             auto frame = frames.wait_pop(250ms);
             capture_wait_time.add(std::chrono::steady_clock::now() - capture_wait_started);
             if (!frame || !frame->texture) continue;
+            // Keep the experiment's queue bounded to two genuinely submitted
+            // encoder operations. Reuse a slot only after collecting its fence.
+            if (in_flight >= async_depth)
+                collect_oldest();
             if (first_frame_pts < 0) {
                 first_frame_pts = frame->pts;
                 first_frame_at = std::chrono::steady_clock::now();
@@ -202,22 +229,12 @@ int wmain(int argc, wchar_t** argv) {
                 throw std::runtime_error("native D3D12 encoder did not schedule captured frame");
             }
             submit_time.add(std::chrono::steady_clock::now() - submit_started);
-            EncodedFrame encoded_frame;
-            const auto encode_wait_started = std::chrono::steady_clock::now();
-            if (!encoder->WaitForEncodedFrame(encoded_frame) || encoded_frame.encodedData.empty()) {
-                throw std::runtime_error("native D3D12 encoder returned no captured frame");
-            }
-            encode_wait_time.add(std::chrono::steady_clock::now() - encode_wait_started);
-            const auto write_started = std::chrono::steady_clock::now();
-            output.write(reinterpret_cast<const char*>(encoded_frame.encodedData.data()),
-                         static_cast<std::streamsize>(encoded_frame.encodedData.size()));
-            if (!output) throw std::runtime_error("could not write encoded frame");
-            write_time.add(std::chrono::steady_clock::now() - write_started);
-            encoded_bytes += encoded_frame.encodedData.size();
+            ++in_flight;
             ++submitted;
-            ++encoded;
         }
         capture.stop();
+        while (in_flight != 0)
+            collect_oldest();
         encoder->Terminate();
         output.close();
         const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -256,6 +273,10 @@ int wmain(int argc, wchar_t** argv) {
                    << L" capture_drops=" << capture.frames_dropped()
                    << L" queue_drops=" << capture.queue_drops()
                    << L" target_fps=" << target_fps
+                   << L" async_depth=" << async_depth
+                   << L" peak_submitted_not_collected=" << encoder->GetAsyncMetrics().peak_submitted_not_collected
+                   << L" peak_gpu_fence_pending=" << encoder->GetAsyncMetrics().peak_gpu_fence_pending
+                   << L" submits_while_prior_gpu_work_pending=" << encoder->GetAsyncMetrics().submits_while_prior_gpu_work_pending
                    << L" native_d3d12_h264=1 output=" << output_path << L"\n";
         exit_code = submitted == frame_limit && encoded == frame_limit ? 0 : 5;
     } catch (const std::exception& e) {

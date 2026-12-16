@@ -7,6 +7,8 @@
 namespace DX12VideoEncoding
 {
 
+inline constexpr uint32_t kNativeEncoderFrameSlotCount = 2;
+
 class IRawFrameData
 {
 public:
@@ -35,6 +37,13 @@ struct EncodedFrame
     bool isKeyFrame = false;
 };
 
+struct EncoderAsyncMetrics
+{
+    uint32_t peak_submitted_not_collected = 0;
+    uint32_t peak_gpu_fence_pending = 0;
+    uint64_t submits_while_prior_gpu_work_pending = 0;
+};
+
 class IEncoder
 {
 public:
@@ -42,6 +51,7 @@ public:
     virtual void PushFrame(const RawFrameData& rawFrameData) = 0;
     virtual bool StartEncodingPushedFrame() = 0;
     virtual bool WaitForEncodedFrame(EncodedFrame& encodedFrame) = 0;
+    virtual EncoderAsyncMetrics GetAsyncMetrics() const { return {}; }
     virtual void Flush() = 0;
     virtual void Terminate() = 0;
 };

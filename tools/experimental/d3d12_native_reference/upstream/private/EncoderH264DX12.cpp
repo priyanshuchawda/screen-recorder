@@ -3,6 +3,8 @@
 #include "Utils.h"
 #include "gallium/d3d12_video_encoder_bitstream_builder_h264.h"
 
+#include <limits>
+
 
 namespace DX12VideoEncoding {
 
@@ -286,8 +288,19 @@ EncoderH264DX12::ConfigureGOPStructure(UINT gopLengthInFrames, UINT bFramesCount
     return h264GopStructure;
 }
 
-void EncoderH264DX12::SendFrame(const InputFrame& inputFrame, const InputFrameResources& inputFrameResources)
+void EncoderH264DX12::SendFrame(const InputFrame& inputFrame,
+    const InputFrameResources& inputFrameResources, uint32_t frameSlot)
 {
+    if (frameSlot >= m_frameSlots.size())
+        throw std::runtime_error("invalid D3D12 encoder frame slot");
+    const UINT64 completedBeforeSubmit = GetCompletedFenceValue();
+    uint32_t gpuPendingBeforeSubmit = 0;
+    for (const auto& pendingSlot : m_frameSlots) {
+        if (pendingSlot.submitted && pendingSlot.fenceValue > completedBeforeSubmit)
+            ++gpuPendingBeforeSubmit;
+    }
+    auto& slot = m_frameSlots[frameSlot];
+    PrepareFrameSlot(slot);
     // Resolution change is not supported for now.
     ThrowIfFalse((inputFrameResources.GetHeight() == m_resolutionDesc.Height)
         && (inputFrameResources.GetWidth() == m_resolutionDesc.Width));
@@ -307,15 +320,15 @@ void EncoderH264DX12::SendFrame(const InputFrame& inputFrame, const InputFrameRe
         CD3DX12_RESOURCE_BARRIER::Transition(inputFrameResources.GetInputTextureRawPtr(),
             D3D12_RESOURCE_STATE_COMMON,
             D3D12_RESOURCE_STATE_VIDEO_ENCODE_READ),
-        CD3DX12_RESOURCE_BARRIER::Transition(m_outputBitrstreamBuffer.Get(),
+        CD3DX12_RESOURCE_BARRIER::Transition(slot.bitstreamBuffer.Get(),
             D3D12_RESOURCE_STATE_COMMON,
             D3D12_RESOURCE_STATE_VIDEO_ENCODE_WRITE),
-        CD3DX12_RESOURCE_BARRIER::Transition(m_metadataOutputBuffer.Get(),
+        CD3DX12_RESOURCE_BARRIER::Transition(slot.metadataOutputBuffer.Get(),
             D3D12_RESOURCE_STATE_COMMON,
             D3D12_RESOURCE_STATE_VIDEO_ENCODE_WRITE)
     };
 
-    m_encodeCommandList->ResourceBarrier(_countof(currentFrameStateTransitions),
+    slot.commandList->ResourceBarrier(_countof(currentFrameStateTransitions),
         currentFrameStateTransitions);
 
     const D3D12_VIDEO_ENCODE_REFERENCE_FRAMES referenceFrames = m_referenceFramesManager->GetReferenceFrames();
@@ -343,7 +356,7 @@ void EncoderH264DX12::SendFrame(const InputFrame& inputFrame, const InputFrameRe
     }
     if (!refFramesTransitions.empty())
     {
-        m_encodeCommandList->ResourceBarrier(refFramesTransitions.size(), refFramesTransitions.data());
+        slot.commandList->ResourceBarrier(refFramesTransitions.size(), refFramesTransitions.data());
     }
 
     uint32_t prefixGeneratedHeadersByteSize = BuildCodecHeadersH264();
@@ -355,6 +368,7 @@ void EncoderH264DX12::SendFrame(const InputFrame& inputFrame, const InputFrameRe
 
         m_bitstreamHeadersBuffer.resize(prefixGeneratedHeadersByteSize, 0);
     }
+    slot.headers = m_bitstreamHeadersBuffer;
 
     D3D12_VIDEO_ENCODER_PICTURE_CONTROL_FLAGS pictureControlFlags = D3D12_VIDEO_ENCODER_PICTURE_CONTROL_FLAG_NONE;
     D3D12_VIDEO_ENCODER_RECONSTRUCTED_PICTURE reconstructedPicture = m_referenceFramesManager->GetReconstructedPicture();
@@ -396,13 +410,13 @@ void EncoderH264DX12::SendFrame(const InputFrame& inputFrame, const InputFrameRe
     {
         .Bitstream = D3D12_VIDEO_ENCODER_COMPRESSED_BITSTREAM
         {
-            .pBuffer = m_outputBitrstreamBuffer.Get(),
+        .pBuffer = slot.bitstreamBuffer.Get(),
             .FrameStartOffset = prefixGeneratedHeadersByteSize // Bitstream headers in the beginning
         },
         .ReconstructedPicture = reconstructedPicture,
         .EncoderOutputMetadata = D3D12_VIDEO_ENCODER_ENCODE_OPERATION_METADATA_BUFFER
         {
-            .pBuffer = m_metadataOutputBuffer.Get(),
+            .pBuffer = slot.metadataOutputBuffer.Get(),
             .Offset = 0
         }
     };
@@ -410,29 +424,29 @@ void EncoderH264DX12::SendFrame(const InputFrame& inputFrame, const InputFrameRe
     assert(prefixGeneratedHeadersByteSize == m_bitstreamHeadersBuffer.size());
 
     // Upload bitstream headers to GPU (see description of CurrentFrameBitstreamMetadataSize in the doc).
-    UploadBitstreamHeaders();
+    UploadBitstreamHeaders(slot);
 
 
-    m_encodeCommandList->EncodeFrame(m_videoEncoder.Get(),
+    slot.commandList->EncodeFrame(m_videoEncoder.Get(),
         m_videoEncoderHeap.Get(), &inputArguments, &outputArguments);
 
 
     const D3D12_RESOURCE_BARRIER resolveMetadataStateTransitions[] = {
-        CD3DX12_RESOURCE_BARRIER::Transition(m_resolvedMetadataBuffer.Get(),
+        CD3DX12_RESOURCE_BARRIER::Transition(slot.resolvedMetadataBuffer.Get(),
             D3D12_RESOURCE_STATE_COMMON,
             D3D12_RESOURCE_STATE_VIDEO_ENCODE_WRITE),
-        CD3DX12_RESOURCE_BARRIER::Transition(m_metadataOutputBuffer.Get(),
+        CD3DX12_RESOURCE_BARRIER::Transition(slot.metadataOutputBuffer.Get(),
             D3D12_RESOURCE_STATE_VIDEO_ENCODE_WRITE,
             D3D12_RESOURCE_STATE_VIDEO_ENCODE_READ),
         CD3DX12_RESOURCE_BARRIER::Transition(inputFrameResources.GetInputTextureRawPtr(),
             D3D12_RESOURCE_STATE_VIDEO_ENCODE_READ,
             D3D12_RESOURCE_STATE_COMMON),
-        CD3DX12_RESOURCE_BARRIER::Transition(m_outputBitrstreamBuffer.Get(),
+        CD3DX12_RESOURCE_BARRIER::Transition(slot.bitstreamBuffer.Get(),
             D3D12_RESOURCE_STATE_VIDEO_ENCODE_WRITE,
             D3D12_RESOURCE_STATE_COMMON)
     };
 
-    m_encodeCommandList->ResourceBarrier(_countof(resolveMetadataStateTransitions),
+    slot.commandList->ResourceBarrier(_countof(resolveMetadataStateTransitions),
         resolveMetadataStateTransitions);
 
 
@@ -444,15 +458,15 @@ void EncoderH264DX12::SendFrame(const InputFrame& inputFrame, const InputFrameRe
         .EncodedPictureEffectiveResolution = m_resolutionDesc,
         .HWLayoutMetadata = D3D12_VIDEO_ENCODER_ENCODE_OPERATION_METADATA_BUFFER
         {
-            .pBuffer = m_metadataOutputBuffer.Get(),
+            .pBuffer = slot.metadataOutputBuffer.Get(),
             .Offset = 0
         }
     };
 
     const D3D12_VIDEO_ENCODER_RESOLVE_METADATA_OUTPUT_ARGUMENTS outputMetadataArgs = {
-        { m_resolvedMetadataBuffer.Get(), 0 }
+        { slot.resolvedMetadataBuffer.Get(), 0 }
     };
-    m_encodeCommandList->ResolveEncoderOutputMetadata(&inputMetadataArgs, &outputMetadataArgs);
+    slot.commandList->ResolveEncoderOutputMetadata(&inputMetadataArgs, &outputMetadataArgs);
 
     // Reference frames transition back.
     if (!refFramesTransitions.empty())
@@ -461,38 +475,58 @@ void EncoderH264DX12::SendFrame(const InputFrame& inputFrame, const InputFrameRe
         {
             std::swap(transition.Transition.StateBefore, transition.Transition.StateAfter);
         }
-        m_encodeCommandList->ResourceBarrier(refFramesTransitions.size(), refFramesTransitions.data());
+        slot.commandList->ResourceBarrier(refFramesTransitions.size(), refFramesTransitions.data());
     }
 
     const D3D12_RESOURCE_BARRIER rgRevertResolveMetadataStateTransitions[] = {
-        CD3DX12_RESOURCE_BARRIER::Transition(m_resolvedMetadataBuffer.Get(),
+        CD3DX12_RESOURCE_BARRIER::Transition(slot.resolvedMetadataBuffer.Get(),
             D3D12_RESOURCE_STATE_VIDEO_ENCODE_WRITE,
             D3D12_RESOURCE_STATE_COMMON),
-        CD3DX12_RESOURCE_BARRIER::Transition(m_metadataOutputBuffer.Get(),
+        CD3DX12_RESOURCE_BARRIER::Transition(slot.metadataOutputBuffer.Get(),
             D3D12_RESOURCE_STATE_VIDEO_ENCODE_READ,
             D3D12_RESOURCE_STATE_COMMON),
     };
 
-    m_encodeCommandList->ResourceBarrier(_countof(rgRevertResolveMetadataStateTransitions),
+    slot.commandList->ResourceBarrier(_countof(rgRevertResolveMetadataStateTransitions),
         rgRevertResolveMetadataStateTransitions);
 
 
-    ThrowIfFailed(m_encodeCommandList->Close());
-    ID3D12CommandList* commandLists[] = { m_encodeCommandList.Get() };
+    ThrowIfFailed(slot.commandList->Close());
+    ID3D12CommandList* commandLists[] = { slot.commandList.Get() };
     m_encodeCommandQueue->ExecuteCommandLists(_countof(commandLists), commandLists);
 
-    ThrowIfFailed(m_encodeCommandQueue->Signal(m_encoderFence.Get(), m_encoderFenceValue));
+    slot.fenceValue = m_nextEncoderFenceValue++;
+    ThrowIfFailed(m_encodeCommandQueue->Signal(m_encoderFence.Get(), slot.fenceValue));
+    slot.submitted = true;
+    uint32_t submittedNotCollected = 0;
+    const UINT64 completedAfterSubmit = GetCompletedFenceValue();
+    uint32_t gpuPendingAfterSubmit = 0;
+    for (const auto& pendingSlot : m_frameSlots) {
+        submittedNotCollected += pendingSlot.submitted ? 1U : 0U;
+        if (pendingSlot.submitted && pendingSlot.fenceValue > completedAfterSubmit)
+            ++gpuPendingAfterSubmit;
+    }
+    m_asyncMetrics.peak_submitted_not_collected =
+        (std::max)(m_asyncMetrics.peak_submitted_not_collected, submittedNotCollected);
+    m_asyncMetrics.peak_gpu_fence_pending =
+        (std::max)(m_asyncMetrics.peak_gpu_fence_pending, gpuPendingAfterSubmit);
+    if (gpuPendingBeforeSubmit != 0)
+        ++m_asyncMetrics.submits_while_prior_gpu_work_pending;
+    // The encode queue is ordered. Later frame submissions may therefore use
+    // this reconstruction after the current command list, while the resource
+    // manager retains every pooled texture until encoder teardown.
+    m_referenceFramesManager->UpdateReferenceFrames();
 }
 
-D3D12_VIDEO_ENCODER_OUTPUT_METADATA EncoderH264DX12::ReadResolvedMetadata()
+D3D12_VIDEO_ENCODER_OUTPUT_METADATA EncoderH264DX12::ReadResolvedMetadata(FrameSlot& slot)
 {
     D3D12_VIDEO_ENCODER_OUTPUT_METADATA metadata;
     const auto metadataBufferSize = sizeof(metadata);
     void* resolvedMetadata = nullptr;
     D3D12_RANGE readRange = { 0, m_resolvedMetadataBufferSize };
-    ThrowIfFailed(m_resolvedMetadataBuffer->Map(0, &readRange, &resolvedMetadata));
+    ThrowIfFailed(slot.resolvedMetadataBuffer->Map(0, &readRange, &resolvedMetadata));
     memcpy(&metadata, resolvedMetadata, metadataBufferSize);
-    m_resolvedMetadataBuffer->Unmap(0, nullptr);
+    slot.resolvedMetadataBuffer->Unmap(0, nullptr);
 
     if (metadata.EncodeErrorFlags != D3D12_VIDEO_ENCODER_ENCODE_ERROR_FLAG_NO_ERROR)
     {
@@ -502,25 +536,33 @@ D3D12_VIDEO_ENCODER_OUTPUT_METADATA EncoderH264DX12::ReadResolvedMetadata()
     return metadata;
 }
 
-void EncoderH264DX12::ReadEncodedData(std::vector<uint8_t>& encodedData)
+UINT64 EncoderH264DX12::GetCompletedFenceValue() const
 {
-    const D3D12_VIDEO_ENCODER_OUTPUT_METADATA metadata = ReadResolvedMetadata();
-    auto encodedFrameSize = metadata.EncodedBitstreamWrittenBytesCount + m_bitstreamHeadersBuffer.size();
+    const UINT64 completed = m_encoderFence->GetCompletedValue();
+    if (completed == (std::numeric_limits<UINT64>::max)())
+        throw std::runtime_error("D3D12 video encode device was removed");
+    return completed;
+}
+
+void EncoderH264DX12::ReadEncodedData(FrameSlot& slot, std::vector<uint8_t>& encodedData)
+{
+    const D3D12_VIDEO_ENCODER_OUTPUT_METADATA metadata = ReadResolvedMetadata(slot);
+    auto encodedFrameSize = metadata.EncodedBitstreamWrittenBytesCount + slot.headers.size();
     assert(encodedFrameSize);
 
     encodedData.resize(encodedFrameSize);
 
     void* encodedFrameData = nullptr;
     D3D12_RANGE readRange = { 0, encodedFrameSize };
-    ThrowIfFailed(m_outputBitrstreamBuffer->Map(0, &readRange, &encodedFrameData));
+    ThrowIfFailed(slot.bitstreamBuffer->Map(0, &readRange, &encodedFrameData));
     memcpy(encodedData.data(), encodedFrameData, encodedFrameSize);
-    m_outputBitrstreamBuffer->Unmap(0, nullptr);
+    slot.bitstreamBuffer->Unmap(0, nullptr);
 }
 
 uint32_t EncoderH264DX12::BuildCodecHeadersH264()
 {
     size_t writtenSPSBytesCount = 0;
-    bool isFirstFrame = (m_encoderFenceValue == 1);
+    bool isFirstFrame = (m_nextEncoderFenceValue == 1);
     bool writeNewSPS = isFirstFrame;
 
     uint32_t activeSeqParameterSetId = m_bitstreamBuilder->get_active_sps_id();
@@ -564,13 +606,15 @@ uint32_t EncoderH264DX12::BuildCodecHeadersH264()
     return m_bitstreamHeadersBuffer.size();
 }
 
-void EncoderH264DX12::PrepareForNextFrame()
+void EncoderH264DX12::PrepareFrameSlot(FrameSlot& slot)
 {
-    ThrowIfFailed(m_encodeCommandAllocator->Reset());
-    ThrowIfFailed(m_encodeCommandList->Reset(m_encodeCommandAllocator.Get()));
-    ++m_encoderFenceValue;
-
-    m_referenceFramesManager->UpdateReferenceFrames();
+    if (slot.submitted) {
+        if (GetCompletedFenceValue() < slot.fenceValue)
+            throw std::runtime_error("D3D12 frame slot reused before its fence completed");
+    }
+    ThrowIfFailed(slot.commandAllocator->Reset());
+    ThrowIfFailed(slot.commandList->Reset(slot.commandAllocator.Get()));
+    slot.submitted = false;
 }
 
 void EncoderH264DX12::UpdateCurrentFrameInfo(InputFrame& inputFrame)
@@ -591,21 +635,19 @@ void EncoderH264DX12::UpdateCurrentFrameInfo(InputFrame& inputFrame)
     m_curPicParamsData.DataSize = sizeof(m_h264PicData);
 }
 
-void EncoderH264DX12::UploadBitstreamHeaders()
+void EncoderH264DX12::UploadBitstreamHeaders(FrameSlot& slot)
 {
-    auto prefixGeneratedHeadersByteSize = m_bitstreamHeadersBuffer.size();
+    auto prefixGeneratedHeadersByteSize = slot.headers.size();
     void* outputBitrstreamData = nullptr;
     D3D12_RANGE readRange = { 0, prefixGeneratedHeadersByteSize };
-    ThrowIfFailed(m_outputBitrstreamBuffer->Map(0, &readRange, &outputBitrstreamData));
-    memcpy(outputBitrstreamData, m_bitstreamHeadersBuffer.data(), prefixGeneratedHeadersByteSize);
-    m_outputBitrstreamBuffer->Unmap(0, nullptr);
+    ThrowIfFailed(slot.bitstreamBuffer->Map(0, &readRange, &outputBitrstreamData));
+    memcpy(outputBitrstreamData, slot.headers.data(), prefixGeneratedHeadersByteSize);
+    slot.bitstreamBuffer->Unmap(0, nullptr);
 }
 
 void EncoderH264DX12::CreateEncodeCommand()
 {
     m_encodeCommandQueue.Reset();
-    m_encodeCommandAllocator.Reset();
-    m_encodeCommandList.Reset();
     m_encoderFence.Reset();
 
     D3D12_COMMAND_QUEUE_DESC commandQueueDesc = { D3D12_COMMAND_LIST_TYPE_VIDEO_ENCODE };
@@ -613,15 +655,19 @@ void EncoderH264DX12::CreateEncodeCommand()
         &commandQueueDesc,
         IID_PPV_ARGS(&m_encodeCommandQueue)));
 
-    ThrowIfFailed(m_device->CreateCommandAllocator(
-        D3D12_COMMAND_LIST_TYPE_VIDEO_ENCODE,
-        IID_PPV_ARGS(&m_encodeCommandAllocator)));
+    for (auto& slot : m_frameSlots) {
+        ThrowIfFailed(m_device->CreateCommandAllocator(
+            D3D12_COMMAND_LIST_TYPE_VIDEO_ENCODE,
+            IID_PPV_ARGS(&slot.commandAllocator)));
 
-    ThrowIfFailed(m_device->CreateCommandList(0,
-        D3D12_COMMAND_LIST_TYPE_VIDEO_ENCODE,
-        m_encodeCommandAllocator.Get(),
-        nullptr,
-        IID_PPV_ARGS(&m_encodeCommandList)));
+        ThrowIfFailed(m_device->CreateCommandList(0,
+            D3D12_COMMAND_LIST_TYPE_VIDEO_ENCODE,
+            slot.commandAllocator.Get(),
+            nullptr,
+            IID_PPV_ARGS(&slot.commandList)));
+        // Slots are reset immediately before their first submission.
+        ThrowIfFailed(slot.commandList->Close());
+    }
 
     ThrowIfFailed(m_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&m_encoderFence)));
 }
@@ -656,33 +702,10 @@ void EncoderH264DX12::CreateOutputBufferResource()
     const D3D12_HEAP_PROPERTIES resolvedMetadataHeapProps = CD3DX12_HEAP_PROPERTIES(
         D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE, D3D12_MEMORY_POOL_L0);
 
-    m_resolvedMetadataBuffer.Reset();
-    ThrowIfFailed(m_device->CreateCommittedResource(
-        &resolvedMetadataHeapProps,
-        D3D12_HEAP_FLAG_NONE,
-        &resolvedMetadataBufferDesc,
-        D3D12_RESOURCE_STATE_COMMON,
-        nullptr,
-        IID_PPV_ARGS(&m_resolvedMetadataBuffer)));
-
-    assert(m_resolvedMetadataBuffer->GetDesc().Width == m_resolvedMetadataBufferSize);
-
-
     const CD3DX12_RESOURCE_DESC metadataBufferDesc =
         CD3DX12_RESOURCE_DESC::Buffer(m_resourceRequirements.MaxEncoderOutputMetadataBufferSize);
 
     const D3D12_HEAP_PROPERTIES metadataHeapProps = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
-
-    m_metadataOutputBuffer.Reset();
-    ThrowIfFailed(m_device->CreateCommittedResource(
-        &metadataHeapProps,
-        D3D12_HEAP_FLAG_NONE,
-        &metadataBufferDesc,
-        D3D12_RESOURCE_STATE_COMMON,
-        nullptr,
-        IID_PPV_ARGS(&m_metadataOutputBuffer)));
-
-
     const D3D12_HEAP_PROPERTIES outputBitstreamHeapProps = CD3DX12_HEAP_PROPERTIES(
         D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE, D3D12_MEMORY_POOL_L0);
 
@@ -690,23 +713,33 @@ void EncoderH264DX12::CreateOutputBufferResource()
     const UINT64 outputBitstreamBufferSize = 4 * m_resolutionDesc.Width * m_resolutionDesc.Height;
     CD3DX12_RESOURCE_DESC outputBitstreamBufferDesc = CD3DX12_RESOURCE_DESC::Buffer(outputBitstreamBufferSize);
 
-    m_outputBitrstreamBuffer.Reset();
-    ThrowIfFailed(m_device->CreateCommittedResource(
-        &outputBitstreamHeapProps,
-        D3D12_HEAP_FLAG_NONE,
-        &outputBitstreamBufferDesc,
-        D3D12_RESOURCE_STATE_COMMON,
-        nullptr,
-        IID_PPV_ARGS(&m_outputBitrstreamBuffer)));
+    for (auto& slot : m_frameSlots) {
+        ThrowIfFailed(m_device->CreateCommittedResource(
+            &resolvedMetadataHeapProps, D3D12_HEAP_FLAG_NONE,
+            &resolvedMetadataBufferDesc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+            IID_PPV_ARGS(&slot.resolvedMetadataBuffer)));
+        assert(slot.resolvedMetadataBuffer->GetDesc().Width == m_resolvedMetadataBufferSize);
+        ThrowIfFailed(m_device->CreateCommittedResource(
+            &metadataHeapProps, D3D12_HEAP_FLAG_NONE, &metadataBufferDesc,
+            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&slot.metadataOutputBuffer)));
+        ThrowIfFailed(m_device->CreateCommittedResource(
+            &outputBitstreamHeapProps, D3D12_HEAP_FLAG_NONE, &outputBitstreamBufferDesc,
+            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&slot.bitstreamBuffer)));
+    }
 }
 
 bool EncoderH264DX12::WaitForEncodedData(Microsoft::WRL::Wrappers::Event& termintateEvent,
-    std::vector<uint8_t>& encodedData)
+    std::vector<uint8_t>& encodedData, uint32_t frameSlot)
 {
-    if (m_encoderFence->GetCompletedValue() < m_encoderFenceValue)
+    if (frameSlot >= m_frameSlots.size())
+        throw std::runtime_error("invalid D3D12 encoder frame slot");
+    auto& slot = m_frameSlots[frameSlot];
+    if (!slot.submitted)
+        throw std::runtime_error("D3D12 encoder frame slot has no submitted frame");
+    if (GetCompletedFenceValue() < slot.fenceValue)
     {
         // Wait for the fence to be set from GPU.
-        ThrowIfFailed(m_encoderFence->SetEventOnCompletion(m_encoderFenceValue, m_encodeCompletedEvent.Get()));
+        ThrowIfFailed(m_encoderFence->SetEventOnCompletion(slot.fenceValue, m_encodeCompletedEvent.Get()));
         HANDLE events[] = { m_encodeCompletedEvent.Get(), termintateEvent.Get() };
         DWORD result = WaitForMultipleObjects(_countof(events), events, FALSE, INFINITE);
         if (result == WAIT_OBJECT_0)
@@ -721,8 +754,8 @@ bool EncoderH264DX12::WaitForEncodedData(Microsoft::WRL::Wrappers::Event& termin
             throw std::runtime_error("WaitForSingleObject() failed: " + GetLastError());
     }
 
-    ReadEncodedData(encodedData);
-    PrepareForNextFrame();
+    ReadEncodedData(slot, encodedData);
+    slot.submitted = false;
 
     return true;
 }

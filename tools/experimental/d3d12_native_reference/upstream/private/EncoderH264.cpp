@@ -42,15 +42,20 @@ std::string VectorNumbersToString(const std::vector<T>& numbers)
 std::unique_ptr<IEncoder> CreateH264Encoder(
     const ComPtr<ID3D12Device>& device, const EncoderConfiguration& configuration)
 {
+    std::array<std::unique_ptr<InputFrameResources>, EncoderH264::kFrameSlotCount> frameResources;
+    for (auto& resources : frameResources) {
+        resources = std::make_unique<InputFrameResources>(device, DXGI_FORMAT_NV12,
+            configuration.width, configuration.height);
+    }
     return std::make_unique<EncoderH264>(
         std::make_unique<EncoderH264DX12>(device, configuration, DXGI_FORMAT_NV12),
-        std::make_unique<InputFrameResources>(device, DXGI_FORMAT_NV12, configuration.width, configuration.height),
+        std::move(frameResources),
         configuration.keyFrameInterval, configuration.bFramesCount, configuration.maxReferenceFrameCount);
 }
 
 EncoderH264::EncoderH264(
     std::unique_ptr<EncoderH264DX12> encoder,
-    std::unique_ptr<InputFrameResources> inputFrameResources,
+    std::array<std::unique_ptr<InputFrameResources>, kFrameSlotCount> inputFrameResources,
     uint32_t keyFrameInterval,
     uint32_t bFramesCount,
     uint32_t maxReferenceFrameCount)
@@ -61,6 +66,11 @@ EncoderH264::EncoderH264(
     , m_maxReferenceFrameCount(maxReferenceFrameCount)
 {
     m_termintateEvent.Attach(CreateEvent(NULL, TRUE, FALSE, TEXT("terminateEvent")));
+}
+
+EncoderAsyncMetrics EncoderH264::GetAsyncMetrics() const
+{
+    return m_encoder->GetAsyncMetrics();
 }
 
 void EncoderH264::PushFrame(const RawFrameData& frameData)
@@ -132,6 +142,8 @@ void EncoderH264::PushFrame(const RawFrameData& frameData)
 
 bool EncoderH264::StartEncodingPushedFrame()
 {
+    if (m_inFlightFrames.size() >= kFrameSlotCount)
+        return false;
     // Returns false when need more frames to encode.
     if (!m_currentFrame.has_value())
     {
@@ -192,38 +204,48 @@ bool EncoderH264::StartEncodingPushedFrame()
     }
     LogMessage(LogLevel::E_INFO, "\n");
 
-    m_inputFrameResources->SetFrameData((*m_currentFrame).frameData);
-    m_inputFrameResources->UploadTexture();
-    m_encoder->SendFrame(inputFrame, *m_inputFrameResources.get());
+    const uint32_t slot = m_nextFrameSlot;
+    auto& frameResources = m_inputFrameResources[slot];
+    frameResources->SetFrameData(m_currentFrame->frameData);
+    frameResources->UploadTexture();
+    m_encoder->SendFrame(inputFrame, *frameResources, slot);
+
+    InFlightFrame pending{
+        .frame = *m_currentFrame,
+        .decodingOrderNumber = m_currentDecodingOrderNumber,
+        .slot = slot,
+    };
+    m_inFlightFrames.push_back(std::move(pending));
+    m_nextFrameSlot = (m_nextFrameSlot + 1) % kFrameSlotCount;
+
+    if (m_currentFrame->useAsReference)
+    {
+        m_encodedReferenceFrameOrderNumberList.push_back(m_currentFrame->frameOrderNumber);
+        if (m_encodedReferenceFrameOrderNumberList.size() > m_maxReferenceFrameCount)
+            m_encodedReferenceFrameOrderNumberList.erase(m_encodedReferenceFrameOrderNumberList.begin());
+    }
+    ++m_currentDecodingOrderNumber;
+    m_currentFrame.reset();
 
     return true;
 }
 
 bool EncoderH264::WaitForEncodedFrame(EncodedFrame& encodedFrame)
 {
-    assert(m_currentFrame.has_value());
+    if (m_inFlightFrames.empty())
+        return false;
+    const auto& pending = m_inFlightFrames.front();
 
-    if (!m_encoder->WaitForEncodedData(m_termintateEvent, encodedFrame.encodedData))
+    if (!m_encoder->WaitForEncodedData(m_termintateEvent, encodedFrame.encodedData, pending.slot))
         return false;
 
-    encodedFrame.pictureOrderCountNumber = m_currentFrame->frameOrderNumber;
-    encodedFrame.decodingOrderNumber = m_currentDecodingOrderNumber;
-    encodedFrame.isKeyFrame = m_currentFrame->frameType == D3D12_VIDEO_ENCODER_FRAME_TYPE_H264_IDR_FRAME
-        || m_currentFrame->frameType == D3D12_VIDEO_ENCODER_FRAME_TYPE_H264_I_FRAME;
+    encodedFrame.pictureOrderCountNumber = pending.frame.frameOrderNumber;
+    encodedFrame.decodingOrderNumber = pending.decodingOrderNumber;
+    encodedFrame.isKeyFrame = pending.frame.frameType == D3D12_VIDEO_ENCODER_FRAME_TYPE_H264_IDR_FRAME
+        || pending.frame.frameType == D3D12_VIDEO_ENCODER_FRAME_TYPE_H264_I_FRAME;
 
-    if (m_currentFrame->useAsReference)
-    {
-        m_encodedReferenceFrameOrderNumberList.push_back(m_currentFrame->frameOrderNumber);
-
-        // Keep only last reference frames. Although count of reference frames should be received from the DPB.
-        if (m_encodedReferenceFrameOrderNumberList.size() > m_maxReferenceFrameCount)
-            m_encodedReferenceFrameOrderNumberList.erase(m_encodedReferenceFrameOrderNumberList.begin());
-    }
-
-    ++m_currentDecodingOrderNumber;
-
-    m_inputFrameResources->ResetCommands();
-    m_currentFrame.reset();
+    m_inputFrameResources[pending.slot]->ResetCommands();
+    m_inFlightFrames.pop_front();
 
     return true;
 }

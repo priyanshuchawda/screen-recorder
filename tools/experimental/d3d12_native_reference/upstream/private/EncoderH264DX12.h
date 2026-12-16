@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+
 #include "EncoderAPI.h"
 #include "ReferenceFramesManager.h"
 #include "InputFrameResources.h"
@@ -13,6 +15,7 @@ using Microsoft::WRL::ComPtr;
 class EncoderH264DX12
 {
 public:
+    static constexpr uint32_t kFrameSlotCount = kNativeEncoderFrameSlotCount;
 
     EncoderH264DX12(const ComPtr<ID3D12Device>& device, const EncoderConfiguration& config,
         DXGI_FORMAT inputFormat);
@@ -29,19 +32,34 @@ public:
         bool useAsReference{ false };
     };
 
-    void SendFrame(const InputFrame& inputFrame, const InputFrameResources& inputFrameResources);
+    void SendFrame(const InputFrame& inputFrame, const InputFrameResources& inputFrameResources,
+        uint32_t frameSlot);
     bool WaitForEncodedData(Microsoft::WRL::Wrappers::Event& termintateEvent,
-        std::vector<uint8_t>& encodedData);
+        std::vector<uint8_t>& encodedData, uint32_t frameSlot);
+    const EncoderAsyncMetrics& GetAsyncMetrics() const noexcept { return m_asyncMetrics; }
 
 private:
     void Configure(const EncoderConfiguration& config);
     D3D12_VIDEO_ENCODER_SEQUENCE_GOP_STRUCTURE_H264 ConfigureGOPStructure(UINT gopLengthInFrames, UINT bFramesCount);
-    D3D12_VIDEO_ENCODER_OUTPUT_METADATA ReadResolvedMetadata();
-    void ReadEncodedData(std::vector<uint8_t>& encodedData);
+    struct FrameSlot
+    {
+        ComPtr<ID3D12CommandAllocator> commandAllocator;
+        ComPtr<ID3D12VideoEncodeCommandList2> commandList;
+        ComPtr<ID3D12Resource> resolvedMetadataBuffer;
+        ComPtr<ID3D12Resource> metadataOutputBuffer;
+        ComPtr<ID3D12Resource> bitstreamBuffer;
+        std::vector<uint8_t> headers;
+        UINT64 fenceValue = 0;
+        bool submitted = false;
+    };
+
+    D3D12_VIDEO_ENCODER_OUTPUT_METADATA ReadResolvedMetadata(FrameSlot& slot);
+    UINT64 GetCompletedFenceValue() const;
+    void ReadEncodedData(FrameSlot& slot, std::vector<uint8_t>& encodedData);
     uint32_t BuildCodecHeadersH264();
-    void PrepareForNextFrame();
+    void PrepareFrameSlot(FrameSlot& slot);
     void UpdateCurrentFrameInfo(InputFrame& inputFrame);
-    void UploadBitstreamHeaders();
+    void UploadBitstreamHeaders(FrameSlot& slot);
     void CreateEncodeCommand();
     void CreateOutputCommand();
     void CreateOutputBufferResource();
@@ -72,14 +90,10 @@ private:
     // Resources for encoding.
 
     ComPtr<ID3D12CommandQueue> m_encodeCommandQueue;
-    ComPtr<ID3D12CommandAllocator> m_encodeCommandAllocator;
-    ComPtr<ID3D12VideoEncodeCommandList2> m_encodeCommandList;
+    std::array<FrameSlot, kFrameSlotCount> m_frameSlots;
     ComPtr<ID3D12Fence> m_encoderFence;
-    UINT64 m_encoderFenceValue = 1;
-
-    ComPtr<ID3D12Resource> m_resolvedMetadataBuffer;
-    ComPtr<ID3D12Resource> m_metadataOutputBuffer;
-    ComPtr<ID3D12Resource> m_outputBitrstreamBuffer;
+    UINT64 m_nextEncoderFenceValue = 1;
+    EncoderAsyncMetrics m_asyncMetrics;
 
 
 
