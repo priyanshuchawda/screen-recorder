@@ -1,4 +1,5 @@
 #include "streaming/transcription_job.h"
+#include "streaming/overlapped_io.h"
 
 #include <algorithm>
 #include <array>
@@ -354,14 +355,15 @@ void TranscriptionJob::run(std::filesystem::path audio_path, Status status) {
     UniqueHandle write_pipe(CreateFileW(pipe_name.c_str(), GENERIC_WRITE, 0, &security,
         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
     if (!write_pipe) {
-        if (connect_pending) CancelIoEx(read_pipe.get(), &connect_overlapped);
+        if (connect_pending)
+            (void)detail::cancel_and_reap(read_pipe.get(), connect_overlapped);
         report(L"Transcription failed: could not open worker event pipe.");
         outcome_.store(Outcome::Failed, std::memory_order_release);
         running_.store(false, std::memory_order_release);
         return;
     }
     if (connect_pending && WaitForSingleObject(connect_event.get(), 5000) != WAIT_OBJECT_0) {
-        CancelIoEx(read_pipe.get(), &connect_overlapped);
+        (void)detail::cancel_and_reap(read_pipe.get(), connect_overlapped);
         report(L"Transcription failed: worker event pipe connection timed out.");
         outcome_.store(Outcome::Failed, std::memory_order_release);
         running_.store(false, std::memory_order_release);
@@ -525,16 +527,15 @@ void TranscriptionJob::run(std::filesystem::path audio_path, Status status) {
         HANDLE waits[]{read_event.get(), process.get()};
         DWORD timeout = INFINITE;
         if (!model_loaded) {
-            constexpr auto kWorkerStartupTimeout = std::chrono::minutes(15);
             const auto elapsed = std::chrono::steady_clock::now() - worker_started;
-            if (elapsed >= kWorkerStartupTimeout) {
-                CancelIoEx(read_pipe.get(), &read_overlapped);
+            if (elapsed >= worker_startup_timeout_) {
+                (void)detail::cancel_and_reap(read_pipe.get(), read_overlapped);
                 TerminateJobObject(job.get(), 124);
                 pipe_failed = true;
                 break;
             }
             timeout = static_cast<DWORD>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                kWorkerStartupTimeout - elapsed).count());
+                worker_startup_timeout_ - elapsed).count());
         } else if (process_exited) {
             timeout = pipe_drain_deadline;
         }
@@ -553,7 +554,7 @@ void TranscriptionJob::run(std::filesystem::path audio_path, Status status) {
             pipe_drain_deadline = 2000;
             const DWORD drained = WaitForSingleObject(read_event.get(), pipe_drain_deadline);
             if (drained != WAIT_OBJECT_0) {
-                CancelIoEx(read_pipe.get(), &read_overlapped);
+                (void)detail::cancel_and_reap(read_pipe.get(), read_overlapped);
                 break;
             }
             if (!GetOverlappedResult(read_pipe.get(), &read_overlapped, &count, FALSE)) {
@@ -565,12 +566,12 @@ void TranscriptionJob::run(std::filesystem::path audio_path, Status status) {
             if (count == 0) break;
             consume_bytes(buffer.data(), count);
         } else if (wait_result == WAIT_TIMEOUT) {
-            CancelIoEx(read_pipe.get(), &read_overlapped);
+            (void)detail::cancel_and_reap(read_pipe.get(), read_overlapped);
             TerminateJobObject(job.get(), 124);
             pipe_failed = true;
             break;
         } else {
-            CancelIoEx(read_pipe.get(), &read_overlapped);
+            (void)detail::cancel_and_reap(read_pipe.get(), read_overlapped);
             pipe_failed = true;
             break;
         }

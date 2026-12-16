@@ -18,8 +18,15 @@ list(FILTER UNIT_TEST_SRC EXCLUDE REGEX ".*/test_ffmpeg_flv_sink\\.cpp$")
 list(FILTER UNIT_TEST_SRC EXCLUDE REGEX ".*/test_mf_aac_encoder\\.cpp$")
 list(FILTER UNIT_TEST_SRC EXCLUDE REGEX ".*/test_mf_h264_packetizer\\.cpp$")
 
+# A tiny child-process stand-in exercises the real TranscriptionJob pipe,
+# startup deadline, and Job Object cancellation paths without Python or a model.
+add_executable(asr_worker_stub manual/asr_worker_stub.cpp)
+set_target_properties(asr_worker_stub PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>")
+
 if(UNIT_TEST_SRC)
     add_executable(unit_tests ${UNIT_TEST_SRC})
+    add_dependencies(unit_tests asr_worker_stub)
     target_include_directories(unit_tests PRIVATE ${CMAKE_SOURCE_DIR}/src)
     target_link_libraries(unit_tests PRIVATE
         GTest::gtest_main

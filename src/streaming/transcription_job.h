@@ -21,7 +21,9 @@ public:
     ~TranscriptionJob();
     TranscriptionJob(const TranscriptionJob&) = delete;
     TranscriptionJob& operator=(const TranscriptionJob&) = delete;
-    TranscriptionJob() = default;
+    explicit TranscriptionJob(
+        std::chrono::milliseconds worker_startup_timeout = std::chrono::minutes(15)) noexcept
+        : worker_startup_timeout_(worker_startup_timeout) {}
 
     bool start(const std::filesystem::path& audio_path, Status status);
     bool retry_last(Status status);
@@ -44,6 +46,7 @@ private:
     std::atomic<bool> cancel_requested_{false};
     std::atomic<Outcome> outcome_{Outcome::NotStarted};
     std::filesystem::path last_audio_path_;
+    const std::chrono::milliseconds worker_startup_timeout_;
 };
 
 } // namespace sr
