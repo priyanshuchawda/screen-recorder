@@ -8,6 +8,8 @@ Date: 2026-12-16
 
 The follow-up implementation shares the recorder's initialized D3D11 device, immediate context, and `IMFDXGIDeviceManager` with the camera Source Reader when all three are available. The same-device setup already enables D3D11 multithread protection in `EncoderProbe`. If these resources are unavailable, the camera retains its private-device fallback. Source Reader samples are inspected buffer-by-buffer for `IMFDXGIBuffer` before `ConvertToContiguousBuffer`; the code reports sample memory type, DXGI format, dimensions, device match, and GPU readback status per camera generation or representation change. For same-device BGRA8 surfaces, the existing CPU/GDI preview receives pixels through a cached staging texture. Other formats and system-memory samples use the existing CPU buffer fallback.
 
+The format selector now logs each Media Foundation native camera media type (subtype GUID, dimensions, and frame rate), the selected native type, and the RGB32 output type requested from the Source Reader. This makes the runtime choice inspectable without relying on DirectShow-only capability probes.
+
 The first delivered RGB32 sample is identified as DXGI-backed or system-memory-backed in the application log. A D3D manager request is not treated as proof that a hardware MFT was selected.
 
 The overlay still copies RGB32 pixels to CPU memory and paints with GDI. The staging copy still synchronizes before CPU access. This change does not provide zero-copy camera composition into the recorder's NV12 encoder surfaces, and no performance improvement is claimed. A GPU-backed output sample must be observed and its preview/recording path measured before claiming a camera acceleration benefit.
@@ -28,6 +30,7 @@ The overlay still copies RGB32 pixels to CPU memory and paints with GDI. The sta
 - FFmpeg-disabled Debug: 564/564 tests passed (52.81 s).
 - FFmpeg-disabled Release: 564/564 tests passed (49.57 s).
 - Full CTest output is committed alongside this report as `ctest-ffmpeg-{enabled,disabled}-{debug,release}.log`.
+- After adding the Media Foundation native-type diagnostics, all four application targets rebuilt successfully and the camera-focused CTest filter passed 15/15 in each configuration. Outputs are `camera-ffmpeg-{enabled,disabled}-{debug,release}.log`.
 
 The Source Reader shared-device path was compiled but not exercised through the ScreenRecorder camera UI in this run. Actual MFT selection, DXGI-backed sample delivery, camera GPU utilization, CPU reduction, and screen+camera+audio synchronization remain unverified.
 
@@ -49,7 +52,7 @@ ffmpeg -hide_banner -f dshow -video_size 640x480 -framerate 30 -pixel_format yuy
   -i video="Integrated Webcam" -t 5 -an -f null NUL
 ```
 
-The four CTest runs used `ctest --test-dir <build-dir> -C <Debug|Release> --output-on-failure --parallel 1` in `build_ffmpeg_aac` and `build_ffmpeg_disabled`. Test logs are in the local `%TEMP%` directory and are not committed.
+The full CTest runs used `ctest --test-dir <build-dir> -C <Debug|Release> --output-on-failure --parallel 1` in `build_ffmpeg_aac` and `build_ffmpeg_disabled`. The four logs and the subsequent camera-focused logs are included beside this report.
 
 ## References
 

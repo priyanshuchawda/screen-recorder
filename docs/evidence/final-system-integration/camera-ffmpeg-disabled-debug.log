@@ -1,0 +1,35 @@
+Test project C:/Users/Admin/Videos/Recordings/screen-recorder/build_ffmpeg_disabled
+      Start 319: CameraOverlayRuntime.CaptureRequiresVisibleOverlayAndEnabledCamera
+ 1/15 Test #319: CameraOverlayRuntime.CaptureRequiresVisibleOverlayAndEnabledCamera ........   Passed    0.02 sec
+      Start 320: CameraOverlayRuntime.StaleGenerationCannotPublishAfterToggleOrRestart
+ 2/15 Test #320: CameraOverlayRuntime.StaleGenerationCannotPublishAfterToggleOrRestart .....   Passed    0.02 sec
+      Start 321: CameraOverlaySizing.AllowsCompactFreeResizeAtDpiScales
+ 3/15 Test #321: CameraOverlaySizing.AllowsCompactFreeResizeAtDpiScales ....................   Passed    0.02 sec
+      Start 322: CameraOverlaySizing.AllEightBordersAndCornersAreResizeHandles
+ 4/15 Test #322: CameraOverlaySizing.AllEightBordersAndCornersAreResizeHandles .............   Passed    0.02 sec
+      Start 323: CameraOverlayLifecycle.StartDuringWorkerExitIsReconciled
+ 5/15 Test #323: CameraOverlayLifecycle.StartDuringWorkerExitIsReconciled ..................   Passed    0.02 sec
+      Start 324: CameraOverlayLifecycle.StaleFailureCannotDisableNewGeneration
+ 6/15 Test #324: CameraOverlayLifecycle.StaleFailureCannotDisableNewGeneration .............   Passed    0.03 sec
+      Start 325: CameraOverlayLifecycle.ShutdownRejectsRestartAndFailurePublication
+ 7/15 Test #325: CameraOverlayLifecycle.ShutdownRejectsRestartAndFailurePublication ........   Passed    0.03 sec
+      Start 326: CameraOverlayLifecycle.OffRemainsStoppingUntilWorkerReleasesDevice
+ 8/15 Test #326: CameraOverlayLifecycle.OffRemainsStoppingUntilWorkerReleasesDevice ........   Passed    0.03 sec
+      Start 327: CameraOverlayLifecycle.ShutdownCompletesOnlyAfterWorkerAndDeviceRelease
+ 9/15 Test #327: CameraOverlayLifecycle.ShutdownCompletesOnlyAfterWorkerAndDeviceRelease ...   Passed    0.03 sec
+      Start 328: CameraCaptureWaitEvents.StopSignalWakesTheWorkerWithoutAComCall
+10/15 Test #328: CameraCaptureWaitEvents.StopSignalWakesTheWorkerWithoutAComCall ...........   Passed    0.02 sec
+      Start 329: CameraCaptureWaitEvents.ReadCompletionIsNotFlushCompletion
+11/15 Test #329: CameraCaptureWaitEvents.ReadCompletionIsNotFlushCompletion ................   Passed    0.07 sec
+      Start 330: CameraOverlayUiState.MinimizeRestorePreservesCameraPreference
+12/15 Test #330: CameraOverlayUiState.MinimizeRestorePreservesCameraPreference .............   Passed    0.02 sec
+      Start 331: CameraOverlayUiState.ControlsRevealForPointerOrKeyboardFocusOnly
+13/15 Test #331: CameraOverlayUiState.ControlsRevealForPointerOrKeyboardFocusOnly ..........   Passed    0.02 sec
+      Start 501: UiThemeTest.CameraOverlayControlsAreAccessibleAndDoNotOverlap
+14/15 Test #501: UiThemeTest.CameraOverlayControlsAreAccessibleAndDoNotOverlap .............   Passed    0.02 sec
+      Start 502: UiThemeTest.CameraOverlayHeaderHasNoVisibleTitleAndUsesIconTargets
+15/15 Test #502: UiThemeTest.CameraOverlayHeaderHasNoVisibleTitleAndUsesIconTargets ........   Passed    0.02 sec
+
+100% tests passed out of 15
+
+Total Test time (real) =   0.47 sec

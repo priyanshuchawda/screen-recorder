@@ -174,6 +174,15 @@ bool choose_camera_format(IMFSourceReader* reader,
             fps_den = 1;
         }
 
+        GUID subtype = GUID_NULL;
+        native_type->GetGUID(MF_MT_SUBTYPE, &subtype);
+        wchar_t subtype_text[64]{};
+        if (StringFromGUID2(subtype, subtype_text, _countof(subtype_text)) == 0) {
+            wcscpy_s(subtype_text, L"unknown");
+        }
+        SR_LOG_INFO(L"CameraOverlay: native_media_type index=%u subtype=%s size=%ux%u fps=%u/%u",
+                    i, subtype_text, w, h, fps_num, fps_den);
+
         LONGLONG score = score_format(w, h, fps_num, fps_den, on_battery, high_quality);
         if (score > best.score) {
             best.native_type = native_type;
@@ -193,6 +202,17 @@ bool choose_camera_format(IMFSourceReader* reader,
     chosen_h = best.height;
     chosen_fps_num = best.fps_num;
     chosen_fps_den = best.fps_den;
+
+    GUID selected_subtype = GUID_NULL;
+    best.native_type->GetGUID(MF_MT_SUBTYPE, &selected_subtype);
+    wchar_t selected_subtype_text[64]{};
+    if (StringFromGUID2(selected_subtype, selected_subtype_text,
+                        _countof(selected_subtype_text)) == 0) {
+        wcscpy_s(selected_subtype_text, L"unknown");
+    }
+    SR_LOG_INFO(L"CameraOverlay: selected_native_media_type subtype=%s size=%ux%u fps=%u/%u score=%lld",
+                selected_subtype_text, chosen_w, chosen_h,
+                chosen_fps_num, chosen_fps_den, best.score);
 
     ComPtr<IMFMediaType> rgb_type;
     HRESULT hr = MFCreateMediaType(&rgb_type);
