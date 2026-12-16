@@ -26,6 +26,8 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <deque>
+#include <iterator>
 
 namespace wgc  = winrt::Windows::Graphics::Capture;
 namespace wdx  = winrt::Windows::Graphics::DirectX;
@@ -38,6 +40,10 @@ namespace sr {
 // PIMPL implementation struct: holds all WinRT/D3D objects
 // ---------------------------------------------------------------------------
 struct CaptureEngineImpl {
+    struct PendingCameraLease {
+        ComPtr<ID3D11Query> completion;
+        ComPtr<IMFMediaBuffer> sample_lease;
+    };
     // D3D objects (borrowed — not owned)
     ID3D11Device*        d3d_device  = nullptr;
     ID3D11DeviceContext* d3d_context = nullptr;
@@ -58,6 +64,16 @@ struct CaptureEngineImpl {
     winrt::com_ptr<ID3D11VideoProcessor>           vp;
     ComPtr<ID3D11DeviceContext4> producer_context4;
     ComPtr<ID3D11Fence> producer_fence;
+    std::shared_ptr<CameraFrameMailbox> camera_frame_mailbox;
+    winrt::com_ptr<ID3D11Texture2D> cached_camera_tex;
+    winrt::com_ptr<ID3D11VideoProcessorInputView> cached_camera_view;
+    UINT max_input_streams = 1;
+    UINT max_stream_states = 1;
+    UINT camera_bgrx_support = 0;
+    bool camera_composition_logged = false;
+    bool camera_input_state_logged = false;
+    std::deque<PendingCameraLease> pending_camera_leases;
+    static constexpr size_t kMaxPendingCameraLeases = 8;
     uint64_t producer_fence_value = 0;
     // Independent surfaces keep WGC from overwriting frames queued for or
     // still being consumed by the asynchronous hardware encoder.
@@ -100,6 +116,61 @@ struct CaptureEngineImpl {
     bool previous_cursor_info_valid = false;
     CURSORINFO previous_cursor_info{};
     int64_t last_converted_capture_pts_100ns = -1;
+
+    void reap_completed_camera_leases() {
+        while (!pending_camera_leases.empty()) {
+            BOOL complete = FALSE;
+            const HRESULT poll_hr = d3d_context->GetData(
+                pending_camera_leases.front().completion.Get(), &complete,
+                sizeof(complete), D3D11_ASYNC_GETDATA_DONOTFLUSH);
+            if (poll_hr == S_FALSE || (SUCCEEDED(poll_hr) && !complete)) break;
+            if (FAILED(poll_hr)) {
+                if (poll_hr == DXGI_ERROR_DEVICE_REMOVED ||
+                    poll_hr == DXGI_ERROR_DEVICE_RESET) {
+                    pending_camera_leases.clear();
+                    signal_device_lost();
+                }
+                break;
+            }
+            pending_camera_leases.pop_front();
+        }
+    }
+
+    void drain_camera_leases_for_shutdown() {
+        if (pending_camera_leases.empty() || !d3d_context) return;
+        d3d_context->Flush();
+        const auto deadline = std::chrono::steady_clock::now() +
+            std::chrono::seconds(2);
+        while (!pending_camera_leases.empty() &&
+               std::chrono::steady_clock::now() < deadline) {
+            reap_completed_camera_leases();
+            if (pending_camera_leases.empty()) return;
+            ComPtr<ID3D11Device> device;
+            d3d_context->GetDevice(&device);
+            if (!device || FAILED(device->GetDeviceRemovedReason())) {
+                pending_camera_leases.clear();
+                return;
+            }
+            Sleep(1);
+        }
+        if (!pending_camera_leases.empty()) {
+            const size_t retained = pending_camera_leases.size();
+            // Keep decoder sample leases alive for the process lifetime rather
+            // than release a surface the GPU may still be reading. This path is
+            // only reached after a two-second GPU drain timeout.
+            static auto* quarantine_mutex = new std::mutex();
+            static auto* quarantine = new std::vector<PendingCameraLease>();
+            {
+                std::lock_guard<std::mutex> lock(*quarantine_mutex);
+                quarantine->insert(quarantine->end(),
+                    std::make_move_iterator(pending_camera_leases.begin()),
+                    std::make_move_iterator(pending_camera_leases.end()));
+            }
+            pending_camera_leases.clear();
+            SR_LOG_ERROR(L"event=camera_gpu_lease_shutdown_drain_timeout retained_leases=%zu timeout_ms=2000",
+                         retained);
+        }
+    }
 
     void apply_min_update_interval(uint32_t fps) {
         if (!session) return;
@@ -212,6 +283,8 @@ struct CaptureEngineImpl {
         for (auto& slot : nv12_slots) slot = std::make_shared<TextureSurfaceSlot>(surface_pool_telemetry);
         for (auto& tex  : cached_in_tex)  { tex  = nullptr; }
         for (auto& view : cached_in_view) { view = nullptr; }
+        cached_camera_tex = nullptr;
+        cached_camera_view = nullptr;
         write_idx_ = 0;
         next_in_cache_slot_ = 0;
         vp.put();          vp          = nullptr;
@@ -255,8 +328,12 @@ struct CaptureEngineImpl {
 
         D3D11_VIDEO_PROCESSOR_CAPS processor_caps{};
         const HRESULT caps_hr = vp_enum->GetVideoProcessorCaps(&processor_caps);
+        max_input_streams = SUCCEEDED(caps_hr) ? processor_caps.MaxInputStreams : 1;
+        max_stream_states = SUCCEEDED(caps_hr) ? processor_caps.MaxStreamStates : 1;
         UINT bgra_support = 0;
         UINT nv12_support = 0;
+        (void)vp_enum->CheckVideoProcessorFormat(
+            DXGI_FORMAT_B8G8R8X8_UNORM, &camera_bgrx_support);
         const HRESULT bgra_hr = vp_enum->CheckVideoProcessorFormat(
             DXGI_FORMAT_B8G8R8A8_UNORM, &bgra_support);
         const HRESULT nv12_hr = vp_enum->CheckVideoProcessorFormat(
@@ -368,6 +445,10 @@ struct CaptureEngineImpl {
 
     bool convert_bgra_to_nv12(ID3D11Texture2D* bgra_tex, uint32_t& out_idx,
                               std::shared_ptr<TextureSurfaceLease>& out_lease) {
+        // The camera Source Reader may recycle a DXGI surface as soon as its
+        // sample lease is released. Keep that lease until the video processor
+        // signals that its queued read of the camera texture has completed.
+        reap_completed_camera_leases();
         auto in_view = get_or_create_input_view(bgra_tex);
         if (!in_view) return false;
 
@@ -388,12 +469,121 @@ struct CaptureEngineImpl {
             return false;
         }
 
-        D3D11_VIDEO_PROCESSOR_STREAM stream{};
-        stream.Enable        = TRUE;
-        stream.pInputSurface = in_view.get();
+        D3D11_VIDEO_PROCESSOR_STREAM streams[2]{};
+        streams[0].Enable = TRUE;
+        streams[0].pInputSurface = in_view.get();
+        UINT stream_count = 1;
+        const auto camera = camera_frame_mailbox ? camera_frame_mailbox->snapshot()
+                                                 : CameraFrameMailbox::Snapshot{};
+        ComPtr<ID3D11Query> camera_completion;
+        const bool camera_lease_capacity_available =
+            pending_camera_leases.size() < kMaxPendingCameraLeases;
+        if (camera_lease_capacity_available && max_input_streams >= 2 &&
+            max_stream_states >= 2 && camera.texture && camera.sample_lease &&
+            camera.texture.Get() != bgra_tex &&
+            camera.width > 0 && camera.height > 0) {
+            D3D11_TEXTURE2D_DESC camera_desc{};
+            camera.texture->GetDesc(&camera_desc);
+            ComPtr<ID3D11Device> camera_device;
+            camera.texture->GetDevice(&camera_device);
+            ComPtr<ID3D11Device> recorder_device;
+            d3d_device->QueryInterface(IID_PPV_ARGS(&recorder_device));
+            const bool camera_format_supported =
+                camera.format == DXGI_FORMAT_B8G8R8A8_UNORM ||
+                (camera.format == DXGI_FORMAT_B8G8R8X8_UNORM &&
+                 (camera_bgrx_support & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT) != 0);
+            if (camera_device.Get() == recorder_device.Get() &&
+                camera_desc.Format == camera.format && camera_format_supported &&
+                camera_desc.SampleDesc.Count == 1) {
+                if (!cached_camera_view || cached_camera_tex.get() != camera.texture.Get()) {
+                    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC camera_ivd{};
+                    camera_ivd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+                    camera_ivd.Texture2D.MipSlice = camera_desc.MipLevels
+                        ? camera.subresource % camera_desc.MipLevels : 0;
+                    camera_ivd.Texture2D.ArraySlice = camera_desc.MipLevels
+                        ? camera.subresource / camera_desc.MipLevels : 0;
+                    cached_camera_view = nullptr;
+                    cached_camera_tex = nullptr;
+                    const HRESULT view_hr = video_device->CreateVideoProcessorInputView(
+                        camera.texture.Get(), vp_enum.get(), &camera_ivd,
+                        cached_camera_view.put());
+                    if (SUCCEEDED(view_hr)) {
+                        cached_camera_tex.copy_from(camera.texture.Get());
+                    } else if (!camera_input_state_logged) {
+                        SR_LOG_WARN(L"event=camera_gpu_composition active=0 reason=create_input_view_failed hr=0x%08X texture_format=0x%08X size=%ux%u subresource=%u max_input_streams=%u max_stream_states=%u",
+                            static_cast<unsigned>(view_hr),
+                            static_cast<unsigned>(camera_desc.Format),
+                            camera_desc.Width, camera_desc.Height, camera.subresource,
+                            max_input_streams, max_stream_states);
+                        camera_input_state_logged = true;
+                    }
+                }
+                if (cached_camera_view) {
+                    D3D11_QUERY_DESC completion_desc{};
+                    completion_desc.Query = D3D11_QUERY_EVENT;
+                    const HRESULT query_hr = d3d_device->CreateQuery(
+                        &completion_desc, &camera_completion);
+                    if (FAILED(query_hr)) {
+                        camera_completion.Reset();
+                        if (!camera_input_state_logged) {
+                            SR_LOG_WARN(L"event=camera_gpu_composition active=0 reason=completion_query_create_failed hr=0x%08X",
+                                static_cast<unsigned>(query_hr));
+                            camera_input_state_logged = true;
+                        }
+                    }
+                    if (!camera_completion) {
+                        // Keep the floating preview in the desktop capture
+                        // rather than sampling a decoder surface without a
+                        // completion-tracked lease.
+                        cached_camera_view = nullptr;
+                        cached_camera_tex = nullptr;
+                    }
+                }
+                if (cached_camera_view && camera_completion) {
+                    auto& overlay = streams[1];
+                    overlay.Enable = TRUE;
+                    overlay.pInputSurface = cached_camera_view.get();
+                    RECT source{ 0, 0, static_cast<LONG>(camera.width),
+                                 static_cast<LONG>(camera.height) };
+                    RECT destination{
+                        static_cast<LONG>(out_width_ * 0.72f),
+                        static_cast<LONG>(out_height_ * 0.70f),
+                        static_cast<LONG>(out_width_ * 0.96f),
+                        static_cast<LONG>(out_height_ * 0.96f) };
+                    video_context->VideoProcessorSetStreamSourceRect(vp.get(), 1, TRUE, &source);
+                    video_context->VideoProcessorSetStreamDestRect(vp.get(), 1, TRUE, &destination);
+                    stream_count = 2;
+                }
+            }
+        }
+
+        if (camera_frame_mailbox) {
+            const bool active = stream_count == 2;
+            const auto current = camera_frame_mailbox->snapshot();
+            if (!current.gpu_composition_active && !active && current.texture &&
+                !camera_input_state_logged) {
+                SR_LOG_INFO(L"event=camera_gpu_composition active=0 reason=no_usable_secondary_stream format=0x%08X size=%ux%u max_input_streams=%u max_stream_states=%u",
+                    static_cast<unsigned>(DXGI_FORMAT_B8G8R8A8_UNORM),
+                    current.width, current.height, max_input_streams, max_stream_states);
+                camera_input_state_logged = true;
+            }
+        }
 
         HRESULT hr = video_context->VideoProcessorBlt(
-            vp.get(), out_view.get(), 0, 1, &stream);
+            vp.get(), out_view.get(), 0, stream_count, streams);
+        if (FAILED(hr) && stream_count == 2) {
+            SR_LOG_WARN(L"event=camera_gpu_composition active=0 reason=video_processor_blt_failed hr=0x%08X; retrying screen-only conversion",
+                        static_cast<unsigned>(hr));
+            if (camera_frame_mailbox) camera_frame_mailbox->set_gpu_composition_active(false);
+            streams[1] = {};
+            stream_count = 1;
+            hr = video_context->VideoProcessorBlt(vp.get(), out_view.get(), 0,
+                                                   stream_count, streams);
+        } else if (SUCCEEDED(hr) && camera_frame_mailbox) {
+            camera_frame_mailbox->set_gpu_composition_active(stream_count == 2);
+        } else if (camera_frame_mailbox && camera_frame_mailbox->snapshot().texture) {
+            camera_frame_mailbox->set_gpu_composition_active(false);
+        }
         if (FAILED(hr)) {
             // T039: device-lost detection on VideoProcessorBlt
             if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
@@ -404,6 +594,21 @@ struct CaptureEngineImpl {
             }
             nv12_slots[out_idx]->release();
             return false;
+        }
+        if (stream_count == 2 && camera_completion && camera.sample_lease) {
+            d3d_context->End(camera_completion.Get());
+            pending_camera_leases.push_back(
+                PendingCameraLease{ std::move(camera_completion), camera.sample_lease });
+            if (!camera_composition_logged) {
+                SR_LOG_INFO(L"event=camera_gpu_composition active=1 source=shared_dxgi_texture texture_format=0x%08X source_width=%u source_height=%u subresource=%u vp_stream=1 output_rect=%ld,%ld,%ld,%ld lease_tracking=event_query",
+                    static_cast<unsigned>(camera.format), camera.width,
+                    camera.height, camera.subresource,
+                    static_cast<LONG>(out_width_ * 0.72f),
+                    static_cast<LONG>(out_height_ * 0.70f),
+                    static_cast<LONG>(out_width_ * 0.96f),
+                    static_cast<LONG>(out_height_ * 0.96f));
+                camera_composition_logged = true;
+            }
         }
         out_lease = make_texture_surface_lease(nv12_slots[out_idx]);
         if (!out_lease) return false;
@@ -784,6 +989,15 @@ bool CaptureEngine::initialize_impl(ID3D11Device* device,
     }
     impl_->d3d_device  = device;
     impl_->d3d_context = context;
+    impl_->camera_frame_mailbox = camera_frame_mailbox_;
+    if (camera_frame_mailbox_) {
+        const auto camera = camera_frame_mailbox_->snapshot();
+        SR_LOG_INFO(L"event=camera_mailbox_at_capture_start texture_available=%u texture_format=0x%08X size=%ux%u subresource=%u sequence=%llu source_buffer_lease=%u",
+            camera.texture ? 1u : 0u, static_cast<unsigned>(camera.format),
+            camera.width, camera.height, camera.subresource,
+            static_cast<unsigned long long>(camera.sequence),
+            camera.sample_lease ? 1u : 0u);
+    }
     impl_->shareable_nv12_surfaces_for_experiment = shareable_nv12_surfaces_for_experiment;
     impl_->queue       = queue;
     impl_->parent      = this;
@@ -886,6 +1100,11 @@ bool CaptureEngine::initialize_impl(ID3D11Device* device,
     return true;
 }
 
+void CaptureEngine::set_camera_frame_mailbox(std::shared_ptr<CameraFrameMailbox> mailbox) {
+    camera_frame_mailbox_ = std::move(mailbox);
+    if (impl_) impl_->camera_frame_mailbox = camera_frame_mailbox_;
+}
+
 bool CaptureEngine::configure_experimental_d3d12_producer_fence(ID3D11Fence* fence) {
     if (!impl_ || running_.load(std::memory_order_acquire) ||
         !impl_->shareable_nv12_surfaces_for_experiment || !fence) return false;
@@ -973,6 +1192,8 @@ void CaptureEngine::stop() {
     } catch (...) {
         SR_LOG_ERROR(L"WGC stop: capture session close failed with unknown exception");
     }
+
+    impl_->drain_camera_leases_for_shutdown();
 
     SR_LOG_INFO(L"WGC stop: releasing capture resources");
     if (impl_->surface_pool_telemetry) {

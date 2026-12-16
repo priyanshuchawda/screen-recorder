@@ -1,0 +1,26 @@
+Date: 2026-12-16
+Configuration: Release
+FFmpeg streaming: OFF
+
+Build:
+  cmake --build build --config Release --target ScreenRecorder unit_tests -j 6
+  Result: passed; ScreenRecorder.exe and unit_tests.exe linked.
+
+Full local unit test run:
+  build/tests/Release/unit_tests.exe --gtest_color=no
+  [==========] 536 tests from 94 test suites ran.
+  [  PASSED  ] 536 tests.
+
+Focused camera lifecycle run:
+  build/tests/Release/unit_tests.exe --gtest_filter=CameraOverlayRuntime.* --gtest_color=no
+  [==========] 3 tests from 1 test suite ran.
+  [  PASSED  ] 3 tests.
+
+Runtime media validation for the two successful cases:
+  ffprobe -v error -count_frames -show_entries stream=codec_name,width,height,r_frame_rate,nb_read_frames,duration -of json <recording.mp4>
+  ffmpeg -v error -i <recording.mp4> -f null -
+  Result: both files fully decoded; see camera-gpu-composition-2026-12-16.json.
+
+One subsequent runtime attempt ended incomplete and is recorded separately in the JSON and Markdown evidence. It is not counted as a successful run.
+
+Build output included existing C4324 alignment-padding warnings. No new compilation or link errors occurred.

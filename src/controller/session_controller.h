@@ -95,6 +95,10 @@ public:
     }
     void cancel_transcription() noexcept { transcription_job_.cancel(); }
     bool transcription_running() const noexcept { return transcription_job_.is_running(); }
+    void set_camera_frame_mailbox(std::shared_ptr<CameraFrameMailbox> mailbox) {
+        camera_frame_mailbox_ = std::move(mailbox);
+        if (capture_) capture_->set_camera_frame_mailbox(camera_frame_mailbox_);
+    }
     ID3D11Device* shared_d3d_device() const noexcept { return probe_.d3d_device.Get(); }
     ID3D11DeviceContext* shared_d3d_context() const noexcept { return probe_.d3d_context.Get(); }
     IMFDXGIDeviceManager* shared_dxgi_device_manager() const noexcept {
@@ -262,6 +266,7 @@ private:
 
     // Engines
     std::unique_ptr<CaptureEngine> capture_;
+    std::shared_ptr<CameraFrameMailbox> camera_frame_mailbox_;
     std::unique_ptr<AudioEngine>   audio_;           // microphone
     std::unique_ptr<AudioEngine>   loopback_audio_;  // system/desktop audio
     std::unique_ptr<VideoEncoder>  encoder_;

@@ -89,6 +89,8 @@ static sr::AppSettings       g_settings;
 static sr::StorageManager    g_storage;
 static sr::SessionController g_controller;
 static sr::CameraOverlay     g_camera_overlay;
+static std::shared_ptr<sr::CameraFrameMailbox> g_camera_frame_mailbox =
+    std::make_shared<sr::CameraFrameMailbox>();
 static sr::StopFlow          g_stop_flow;
 static std::thread           g_stop_thread;
 static std::thread           g_startup_thread;
@@ -1122,6 +1124,8 @@ static void CompleteCloudStartup(HWND hwnd)
     g_startup_close_pending = false;
 
     if (started) {
+        g_camera_overlay.set_recording_composition_enabled(
+            g_camera_overlay.camera_enabled());
         RemoveTooltipFor(g_lbl_status);
         RemoveTooltipFor(g_lbl_path);
         g_saved_warning_message.clear();
@@ -1538,6 +1542,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     }
     case WM_SR_STOP_COMPLETE: {
         JoinStopThreadIfFinished();
+        g_camera_overlay.set_recording_composition_enabled(false);
         const bool exit_after_stop = g_stop_flow.complete_stop();
         const auto outcome = g_controller.last_recording_outcome();
         if (g_saved_warning_message.empty()) {
@@ -1735,6 +1740,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                             L"Screen Recorder", MB_ICONERROR | MB_OK);
             }
             if (local_started) {
+                g_camera_overlay.set_recording_composition_enabled(
+                    g_camera_overlay.camera_enabled());
                 g_transcription_status.clear();
                 RemoveTooltipFor(g_lbl_status);
                 RemoveTooltipFor(g_lbl_path);
@@ -2069,6 +2076,8 @@ int WINAPI wWinMain(
             g_controller.shared_dxgi_device_manager())) {
         SR_LOG_WARN(L"CameraOverlay: shared recorder D3D11 resources were unavailable; camera may create a private device");
     }
+    g_camera_overlay.set_camera_frame_mailbox(g_camera_frame_mailbox);
+    g_controller.set_camera_frame_mailbox(g_camera_frame_mailbox);
     g_controller.set_automatic_transcription_enabled(
         g_settings.automatic_transcription_enabled);
 #if !defined(SR_LOCAL_DESKTOP_UI_SMOKE)

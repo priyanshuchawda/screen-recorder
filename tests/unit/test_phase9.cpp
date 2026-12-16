@@ -696,6 +696,13 @@ TEST(CameraOverlayRuntime, CaptureRequiresVisibleOverlayAndEnabledCamera) {
     EXPECT_FALSE(sr::CameraOverlay::should_capture(false, false));
 }
 
+TEST(CameraOverlayRuntime, HiddenPreviewCanKeepCameraCaptureForRecording) {
+    EXPECT_TRUE(sr::CameraOverlay::should_capture(false, true, true));
+    EXPECT_FALSE(sr::CameraOverlay::should_capture(false, false, true));
+    EXPECT_FALSE(sr::CameraOverlay::should_capture(false, true, false));
+    EXPECT_TRUE(sr::CameraOverlay::should_capture(true, true, false));
+}
+
 TEST(CameraOverlaySizing, AllowsCompactFreeResizeAtDpiScales) {
     EXPECT_EQ(sr::CameraOverlaySizing::client_width_px(144, 96), 144);
     EXPECT_EQ(sr::CameraOverlaySizing::client_width_px(144, 120), 180);

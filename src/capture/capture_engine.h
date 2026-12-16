@@ -17,6 +17,7 @@
 #include "utils/render_frame.h"
 #include "utils/bounded_queue.h"
 #include "utils/latency_histogram.h"
+#include "capture/camera_frame_mailbox.h"
 
 namespace sr {
 
@@ -69,6 +70,7 @@ public:
                     RecordingResolution max_resolution = kEfficiencyRecordingResolution,
                     uint32_t target_fps = 30,
                     bool shareable_nv12_surfaces_for_experiment = false);
+    void set_camera_frame_mailbox(std::shared_ptr<CameraFrameMailbox> mailbox);
     // Experimental only: signals a shared D3D11/D3D12 fence after the NV12
     // video-processor work. The consuming D3D12 queue waits asynchronously.
     bool configure_experimental_d3d12_producer_fence(ID3D11Fence* fence);
@@ -193,6 +195,7 @@ private:
     }
 
     std::unique_ptr<CaptureEngineImpl> impl_;
+    std::shared_ptr<CameraFrameMailbox> camera_frame_mailbox_;
     mutable std::mutex surface_pool_telemetry_mutex_;
     std::shared_ptr<Nv12SurfacePoolTelemetry> surface_pool_telemetry_;
 

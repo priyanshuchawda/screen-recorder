@@ -574,6 +574,7 @@ bool SessionController::start(RecordingDestination destination) {
     // ---------------------------------------------------------------
     // Initialize CaptureEngine
     // ---------------------------------------------------------------
+    capture_->set_camera_frame_mailbox(camera_frame_mailbox_);
     if (!capture_->initialize(probe_.d3d_device.Get(),
                                probe_.d3d_context.Get(),
                                frame_queue_.get(),

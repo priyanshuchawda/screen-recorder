@@ -9,6 +9,7 @@
 #include <mutex>
 #include <vector>
 #include <cstdint>
+#include "capture/camera_frame_mailbox.h"
 
 struct IMFSourceReader;
 struct IMFSample;
@@ -230,6 +231,8 @@ public:
     bool set_shared_d3d_resources(ID3D11Device* device,
                                   ID3D11DeviceContext* context,
                                   IMFDXGIDeviceManager* manager);
+    void set_camera_frame_mailbox(std::shared_ptr<CameraFrameMailbox> mailbox);
+    void set_recording_composition_enabled(bool enabled);
 
     bool is_running() const { return ui_state_.camera_enabled; }
     bool is_visible() const { return ui_state_.visible; }
@@ -239,8 +242,9 @@ public:
         const auto state = capture_lifecycle_.snapshot();
         return !state.requested && (state.worker_active || state.device_open);
     }
-    static constexpr bool should_capture(bool overlay_visible, bool camera_enabled) noexcept {
-        return overlay_visible && camera_enabled;
+    static constexpr bool should_capture(bool overlay_visible, bool camera_enabled,
+                                         bool recording_composition = false) noexcept {
+        return camera_enabled && (overlay_visible || recording_composition);
     }
     static constexpr bool should_reveal_controls(bool pointer_inside,
                                                 bool control_focused) noexcept {
@@ -339,6 +343,7 @@ private:
                                LONG default_stride,
                                ID3D11DeviceContext* d3d_context,
                                Microsoft::WRL::ComPtr<ID3D11Texture2D>& readback_texture,
+                               bool update_preview,
                                UINT64& generation_for_buffer_report,
                                int& last_buffer_kind,
                                DXGI_FORMAT& last_buffer_format,
@@ -381,6 +386,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Device> shared_d3d_device_;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> shared_d3d_context_;
     Microsoft::WRL::ComPtr<IMFDXGIDeviceManager> shared_dxgi_manager_;
+    std::shared_ptr<CameraFrameMailbox> camera_frame_mailbox_;
     class CameraReadCallback* active_callback_ = nullptr;
     HWND toggle_button_ = nullptr;
     HWND minimize_button_ = nullptr;
@@ -408,6 +414,10 @@ private:
     bool preview_tuning_applied_ = false;
     bool preview_tuning_on_battery_ = false;
     bool preview_tuning_high_quality_ = false;
+    std::atomic<bool> recording_composition_enabled_{ false };
+    std::atomic<bool> composition_exclusion_applied_{ false };
+    std::atomic<bool> recording_camera_sample_reported_{ false };
+    std::atomic<bool> recording_camera_buffer_reported_{ false };
 };
 
 } // namespace sr

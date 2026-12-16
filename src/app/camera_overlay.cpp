@@ -214,8 +214,27 @@ bool choose_camera_format(IMFSourceReader* reader,
                 selected_subtype_text, chosen_w, chosen_h,
                 chosen_fps_num, chosen_fps_den, best.score);
 
+    ComPtr<IMFSourceReaderEx> reader_ex;
+    HRESULT hr = reader->QueryInterface(IID_PPV_ARGS(&reader_ex));
+    if (FAILED(hr) || !reader_ex) {
+        SR_LOG_WARN(L"CameraOverlay: IMFSourceReaderEx unavailable for native format selection (0x%08X)",
+                    FAILED(hr) ? hr : E_NOINTERFACE);
+        return false;
+    }
+    DWORD native_type_flags = 0;
+    hr = reader_ex->SetNativeMediaType(
+        static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM),
+        best.native_type.Get(), &native_type_flags);
+    if (FAILED(hr)) {
+        SR_LOG_WARN(L"CameraOverlay: SetNativeMediaType(%s %ux%u) failed (0x%08X)",
+                    selected_subtype_text, chosen_w, chosen_h, hr);
+        return false;
+    }
+    SR_LOG_INFO(L"CameraOverlay: SetNativeMediaType succeeded subtype=%s size=%ux%u stream_flags=0x%08X",
+                selected_subtype_text, chosen_w, chosen_h, native_type_flags);
+
     ComPtr<IMFMediaType> rgb_type;
-    HRESULT hr = MFCreateMediaType(&rgb_type);
+    hr = MFCreateMediaType(&rgb_type);
     if (FAILED(hr) || !rgb_type) {
         return false;
     }
@@ -229,6 +248,8 @@ bool choose_camera_format(IMFSourceReader* reader,
 
     hr = reader->SetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), nullptr, rgb_type.Get());
     if (FAILED(hr)) {
+        SR_LOG_WARN(L"CameraOverlay: SetCurrentMediaType(RGB32 %ux%u) failed after native %s selection (0x%08X)",
+                    chosen_w, chosen_h, selected_subtype_text, hr);
         return false;
     }
 
@@ -344,7 +365,7 @@ public:
     HRESULT STDMETHODCALLTYPE OnReadSample(HRESULT status,
                                             DWORD,
                                             DWORD flags,
-                                            LONGLONG,
+                                            LONGLONG timestamp_100ns,
                                             IMFSample* sample) override {
         std::lock_guard<std::mutex> owner_lock(owner_mutex_);
         if (FAILED(status)) {
@@ -381,14 +402,27 @@ public:
         }
 
         if (owner_ && sample && owner_->capture_is_current(generation_)) {
+            if (owner_->recording_composition_enabled_.load(std::memory_order_acquire)) {
+                bool expected = false;
+                if (owner_->recording_camera_sample_reported_.compare_exchange_strong(
+                        expected, true, std::memory_order_acq_rel)) {
+                    DWORD sample_buffers = 0;
+                    (void)sample->GetBufferCount(&sample_buffers);
+                    SR_LOG_INFO(L"event=camera_sample_during_recording generation=%llu timestamp_100ns=%lld flags=0x%08X buffers=%u negotiated_size=%ux%u",
+                        static_cast<unsigned long long>(generation_), timestamp_100ns,
+                        flags, sample_buffers, width_, height_);
+                }
+            }
             const ULONGLONG now = GetTickCount64();
             const int interval = owner_->capture_interval_ms_.load(std::memory_order_relaxed);
-            if (CameraOverlay::should_process_preview_frame(now, last_processed_ms_, interval)) {
-                owner_->process_camera_sample(sample, reader_.Get(), generation_, width_, height_,
-                    default_stride_, gpu_context_.Get(), gpu_readback_texture_,
+            const bool update_preview = CameraOverlay::should_process_preview_frame(
+                now, last_processed_ms_, interval);
+            owner_->process_camera_sample(sample, reader_.Get(), generation_, width_, height_,
+                    default_stride_, gpu_context_.Get(), gpu_readback_texture_, update_preview,
                     generation_for_buffer_report_, last_buffer_kind_, last_buffer_format_,
                     last_buffer_same_device_, last_buffer_width_, last_buffer_height_,
                     reusable_frame_);
+            if (update_preview) {
                 last_processed_ms_ = now;
             }
         }
@@ -1047,6 +1081,11 @@ void CameraOverlay::capture_loop() {
                                                       camera_d3d.manager.Get());
                 if (SUCCEEDED(create_hr)) create_hr = reader_attrs->SetUINT32(
                     MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
+                // The legacy video-processing attribute conflicts with the
+                // DXGI manager. Advanced processing can add a GPU-backed video
+                // processor for NV12/YUV-to-RGB conversion instead.
+                if (SUCCEEDED(create_hr)) create_hr = reader_attrs->SetUINT32(
+                    MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE);
                 if (SUCCEEDED(create_hr)) create_hr = reader_attrs->SetUINT32(
                     MF_SOURCE_READER_DISABLE_DXVA, FALSE);
             } else if (SUCCEEDED(create_hr)) {
@@ -1192,6 +1231,7 @@ void CameraOverlay::process_camera_sample(IMFSample* sample,
                                           LONG default_stride,
                                           ID3D11DeviceContext* d3d_context,
                                           ComPtr<ID3D11Texture2D>& readback_texture,
+                                          bool update_preview,
                                           UINT64& generation_for_buffer_report,
                                           int& last_buffer_kind,
                                           DXGI_FORMAT& last_buffer_format,
@@ -1210,7 +1250,7 @@ void CameraOverlay::process_camera_sample(IMFSample* sample,
     try {
         // Allocate before locking a Media Foundation buffer. The callback must
         // not unwind through COM or leave a locked buffer if allocation fails.
-        reusable_frame.resize(frame_bytes);
+        if (update_preview) reusable_frame.resize(frame_bytes);
     } catch (const std::bad_alloc&) {
         SR_LOG_WARN(L"CameraOverlay: unable to allocate %llu-byte preview frame",
                     static_cast<unsigned long long>(frame_bytes));
@@ -1223,6 +1263,12 @@ void CameraOverlay::process_camera_sample(IMFSample* sample,
     bool observed_same_device = false;
     UINT32 observed_width = 0;
     UINT32 observed_height = 0;
+    bool mailbox_published = false;
+    std::shared_ptr<CameraFrameMailbox> mailbox;
+    {
+        std::lock_guard<std::mutex> lock(d3d_resources_mutex_);
+        mailbox = camera_frame_mailbox_;
+    }
     ComPtr<ID3D11Device> destination_device;
     if (d3d_context) d3d_context->GetDevice(&destination_device);
 
@@ -1250,11 +1296,44 @@ void CameraOverlay::process_camera_sample(IMFSample* sample,
                 observed_same_device = source_device && destination_device &&
                     source_device.Get() == destination_device.Get();
 
+                // Publish each GPU-backed camera sample before any preview-only
+                // readback. Retaining the IMF buffer keeps the decoder surface leased.
+                const bool gpu_camera_rgb_format =
+                    source_desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
+                    source_desc.Format == DXGI_FORMAT_B8G8R8X8_UNORM;
+                if (mailbox && observed_same_device && gpu_camera_rgb_format &&
+                    source_desc.SampleDesc.Count == 1 &&
+                    subresource < source_desc.ArraySize * source_desc.MipLevels) {
+                    mailbox->publish(texture.Get(), candidate.Get(),
+                        source_desc.Width, source_desc.Height,
+                        source_desc.Format, subresource);
+                    mailbox_published = true;
+                    const bool should_exclude = recording_composition_enabled_.load(
+                        std::memory_order_acquire) && ui_state_.camera_enabled &&
+                        mailbox->snapshot().gpu_composition_active;
+                    bool was_excluded = composition_exclusion_applied_.load(
+                        std::memory_order_acquire);
+                    if (host_hwnd_ && should_exclude != was_excluded &&
+                        composition_exclusion_applied_.compare_exchange_strong(
+                            was_excluded, should_exclude, std::memory_order_acq_rel)) {
+                        if (!SetWindowDisplayAffinity(host_hwnd_,
+                                should_exclude ? WDA_EXCLUDEFROMCAPTURE : WDA_NONE)) {
+                            composition_exclusion_applied_.store(was_excluded,
+                                std::memory_order_release);
+                            SR_LOG_WARN(L"CameraOverlay: display-capture exclusion update failed: %u",
+                                        GetLastError());
+                        } else {
+                            SR_LOG_INFO(L"event=camera_preview_excluded_from_desktop_capture active=%u",
+                                        should_exclude ? 1u : 0u);
+                        }
+                    }
+                }
+
                 const bool supported_gpu_rgb = observed_same_device &&
                     source_desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM &&
                     source_desc.Width >= width && source_desc.Height >= height &&
                     source_desc.SampleDesc.Count == 1 && d3d_context;
-                if (supported_gpu_rgb) {
+                if (update_preview && supported_gpu_rgb) {
                     D3D11_TEXTURE2D_DESC readback_desc = source_desc;
                     readback_desc.MipLevels = 1;
                     readback_desc.ArraySize = 1;
@@ -1304,6 +1383,30 @@ void CameraOverlay::process_camera_sample(IMFSample* sample,
         }
     }
 
+    // A media-type/device change can replace the shareable DXGI sample with a
+    // system-memory or incompatible surface. Do not keep compositing an old
+    // camera image or hide the fallback preview in that case.
+    if (!mailbox_published && mailbox &&
+        recording_composition_enabled_.load(std::memory_order_acquire)) {
+        const auto previous = mailbox->snapshot();
+        if (previous.texture || previous.gpu_composition_active) {
+            mailbox->clear();
+            const bool was_excluded = composition_exclusion_applied_.exchange(
+                false, std::memory_order_acq_rel);
+            if (was_excluded && host_hwnd_) {
+                if (!SetWindowDisplayAffinity(host_hwnd_, WDA_NONE)) {
+                    composition_exclusion_applied_.store(true, std::memory_order_release);
+                    SR_LOG_WARN(L"CameraOverlay: failed to restore preview after camera GPU path fallback: %u",
+                                GetLastError());
+                }
+            }
+            SR_LOG_WARN(L"event=camera_gpu_composition active=0 reason=camera_sample_not_shareable memory_kind=%s format=0x%08X same_recorder_device=%u; retaining desktop-preview fallback",
+                observed_buffer_kind ? L"DXGI" : L"system-memory",
+                static_cast<unsigned>(observed_format),
+                observed_same_device ? 1u : 0u);
+        }
+    }
+
     if (generation_for_buffer_report != generation ||
         last_buffer_kind != observed_buffer_kind || last_buffer_format != observed_format ||
         last_buffer_same_device != observed_same_device ||
@@ -1320,6 +1423,24 @@ void CameraOverlay::process_camera_sample(IMFSample* sample,
         last_buffer_width = observed_width;
         last_buffer_height = observed_height;
     }
+
+    if (recording_composition_enabled_.load(std::memory_order_acquire)) {
+        bool expected = false;
+        if (recording_camera_buffer_reported_.compare_exchange_strong(
+                expected, true, std::memory_order_acq_rel)) {
+            const auto current = mailbox ? mailbox->snapshot() : CameraFrameMailbox::Snapshot{};
+            SR_LOG_INFO(L"event=camera_sample_memory_during_recording generation=%llu kind=%s texture_format=0x%08X texture_size=%ux%u same_recorder_device=%u mailbox_published=%u mailbox_sequence=%llu preview_update=%u",
+                static_cast<unsigned long long>(generation),
+                observed_buffer_kind ? L"DXGI" : L"system-memory",
+                static_cast<unsigned>(observed_format), observed_width,
+                observed_height, observed_same_device ? 1u : 0u,
+                mailbox_published ? 1u : 0u,
+                static_cast<unsigned long long>(current.sequence),
+                update_preview ? 1u : 0u);
+        }
+    }
+
+    if (!update_preview) return;
 
     if (!copied) {
         ComPtr<IMFMediaBuffer> buffer;
@@ -1586,7 +1707,8 @@ void CameraOverlay::minimize_overlay() {
     if (!host_hwnd_ || !ui_state_.visible) return;
     ui_state_.minimize();
     ShowWindow(host_hwnd_, SW_HIDE);
-    request_capture_stop(true); // Keep the camera preference; reacquire on restore.
+    if (!recording_composition_enabled_.load(std::memory_order_acquire))
+        request_capture_stop(true); // Keep the camera preference; reacquire on restore.
     release_paint_buffer();
 }
 
@@ -1675,12 +1797,21 @@ void CameraOverlay::request_capture_stop(bool clear_frame) {
         if (FAILED(hr)) SR_LOG_WARN(L"CameraOverlay: asynchronous Source Reader flush failed: 0x%08X", hr);
         callback->Release();
     }
-    if (clear_frame) clear_latest_frame();
+    if (clear_frame) {
+        clear_latest_frame();
+        if (!ui_state_.camera_enabled ||
+            !recording_composition_enabled_.load(std::memory_order_acquire)) {
+            std::shared_ptr<CameraFrameMailbox> mailbox;
+            { std::lock_guard<std::mutex> lock(d3d_resources_mutex_); mailbox = camera_frame_mailbox_; }
+            if (mailbox) mailbox->clear();
+        }
+    }
     if (host_hwnd_) PostMessageW(host_hwnd_, WM_APP + 17, 0, 0);
 }
 
 void CameraOverlay::start_capture_worker() {
-    if (!should_capture(ui_state_.visible, ui_state_.camera_enabled) ||
+    if (!should_capture(ui_state_.visible, ui_state_.camera_enabled,
+                        recording_composition_enabled_.load(std::memory_order_acquire)) ||
         !capture_lifecycle_.request_start()) return;
     if (capture_thread_.joinable()) capture_thread_.join(); // Prior worker published inactive under the same state lock.
     try {
@@ -1738,6 +1869,35 @@ bool CameraOverlay::set_shared_d3d_resources(ID3D11Device* device,
     shared_d3d_context_ = context;
     shared_dxgi_manager_ = manager;
     return device && context && manager;
+}
+
+void CameraOverlay::set_camera_frame_mailbox(std::shared_ptr<CameraFrameMailbox> mailbox) {
+    std::lock_guard<std::mutex> lock(d3d_resources_mutex_);
+    camera_frame_mailbox_ = std::move(mailbox);
+}
+
+void CameraOverlay::set_recording_composition_enabled(bool enabled) {
+    const bool was_enabled = recording_composition_enabled_.exchange(
+        enabled, std::memory_order_acq_rel);
+    if (enabled && !was_enabled) {
+        recording_camera_sample_reported_.store(false, std::memory_order_release);
+        recording_camera_buffer_reported_.store(false, std::memory_order_release);
+    }
+    if (!enabled) {
+        if (host_hwnd_ && !SetWindowDisplayAffinity(host_hwnd_, WDA_NONE)) {
+            SR_LOG_WARN(L"CameraOverlay: could not restore preview in desktop capture: %u", GetLastError());
+        }
+        composition_exclusion_applied_.store(false, std::memory_order_release);
+    } else if (ui_state_.camera_enabled && host_hwnd_) {
+        std::shared_ptr<CameraFrameMailbox> mailbox;
+        { std::lock_guard<std::mutex> lock(d3d_resources_mutex_); mailbox = camera_frame_mailbox_; }
+        const bool can_exclude = mailbox && mailbox->snapshot().gpu_composition_active;
+        if (can_exclude && SetWindowDisplayAffinity(host_hwnd_, WDA_EXCLUDEFROMCAPTURE)) {
+            composition_exclusion_applied_.store(true, std::memory_order_release);
+        }
+    }
+    if (should_capture(ui_state_.visible, ui_state_.camera_enabled, enabled)) start_capture_worker();
+    else request_capture_stop(true);
 }
 
 void CameraOverlay::refresh_power_profile() {
