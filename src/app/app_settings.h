@@ -32,13 +32,19 @@ struct AppSettings {
     // remains the active streaming credential path while API integration is
     // developed separately.
     bool youtube_destination = false;
+    bool both_destination = false;
     // Optional local English ASR after the recording has been finalized.
     bool automatic_transcription_enabled = false;
 
     bool is_high_quality() const noexcept { return resolution_height >= 720; }
 
     bool load() {
-        const std::wstring ini = ini_path();
+        return load_from_path(ini_path());
+    }
+
+    // Explicit-path variants keep persistence behavior testable without
+    // duplicating the production INI parsing and serialization in tests.
+    bool load_from_path(const std::wstring& ini) {
         if (ini.empty()) return false;
 
         fps = static_cast<uint32_t>(GetPrivateProfileIntW(L"Video", L"fps", 30, ini.c_str()));
@@ -71,6 +77,8 @@ struct AppSettings {
             L"Video", L"adaptive_recording", 0, ini.c_str()) != 0;
         youtube_destination = GetPrivateProfileIntW(
             L"Recording", L"youtube_destination", 0, ini.c_str()) != 0;
+        both_destination = GetPrivateProfileIntW(
+            L"Recording", L"both_destination", 0, ini.c_str()) != 0;
         automatic_transcription_enabled = GetPrivateProfileIntW(
             L"AI", L"automatic_transcription_enabled", 0, ini.c_str()) != 0;
 
@@ -82,7 +90,10 @@ struct AppSettings {
     }
 
     bool save() const {
-        const std::wstring ini = ini_path();
+        return save_to_path(ini_path());
+    }
+
+    bool save_to_path(const std::wstring& ini) const {
         if (ini.empty()) return false;
 
         std::error_code ec;
@@ -104,6 +115,8 @@ struct AppSettings {
                                    adaptive_recording_enabled ? L"1" : L"0", ini.c_str());
         WritePrivateProfileStringW(L"Recording", L"youtube_destination",
                                    youtube_destination ? L"1" : L"0", ini.c_str());
+        WritePrivateProfileStringW(L"Recording", L"both_destination",
+                                   both_destination ? L"1" : L"0", ini.c_str());
         WritePrivateProfileStringW(L"AI", L"automatic_transcription_enabled",
                                    automatic_transcription_enabled ? L"1" : L"0", ini.c_str());
 

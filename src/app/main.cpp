@@ -1664,7 +1664,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         {
             if (g_startup_pending || g_startup_thread.joinable()) break;
 #ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
-            if (g_settings.youtube_destination) {
+            if (g_settings.youtube_destination || g_settings.both_destination) {
                 wchar_t configured_url[2]{};
                 const DWORD configured_url_length = GetEnvironmentVariableW(
                     L"SR_YOUTUBE_RTMPS_URL", configured_url,
@@ -1679,12 +1679,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 #endif
             const auto selected_destination =
 #ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
-                g_settings.youtube_destination ? sr::RecordingDestination::YouTube
-                                               : sr::RecordingDestination::Local;
+                g_settings.both_destination ? sr::RecordingDestination::Both :
+                (g_settings.youtube_destination ? sr::RecordingDestination::YouTube
+                                                : sr::RecordingDestination::Local);
 #else
                 sr::RecordingDestination::Local;
 #endif
-            if (selected_destination == sr::RecordingDestination::YouTube) {
+            if (selected_destination == sr::RecordingDestination::YouTube ||
+                selected_destination == sr::RecordingDestination::Both) {
                 g_startup_pending = true;
                 g_startup_close_pending = false;
                 g_startup_cancel_requested = false;
@@ -1693,10 +1695,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 g_startup_result.store(false, std::memory_order_release);
                 UpdateUI();
                 try {
-                    g_startup_thread = std::thread([hwnd] {
+                    g_startup_thread = std::thread([hwnd, selected_destination] {
                         bool started = false;
                         try {
-                            started = g_controller.start(sr::RecordingDestination::YouTube);
+                            started = g_controller.start(selected_destination);
                         } catch (const std::exception& error) {
                             g_startup_worker_exception = true;
                             SR_LOG_ERROR(L"YouTube startup worker failed: %S", error.what());

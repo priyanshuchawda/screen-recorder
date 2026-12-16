@@ -16,10 +16,10 @@ protected:
     void SetUp() override {
         // Use a temp file so we don't pollute the real settings
         wchar_t tmp_path[MAX_PATH]{};
-        GetTempPathW(MAX_PATH, tmp_path);
-        test_ini_ = std::wstring(tmp_path) + L"sr_test_settings.ini";
-        // Remove any leftover from previous run
-        DeleteFileW(test_ini_.c_str());
+        wchar_t unique_ini[MAX_PATH]{};
+        ASSERT_GT(GetTempPathW(MAX_PATH, tmp_path), 0u);
+        ASSERT_NE(GetTempFileNameW(tmp_path, L"srt", 0, unique_ini), 0u);
+        test_ini_ = unique_ini;
     }
 
     void TearDown() override {
@@ -34,41 +34,13 @@ protected:
     // Read settings using our INI path override
     sr::AppSettings LoadFromIni() {
         sr::AppSettings s;
-        s.fps = static_cast<uint32_t>(
-            GetPrivateProfileIntW(L"Video", L"fps", 30, test_ini_.c_str()));
-        if (s.fps != 30 && s.fps != 60) s.fps = 30;
-
-        s.resolution_height = static_cast<uint32_t>(GetPrivateProfileIntW(
-            L"Video", L"resolution_height", 0, test_ini_.c_str()));
-        if (!sr::AppSettings::is_supported_resolution(s.resolution_height)) {
-            s.resolution_height = GetPrivateProfileIntW(
-                L"Video", L"high_quality", 0, test_ini_.c_str()) != 0 ? 1080u : 480u;
-        }
-        s.bitrate_bps = sr::AppSettings::compute_bitrate(s.fps, s.resolution_height);
-
-        wchar_t buf[MAX_PATH]{};
-        GetPrivateProfileStringW(L"Storage", L"output_dir", L"",
-                                 buf, MAX_PATH, test_ini_.c_str());
-        s.output_dir = buf;
-        s.adaptive_recording_enabled = GetPrivateProfileIntW(
-            L"Video", L"adaptive_recording", 0, test_ini_.c_str()) != 0;
-        s.automatic_transcription_enabled = GetPrivateProfileIntW(
-            L"AI", L"automatic_transcription_enabled", 0, test_ini_.c_str()) != 0;
+        EXPECT_TRUE(s.load_from_path(test_ini_));
         return s;
     }
 
     // Save settings to our temp INI path
     void SaveToIni(const sr::AppSettings& s) {
-        wchar_t buf[16];
-        _snwprintf_s(buf, _countof(buf), _TRUNCATE, L"%u", s.fps);
-        WritePrivateProfileStringW(L"Video",   L"fps",          buf,                test_ini_.c_str());
-        _snwprintf_s(buf, _countof(buf), _TRUNCATE, L"%u", s.resolution_height);
-        WritePrivateProfileStringW(L"Video",   L"resolution_height", buf, test_ini_.c_str());
-        WritePrivateProfileStringW(L"Storage", L"output_dir",   s.output_dir.c_str(), test_ini_.c_str());
-        WritePrivateProfileStringW(L"Video", L"adaptive_recording",
-                                   s.adaptive_recording_enabled ? L"1" : L"0", test_ini_.c_str());
-        WritePrivateProfileStringW(L"AI", L"automatic_transcription_enabled",
-                                   s.automatic_transcription_enabled ? L"1" : L"0", test_ini_.c_str());
+        EXPECT_TRUE(s.save_to_path(test_ini_));
     }
 };
 
@@ -95,6 +67,20 @@ TEST_F(AppSettingsTest, AutomaticTranscriptionDefaultsOffAndPersists) {
     s.automatic_transcription_enabled = true;
     SaveToIni(s);
     EXPECT_TRUE(LoadFromIni().automatic_transcription_enabled);
+}
+
+TEST_F(AppSettingsTest, RecordingDestinationPreferencesDefaultLocalAndPersistBoth) {
+    auto settings = LoadFromIni();
+    EXPECT_FALSE(settings.youtube_destination);
+    EXPECT_FALSE(settings.both_destination);
+
+    settings.youtube_destination = false;
+    settings.both_destination = true;
+    SaveToIni(settings);
+
+    const auto loaded = LoadFromIni();
+    EXPECT_FALSE(loaded.youtube_destination);
+    EXPECT_TRUE(loaded.both_destination);
 }
 
 // Round-trip: save 60fps, reload and confirm

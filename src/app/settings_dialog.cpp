@@ -47,6 +47,7 @@ constexpr int IDC_TRANSCRIBE_HELP = 2026;
 constexpr int IDM_RESOLUTION_FIRST = 2101;
 constexpr int IDM_DEST_LOCAL = 2110;
 constexpr int IDM_DEST_YOUTUBE = 2111;
+constexpr int IDM_DEST_BOTH = 2112;
 #ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
 constexpr int kSettingsFooterDip = 642;
 constexpr int kSettingsHeightDip = 740;
@@ -73,6 +74,7 @@ struct DlgState {
     UINT dpi = USER_DEFAULT_SCREEN_DPI;
     uint32_t resolution_height = 480;
     bool youtube_destination = false;
+    bool both_destination = false;
 };
 
 [[nodiscard]] int px(HWND hwnd, int dip) noexcept {
@@ -595,7 +597,9 @@ void CreateControls(HWND hwnd, DlgState* state) {
         SS_LEFT, IDC_TRANSCRIBE_HELP);
 #ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
     state->youtube_destination = state->settings->youtube_destination;
-    AddControl(hwnd, L"BUTTON", state->youtube_destination ? L"YouTube" : L"Local",
+    state->both_destination = state->settings->both_destination;
+    AddControl(hwnd, L"BUTTON", state->both_destination ? L"Both" :
+                   (state->youtube_destination ? L"YouTube" : L"Local"),
                BS_OWNERDRAW | WS_TABSTOP, IDC_COMBO_DEST);
     AddControl(hwnd, L"BUTTON", YouTubeAccountTokenExists()
                    ? L"Disconnect account" : L"Connect YouTube account",
@@ -736,6 +740,7 @@ LRESULT CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 state->settings->adaptive_recording_enabled =
                     IsDlgButtonChecked(hwnd, IDC_CHK_ADAPTIVE) == BST_CHECKED;
                 state->settings->youtube_destination = state->youtube_destination;
+                state->settings->both_destination = state->both_destination;
                 state->settings->automatic_transcription_enabled =
                     IsDlgButtonChecked(hwnd, IDC_CHK_TRANSCRIBE) == BST_CHECKED;
                 state->ok = true;
@@ -799,10 +804,14 @@ LRESULT CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             const HBRUSH menu_background = ui::set_dark_menu_background(menu);
             ui::MenuItemData local{L"Local"};
             ui::MenuItemData youtube{L"YouTube  ·  Cloud only"};
-            AppendMenuW(menu, MF_OWNERDRAW | (!state->youtube_destination ? MF_CHECKED : 0),
+            ui::MenuItemData both{L"Both  ·  Local + YouTube"};
+            const bool local_selected = !state->youtube_destination && !state->both_destination;
+            AppendMenuW(menu, MF_OWNERDRAW | (local_selected ? MF_CHECKED : 0),
                         IDM_DEST_LOCAL, reinterpret_cast<LPCWSTR>(&local));
             AppendMenuW(menu, MF_OWNERDRAW | (state->youtube_destination ? MF_CHECKED : 0),
                         IDM_DEST_YOUTUBE, reinterpret_cast<LPCWSTR>(&youtube));
+            AppendMenuW(menu, MF_OWNERDRAW | (state->both_destination ? MF_CHECKED : 0),
+                        IDM_DEST_BOTH, reinterpret_cast<LPCWSTR>(&both));
             RECT button{};
             UINT selected = 0;
             if (GetWindowRect(GetDlgItem(hwnd, IDC_COMBO_DEST), &button)) {
@@ -812,10 +821,13 @@ LRESULT CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             DestroyMenu(menu);
             if (menu_background) DeleteObject(menu_background);
-            if (selected == IDM_DEST_LOCAL || selected == IDM_DEST_YOUTUBE) {
+            if (selected == IDM_DEST_LOCAL || selected == IDM_DEST_YOUTUBE ||
+                selected == IDM_DEST_BOTH) {
                 state->youtube_destination = selected == IDM_DEST_YOUTUBE;
+                state->both_destination = selected == IDM_DEST_BOTH;
                 SetWindowTextW(GetDlgItem(hwnd, IDC_COMBO_DEST),
-                    state->youtube_destination ? L"YouTube" : L"Local");
+                    state->both_destination ? L"Both" :
+                    (state->youtube_destination ? L"YouTube" : L"Local"));
                 InvalidateRect(GetDlgItem(hwnd, IDC_COMBO_DEST), nullptr, TRUE);
             }
             return 0;

@@ -7,11 +7,18 @@ namespace sr {
 enum class RecordingDestination {
     Local,
     YouTube,
+    Both,
 };
+
+constexpr bool should_start_local_output(RecordingDestination destination) noexcept {
+    return destination == RecordingDestination::Local ||
+           destination == RecordingDestination::Both;
+}
 
 constexpr bool should_start_cloud_output(RecordingDestination destination,
                                          bool has_cloud_configuration) noexcept {
-    return destination == RecordingDestination::YouTube && has_cloud_configuration;
+    return (destination == RecordingDestination::YouTube ||
+            destination == RecordingDestination::Both) && has_cloud_configuration;
 }
 
 } // namespace sr

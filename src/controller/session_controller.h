@@ -262,6 +262,9 @@ private:
     std::unique_ptr<VideoEncoder>  encoder_;
     std::unique_ptr<MuxWriter>     muxer_;
     bool cloud_streaming_active_ = false;
+    bool local_recording_active_ = true;
+    bool cloud_output_failed_ = false;
+    bool local_output_failed_ = false;
     bool automatic_transcription_enabled_ = false;
     std::atomic<bool> automatic_transcription_setting_{false};
 #ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING

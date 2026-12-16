@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cwctype>
 #include <string_view>
@@ -315,18 +316,57 @@ void TranscriptionJob::run(std::filesystem::path audio_path, Status status) {
         quote(audio_path.wstring());
     if (!model.empty()) command += L" --model " + quote(model);
 
-    SECURITY_ATTRIBUTES security{sizeof(security), nullptr, TRUE};
-    HANDLE raw_read = nullptr;
-    HANDLE raw_write = nullptr;
-    if (!CreatePipe(&raw_read, &raw_write, &security, 0)) {
-        report(L"Transcription failed: could not create worker output pipe.");
+    static std::atomic<uint32_t> pipe_sequence{0};
+    const std::wstring pipe_name = L"\\\\.\\pipe\\ScreenRecorder-ASR-" +
+        std::to_wstring(GetCurrentProcessId()) + L"-" +
+        std::to_wstring(pipe_sequence.fetch_add(1, std::memory_order_relaxed));
+    UniqueHandle read_pipe(CreateNamedPipeW(pipe_name.c_str(),
+        PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED,
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, 1, 0, 64 * 1024, 0, nullptr));
+    if (!read_pipe) {
+        report(L"Transcription failed: could not create worker event pipe.");
         outcome_.store(Outcome::Failed, std::memory_order_release);
         running_.store(false, std::memory_order_release);
         return;
     }
-    UniqueHandle read_pipe(raw_read);
-    UniqueHandle write_pipe(raw_write);
-    SetHandleInformation(read_pipe.get(), HANDLE_FLAG_INHERIT, 0);
+    UniqueHandle connect_event(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    if (!connect_event) {
+        report(L"Transcription failed: could not create worker pipe event.");
+        outcome_.store(Outcome::Failed, std::memory_order_release);
+        running_.store(false, std::memory_order_release);
+        return;
+    }
+    OVERLAPPED connect_overlapped{};
+    connect_overlapped.hEvent = connect_event.get();
+    const BOOL connect_started = ConnectNamedPipe(read_pipe.get(), &connect_overlapped);
+    const DWORD connect_error = connect_started ? ERROR_SUCCESS : GetLastError();
+    const bool connect_pending = !connect_started && connect_error == ERROR_IO_PENDING;
+    if (!connect_started && connect_error == ERROR_PIPE_CONNECTED)
+        SetEvent(connect_event.get());
+    else if (!connect_started && !connect_pending) {
+        report(L"Transcription failed: could not start worker pipe connection.");
+        outcome_.store(Outcome::Failed, std::memory_order_release);
+        running_.store(false, std::memory_order_release);
+        return;
+    }
+
+    SECURITY_ATTRIBUTES security{sizeof(security), nullptr, TRUE};
+    UniqueHandle write_pipe(CreateFileW(pipe_name.c_str(), GENERIC_WRITE, 0, &security,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (!write_pipe) {
+        if (connect_pending) CancelIoEx(read_pipe.get(), &connect_overlapped);
+        report(L"Transcription failed: could not open worker event pipe.");
+        outcome_.store(Outcome::Failed, std::memory_order_release);
+        running_.store(false, std::memory_order_release);
+        return;
+    }
+    if (connect_pending && WaitForSingleObject(connect_event.get(), 5000) != WAIT_OBJECT_0) {
+        CancelIoEx(read_pipe.get(), &connect_overlapped);
+        report(L"Transcription failed: worker event pipe connection timed out.");
+        outcome_.store(Outcome::Failed, std::memory_order_release);
+        running_.store(false, std::memory_order_release);
+        return;
+    }
     UniqueHandle null_input(CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
         &security, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
     if (!null_input) {
@@ -427,15 +467,21 @@ void TranscriptionJob::run(std::filesystem::path audio_path, Status status) {
     }
     report(L"Preparing audio and loading the local English transcription model...");
 
+    UniqueHandle read_event(CreateEventW(nullptr, TRUE, FALSE, nullptr));
     std::string line;
-    std::array<char, 1024> buffer{};
-    DWORD count = 0;
+    std::array<char, 4096> buffer{};
     bool completed_event = false;
-    while (ReadFile(read_pipe.get(), buffer.data(), static_cast<DWORD>(buffer.size()), &count, nullptr) && count) {
-        for (DWORD i = 0; i < count; ++i) {
-            if (buffer[i] == '\n') {
+    bool model_loaded = false;
+    bool process_exited = false;
+    bool pipe_failed = false;
+    auto consume_bytes = [&](const char* bytes, DWORD length) {
+        for (DWORD i = 0; i < length; ++i) {
+            if (bytes[i] == '\n') {
                 const std::wstring event = json_string_field(line, "event");
-                if (event == L"segment_completed") {
+                if (event == L"model_loaded") {
+                    model_loaded = true;
+                    report(L"Transcribing English audio...");
+                } else if (event == L"segment_completed") {
                     bool valid_progress = false;
                     const double fraction = json_number_field(line, "progress", valid_progress);
                     if (valid_progress) {
@@ -445,15 +491,91 @@ void TranscriptionJob::run(std::filesystem::path audio_path, Status status) {
                 } else if (event == L"completed") {
                     completed_event = true;
                 } else if (event == L"error") {
-                    report(L"Transcription failed. Retained audio is available for retry.");
+                    report(L"Transcription failed. Retained AAC is available for retry.");
                 }
                 line.clear();
             } else if (line.size() < 16 * 1024) {
-                line.push_back(buffer[i]);
+                line.push_back(bytes[i]);
+            } else {
+                line.clear(); // Ignore an oversized/corrupt event line.
             }
         }
+    };
+    const auto worker_started = std::chrono::steady_clock::now();
+    DWORD pipe_drain_deadline = INFINITE;
+    while (read_event && !pipe_failed) {
+        ResetEvent(read_event.get());
+        OVERLAPPED read_overlapped{};
+        read_overlapped.hEvent = read_event.get();
+        DWORD count = 0;
+        const BOOL read_started = ReadFile(read_pipe.get(), buffer.data(),
+            static_cast<DWORD>(buffer.size()), &count, &read_overlapped);
+        if (read_started) {
+            if (count == 0) break;
+            consume_bytes(buffer.data(), count);
+            continue;
+        }
+        const DWORD read_error = GetLastError();
+        if (read_error == ERROR_BROKEN_PIPE || read_error == ERROR_NO_DATA) break;
+        if (read_error != ERROR_IO_PENDING) {
+            pipe_failed = true;
+            break;
+        }
+
+        HANDLE waits[]{read_event.get(), process.get()};
+        DWORD timeout = INFINITE;
+        if (!model_loaded) {
+            constexpr auto kWorkerStartupTimeout = std::chrono::minutes(15);
+            const auto elapsed = std::chrono::steady_clock::now() - worker_started;
+            if (elapsed >= kWorkerStartupTimeout) {
+                CancelIoEx(read_pipe.get(), &read_overlapped);
+                TerminateJobObject(job.get(), 124);
+                pipe_failed = true;
+                break;
+            }
+            timeout = static_cast<DWORD>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                kWorkerStartupTimeout - elapsed).count());
+        } else if (process_exited) {
+            timeout = pipe_drain_deadline;
+        }
+        const DWORD wait_result = WaitForMultipleObjects(_countof(waits), waits, FALSE, timeout);
+        if (wait_result == WAIT_OBJECT_0) {
+            if (!GetOverlappedResult(read_pipe.get(), &read_overlapped, &count, FALSE)) {
+                const DWORD result_error = GetLastError();
+                if (result_error == ERROR_BROKEN_PIPE || result_error == ERROR_NO_DATA) break;
+                pipe_failed = true;
+                break;
+            }
+            if (count == 0) break;
+            consume_bytes(buffer.data(), count);
+        } else if (wait_result == WAIT_OBJECT_0 + 1) {
+            process_exited = true;
+            pipe_drain_deadline = 2000;
+            const DWORD drained = WaitForSingleObject(read_event.get(), pipe_drain_deadline);
+            if (drained != WAIT_OBJECT_0) {
+                CancelIoEx(read_pipe.get(), &read_overlapped);
+                break;
+            }
+            if (!GetOverlappedResult(read_pipe.get(), &read_overlapped, &count, FALSE)) {
+                const DWORD result_error = GetLastError();
+                if (result_error == ERROR_BROKEN_PIPE || result_error == ERROR_NO_DATA) break;
+                pipe_failed = true;
+                break;
+            }
+            if (count == 0) break;
+            consume_bytes(buffer.data(), count);
+        } else if (wait_result == WAIT_TIMEOUT) {
+            CancelIoEx(read_pipe.get(), &read_overlapped);
+            TerminateJobObject(job.get(), 124);
+            pipe_failed = true;
+            break;
+        } else {
+            CancelIoEx(read_pipe.get(), &read_overlapped);
+            pipe_failed = true;
+            break;
+        }
     }
-    const DWORD wait_result = WaitForSingleObject(process.get(), 30'000);
+    const DWORD wait_result = WaitForSingleObject(process.get(), 5000);
     if (wait_result == WAIT_TIMEOUT) {
         TerminateJobObject(job.get(), 124);
         WaitForSingleObject(process.get(), 5000);
@@ -464,7 +586,8 @@ void TranscriptionJob::run(std::filesystem::path audio_path, Status status) {
     base_path.replace_extension();
     const auto txt_path = std::filesystem::path(base_path.wstring() + L".txt");
     const auto json_path = std::filesystem::path(base_path.wstring() + L".json");
-    const bool succeeded = wait_result == WAIT_OBJECT_0 && exit_code == 0 && completed_event &&
+    const bool succeeded = wait_result == WAIT_OBJECT_0 && exit_code == 0 &&
+                           completed_event && !pipe_failed &&
                            nonempty_file(txt_path) && nonempty_file(json_path);
     if (succeeded) {
         report(L"English transcript completed: " + txt_path.wstring());
