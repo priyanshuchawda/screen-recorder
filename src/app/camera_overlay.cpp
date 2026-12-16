@@ -8,6 +8,7 @@
 #include <mfobjects.h>
 #include <mfreadwrite.h>
 #include <mferror.h>
+#include <d3d11.h>
 #include <shellapi.h>
 #include <commctrl.h>
 #include <wrl/client.h>
@@ -61,6 +62,37 @@ struct CameraFormatChoice {
     UINT32 fps_num = 30;
     UINT32 fps_den = 1;
     LONGLONG score = LLONG_MIN;
+};
+
+struct CameraD3D11Manager {
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    ComPtr<IMFDXGIDeviceManager> manager;
+    UINT reset_token = 0;
+
+    HRESULT initialize() {
+        constexpr D3D_FEATURE_LEVEL levels[] = {
+            D3D_FEATURE_LEVEL_11_1,
+            D3D_FEATURE_LEVEL_11_0,
+            D3D_FEATURE_LEVEL_10_1,
+            D3D_FEATURE_LEVEL_10_0,
+        };
+        D3D_FEATURE_LEVEL selected{};
+        HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+            levels, static_cast<UINT>(std::size(levels)), D3D11_SDK_VERSION,
+            &device, &selected, &context);
+        if (hr == E_INVALIDARG) {
+            hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                levels + 1, static_cast<UINT>(std::size(levels) - 1), D3D11_SDK_VERSION,
+                &device, &selected, &context);
+        }
+        if (FAILED(hr)) return hr;
+        hr = MFCreateDXGIDeviceManager(&reset_token, &manager);
+        if (SUCCEEDED(hr)) hr = manager->ResetDevice(device.Get(), reset_token);
+        return hr;
+    }
 };
 
 LONGLONG score_format(UINT32 w,
@@ -931,34 +963,72 @@ void CameraOverlay::capture_loop() {
             return E_OUTOFMEMORY;
         }
 
-        ComPtr<IMFAttributes> reader_attrs;
-        hr = MFCreateAttributes(&reader_attrs, 4);
-        if (FAILED(hr) || !reader_attrs) {
-            return FAILED(hr) ? hr : E_OUTOFMEMORY;
+        CameraD3D11Manager camera_d3d;
+        const HRESULT d3d_hr = camera_d3d.initialize();
+        const bool request_hardware_path = SUCCEEDED(d3d_hr);
+        if (!request_hardware_path) {
+            SR_LOG_WARN(L"CameraOverlay: D3D11 Media Foundation path unavailable (0x%08X); using CPU reader",
+                        d3d_hr);
         }
-        hr = reader_attrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
-        if (SUCCEEDED(hr)) hr = reader_attrs->SetUINT32(MF_LOW_LATENCY, TRUE);
-        // SourceRelease below is the single explicit owner of media-source
-        // shutdown. Prevent the Source Reader from shutting it down on release.
-        if (SUCCEEDED(hr)) hr = reader_attrs->SetUINT32(
-            MF_SOURCE_READER_DISCONNECT_MEDIASOURCE_ON_SHUTDOWN, TRUE);
-        if (SUCCEEDED(hr)) hr = reader_attrs->SetUnknown(MF_SOURCE_READER_ASYNC_CALLBACK, callback.Get());
-        if (FAILED(hr)) {
-            return hr;
-        }
+
+        auto create_reader = [&](bool hardware_path, ComPtr<IMFSourceReader>& reader) -> HRESULT {
+            ComPtr<IMFAttributes> reader_attrs;
+            HRESULT create_hr = MFCreateAttributes(&reader_attrs, hardware_path ? 6 : 4);
+            if (FAILED(create_hr) || !reader_attrs)
+                return FAILED(create_hr) ? create_hr : E_OUTOFMEMORY;
+            create_hr = reader_attrs->SetUINT32(MF_LOW_LATENCY, TRUE);
+            // SourceRelease below is the single explicit owner of media-source
+            // shutdown. Prevent the Source Reader from shutting it down on release.
+            if (SUCCEEDED(create_hr)) create_hr = reader_attrs->SetUINT32(
+                MF_SOURCE_READER_DISCONNECT_MEDIASOURCE_ON_SHUTDOWN, TRUE);
+            if (SUCCEEDED(create_hr)) create_hr = reader_attrs->SetUnknown(
+                MF_SOURCE_READER_ASYNC_CALLBACK, callback.Get());
+            if (hardware_path && SUCCEEDED(create_hr)) {
+                create_hr = reader_attrs->SetUnknown(MF_SOURCE_READER_D3D_MANAGER,
+                                                      camera_d3d.manager.Get());
+                if (SUCCEEDED(create_hr)) create_hr = reader_attrs->SetUINT32(
+                    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
+                if (SUCCEEDED(create_hr)) create_hr = reader_attrs->SetUINT32(
+                    MF_SOURCE_READER_DISABLE_DXVA, FALSE);
+            } else if (SUCCEEDED(create_hr)) {
+                // Keep the established reader path as a fallback for devices
+                // whose transforms do not accept the D3D manager.
+                create_hr = reader_attrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
+            }
+            if (FAILED(create_hr)) return create_hr;
+            return MFCreateSourceReaderFromMediaSource(source.Get(), reader_attrs.Get(), &reader);
+        };
 
         ComPtr<IMFSourceReader> reader;
-        hr = MFCreateSourceReaderFromMediaSource(source.Get(), reader_attrs.Get(), &reader);
-        if (FAILED(hr) || !reader) {
-            return FAILED(hr) ? hr : E_UNEXPECTED;
-        }
-
-        if (!choose_camera_format(reader.Get(), on_battery, high_quality,
-                                  width, height, fps_num, fps_den) ||
-            width == 0 || height == 0) {
+        bool hardware_path_active = request_hardware_path;
+        hr = create_reader(hardware_path_active, reader);
+        const bool selected_hardware_format = SUCCEEDED(hr) && reader &&
+            choose_camera_format(reader.Get(), on_battery, high_quality,
+                                 width, height, fps_num, fps_den) && width != 0 && height != 0;
+        if (!selected_hardware_format && hardware_path_active) {
+            SR_LOG_WARN(L"CameraOverlay: D3D11 reader/format setup failed (0x%08X); retrying CPU reader",
+                        FAILED(hr) ? hr : MF_E_INVALIDMEDIATYPE);
             reader.Reset();
-            return MF_E_INVALIDMEDIATYPE;
+            width = height = 0;
+            fps_num = 30;
+            fps_den = 1;
+            hardware_path_active = false;
+            hr = create_reader(false, reader);
         }
+        if (FAILED(hr) || !reader || width == 0 || height == 0) {
+            if (!reader || width == 0 || height == 0) {
+                if (reader && !hardware_path_active)
+                    choose_camera_format(reader.Get(), on_battery, high_quality,
+                                         width, height, fps_num, fps_den);
+            }
+            if (FAILED(hr) || !reader || width == 0 || height == 0) {
+                reader.Reset();
+                return FAILED(hr) ? hr : MF_E_INVALIDMEDIATYPE;
+            }
+        }
+        SR_LOG_INFO(L"CameraOverlay: %s Source Reader selected %ux%u at %u/%u fps (RGB32 preview output)",
+                    hardware_path_active ? L"D3D11-manager requested" : L"CPU fallback",
+                    width, height, fps_num, fps_den);
 
         LONG stride = static_cast<LONG>(width * 4u);
         ComPtr<IMFMediaType> actual_type;
@@ -1083,6 +1153,14 @@ void CameraOverlay::process_camera_sample(IMFSample* sample,
     ComPtr<IMFMediaBuffer> buffer;
     HRESULT hr = sample->ConvertToContiguousBuffer(&buffer);
     if (FAILED(hr) || !buffer) return;
+
+    static std::atomic<bool> camera_buffer_kind_reported{ false };
+    if (!camera_buffer_kind_reported.exchange(true, std::memory_order_acq_rel)) {
+        ComPtr<IMFDXGIBuffer> dxgi_buffer;
+        SR_LOG_INFO(L"CameraOverlay: first RGB32 sample buffer is %s",
+                    SUCCEEDED(buffer.As(&dxgi_buffer)) && dxgi_buffer
+                        ? L"DXGI-backed" : L"system-memory-backed");
+    }
 
     bool copied = false;
     ComPtr<IMF2DBuffer> buffer_2d;
