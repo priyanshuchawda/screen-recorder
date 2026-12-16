@@ -78,18 +78,16 @@ def connect(client_file: Path, destination: Path | None = None):
     from google_auth_oauthlib.flow import InstalledAppFlow
     from googleapiclient.discovery import build
 
-    flow = InstalledAppFlow.from_client_secrets_file(str(client_file), SCOPES)
+    flow = InstalledAppFlow.from_client_secrets_file(
+        str(client_file), SCOPES, autogenerate_code_verifier=True)
     credentials = flow.run_local_server(port=0, open_browser=True,
                                         access_type="offline", prompt="consent")
-    target = destination or token_path()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(protect(credentials.to_json().encode("utf-8")))
-    os.chmod(target, 0o600)
     channel = build("youtube", "v3", credentials=credentials,
                     cache_discovery=False).channels().list(
                         part="id,snippet", mine=True).execute().get("items", [])
     if not channel:
         raise RuntimeError("The authorized Google account has no YouTube channel")
+    _store_credentials(credentials, destination or token_path())
     return {"channel_id": channel[0].get("id", ""),
             "channel_title": channel[0].get("snippet", {}).get("title", "")}
 
@@ -100,8 +98,22 @@ def load_credentials(path: Path | None = None):
     target = path or token_path()
     if not target.is_file():
         raise FileNotFoundError("YouTube account is not connected")
-    return Credentials.from_authorized_user_info(
+    credentials = Credentials.from_authorized_user_info(
         json.loads(unprotect(target.read_bytes())), SCOPES)
+    if credentials.expired:
+        if not credentials.refresh_token:
+            raise RuntimeError("YouTube authorization expired; reconnect the account in Settings")
+        from google.auth.transport.requests import Request
+        credentials.refresh(Request())
+        _store_credentials(credentials, target)
+    return credentials
+
+
+def _store_credentials(credentials: Any, target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(protect(credentials.to_json().encode("utf-8")))
+    if os.name == "nt":
+        os.chmod(target, 0o600)
 
 
 def disconnect(path: Path | None = None) -> None:

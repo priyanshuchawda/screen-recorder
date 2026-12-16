@@ -4,6 +4,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 from tools.youtube_worker.youtube_api import YouTubeLiveClient, validate_timed_subtitle
+from tools.youtube_worker.__main__ import _start_live
 
 
 class Request:
@@ -69,6 +70,38 @@ class YouTubeApiTests(unittest.TestCase):
             self.api.create_broadcast(title="Test")
         broadcasts.delete.assert_called_once_with(id="broadcast-1")
         self.service.liveStreams.return_value.insert.assert_not_called()
+
+    def test_broadcast_session_never_prints_ingest_credentials(self):
+        broadcasts = self.service.liveBroadcasts.return_value
+        streams = self.service.liveStreams.return_value
+        broadcasts.insert.return_value = Request({
+            "id": "broadcast-1", "status": {"privacyStatus": "private"}})
+        streams.insert.return_value = Request({
+            "id": "stream-1", "cdn": {"ingestionInfo": {
+                "rtmpsIngestionAddress": "rtmps://example.invalid/live2",
+                "streamName": "secret-value"}}})
+        broadcasts.bind.return_value = Request({"id": "broadcast-1"})
+        session = self.api.create_broadcast(title="Test")
+        self.assertNotIn("secret-value", repr(session))
+
+    def test_private_broadcast_can_be_cancelled(self):
+        self.api.delete_broadcast("broadcast-1")
+        self.service.liveBroadcasts.return_value.delete.assert_called_once_with(
+            id="broadcast-1")
+
+    def test_reads_broadcast_lifecycle_status(self):
+        broadcasts = self.service.liveBroadcasts.return_value
+        broadcasts.list.return_value = Request({"items": [{"status": {
+            "lifeCycleStatus": "testing"}}]})
+        self.assertEqual(self.api.broadcast_status("broadcast-1"), "testing")
+
+    def test_private_go_live_waits_for_testing_then_live_confirmation(self):
+        api = Mock()
+        api.broadcast_status.side_effect = ["testStarting", "testing", "liveStarting", "live"]
+        with unittest.mock.patch("tools.youtube_worker.__main__.time.sleep"):
+            self.assertEqual(_start_live(api, {"broadcast_id": "broadcast-1"}), "live")
+        self.assertEqual([call.args[1] for call in api.transition.call_args_list],
+                         ["testing", "live"])
 
     def test_caption_validator_requires_real_timing(self):
         with tempfile.TemporaryDirectory() as directory:

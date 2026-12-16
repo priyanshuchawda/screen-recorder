@@ -143,7 +143,8 @@ screen_recorder_embed_dpi_manifest(ScreenRecorder)
 function(sr_copy_asr_worker target_name)
     set(worker_dir "$<TARGET_FILE_DIR:${target_name}>/tools/youtube_worker")
     set(asset_commands COMMAND ${CMAKE_COMMAND} -E make_directory "${worker_dir}")
-    foreach(module __init__.py asr_worker.py postprocess_worker.py subtitles.py)
+    foreach(module __init__.py __main__.py asr_worker.py postprocess_worker.py
+                   subtitles.py oauth.py youtube_api.py pyproject.toml)
         list(APPEND asset_commands COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${CMAKE_SOURCE_DIR}/tools/youtube_worker/${module}"
             "${worker_dir}/${module}")

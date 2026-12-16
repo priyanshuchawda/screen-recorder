@@ -33,6 +33,9 @@
 #include "app/recovery_actions.h"
 #include "app/stop_flow.h"
 #include "app/ui_theme.h"
+#ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
+#include "app/youtube_worker_client.h"
+#endif
 #ifdef SR_UI_D2D_STATUS_PILOT
 #include "app/d2d_status_pill.h"
 #endif
@@ -100,6 +103,10 @@ static bool                  g_startup_cancel_requested = false;
 static bool                  g_startup_worker_exception = false;
 static std::atomic<bool>     g_startup_result_ready{false};
 static std::atomic<bool>     g_startup_result{false};
+#ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
+static std::atomic<bool>     g_youtube_broadcast_active{false};
+static std::atomic<bool>     g_youtube_finalize_failed{false};
+#endif
 
 static HWND g_hwnd          = nullptr;
 static HWND g_btn_start     = nullptr;
@@ -468,7 +475,15 @@ static void BeginStopAsync(HWND hwnd, bool exit_after_stop)
     UpdateUI();
 
     g_stop_thread = std::thread([hwnd]() {
-        const bool stopped = g_controller.stop();
+        bool stopped = g_controller.stop();
+#ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
+        if (g_youtube_broadcast_active.exchange(false, std::memory_order_acq_rel)) {
+            if (!sr::youtube::complete_broadcast()) {
+                g_youtube_finalize_failed.store(true, std::memory_order_release);
+                SR_LOG_WARN(L"YouTube broadcast completion failed; verify its status in YouTube Studio.");
+            }
+        }
+#endif
         if (!PostMessageW(hwnd, WM_SR_STOP_COMPLETE, stopped ? 1 : 0, 0)) {
             SR_LOG_WARN(L"Stop completion message could not be posted: %u", GetLastError());
         }
@@ -492,7 +507,15 @@ void UpdateUI()
             else
                 SetWindowTextIfChanged(g_lbl_status, g_transcription_status.c_str());
             break;
-        case sr::SessionState::Recording: SetWindowTextIfChanged(g_lbl_status, L"Recording"); break;
+        case sr::SessionState::Recording:
+#ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
+            SetWindowTextIfChanged(g_lbl_status,
+                g_youtube_broadcast_active.load(std::memory_order_acquire)
+                    ? L"Live on YouTube" : L"Recording");
+#else
+            SetWindowTextIfChanged(g_lbl_status, L"Recording");
+#endif
+            break;
         case sr::SessionState::Paused:    SetWindowTextIfChanged(g_lbl_status, L"Paused");    break;
         case sr::SessionState::Stopping:  SetWindowTextIfChanged(g_lbl_status, L"Stopping");  break;
     }
@@ -1545,6 +1568,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         g_camera_overlay.set_recording_composition_enabled(false);
         const bool exit_after_stop = g_stop_flow.complete_stop();
         const auto outcome = g_controller.last_recording_outcome();
+#ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
+        if (g_youtube_finalize_failed.exchange(false, std::memory_order_acq_rel)) {
+            MessageBoxW(hwnd,
+                L"The local stop finished, but YouTube did not confirm the broadcast end. Check YouTube Studio to verify and end the private broadcast if needed.",
+                L"YouTube finalization", MB_ICONWARNING | MB_OK);
+        }
+#endif
         if (g_saved_warning_message.empty()) {
             const std::wstring output_path = g_controller.output_path();
             switch (outcome) {
@@ -1670,16 +1700,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             if (g_startup_pending || g_startup_thread.joinable()) break;
 #ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
             if (g_settings.youtube_destination || g_settings.both_destination) {
-                wchar_t configured_url[2]{};
-                const DWORD configured_url_length = GetEnvironmentVariableW(
-                    L"SR_YOUTUBE_RTMPS_URL", configured_url,
-                    static_cast<DWORD>(std::size(configured_url)));
-                if (configured_url_length == 0) {
+                if (!sr::youtube::account_connected()) {
                     MessageBoxW(hwnd,
-                        L"YouTube cloud recording is selected. For the current manual prototype, run scripts\\manual\\run_youtube_cloud_test.ps1 first. Automatic account and broadcast setup is still being integrated.",
-                        L"YouTube destination", MB_ICONINFORMATION | MB_OK);
+                        L"Connect your Google account first. Open Settings and click Connect YouTube account; sign-in opens in your browser. No stream will be created until you click Start again.",
+                        L"YouTube account required", MB_ICONINFORMATION | MB_OK);
                     break;
                 }
+                const int confirm = MessageBoxW(hwnd,
+                    L"Start a PRIVATE YouTube broadcast now? Screen content and enabled audio/camera will be sent to YouTube after you confirm. The broadcast will be ended when you stop recording.",
+                    L"Start private livestream", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
+                if (confirm != IDYES) break;
             }
 #endif
             const auto selected_destination =
@@ -1690,6 +1720,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 #else
                 sr::RecordingDestination::Local;
 #endif
+#ifdef SCREEN_RECORDER_ENABLE_FFMPEG_STREAMING
             if (selected_destination == sr::RecordingDestination::YouTube ||
                 selected_destination == sr::RecordingDestination::Both) {
                 g_startup_pending = true;
@@ -1698,18 +1729,78 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 g_startup_worker_exception = false;
                 g_startup_result_ready.store(false, std::memory_order_release);
                 g_startup_result.store(false, std::memory_order_release);
+                g_youtube_finalize_failed.store(false, std::memory_order_release);
                 UpdateUI();
                 try {
-                    g_startup_thread = std::thread([hwnd, selected_destination] {
+                    const auto resolution_height = g_settings.resolution_height;
+                    const auto frame_rate = g_settings.fps;
+                    g_startup_thread = std::thread([hwnd, selected_destination,
+                                                    resolution_height, frame_rate] {
                         bool started = false;
+                        bool broadcast_prepared = false;
+                        std::wstring stream_url;
                         try {
-                            started = g_controller.start(selected_destination);
+                            if (!sr::youtube::prepare_private_broadcast(
+                                    resolution_height, frame_rate, stream_url)) {
+                                g_startup_worker_exception = true;
+                                SR_LOG_ERROR(L"Could not prepare a private YouTube broadcast. Check account authorization, API access and worker setup.");
+                            } else {
+                                broadcast_prepared = true;
+                                if (!SetEnvironmentVariableW(L"SR_YOUTUBE_RTMPS_URL",
+                                                             stream_url.c_str())) {
+                                    SR_LOG_ERROR(L"Could not pass the RTMPS configuration to the recorder.");
+                                    (void)sr::youtube::cancel_broadcast();
+                                    broadcast_prepared = false;
+                                    SecureZeroMemory(stream_url.data(),
+                                        stream_url.size() * sizeof(wchar_t));
+                                    stream_url.clear();
+                                } else {
+                                    started = g_controller.start(selected_destination);
+                                    // SessionController consumes and clears this value during
+                                    // startup; clear any value left after an early failure.
+                                    SetEnvironmentVariableW(L"SR_YOUTUBE_RTMPS_URL", nullptr);
+                                    SecureZeroMemory(stream_url.data(),
+                                        stream_url.size() * sizeof(wchar_t));
+                                    stream_url.clear();
+                                    if (started) {
+                                        bool active = false;
+                                        for (int attempt = 0; attempt < 90 && !active; ++attempt) {
+                                            active = sr::youtube::stream_is_active();
+                                            if (!active) Sleep(1000);
+                                        }
+                                        if (active && sr::youtube::transition_live()) {
+                                            g_youtube_broadcast_active.store(true,
+                                                std::memory_order_release);
+                                        } else {
+                                            SR_LOG_ERROR(L"YouTube did not become active or rejected the private live transition.");
+                                            (void)g_controller.stop();
+                                            started = false;
+                                            (void)sr::youtube::cancel_broadcast();
+                                            broadcast_prepared = false;
+                                            g_startup_worker_exception = true;
+                                        }
+                                    }
+                                    if (!started && broadcast_prepared) {
+                                        (void)sr::youtube::cancel_broadcast();
+                                        broadcast_prepared = false;
+                                    }
+                                }
+                            }
                         } catch (const std::exception& error) {
                             g_startup_worker_exception = true;
-                            SR_LOG_ERROR(L"YouTube startup worker failed: %S", error.what());
+                            (void)error;
+                            SetEnvironmentVariableW(L"SR_YOUTUBE_RTMPS_URL", nullptr);
+                            SR_LOG_ERROR(L"YouTube startup worker failed; sensitive worker output was suppressed.");
+                            SecureZeroMemory(stream_url.data(),
+                                stream_url.size() * sizeof(wchar_t));
+                            if (broadcast_prepared) (void)sr::youtube::cancel_broadcast();
                         } catch (...) {
                             g_startup_worker_exception = true;
-                            SR_LOG_ERROR(L"YouTube startup worker failed with an unknown exception");
+                            SetEnvironmentVariableW(L"SR_YOUTUBE_RTMPS_URL", nullptr);
+                            SR_LOG_ERROR(L"YouTube startup worker failed with an unknown error.");
+                            SecureZeroMemory(stream_url.data(),
+                                stream_url.size() * sizeof(wchar_t));
+                            if (broadcast_prepared) (void)sr::youtube::cancel_broadcast();
                         }
                         g_startup_result.store(started, std::memory_order_release);
                         g_startup_result_ready.store(true, std::memory_order_release);
@@ -1727,6 +1818,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 }
                 break;
             }
+#endif
             bool local_started = false;
             try {
                 local_started = g_controller.start(selected_destination);

@@ -274,15 +274,34 @@ bool YouTubeAccountTokenExists() {
 }
 
 bool LaunchYouTubeAccountAction(HWND owner, bool connect) {
+    std::wstring client_path;
     if (connect) {
         wchar_t client_file[MAX_PATH]{};
         const DWORD client_length = GetEnvironmentVariableW(
             L"SR_GOOGLE_OAUTH_CLIENT_FILE", client_file,
             static_cast<DWORD>(std::size(client_file)));
-        if (client_length == 0 || client_length >= std::size(client_file) ||
-            GetFileAttributesW(client_file) == INVALID_FILE_ATTRIBUTES) {
+        if (client_length > 0 && client_length < std::size(client_file) &&
+            GetFileAttributesW(client_file) != INVALID_FILE_ATTRIBUTES) {
+            client_path = client_file;
+        } else {
+            wchar_t module_path[32768]{};
+            const DWORD module_length = GetModuleFileNameW(nullptr, module_path,
+                static_cast<DWORD>(std::size(module_path)));
+            if (module_length > 0 && module_length < std::size(module_path)) {
+                auto current = std::filesystem::path(module_path).parent_path();
+                for (int depth = 0; depth < 8 && !current.empty(); ++depth) {
+                    const auto candidate = current / L"_uploader" / L"credentials.json";
+                    if (std::filesystem::is_regular_file(candidate)) {
+                        client_path = candidate.wstring();
+                        break;
+                    }
+                    current = current.parent_path();
+                }
+            }
+        }
+        if (client_path.empty()) {
             MessageBoxW(owner,
-                L"Set SR_GOOGLE_OAUTH_CLIENT_FILE to your Google Desktop OAuth client JSON, then reopen Settings. The client JSON is read locally and is not copied into the repository.",
+                L"Choose a Google Desktop OAuth client JSON through SR_GOOGLE_OAUTH_CLIENT_FILE, then reopen Settings. The client JSON is read locally and is not copied into the repository.",
                 L"YouTube account setup", MB_ICONINFORMATION | MB_OK);
             return false;
         }
@@ -323,7 +342,7 @@ bool LaunchYouTubeAccountAction(HWND owner, bool connect) {
     }
     std::wstring command = L"\"" + std::wstring(executable) +
         L"\" run --no-project --python \"" + python +
-        L"\" -- python -m tools.youtube_worker " + (connect ? L"connect" : L"disconnect");
+        L"\" -- python -m tools.youtube_worker " + (connect ? L"connect --client-file \"" + client_path + L"\"" : L"disconnect");
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
     SECURITY_ATTRIBUTES security{};

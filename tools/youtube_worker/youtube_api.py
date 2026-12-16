@@ -87,23 +87,35 @@ class YouTubeLiveClient:
             except Exception:
                 pass
             raise YouTubeApiError("YouTube did not confirm private broadcast visibility")
-        stream = _execute(self._service.liveStreams().insert(
-            part="snippet,cdn,contentDetails,status",
-            body={"snippet": {"title": f"{title.strip()} stream"},
-                  "cdn": {"frameRate": frame_rate, "resolution": resolution,
-                          "ingestionType": "rtmp"},
-                  "contentDetails": {"isReusable": True}},
-        ))
-        stream_id = stream.get("id", "")
-        ingestion = stream.get("cdn", {}).get("ingestionInfo", {})
-        # YouTube exposes distinct RTMP and RTMPS endpoints. The ordinary
-        # ingestionAddress is cleartext RTMP; never silently downgrade.
-        ingest = ingestion.get("rtmpsIngestionAddress", "")
-        key = ingestion.get("streamName", "")
-        if not stream_id or not ingest.startswith("rtmps://") or not key:
-            raise YouTubeApiError("YouTube did not return a secure RTMPS configuration")
-        _execute(self._service.liveBroadcasts().bind(
-            part="id,contentDetails,status", id=broadcast_id, streamId=stream_id))
+        stream_id = ""
+        try:
+            stream = _execute(self._service.liveStreams().insert(
+                part="snippet,cdn,contentDetails,status",
+                body={"snippet": {"title": f"{title.strip()} stream"},
+                      "cdn": {"frameRate": frame_rate, "resolution": resolution,
+                              "ingestionType": "rtmp"},
+                      "contentDetails": {"isReusable": True}},
+            ))
+            stream_id = stream.get("id", "")
+            ingestion = stream.get("cdn", {}).get("ingestionInfo", {})
+            # The cleartext RTMP endpoint is deliberately never used.
+            ingest = ingestion.get("rtmpsIngestionAddress", "")
+            key = ingestion.get("streamName", "")
+            if not stream_id or not ingest.startswith("rtmps://") or not key:
+                raise YouTubeApiError("YouTube did not return a secure RTMPS configuration")
+            _execute(self._service.liveBroadcasts().bind(
+                part="id,contentDetails,status", id=broadcast_id, streamId=stream_id))
+        except Exception:
+            if stream_id:
+                try:
+                    _execute(self._service.liveStreams().delete(id=stream_id))
+                except Exception:
+                    pass
+            try:
+                _execute(self._service.liveBroadcasts().delete(id=broadcast_id))
+            except Exception:
+                pass
+            raise
         return BroadcastSession(broadcast_id, stream_id, ingest, key,
                                 f"https://www.youtube.com/watch?v={broadcast_id}")
 
@@ -112,11 +124,23 @@ class YouTubeLiveClient:
         items = response.get("items", [])
         return bool(items and items[0].get("status", {}).get("streamStatus") == "active")
 
+    def broadcast_status(self, broadcast_id: str) -> str:
+        response = _execute(self._service.liveBroadcasts().list(
+            part="status", id=broadcast_id))
+        items = response.get("items", [])
+        return items[0].get("status", {}).get("lifeCycleStatus", "") if items else ""
+
     def transition(self, broadcast_id: str, status: str) -> dict[str, Any]:
         if status not in {"live", "complete", "testing"}:
             raise ValueError("Unsupported broadcast transition")
         return _execute(self._service.liveBroadcasts().transition(
             part="id,status", id=broadcast_id, broadcastStatus=status))
+
+    def delete_broadcast(self, broadcast_id: str) -> None:
+        _execute(self._service.liveBroadcasts().delete(id=broadcast_id))
+
+    def delete_stream(self, stream_id: str) -> None:
+        _execute(self._service.liveStreams().delete(id=stream_id))
 
     def upload_captions(self, video_id: str, subtitle_file: Path, language: str,
                         name: str = "ScreenRecorder subtitles") -> str:

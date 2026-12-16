@@ -24,8 +24,13 @@ uv run --no-project --python C:\Python314\python.exe -- python -m tools.youtube_
 uv run --no-project --python C:\Python314\python.exe -- python -m tools.youtube_worker status
 ```
 
-The Settings dialog also launches `connect` when both values are present. It
-uses `uv` from PATH and sends worker stdout/stderr to the null device.
+The Settings dialog launches `connect` only after the user clicks **Connect
+YouTube account**. If `SR_GOOGLE_OAUTH_CLIENT_FILE` is unset, the development
+build searches for the existing `_uploader/credentials.json` by path; it never
+reads or copies the separate uploader token. The desktop app asks for
+confirmation each time YouTube is selected and Start is clicked. It hands the
+RTMPS URL to the recorder through a restricted child-process pipe, not command
+arguments or logs.
 
 The Google Cloud desktop OAuth client, consent screen, test-user registration,
 API enablement and YouTube channel activation remain account-owner setup. The
@@ -49,9 +54,11 @@ API response confirms private visibility. It keeps auto-start and auto-stop
 disabled, enables DVR and recording from start, and uses normal latency. The
 worker is opt-in: account authorization occurs only after the user clicks
 Connect, and creating/starting a broadcast requires an explicit app action.
-The API worker is not yet connected to the desktop Start/Stop lifecycle; the
-current desktop stream path still requires an RTMPS URL. It rejects subtitle
-files with no valid cue timing. Qwen's current validated
+In FFmpeg-enabled builds, the worker is connected to desktop Start/Stop: the
+app creates a private event, waits for ingest, transitions through YouTube's
+testing state, confirms live state, and completes the event when recording
+stops. No live broadcast has yet been exercised against the user's channel.
+It rejects subtitle files with no valid cue timing. Qwen's current validated
 OpenVINO path returns text without proven timestamps, so caption generation
 is intentionally unavailable until a compatible forced aligner is approved
 and validated.

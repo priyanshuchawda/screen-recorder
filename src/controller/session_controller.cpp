@@ -476,6 +476,7 @@ bool SessionController::start(RecordingDestination destination) {
         return false;
     }
     if (cloud_streaming_active_ && adaptive_recording_enabled_) {
+        SecureZeroMemory(stream_url.data(), stream_url.size());
         notify_error(L"YouTube streaming currently requires fixed frame cadence. Disable experimental adaptive cadence and retry.");
         rollback_startup(L"youtube_adaptive_cadence_unsupported");
         return false;
