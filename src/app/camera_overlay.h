@@ -1,6 +1,9 @@
 #pragma once
 
 #include <windows.h>
+#include <d3d11.h>
+#include <mfobjects.h>
+#include <wrl/client.h>
 #include <atomic>
 #include <thread>
 #include <mutex>
@@ -224,6 +227,9 @@ public:
     bool begin_shutdown();
     void refresh_power_profile();
     void set_high_quality(bool enabled);
+    bool set_shared_d3d_resources(ID3D11Device* device,
+                                  ID3D11DeviceContext* context,
+                                  IMFDXGIDeviceManager* manager);
 
     bool is_running() const { return ui_state_.camera_enabled; }
     bool is_visible() const { return ui_state_.visible; }
@@ -331,6 +337,14 @@ private:
                                UINT32 width,
                                UINT32 height,
                                LONG default_stride,
+                               ID3D11DeviceContext* d3d_context,
+                               Microsoft::WRL::ComPtr<ID3D11Texture2D>& readback_texture,
+                               UINT64& generation_for_buffer_report,
+                               int& last_buffer_kind,
+                               DXGI_FORMAT& last_buffer_format,
+                               bool& last_buffer_same_device,
+                               UINT32& last_buffer_width,
+                               UINT32& last_buffer_height,
                                std::vector<uint8_t>& reusable_frame);
     void draw_latest_frame(HDC hdc, const RECT& rc);
     bool has_latest_frame();
@@ -363,6 +377,10 @@ private:
     std::atomic<bool> high_quality_{ false };
 
     std::mutex reader_mutex_;
+    mutable std::mutex d3d_resources_mutex_;
+    Microsoft::WRL::ComPtr<ID3D11Device> shared_d3d_device_;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> shared_d3d_context_;
+    Microsoft::WRL::ComPtr<IMFDXGIDeviceManager> shared_dxgi_manager_;
     class CameraReadCallback* active_callback_ = nullptr;
     HWND toggle_button_ = nullptr;
     HWND minimize_button_ = nullptr;

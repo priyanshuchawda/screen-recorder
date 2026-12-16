@@ -1,0 +1,1133 @@
+Test project C:/Users/Admin/Videos/Recordings/screen-recorder/build_ffmpeg_disabled
+        Start   1: BenchmarkIntegrityPowerShell
+  1/564 Test   #1: BenchmarkIntegrityPowerShell ...........................................................................................   Passed    0.91 sec
+        Start   2: AdaptiveAudioPreroll.BoundsCombinedSourcesByMediaDuration
+  2/564 Test   #2: AdaptiveAudioPreroll.BoundsCombinedSourcesByMediaDuration ..............................................................   Passed    0.02 sec
+        Start   3: AdaptiveAudioPreroll.BoundsOwnedBufferCapacityAcrossBothSources
+  3/564 Test   #3: AdaptiveAudioPreroll.BoundsOwnedBufferCapacityAcrossBothSources ........................................................   Passed    0.02 sec
+        Start   4: AdaptiveAudioPreroll.RejectsMalformedAndTooManyTinyPackets
+  4/564 Test   #4: AdaptiveAudioPreroll.RejectsMalformedAndTooManyTinyPackets .............................................................   Passed    0.02 sec
+        Start   5: AdaptiveAudioPreroll.PopReleasesTrackedDurationAndCapacity
+  5/564 Test   #5: AdaptiveAudioPreroll.PopReleasesTrackedDurationAndCapacity .............................................................   Passed    0.01 sec
+        Start   6: AdaptiveAudioProgression.DoesNotAdvanceBeforeTheVideoOrigin
+  6/564 Test   #6: AdaptiveAudioProgression.DoesNotAdvanceBeforeTheVideoOrigin ............................................................   Passed    0.01 sec
+        Start   7: AdaptiveAudioProgression.AdvancesOnSharedClockWhileVideoIsStatic
+  7/564 Test   #7: AdaptiveAudioProgression.AdvancesOnSharedClockWhileVideoIsStatic .......................................................   Passed    0.02 sec
+        Start   8: AdaptiveAudioProgression.ReorderMarginAndCoordinatorHorizonBothBoundOutput
+  8/564 Test   #8: AdaptiveAudioProgression.ReorderMarginAndCoordinatorHorizonBothBoundOutput .............................................   Passed    0.01 sec
+        Start   9: AdaptiveAudioProgression.PauseFreezesAndResumePreservesMediaContinuity
+  9/564 Test   #9: AdaptiveAudioProgression.PauseFreezesAndResumePreservesMediaContinuity .................................................   Passed    0.01 sec
+        Start  10: AdaptiveAudioProgression.StopClampsTheFinalWatermarkAndSupportsPausedStop
+ 10/564 Test  #10: AdaptiveAudioProgression.StopClampsTheFinalWatermarkAndSupportsPausedStop ..............................................   Passed    0.01 sec
+        Start  11: AdaptiveAudioProgression.AdmissionHorizonExcludesReorderMargin
+ 11/564 Test  #11: AdaptiveAudioProgression.AdmissionHorizonExcludesReorderMargin .........................................................   Passed    0.01 sec
+        Start  12: AdaptiveAudioProgression.BlockDeadlineRejectsOverflowAndInvalidDurations
+ 12/564 Test  #12: AdaptiveAudioProgression.BlockDeadlineRejectsOverflowAndInvalidDurations ...............................................   Passed    0.01 sec
+        Start  13: AdaptiveEncoderDrainState.DistinguishesNotAttemptedInProgressAndComplete
+ 13/564 Test  #13: AdaptiveEncoderDrainState.DistinguishesNotAttemptedInProgressAndComplete ...............................................   Passed    0.01 sec
+        Start  14: AdaptiveEncoderDrainState.FailedFlushOrUnresolvedCoordinatorNeverReportsSuccess
+ 14/564 Test  #14: AdaptiveEncoderDrainState.FailedFlushOrUnresolvedCoordinatorNeverReportsSuccess ........................................   Passed    0.01 sec
+        Start  15: AdaptiveEncoderDrainState.ResetStartsANewSessionAsNotAttempted
+ 15/564 Test  #15: AdaptiveEncoderDrainState.ResetStartsANewSessionAsNotAttempted .........................................................   Passed    0.02 sec
+        Start  16: AdaptiveEncoderDrainState.CannotCompleteWithoutAnAttempt
+ 16/564 Test  #16: AdaptiveEncoderDrainState.CannotCompleteWithoutAnAttempt ...............................................................   Passed    0.01 sec
+        Start  17: AdaptiveFramePacer.OpeningFrameIsScheduledWithoutASecondCapture
+ 17/564 Test  #17: AdaptiveFramePacer.OpeningFrameIsScheduledWithoutASecondCapture ........................................................   Passed    0.02 sec
+        Start  18: AdaptiveFramePacer.FutureCaptureWaitsUntilItsTimestampBeforeScheduling
+ 18/564 Test  #18: AdaptiveFramePacer.FutureCaptureWaitsUntilItsTimestampBeforeScheduling .................................................   Passed    0.02 sec
+        Start  19: AdaptiveFramePacer.EarlierHeartbeatUsesLastAdmittedImageBeforeFutureChange
+ 19/564 Test  #19: AdaptiveFramePacer.EarlierHeartbeatUsesLastAdmittedImageBeforeFutureChange .............................................   Passed    0.01 sec
+        Start  20: AdaptiveFramePacer.FutureOpeningRemainsPendingUntilSharedClockReachesOrigin
+ 20/564 Test  #20: AdaptiveFramePacer.FutureOpeningRemainsPendingUntilSharedClockReachesOrigin ............................................   Passed    0.01 sec
+        Start  21: AdaptiveFramePacer.SharedClockAheadOfOpeningOriginIsUnavailableNotClamped
+ 21/564 Test  #21: AdaptiveFramePacer.SharedClockAheadOfOpeningOriginIsUnavailableNotClamped ..............................................   Passed    0.01 sec
+        Start  22: AdaptiveFramePacer.StopBeforeFutureCaptureCancelsItAndClosesAtCutoff
+ 22/564 Test  #22: AdaptiveFramePacer.StopBeforeFutureCaptureCancelsItAndClosesAtCutoff ...................................................   Passed    0.01 sec
+        Start  23: AdaptiveFramePacer.StaticContentProducesBoundedHeartbeatDurations
+ 23/564 Test  #23: AdaptiveFramePacer.StaticContentProducesBoundedHeartbeatDurations ......................................................   Passed    0.01 sec
+        Start  24: AdaptiveFramePacer.CaptureAtFifteenThirtyAndSixtyFpsIsNotOverThrottled
+ 24/564 Test  #24: AdaptiveFramePacer.CaptureAtFifteenThirtyAndSixtyFpsIsNotOverThrottled .................................................   Passed    0.01 sec
+        Start  25: AdaptiveFramePacer.FractionalSixtyFpsIntervalsDoNotAccumulateRoundingDrift
+ 25/564 Test  #25: AdaptiveFramePacer.FractionalSixtyFpsIntervalsDoNotAccumulateRoundingDrift .............................................   Passed    0.01 sec
+        Start  26: AdaptiveFramePacer.IrregularChangesKeepMonotonicPtsAndFinalizeEachSample
+ 26/564 Test  #26: AdaptiveFramePacer.IrregularChangesKeepMonotonicPtsAndFinalizeEachSample ...............................................   Passed    0.01 sec
+        Start  27: AdaptiveFramePacer.TooFastChangeBurstCoalescesToLatestAtNextLegalTime
+ 27/564 Test  #27: AdaptiveFramePacer.TooFastChangeBurstCoalescesToLatestAtNextLegalTime ..................................................   Passed    0.01 sec
+        Start  28: AdaptiveFramePacer.ImmediateChangeReplacesAnOlderDeferredChange
+ 28/564 Test  #28: AdaptiveFramePacer.ImmediateChangeReplacesAnOlderDeferredChange ........................................................   Passed    0.01 sec
+        Start  29: AdaptiveFramePacer.UnchangedArrivalsDoNotGenerateSamplesBeforeHeartbeat
+ 29/564 Test  #29: AdaptiveFramePacer.UnchangedArrivalsDoNotGenerateSamplesBeforeHeartbeat ................................................   Passed    0.01 sec
+        Start  30: AdaptiveFramePacer.ChangeAtHeartbeatBoundaryUsesOneChangeSample
+ 30/564 Test  #30: AdaptiveFramePacer.ChangeAtHeartbeatBoundaryUsesOneChangeSample ........................................................   Passed    0.01 sec
+        Start  31: AdaptiveFramePacer.ChangeAfterUnservicedHeartbeatReportsTheMiss
+ 31/564 Test  #31: AdaptiveFramePacer.ChangeAfterUnservicedHeartbeatReportsTheMiss ........................................................   Passed    0.01 sec
+        Start  32: AdaptiveFramePacer.AdvanceWithoutAnOpeningFrameDoesNotInventVideo
+ 32/564 Test  #32: AdaptiveFramePacer.AdvanceWithoutAnOpeningFrameDoesNotInventVideo ......................................................   Passed    0.01 sec
+        Start  33: AdaptiveFramePacer.RejectsDuplicateAndRegressingCaptureTimestamps
+ 33/564 Test  #33: AdaptiveFramePacer.RejectsDuplicateAndRegressingCaptureTimestamps ......................................................   Passed    0.01 sec
+        Start  34: AdaptiveFramePacer.AcceptsMonotonicCaptureDeliveredAfterClockAdvanced
+ 34/564 Test  #34: AdaptiveFramePacer.AcceptsMonotonicCaptureDeliveredAfterClockAdvanced ..................................................   Passed    0.01 sec
+        Start  35: AdaptiveFramePacer.DefersOpeningAndChangesWhenEncoderCapacityIsUnavailable
+ 35/564 Test  #35: AdaptiveFramePacer.DefersOpeningAndChangesWhenEncoderCapacityIsUnavailable .............................................   Passed    0.01 sec
+        Start  36: AdaptiveFramePacer.ReportsMissedHeartbeatInsteadOfUnboundedCatchup
+ 36/564 Test  #36: AdaptiveFramePacer.ReportsMissedHeartbeatInsteadOfUnboundedCatchup .....................................................   Passed    0.01 sec
+        Start  37: AdaptiveFramePacer.PauseClosesCurrentSampleAndResumeStartsNewEpoch
+ 37/564 Test  #37: AdaptiveFramePacer.PauseClosesCurrentSampleAndResumeStartsNewEpoch .....................................................   Passed    0.01 sec
+        Start  38: AdaptiveFramePacer.PauseCancelsDeferredCaptureAtItsCutoff
+ 38/564 Test  #38: AdaptiveFramePacer.PauseCancelsDeferredCaptureAtItsCutoff ..............................................................   Passed    0.01 sec
+        Start  39: AdaptiveFramePacer.ResumeMustUseTheFinalizedPauseBoundary
+ 39/564 Test  #39: AdaptiveFramePacer.ResumeMustUseTheFinalizedPauseBoundary ..............................................................   Passed    0.02 sec
+        Start  40: AdaptiveFramePacer.PauseTimeDoesNotExtendTheResumedSampleTimeline
+ 40/564 Test  #40: AdaptiveFramePacer.PauseTimeDoesNotExtendTheResumedSampleTimeline ......................................................   Passed    0.02 sec
+        Start  41: AdaptiveFramePacer.PauseCancelsDeferredChangeAtThePauseBoundary
+ 41/564 Test  #41: AdaptiveFramePacer.PauseCancelsDeferredChangeAtThePauseBoundary ........................................................   Passed    0.02 sec
+        Start  42: AdaptiveFramePacer.StopCancelsPendingCaptureWhenEncoderIsUnavailable
+ 42/564 Test  #42: AdaptiveFramePacer.StopCancelsPendingCaptureWhenEncoderIsUnavailable ...................................................   Passed    0.02 sec
+        Start  43: AdaptiveFramePacer.StopBeforeNextLegalSampleCancelsInsteadOfExtendingTimeline
+ 43/564 Test  #43: AdaptiveFramePacer.StopBeforeNextLegalSampleCancelsInsteadOfExtendingTimeline ..........................................   Passed    0.02 sec
+        Start  44: AdaptiveFramePacer.StopBeforeFirstFrameCancelsOpeningAndEndsWithoutVideo
+ 44/564 Test  #44: AdaptiveFramePacer.StopBeforeFirstFrameCancelsOpeningAndEndsWithoutVideo ...............................................   Passed    0.01 sec
+        Start  45: AdaptiveFramePacer.StopAtAdmittedSampleBoundaryCancelsZeroDurationSubmission
+ 45/564 Test  #45: AdaptiveFramePacer.StopAtAdmittedSampleBoundaryCancelsZeroDurationSubmission ...........................................   Passed    0.02 sec
+        Start  46: AdaptiveFramePacer.StopAtNewSampleBoundaryCancelsThatZeroDurationSubmission
+ 46/564 Test  #46: AdaptiveFramePacer.StopAtNewSampleBoundaryCancelsThatZeroDurationSubmission ............................................   Passed    0.01 sec
+        Start  47: AdaptiveFramePacer.StopWhilePausedUsesThePauseMediaCutoff
+ 47/564 Test  #47: AdaptiveFramePacer.StopWhilePausedUsesThePauseMediaCutoff ..............................................................   Passed    0.01 sec
+        Start  48: AdaptiveFramePacer.UnavailableEncoderHasNoExpiredDeadlineToPoll
+ 48/564 Test  #48: AdaptiveFramePacer.UnavailableEncoderHasNoExpiredDeadlineToPoll ........................................................   Passed    0.01 sec
+        Start  49: AdaptiveFramePacer.LongStaticTimelineEmitsOneSampleAndCountsMissedHeartbeats
+ 49/564 Test  #49: AdaptiveFramePacer.LongStaticTimelineEmitsOneSampleAndCountsMissedHeartbeats ...........................................   Passed    0.01 sec
+        Start  50: AdaptiveFramePacer.StopWhilePausedAndRepeatedSessionResetAreSafe
+ 50/564 Test  #50: AdaptiveFramePacer.StopWhilePausedAndRepeatedSessionResetAreSafe .......................................................   Passed    0.01 sec
+        Start  51: AdaptiveFramePacer.RejectsTimestampAndDeadlineOverflowSafely
+ 51/564 Test  #51: AdaptiveFramePacer.RejectsTimestampAndDeadlineOverflowSafely ...........................................................   Passed    0.01 sec
+        Start  52: AdaptiveFramePacer.InvalidConfigurationDoesNotScheduleSamples
+ 52/564 Test  #52: AdaptiveFramePacer.InvalidConfigurationDoesNotScheduleSamples ..........................................................   Passed    0.01 sec
+        Start  53: AdaptiveOpeningAdmission.RetriesPacerOwnedOpeningThroughAdvance
+ 53/564 Test  #53: AdaptiveOpeningAdmission.RetriesPacerOwnedOpeningThroughAdvance ........................................................   Passed    0.01 sec
+        Start  54: AdaptiveOpeningAdmission.ControllerRetainedOpeningIsObservedOnceWhenResumed
+ 54/564 Test  #54: AdaptiveOpeningAdmission.ControllerRetainedOpeningIsObservedOnceWhenResumed ............................................   Passed    0.01 sec
+        Start  55: AdaptiveOpeningAdmission.DoesNotArmExpiredAudioDeadlineBeforeOpening
+ 55/564 Test  #55: AdaptiveOpeningAdmission.DoesNotArmExpiredAudioDeadlineBeforeOpening ...................................................   Passed    0.01 sec
+        Start  56: AdaptiveOpeningAdmission.SelectsEarliestStreamDeadlineAfterOpening
+ 56/564 Test  #56: AdaptiveOpeningAdmission.SelectsEarliestStreamDeadlineAfterOpening .....................................................   Passed    0.01 sec
+        Start  57: AdaptiveProbeConfig.AcceptsMatchedStaticLoopbackProfile
+ 57/564 Test  #57: AdaptiveProbeConfig.AcceptsMatchedStaticLoopbackProfile ................................................................   Passed    0.01 sec
+        Start  58: AdaptiveProbeConfig.RejectsUnsupportedAudioModeAndBadCadence
+ 58/564 Test  #58: AdaptiveProbeConfig.RejectsUnsupportedAudioModeAndBadCadence ...........................................................   Passed    0.01 sec
+        Start  59: AdaptiveProbeOutcome.IntentionalPausedStopIsSuccessfulAndDistinct
+ 59/564 Test  #59: AdaptiveProbeOutcome.IntentionalPausedStopIsSuccessfulAndDistinct ......................................................   Passed    0.01 sec
+        Start  60: AdaptiveProbeOutcome.PipelineFailureTakesPrecedenceAfterIntentionalStop
+ 60/564 Test  #60: AdaptiveProbeOutcome.PipelineFailureTakesPrecedenceAfterIntentionalStop ................................................   Passed    0.01 sec
+        Start  61: AdaptiveProbeOutcome.NaturalWorkloadCompletionRemainsComplete
+ 61/564 Test  #61: AdaptiveProbeOutcome.NaturalWorkloadCompletionRemainsComplete ..........................................................   Passed    0.01 sec
+        Start  62: AdaptiveSampleCoordinator.ReleasesOnlyAfterOutputAndDurationArrive
+ 62/564 Test  #62: AdaptiveSampleCoordinator.ReleasesOnlyAfterOutputAndDurationArrive .....................................................   Passed    0.01 sec
+        Start  63: AdaptiveSampleCoordinator.DurationFinalizationMakesAlreadyEncodedOutputImmediatelyReady
+ 63/564 Test  #63: AdaptiveSampleCoordinator.DurationFinalizationMakesAlreadyEncodedOutputImmediatelyReady ................................   Passed    0.01 sec
+        Start  64: AdaptiveSampleCoordinator.SupportsOutputBeforeDurationFinalization
+ 64/564 Test  #64: AdaptiveSampleCoordinator.SupportsOutputBeforeDurationFinalization .....................................................   Passed    0.01 sec
+        Start  65: AdaptiveSampleCoordinator.RejectsDuplicateUnknownAndMismatchedOutputs
+ 65/564 Test  #65: AdaptiveSampleCoordinator.RejectsDuplicateUnknownAndMismatchedOutputs ..................................................   Passed    0.01 sec
+        Start  66: AdaptiveSampleCoordinator.RejectsStaleEpochAndNonMonotonicPts
+ 66/564 Test  #66: AdaptiveSampleCoordinator.RejectsStaleEpochAndNonMonotonicPts ..........................................................   Passed    0.01 sec
+        Start  67: AdaptiveSampleCoordinator.RequiresContiguousPositiveDurationBoundaries
+ 67/564 Test  #67: AdaptiveSampleCoordinator.RequiresContiguousPositiveDurationBoundaries .................................................   Passed    0.01 sec
+        Start  68: AdaptiveSampleCoordinator.EnforcesPendingAndRetainedByteBounds
+ 68/564 Test  #68: AdaptiveSampleCoordinator.EnforcesPendingAndRetainedByteBounds .........................................................   Passed    0.01 sec
+        Start  69: AdaptiveSampleCoordinator.BoundsAudioLeadAgainstOldestUnresolvedSubmission
+ 69/564 Test  #69: AdaptiveSampleCoordinator.BoundsAudioLeadAgainstOldestUnresolvedSubmission .............................................   Passed    0.01 sec
+        Start  70: AdaptiveSampleCoordinator.BoundsAudioBeforeOpeningFrameExists
+ 70/564 Test  #70: AdaptiveSampleCoordinator.BoundsAudioBeforeOpeningFrameExists ..........................................................   Passed    0.01 sec
+        Start  71: AdaptiveSampleCoordinator.KeepsAudioLeadBoundedAfterSampleTransfer
+ 71/564 Test  #71: AdaptiveSampleCoordinator.KeepsAudioLeadBoundedAfterSampleTransfer .....................................................   Passed    0.01 sec
+        Start  72: AdaptiveSampleCoordinator.CancelsAndReleasesOwnershipExplicitly
+ 72/564 Test  #72: AdaptiveSampleCoordinator.CancelsAndReleasesOwnershipExplicitly ........................................................   Passed    0.01 sec
+        Start  73: AdaptiveSampleCoordinator.TransfersAndReleasesPayloadOwnershipExactlyOnce
+ 73/564 Test  #73: AdaptiveSampleCoordinator.TransfersAndReleasesPayloadOwnershipExactlyOnce ..............................................   Passed    0.01 sec
+        Start  74: AdaptiveSampleCoordinator.ReportsUnresolvedAgeWithoutSilentlyDropping
+ 74/564 Test  #74: AdaptiveSampleCoordinator.ReportsUnresolvedAgeWithoutSilentlyDropping ..................................................   Passed    0.01 sec
+        Start  75: AdaptiveSampleCoordinator.EpochAdvanceRetainsValidOutputAndRejectsStaleEvents
+ 75/564 Test  #75: AdaptiveSampleCoordinator.EpochAdvanceRetainsValidOutputAndRejectsStaleEvents ..........................................   Passed    0.01 sec
+        Start  76: AdaptiveSampleCoordinator.AudioAdmissionChecksWholeBlockDuration
+ 76/564 Test  #76: AdaptiveSampleCoordinator.AudioAdmissionChecksWholeBlockDuration .......................................................   Passed    0.01 sec
+        Start  77: AdaptiveSampleCoordinator.BulkCancellationReturnsExactIdentities
+ 77/564 Test  #77: AdaptiveSampleCoordinator.BulkCancellationReturnsExactIdentities .......................................................   Passed    0.01 sec
+        Start  78: AdaptiveSampleCoordinator.DoesNotReleaseLaterVideoBeforeEarlierVideoIsResolved
+ 78/564 Test  #78: AdaptiveSampleCoordinator.DoesNotReleaseLaterVideoBeforeEarlierVideoIsResolved .........................................   Passed    0.01 sec
+        Start  79: AdaptiveSourceRetention.LaterCoalescedCapturesCannotReplaceOpeningSurface
+ 79/564 Test  #79: AdaptiveSourceRetention.LaterCoalescedCapturesCannotReplaceOpeningSurface ..............................................   Passed    0.01 sec
+        Start  80: AdaptiveSourceRetention.StopCancellationReleasesOnlyMatchingDeferredCapture
+ 80/564 Test  #80: AdaptiveSourceRetention.StopCancellationReleasesOnlyMatchingDeferredCapture ............................................   Passed    0.01 sec
+        Start  81: AppIconTest.UsesEmbeddedIconResourceId
+ 81/564 Test  #81: AppIconTest.UsesEmbeddedIconResourceId .................................................................................   Passed    0.01 sec
+        Start  82: AppSettingsTest.DefaultsAre30FpsAndEmptyDir
+ 82/564 Test  #82: AppSettingsTest.DefaultsAre30FpsAndEmptyDir ............................................................................   Passed    0.01 sec
+        Start  83: AppSettingsTest.AdaptiveModeDefaultsToDisabledAndCanBeOptedIn
+ 83/564 Test  #83: AppSettingsTest.AdaptiveModeDefaultsToDisabledAndCanBeOptedIn ..........................................................   Passed    0.01 sec
+        Start  84: AppSettingsTest.AutomaticTranscriptionDefaultsOffAndPersists
+ 84/564 Test  #84: AppSettingsTest.AutomaticTranscriptionDefaultsOffAndPersists ...........................................................   Passed    0.02 sec
+        Start  85: AppSettingsTest.RecordingDestinationPreferencesDefaultLocalAndPersistBoth
+ 85/564 Test  #85: AppSettingsTest.RecordingDestinationPreferencesDefaultLocalAndPersistBoth ..............................................   Passed    0.01 sec
+        Start  86: AppSettingsTest.SaveAndLoadFps60
+ 86/564 Test  #86: AppSettingsTest.SaveAndLoadFps60 .......................................................................................   Passed    0.01 sec
+        Start  87: AppSettingsTest.SaveAndLoadFps30
+ 87/564 Test  #87: AppSettingsTest.SaveAndLoadFps30 .......................................................................................   Passed    0.01 sec
+        Start  88: AppSettingsTest.SaveAndLoadOutputDir
+ 88/564 Test  #88: AppSettingsTest.SaveAndLoadOutputDir ...................................................................................   Passed    0.01 sec
+        Start  89: AppSettingsTest.InvalidFpsDefaultsTo30
+ 89/564 Test  #89: AppSettingsTest.InvalidFpsDefaultsTo30 .................................................................................   Passed    0.01 sec
+        Start  90: AppSettingsTest.BitrateAutoSelectsFor60fps
+ 90/564 Test  #90: AppSettingsTest.BitrateAutoSelectsFor60fps .............................................................................   Passed    0.01 sec
+        Start  91: AppSettingsTest.BitrateAutoSelectsFor30fps
+ 91/564 Test  #91: AppSettingsTest.BitrateAutoSelectsFor30fps .............................................................................   Passed    0.01 sec
+        Start  92: AppSettingsTest.DefaultResolutionIs480p
+ 92/564 Test  #92: AppSettingsTest.DefaultResolutionIs480p ................................................................................   Passed    0.01 sec
+        Start  93: AppSettingsTest.SaveAndLoad1080p
+ 93/564 Test  #93: AppSettingsTest.SaveAndLoad1080p .......................................................................................   Passed    0.01 sec
+        Start  94: AppSettingsTest.SaveAndLoad480p
+ 94/564 Test  #94: AppSettingsTest.SaveAndLoad480p ........................................................................................   Passed    0.01 sec
+        Start  95: AppSettingsTest.Resolution1080p60FpsBitrate
+ 95/564 Test  #95: AppSettingsTest.Resolution1080p60FpsBitrate ............................................................................   Passed    0.02 sec
+        Start  96: AppSettingsStaticTest.IniPathNonEmpty
+ 96/564 Test  #96: AppSettingsStaticTest.IniPathNonEmpty ..................................................................................   Passed    0.01 sec
+        Start  97: AppSettingsStaticTest.ComputeBitrateForResolutionPresets
+ 97/564 Test  #97: AppSettingsStaticTest.ComputeBitrateForResolutionPresets ...............................................................   Passed    0.01 sec
+        Start  98: AppSettingsStaticTest.FormatBitrateShowsFractionalMegabits
+ 98/564 Test  #98: AppSettingsStaticTest.FormatBitrateShowsFractionalMegabits .............................................................   Passed    0.01 sec
+        Start  99: AppSettingsStaticTest.SetResolutionRecomputesBitrate
+ 99/564 Test  #99: AppSettingsStaticTest.SetResolutionRecomputesBitrate ...................................................................   Passed    0.01 sec
+        Start 100: AppSettingsStaticTest.RecordingResolutionMatchesSelectedHeight
+100/564 Test #100: AppSettingsStaticTest.RecordingResolutionMatchesSelectedHeight .........................................................   Passed    0.01 sec
+        Start 101: AppSettingsStaticTest.RecordingResolutionClampsToSourceDimensions
+101/564 Test #101: AppSettingsStaticTest.RecordingResolutionClampsToSourceDimensions ......................................................   Passed    0.02 sec
+        Start 102: EncoderProfileTest.Fps60ProfileValues
+102/564 Test #102: EncoderProfileTest.Fps60ProfileValues ..................................................................................   Passed    0.02 sec
+        Start 103: EncoderProfileTest.Fps30ProfileValues
+103/564 Test #103: EncoderProfileTest.Fps30ProfileValues ..................................................................................   Passed    0.02 sec
+        Start 104: AppVersionTest.WindowTitleMatchesReleaseVersion
+104/564 Test #104: AppVersionTest.WindowTitleMatchesReleaseVersion ........................................................................   Passed    0.01 sec
+        Start 105: AsyncMediaWriterTest.DrainsAllAcceptedPacketsBeforeFinishReturns
+105/564 Test #105: AsyncMediaWriterTest.DrainsAllAcceptedPacketsBeforeFinishReturns .......................................................   Passed    0.02 sec
+        Start 106: AsyncMediaWriterTest.DelayedWriterAppliesByteAndPacketBackpressure
+106/564 Test #106: AsyncMediaWriterTest.DelayedWriterAppliesByteAndPacketBackpressure .....................................................   Passed    0.02 sec
+        Start 107: AsyncMediaWriterTest.ActivePacketCapacityRemainsReservedDuringBlockingWrite
+107/564 Test #107: AsyncMediaWriterTest.ActivePacketCapacityRemainsReservedDuringBlockingWrite ............................................   Passed    0.02 sec
+        Start 108: AsyncMediaWriterTest.WriteFailureIsTerminalAndAccountsDiscardedPackets
+108/564 Test #108: AsyncMediaWriterTest.WriteFailureIsTerminalAndAccountsDiscardedPackets .................................................   Passed    0.02 sec
+        Start 109: AsyncMediaWriterTest.ConcurrentFinishAndAbortSerializeWorkerJoin
+109/564 Test #109: AsyncMediaWriterTest.ConcurrentFinishAndAbortSerializeWorkerJoin .......................................................   Passed    0.02 sec
+        Start 110: AsyncMediaWriterTest.WorkerSetupFailureDiscardsQueuedMedia
+110/564 Test #110: AsyncMediaWriterTest.WorkerSetupFailureDiscardsQueuedMedia .............................................................   Passed    0.01 sec
+        Start 111: AsyncMediaWriterTest.DrainDeadlineDiscardsQueuedPacketsButWaitsForActiveWriteOwnership
+111/564 Test #111: AsyncMediaWriterTest.DrainDeadlineDiscardsQueuedPacketsButWaitsForActiveWriteOwnership .................................   Passed    0.05 sec
+        Start 112: AsyncMftStallWatchdogTest.StartsDeadlineOnNewWorkAndResetsAfterIdle
+112/564 Test #112: AsyncMftStallWatchdogTest.StartsDeadlineOnNewWorkAndResetsAfterIdle ....................................................   Passed    0.01 sec
+        Start 113: AsyncMftStallWatchdogTest.ProgressRestartsThePendingWorkDeadline
+113/564 Test #113: AsyncMftStallWatchdogTest.ProgressRestartsThePendingWorkDeadline .......................................................   Passed    0.01 sec
+        Start 114: AsyncMftSchedulerTest.QueuedInputWaitsForNeedInputCredit
+114/564 Test #114: AsyncMftSchedulerTest.QueuedInputWaitsForNeedInputCredit ...............................................................   Passed    0.01 sec
+        Start 115: AsyncMftSchedulerTest.MultipleInputCreditsAreConsumedOnceInOrder
+115/564 Test #115: AsyncMftSchedulerTest.MultipleInputCreditsAreConsumedOnceInOrder .......................................................   Passed    0.01 sec
+        Start 116: AsyncMftSchedulerTest.RejectedInputRemainsQueuedForANewCredit
+116/564 Test #116: AsyncMftSchedulerTest.RejectedInputRemainsQueuedForANewCredit ..........................................................   Passed    0.01 sec
+        Start 117: AsyncMftSchedulerTest.ReservedSubmissionSlotKeepsRejectedInputRetryable
+117/564 Test #117: AsyncMftSchedulerTest.ReservedSubmissionSlotKeepsRejectedInputRetryable ................................................   Passed    0.01 sec
+        Start 118: AsyncMftSchedulerTest.InputCapacityQueryIsNonBlockingAndReopensAfterAcceptance
+118/564 Test #118: AsyncMftSchedulerTest.InputCapacityQueryIsNonBlockingAndReopensAfterAcceptance .........................................   Passed    0.01 sec
+        Start 119: AsyncMftSchedulerTest.CapacityNotificationIsRequestedOnlyForRegisteredWaiter
+119/564 Test #119: AsyncMftSchedulerTest.CapacityNotificationIsRequestedOnlyForRegisteredWaiter ...........................................   Passed    0.01 sec
+        Start 120: AsyncMftSchedulerTest.CapacityWaitRegistrationClosesCheckRegisterRace
+120/564 Test #120: AsyncMftSchedulerTest.CapacityWaitRegistrationClosesCheckRegisterRace ..................................................   Passed    0.01 sec
+        Start 121: AsyncMftSchedulerTest.FinalWaitCheckRegistersAfterSubmissionConsumesLastSlot
+121/564 Test #121: AsyncMftSchedulerTest.FinalWaitCheckRegistersAfterSubmissionConsumesLastSlot ...........................................   Passed    0.01 sec
+        Start 122: AsyncMftSchedulerTest.AcceptedInputWithoutWaiterDoesNotRequestCapacityWake
+122/564 Test #122: AsyncMftSchedulerTest.AcceptedInputWithoutWaiterDoesNotRequestCapacityWake .............................................   Passed    0.02 sec
+        Start 123: AsyncMftSchedulerTest.OutputQueueEnforcesPacketAndByteBoundsWithoutConsumingRejectedOutput
+123/564 Test #123: AsyncMftSchedulerTest.OutputQueueEnforcesPacketAndByteBoundsWithoutConsumingRejectedOutput .............................   Passed    0.01 sec
+        Start 124: AsyncMftSchedulerTest.FailedShutdownCanReleaseBufferedOutputsAndCapacity
+124/564 Test #124: AsyncMftSchedulerTest.FailedShutdownCanReleaseBufferedOutputsAndCapacity ...............................................   Passed    0.01 sec
+        Start 125: AsyncMftSchedulerTest.OutputEventsAreConsumedOneAtATimeAndWakeWorker
+125/564 Test #125: AsyncMftSchedulerTest.OutputEventsAreConsumedOneAtATimeAndWakeWorker ...................................................   Passed    0.01 sec
+        Start 126: AsyncMftSchedulerTest.OutputEventOverflowFailsInsteadOfSilentlyLosingCredit
+126/564 Test #126: AsyncMftSchedulerTest.OutputEventOverflowFailsInsteadOfSilentlyLosingCredit ............................................   Passed    0.01 sec
+        Start 127: AsyncMftSchedulerTest.OversizedSingleOutputFailsExplicitly
+127/564 Test #127: AsyncMftSchedulerTest.OversizedSingleOutputFailsExplicitly .............................................................   Passed    0.01 sec
+        Start 128: AsyncMftSchedulerTest.DrainWaitsUntilApplicationInputsHaveBeenSubmitted
+128/564 Test #128: AsyncMftSchedulerTest.DrainWaitsUntilApplicationInputsHaveBeenSubmitted ................................................   Passed    0.01 sec
+        Start 129: AsyncMftSchedulerTest.DrainCompleteAndFailureAreTerminalSignals
+129/564 Test #129: AsyncMftSchedulerTest.DrainCompleteAndFailureAreTerminalSignals ........................................................   Passed    0.01 sec
+        Start 130: AsyncMftSchedulerTest.OutputProducedBeforeDrainCompleteCanBePublishedAfterEvent
+130/564 Test #130: AsyncMftSchedulerTest.OutputProducedBeforeDrainCompleteCanBePublishedAfterEvent ........................................   Passed    0.01 sec
+        Start 131: AsyncMftSchedulerTest.FullOutputQueueDoesNotCauseImmediateWorkerWakeSpin
+131/564 Test #131: AsyncMftSchedulerTest.FullOutputQueueDoesNotCauseImmediateWorkerWakeSpin ...............................................   Passed    0.02 sec
+        Start 132: AsyncMftSchedulerTest.WorkerDrainSignalWakesStopWaiter
+132/564 Test #132: AsyncMftSchedulerTest.WorkerDrainSignalWakesStopWaiter .................................................................   Passed    0.01 sec
+        Start 133: AsyncMftSchedulerTest.DrainCompleteWithFullOutputQueueDoesNotSpin
+133/564 Test #133: AsyncMftSchedulerTest.DrainCompleteWithFullOutputQueueDoesNotSpin ......................................................   Passed    0.02 sec
+        Start 134: AsyncMftSchedulerTest.IndefiniteWorkerWaitIsWokenByShutdown
+134/564 Test #134: AsyncMftSchedulerTest.IndefiniteWorkerWaitIsWokenByShutdown ............................................................   Passed    0.02 sec
+        Start 135: AsyncMftSchedulerTest.QueuedInputWakesIdleWorkerOnceThenWaitsForNeedInput
+135/564 Test #135: AsyncMftSchedulerTest.QueuedInputWakesIdleWorkerOnceThenWaitsForNeedInput ..............................................   Passed    0.04 sec
+        Start 136: AsyncMftSchedulerTest.OutputAndWorkerWaitersAreNotifiedByTheirOwnPredicates
+136/564 Test #136: AsyncMftSchedulerTest.OutputAndWorkerWaitersAreNotifiedByTheirOwnPredicates ............................................   Passed    0.03 sec
+        Start 137: AsyncMftSchedulerTest.ShutdownRejectsNewWorkAndWakesWaiters
+137/564 Test #137: AsyncMftSchedulerTest.ShutdownRejectsNewWorkAndWakesWaiters ............................................................   Passed    0.02 sec
+        Start 138: FakeAsyncMftTest.DelayedOutputsResolveMultipleAcceptedInputsInOrder
+138/564 Test #138: FakeAsyncMftTest.DelayedOutputsResolveMultipleAcceptedInputsInOrder ....................................................   Passed    0.02 sec
+        Start 139: FakeAsyncMftTest.NotAcceptingRetriesSameInputOnlyAfterAnotherNeedInput
+139/564 Test #139: FakeAsyncMftTest.NotAcceptingRetriesSameInputOnlyAfterAnotherNeedInput .................................................   Passed    0.02 sec
+        Start 140: FakeAsyncMftTest.OutputCreditIsHeldUntilBoundedQueueHasRoom
+140/564 Test #140: FakeAsyncMftTest.OutputCreditIsHeldUntilBoundedQueueHasRoom ............................................................   Passed    0.02 sec
+        Start 141: MftAsyncEventCallbackTest.EndGetEventRearmsAndDrainCompleteStopsRearming
+141/564 Test #141: MftAsyncEventCallbackTest.EndGetEventRearmsAndDrainCompleteStopsRearming ...............................................   Passed    0.05 sec
+        Start 142: MftAsyncEventCallbackTest.LateEventUsesOnlyItsRetainedSchedulerGeneration
+142/564 Test #142: MftAsyncEventCallbackTest.LateEventUsesOnlyItsRetainedSchedulerGeneration ..............................................   Passed    0.03 sec
+        Start 143: AudioMixerStorage.CallerOwnedVectorRetainsItsAllocationAcrossBlocks
+143/564 Test #143: AudioMixerStorage.CallerOwnedVectorRetainsItsAllocationAcrossBlocks ....................................................   Passed    0.02 sec
+        Start 144: AudioPathTraceTest.RejectsLowFrequencyInterferenceAndContinuousFourFortyHz
+144/564 Test #144: AudioPathTraceTest.RejectsLowFrequencyInterferenceAndContinuousFourFortyHz .............................................   Passed    0.02 sec
+        Start 145: AudioPathTraceTest.AcceptsGenuineAndQuantizedDecodedOneKilohertzTone
+145/564 Test #145: AudioPathTraceTest.AcceptsGenuineAndQuantizedDecodedOneKilohertzTone ...................................................   Passed    0.01 sec
+        Start 146: AudioPathTraceTest.SilenceDoesNotProduceMarkerMetrics
+146/564 Test #146: AudioPathTraceTest.SilenceDoesNotProduceMarkerMetrics ..................................................................   Passed    0.01 sec
+        Start 147: AudioPathTraceTest.FindsMarkerOffsetWithinLargerCapturePacket
+147/564 Test #147: AudioPathTraceTest.FindsMarkerOffsetWithinLargerCapturePacket ..........................................................   Passed    0.01 sec
+        Start 148: AudioPathTraceBufferTest.KeepsStartupAndNewestRollingWindowInSequence
+148/564 Test #148: AudioPathTraceBufferTest.KeepsStartupAndNewestRollingWindowInSequence ..................................................   Passed    0.01 sec
+        Start 149: AudioPathTraceBufferTest.DoesNotCountEventsAsOverwrittenUntilStorageIsExceeded
+149/564 Test #149: AudioPathTraceBufferTest.DoesNotCountEventsAsOverwrittenUntilStorageIsExceeded .........................................   Passed    0.01 sec
+        Start 150: AudioPathTraceBufferTest.RejectsUnboundedOrZeroRollingConfiguration
+150/564 Test #150: AudioPathTraceBufferTest.RejectsUnboundedOrZeroRollingConfiguration ....................................................   Passed    0.02 sec
+        Start 151: AudioPathTraceBufferTest.SnapshotHandlesEmptyAndStartupOnlyRanges
+151/564 Test #151: AudioPathTraceBufferTest.SnapshotHandlesEmptyAndStartupOnlyRanges ......................................................   Passed    0.01 sec
+        Start 152: AudioPathTraceBufferTest.FirstIncidentFreezesRecentHistoryAndCountsLaterRecords
+152/564 Test #152: AudioPathTraceBufferTest.FirstIncidentFreezesRecentHistoryAndCountsLaterRecords ........................................   Passed    0.01 sec
+        Start 153: AudioPathTraceBufferTest.ZeroGapStartupDiscontinuityKeepsRollingHistory
+153/564 Test #153: AudioPathTraceBufferTest.ZeroGapStartupDiscontinuityKeepsRollingHistory ................................................   Passed    0.01 sec
+        Start 154: AudioPathTraceBufferTest.SnapshotIsSafeWhileCaptureAppends
+154/564 Test #154: AudioPathTraceBufferTest.SnapshotIsSafeWhileCaptureAppends .............................................................   Passed    0.04 sec
+        Start 155: AudioRetentionBuffer.RetainsAacPacketsAndReportsSharedPayloadSize
+155/564 Test #155: AudioRetentionBuffer.RetainsAacPacketsAndReportsSharedPayloadSize ......................................................   Passed    0.02 sec
+        Start 156: AudioRetentionBuffer.BudgetExhaustionPreservesPrefixAndMarksIncomplete
+156/564 Test #156: AudioRetentionBuffer.BudgetExhaustionPreservesPrefixAndMarksIncomplete .................................................   Passed    0.01 sec
+        Start 157: AudioRetentionBuffer.RejectsOutOfOrderTimelineWithoutReplacingPrefix
+157/564 Test #157: AudioRetentionBuffer.RejectsOutOfOrderTimelineWithoutReplacingPrefix ...................................................   Passed    0.02 sec
+        Start 158: AudioRetentionBuffer.RejectsMissingAccessUnitEvenWhenTimestampsAreMonotonic
+158/564 Test #158: AudioRetentionBuffer.RejectsMissingAccessUnitEvenWhenTimestampsAreMonotonic ............................................   Passed    0.02 sec
+        Start 159: AudioRetentionBuffer.RejectsMissingFirstAccessUnit
+159/564 Test #159: AudioRetentionBuffer.RejectsMissingFirstAccessUnit .....................................................................   Passed    0.02 sec
+        Start 160: AudioRetentionBuffer.RejectsTimestampGapWithConsecutiveSequenceNumbers
+160/564 Test #160: AudioRetentionBuffer.RejectsTimestampGapWithConsecutiveSequenceNumbers .................................................   Passed    0.02 sec
+        Start 161: AudioRetentionBuffer.AcceptsRationalAacCadenceAndOneTickTimestampJitter
+161/564 Test #161: AudioRetentionBuffer.AcceptsRationalAacCadenceAndOneTickTimestampJitter ................................................   Passed    0.02 sec
+        Start 162: AudioRetentionBuffer.ClearRestoresFreshBoundedState
+162/564 Test #162: AudioRetentionBuffer.ClearRestoresFreshBoundedState ....................................................................   Passed    0.02 sec
+        Start 163: AudioRetentionBuffer.WritesRawAacAsAdtsWithValidatedConfiguration
+163/564 Test #163: AudioRetentionBuffer.WritesRawAacAsAdtsWithValidatedConfiguration ......................................................   Passed    0.02 sec
+        Start 164: AudioRetentionBuffer.RefusesToWriteIncompleteAudioTimeline
+164/564 Test #164: AudioRetentionBuffer.RefusesToWriteIncompleteAudioTimeline .............................................................   Passed    0.02 sec
+        Start 165: AudioSampleFactoryTest.CreatesIndependentlyOwnedSampleAndBuffer
+165/564 Test #165: AudioSampleFactoryTest.CreatesIndependentlyOwnedSampleAndBuffer ........................................................   Passed    0.02 sec
+        Start 166: BoundedIncidentHistory.WraparoundSnapshotIsChronologicalAndCountsOverwrites
+166/564 Test #166: BoundedIncidentHistory.WraparoundSnapshotIsChronologicalAndCountsOverwrites ............................................   Passed    0.02 sec
+        Start 167: BoundedIncidentHistory.SnapshotIntoMatchesValueSnapshot
+167/564 Test #167: BoundedIncidentHistory.SnapshotIntoMatchesValueSnapshot ................................................................   Passed    0.02 sec
+        Start 168: BoundedIncidentHistory.PreservesTheFirstIncidentAndItsPrecedingHistory
+168/564 Test #168: BoundedIncidentHistory.PreservesTheFirstIncidentAndItsPrecedingHistory .................................................   Passed    0.02 sec
+        Start 169: BoundedIncidentHistory.DisabledModeDoesNotRetainEventsOrIncidents
+169/564 Test #169: BoundedIncidentHistory.DisabledModeDoesNotRetainEventsOrIncidents ......................................................   Passed    0.02 sec
+        Start 170: BoundedIncidentHistory.ClearResetsCountsAndIncidentForNextSession
+170/564 Test #170: BoundedIncidentHistory.ClearResetsCountsAndIncidentForNextSession ......................................................   Passed    0.02 sec
+        Start 171: IncidentTraceTime.CorrelatesAudioAndVideoUsingQpcNotMediaPts
+171/564 Test #171: IncidentTraceTime.CorrelatesAudioAndVideoUsingQpcNotMediaPts ...........................................................   Passed    0.02 sec
+        Start 172: IncidentTraceTime.CorrelatesAudioDiscontinuityWithControllerDeadlineIncident
+172/564 Test #172: IncidentTraceTime.CorrelatesAudioDiscontinuityWithControllerDeadlineIncident ...........................................   Passed    0.02 sec
+        Start 173: BoundedMediaQueueTest.EnforcesPacketLimitWithoutEviction
+173/564 Test #173: BoundedMediaQueueTest.EnforcesPacketLimitWithoutEviction ...............................................................   Passed    0.02 sec
+        Start 174: BoundedMediaQueueTest.EnforcesByteLimitWithoutEviction
+174/564 Test #174: BoundedMediaQueueTest.EnforcesByteLimitWithoutEviction .................................................................   Passed    0.02 sec
+        Start 175: BoundedMediaQueueTest.CountsAllocatedCapacityAndActiveWriteAgainstBudget
+175/564 Test #175: BoundedMediaQueueTest.CountsAllocatedCapacityAndActiveWriteAgainstBudget ...............................................   Passed    0.02 sec
+        Start 176: BoundedMediaQueueTest.PreservesHistoricalMaximumStreamSpanAfterDrain
+176/564 Test #176: BoundedMediaQueueTest.PreservesHistoricalMaximumStreamSpanAfterDrain ...................................................   Passed    0.02 sec
+        Start 177: BoundedMediaQueueTest.EnforcesPerStreamTimestampSpan
+177/564 Test #177: BoundedMediaQueueTest.EnforcesPerStreamTimestampSpan ...................................................................   Passed    0.02 sec
+        Start 178: BoundedMediaQueueTest.RejectsInvalidMetadataAndClosedQueue
+178/564 Test #178: BoundedMediaQueueTest.RejectsInvalidMetadataAndClosedQueue .............................................................   Passed    0.02 sec
+        Start 179: BoundedMediaQueueTest.CloseAllowsDrainThenWakesEmptyWaiter
+179/564 Test #179: BoundedMediaQueueTest.CloseAllowsDrainThenWakesEmptyWaiter .............................................................   Passed    0.02 sec
+        Start 180: BoundedMediaQueueTest.DrainsAcceptedStreamsInPresentationTimestampOrder
+180/564 Test #180: BoundedMediaQueueTest.DrainsAcceptedStreamsInPresentationTimestampOrder ................................................   Passed    0.02 sec
+        Start 181: BoundedMediaQueueTest.CannotOrderAgainstVideoThatHasNotBeenSubmittedYet
+181/564 Test #181: BoundedMediaQueueTest.CannotOrderAgainstVideoThatHasNotBeenSubmittedYet ................................................   Passed    0.02 sec
+        Start 182: BoundedMediaQueueTest.DiscardOnFailureIsExplicitAndWakesWaiter
+182/564 Test #182: BoundedMediaQueueTest.DiscardOnFailureIsExplicitAndWakesWaiter .........................................................   Passed    0.02 sec
+        Start 183: BoundedMediaQueueTest.ConcurrentProducerAndConsumerStayWithinBounds
+183/564 Test #183: BoundedMediaQueueTest.ConcurrentProducerAndConsumerStayWithinBounds ....................................................   Passed    0.02 sec
+        Start 184: BoundedQueueTest.StartsEmpty
+184/564 Test #184: BoundedQueueTest.StartsEmpty ...........................................................................................   Passed    0.02 sec
+        Start 185: BoundedQueueTest.TracksQueueHighWatermarkAfterPushesAndEviction
+185/564 Test #185: BoundedQueueTest.TracksQueueHighWatermarkAfterPushesAndEviction ........................................................   Passed    0.02 sec
+        Start 186: BoundedQueueTest.PushAndPop
+186/564 Test #186: BoundedQueueTest.PushAndPop ............................................................................................   Passed    0.02 sec
+        Start 187: BoundedQueueTest.RejectsWhenFull
+187/564 Test #187: BoundedQueueTest.RejectsWhenFull .......................................................................................   Passed    0.02 sec
+        Start 188: BoundedQueueTest.PopFromEmpty
+188/564 Test #188: BoundedQueueTest.PopFromEmpty ..........................................................................................   Passed    0.02 sec
+        Start 189: BoundedQueueTest.FIFOOrder
+189/564 Test #189: BoundedQueueTest.FIFOOrder .............................................................................................   Passed    0.02 sec
+        Start 190: BoundedQueueTest.WaitPopTimeout
+190/564 Test #190: BoundedQueueTest.WaitPopTimeout ........................................................................................   Passed    0.08 sec
+        Start 191: BoundedQueueTest.WaitPopSucceeds
+191/564 Test #191: BoundedQueueTest.WaitPopSucceeds .......................................................................................   Passed    0.01 sec
+        Start 192: BoundedQueueTest.WaitPopWakesWhenProducerPushes
+192/564 Test #192: BoundedQueueTest.WaitPopWakesWhenProducerPushes ........................................................................   Passed    0.05 sec
+        Start 193: BoundedQueueTest.RepeatedWaitPopDoesNotLoseProducerNotifications
+193/564 Test #193: BoundedQueueTest.RepeatedWaitPopDoesNotLoseProducerNotifications .......................................................   Passed    0.02 sec
+        Start 194: BoundedQueueTest.MoveSemantics
+194/564 Test #194: BoundedQueueTest.MoveSemantics .........................................................................................   Passed    0.01 sec
+        Start 195: BoundedQueueTest.MultiThreadedProducerConsumer
+195/564 Test #195: BoundedQueueTest.MultiThreadedProducerConsumer .........................................................................   Passed    0.02 sec
+        Start 196: BoundedQueueTest.QueueNeverExceedsCapacity
+196/564 Test #196: BoundedQueueTest.QueueNeverExceedsCapacity .............................................................................   Passed    0.01 sec
+        Start 197: CameraFrameCopyTest.CopiesRowsWithPositivePaddedStride
+197/564 Test #197: CameraFrameCopyTest.CopiesRowsWithPositivePaddedStride .................................................................   Passed    0.01 sec
+        Start 198: CameraFrameCopyTest.CopiesBottomUpRowsInDisplayOrder
+198/564 Test #198: CameraFrameCopyTest.CopiesBottomUpRowsInDisplayOrder ...................................................................   Passed    0.01 sec
+        Start 199: CameraFrameCopyTest.RejectsTruncatedBufferWithoutPublishingPartialPixels
+199/564 Test #199: CameraFrameCopyTest.RejectsTruncatedBufferWithoutPublishingPartialPixels ...............................................   Passed    0.01 sec
+        Start 200: CameraFrameCopyTest.RejectsStrideSmallerThanPixelRow
+200/564 Test #200: CameraFrameCopyTest.RejectsStrideSmallerThanPixelRow ...................................................................   Passed    0.01 sec
+        Start 201: DeferredInputQueueTest.WaitsForInputEventWithoutDiscardingSample
+201/564 Test #201: DeferredInputQueueTest.WaitsForInputEventWithoutDiscardingSample .......................................................   Passed    0.01 sec
+        Start 202: DeferredInputQueueTest.RetriesAndAcceptsSampleOnLaterInputEvent
+202/564 Test #202: DeferredInputQueueTest.RetriesAndAcceptsSampleOnLaterInputEvent ........................................................   Passed    0.01 sec
+        Start 203: DeferredInputQueueTest.KeepsSampleAfterTransientNotAcceptedResult
+203/564 Test #203: DeferredInputQueueTest.KeepsSampleAfterTransientNotAcceptedResult ......................................................   Passed    0.02 sec
+        Start 204: DeferredInputQueueTest.EnforcesCapacityAndTracksHighWatermark
+204/564 Test #204: DeferredInputQueueTest.EnforcesCapacityAndTracksHighWatermark ..........................................................   Passed    0.01 sec
+        Start 205: EncodedPacket.ValidatesTimestampsAndPayload
+205/564 Test #205: EncodedPacket.ValidatesTimestampsAndPayload ............................................................................   Passed    0.02 sec
+        Start 206: EncodedPacket.RejectsTimestampEndOverflow
+206/564 Test #206: EncodedPacket.RejectsTimestampEndOverflow ..............................................................................   Passed    0.01 sec
+        Start 207: EncodedPacket.TrackFormatValidatesCodecFramingAndPacketKind
+207/564 Test #207: EncodedPacket.TrackFormatValidatesCodecFramingAndPacketKind ............................................................   Passed    0.01 sec
+        Start 208: EncodedPacket.ImmutablePayloadCanBeSharedAcrossOutputSinks
+208/564 Test #208: EncodedPacket.ImmutablePayloadCanBeSharedAcrossOutputSinks .............................................................   Passed    0.01 sec
+        Start 209: EncoderDrainResultTest.RequiresTerminalEventAndNoPendingInputs
+209/564 Test #209: EncoderDrainResultTest.RequiresTerminalEventAndNoPendingInputs .........................................................   Passed    0.01 sec
+        Start 210: EncoderDrainResultTest.RejectsTimeoutAndOutputOrAllocationFailure
+210/564 Test #210: EncoderDrainResultTest.RejectsTimeoutAndOutputOrAllocationFailure ......................................................   Passed    0.01 sec
+        Start 211: EncoderDrainResultTest.AsyncDrainRequiresEveryWorkerAndQueueToBeEmpty
+211/564 Test #211: EncoderDrainResultTest.AsyncDrainRequiresEveryWorkerAndQueueToBeEmpty ..................................................   Passed    0.01 sec
+        Start 212: DiskSpacePollingTest.CallbackFiresWhenBelowThreshold
+212/564 Test #212: DiskSpacePollingTest.CallbackFiresWhenBelowThreshold ...................................................................   Passed    0.08 sec
+        Start 213: DiskSpacePollingTest.CallbackDoesNotFireWhenAboveThreshold
+213/564 Test #213: DiskSpacePollingTest.CallbackDoesNotFireWhenAboveThreshold .............................................................   Passed    0.52 sec
+        Start 214: DiskSpacePollingTest.UsesConfiguredPollingDeadline
+214/564 Test #214: DiskSpacePollingTest.UsesConfiguredPollingDeadline .....................................................................   Passed    0.24 sec
+        Start 215: DiskSpacePollingTest.StopIsIdempotent
+215/564 Test #215: DiskSpacePollingTest.StopIsIdempotent ..................................................................................   Passed    0.03 sec
+        Start 216: DiskSpacePollingTest.StopDuringWaitEntryDoesNotMissNotification
+216/564 Test #216: DiskSpacePollingTest.StopDuringWaitEntryDoesNotMissNotification ........................................................   Passed    0.04 sec
+        Start 217: DiskSpacePollingTest.StopInterruptsLongPollingWaitPromptly
+217/564 Test #217: DiskSpacePollingTest.StopInterruptsLongPollingWaitPromptly .............................................................   Passed    0.09 sec
+        Start 218: DiskSpacePollingTest.DestructionInterruptsLongPollingWait
+218/564 Test #218: DiskSpacePollingTest.DestructionInterruptsLongPollingWait ..............................................................   Passed    0.02 sec
+        Start 219: DiskSpacePollingTest.ConcurrentStopCallsJoinWorkerAtMostOnce
+219/564 Test #219: DiskSpacePollingTest.ConcurrentStopCallsJoinWorkerAtMostOnce ...........................................................   Passed    0.02 sec
+        Start 220: DiskSpacePollingTest.CallbackCanStopItsOwnPoller
+220/564 Test #220: DiskSpacePollingTest.CallbackCanStopItsOwnPoller .......................................................................   Passed    0.02 sec
+        Start 221: DiskSpacePollingTest.CanRestartPolling
+221/564 Test #221: DiskSpacePollingTest.CanRestartPolling .................................................................................   Passed    0.73 sec
+        Start 222: WindowsFileSharingTest.ShareReadBlocksExternalWrite
+222/564 Test #222: WindowsFileSharingTest.ShareReadBlocksExternalWrite ....................................................................   Passed    0.01 sec
+        Start 223: WindowsFileSharingTest.PartialFileCanBeRenamedAfterHandleClose
+223/564 Test #223: WindowsFileSharingTest.PartialFileCanBeRenamedAfterHandleClose .........................................................   Passed    0.01 sec
+        Start 224: OrphanDetectionTest.PartialToFinalConversion
+224/564 Test #224: OrphanDetectionTest.PartialToFinalConversion ...........................................................................   Passed    0.01 sec
+        Start 225: OrphanDetectionTest.FindsOrphanedFilesInDirectory
+225/564 Test #225: OrphanDetectionTest.FindsOrphanedFilesInDirectory ......................................................................   Passed    0.02 sec
+        Start 226: OrphanDetectionTest.NoOrphansInCleanDirectory
+226/564 Test #226: OrphanDetectionTest.NoOrphansInCleanDirectory ..........................................................................   Passed    0.02 sec
+        Start 227: HardwareInventory.MissingGraphicsDeviceIsReportedWithoutInventingCapabilities
+227/564 Test #227: HardwareInventory.MissingGraphicsDeviceIsReportedWithoutInventingCapabilities ..........................................   Passed    0.02 sec
+        Start 228: LatencyHistogramTest.ReportsBoundedApproximatePercentiles
+228/564 Test #228: LatencyHistogramTest.ReportsBoundedApproximatePercentiles ..............................................................   Passed    0.01 sec
+        Start 229: LatencyHistogramTest.ResetClearsCounts
+229/564 Test #229: LatencyHistogramTest.ResetClearsCounts .................................................................................   Passed    0.01 sec
+        Start 230: PersistentLogWriterTest.FlushPersistsQueuedLines
+230/564 Test #230: PersistentLogWriterTest.FlushPersistsQueuedLines .......................................................................   Passed    0.01 sec
+        Start 231: MuxWriterConfigTest.KeepsSinkWriterThrottlingEnabled
+231/564 Test #231: MuxWriterConfigTest.KeepsSinkWriterThrottlingEnabled ...................................................................   Passed    0.01 sec
+        Start 232: MuxWriterStartupTest.CreatesSinkWriterOnItsDedicatedWorker
+232/564 Test #232: MuxWriterStartupTest.CreatesSinkWriterOnItsDedicatedWorker .............................................................   Passed    0.03 sec
+        Start 233: MuxWriterStartupTest.AbortBeforeInitializationIsSafeAndIdempotent
+233/564 Test #233: MuxWriterStartupTest.AbortBeforeInitializationIsSafeAndIdempotent ......................................................   Passed    0.01 sec
+        Start 234: Nv12SurfacePoolOwnershipTest.EightSurfaceCapacityDoesNotRecycleLeasedSlots
+234/564 Test #234: Nv12SurfacePoolOwnershipTest.EightSurfaceCapacityDoesNotRecycleLeasedSlots .............................................   Passed    0.01 sec
+        Start 235: Nv12SurfacePoolOwnershipTest.TwelveSurfaceCapacityDoesNotRecycleLeasedSlots
+235/564 Test #235: Nv12SurfacePoolOwnershipTest.TwelveSurfaceCapacityDoesNotRecycleLeasedSlots ............................................   Passed    0.01 sec
+        Start 236: Nv12SurfacePoolOwnershipTest.EighteenSurfaceCapacityDoesNotRecycleLeasedSlots
+236/564 Test #236: Nv12SurfacePoolOwnershipTest.EighteenSurfaceCapacityDoesNotRecycleLeasedSlots ..........................................   Passed    0.01 sec
+        Start 237: Nv12SurfacePoolOwnershipTest.ExhaustionDoesNotCreateOrLeakLease
+237/564 Test #237: Nv12SurfacePoolOwnershipTest.ExhaustionDoesNotCreateOrLeakLease ........................................................   Passed    0.01 sec
+        Start 238: Nv12SurfacePoolOwnershipTest.LeaseRecordAllocationFailureReleasesReservedSlot
+238/564 Test #238: Nv12SurfacePoolOwnershipTest.LeaseRecordAllocationFailureReleasesReservedSlot ..........................................   Passed    0.01 sec
+        Start 239: OverlappedPipeReadTest.CancellationWaitsUntilPendingReadIsReaped
+239/564 Test #239: OverlappedPipeReadTest.CancellationWaitsUntilPendingReadIsReaped .......................................................   Passed    0.01 sec
+        Start 240: OverlappedPipeReadTest.CompletionRaceReturnsCompletedReadInsteadOfAssumingCancellation
+240/564 Test #240: OverlappedPipeReadTest.CompletionRaceReturnsCompletedReadInsteadOfAssumingCancellation .................................   Passed    0.01 sec
+        Start 241: PendingInputAccountingTest.AbandoningEncoderInputsCountsAndClearsEveryPendingTimestamp
+241/564 Test #241: PendingInputAccountingTest.AbandoningEncoderInputsCountsAndClearsEveryPendingTimestamp .................................   Passed    0.01 sec
+        Start 242: PendingInputAccountingTest.AbandoningNoInputsDoesNotChangeAbandonedCount
+242/564 Test #242: PendingInputAccountingTest.AbandoningNoInputsDoesNotChangeAbandonedCount ...............................................   Passed    0.01 sec
+        Start 243: T036_QueueStability.VideoQueueCapacityIsEight
+243/564 Test #243: T036_QueueStability.VideoQueueCapacityIsEight ..........................................................................   Passed    0.01 sec
+        Start 244: T036_QueueStability.AudioQueueCapacityIsBounded
+244/564 Test #244: T036_QueueStability.AudioQueueCapacityIsBounded ........................................................................   Passed    0.01 sec
+        Start 245: T036_QueueStability.QueueNeverExceedsCapacity
+245/564 Test #245: T036_QueueStability.QueueNeverExceedsCapacity ..........................................................................   Passed    0.02 sec
+        Start 246: T036_QueueStability.PushFullRejectsMidStream
+246/564 Test #246: T036_QueueStability.PushFullRejectsMidStream ...........................................................................   Passed    0.01 sec
+        Start 247: T036_QueueStability.VideoQueueBuffersEightFramesAndStaysBounded
+247/564 Test #247: T036_QueueStability.VideoQueueBuffersEightFramesAndStaysBounded ........................................................   Passed    0.02 sec
+        Start 248: T036_QueueStability.ConcurrentProducersNeverExceedCapacity
+248/564 Test #248: T036_QueueStability.ConcurrentProducersNeverExceedCapacity .............................................................   Passed    0.01 sec
+        Start 249: T032_AudioResamplerTest.PassthroughWhenRatesMatch
+249/564 Test #249: T032_AudioResamplerTest.PassthroughWhenRatesMatch ......................................................................   Passed    0.02 sec
+        Start 250: T032_AudioResamplerTest.ResamplerInitializesFor44100
+250/564 Test #250: T032_AudioResamplerTest.ResamplerInitializesFor44100 ...................................................................   Passed    0.02 sec
+        Start 251: T032_AudioResamplerTest.ProcessProducesOutput_44100to48000
+251/564 Test #251: T032_AudioResamplerTest.ProcessProducesOutput_44100to48000 .............................................................   Passed    0.02 sec
+        Start 252: T032_AudioResamplerTest.ResamplerPreservesTenMillisecondDurationAt44100And96000
+252/564 Test #252: T032_AudioResamplerTest.ResamplerPreservesTenMillisecondDurationAt44100And96000 ........................................   Passed    0.03 sec
+        Start 253: T032_AudioResamplerTest.RejectsNullInputWithoutDereferencingIt
+253/564 Test #253: T032_AudioResamplerTest.RejectsNullInputWithoutDereferencingIt .........................................................   Passed    0.02 sec
+        Start 254: T032_AudioResamplerTest.ResamplesSilentPacketsToCanonicalDuration
+254/564 Test #254: T032_AudioResamplerTest.ResamplesSilentPacketsToCanonicalDuration ......................................................   Passed    0.02 sec
+        Start 255: T032_AudioResamplerTest.ResampledPacketTimestampsStayContinuous
+255/564 Test #255: T032_AudioResamplerTest.ResampledPacketTimestampsStayContinuous ........................................................   Passed    0.02 sec
+        Start 256: T032_AudioResamplerTest.PassthroughProcessJustCopiesData
+256/564 Test #256: T032_AudioResamplerTest.PassthroughProcessJustCopiesData ...............................................................   Passed    0.02 sec
+        Start 257: T032_AudioResamplerTest.FlushDoesNotCrash
+257/564 Test #257: T032_AudioResamplerTest.FlushDoesNotCrash ..............................................................................   Passed    0.02 sec
+        Start 258: T032_AudioResamplerTest.ShutdownTwiceIsSafe
+258/564 Test #258: T032_AudioResamplerTest.ShutdownTwiceIsSafe ............................................................................   Passed    0.02 sec
+        Start 259: AudioResamplerRetryTest.DrainsAndRetriesTheSameRejectedInput
+259/564 Test #259: AudioResamplerRetryTest.DrainsAndRetriesTheSameRejectedInput ...........................................................   Passed    0.02 sec
+        Start 260: AudioResamplerRetryTest.StopsAfterBoundedRetriesIfMftKeepsRejecting
+260/564 Test #260: AudioResamplerRetryTest.StopsAfterBoundedRetriesIfMftKeepsRejecting ....................................................   Passed    0.01 sec
+        Start 261: AudioResamplerRetryTest.DoesNotRetryAfterOutputDrainFailure
+261/564 Test #261: AudioResamplerRetryTest.DoesNotRetryAfterOutputDrainFailure ............................................................   Passed    0.01 sec
+        Start 262: T033_ThreadPriority.ProcessPriorityCanBeQueriedAndPreserved
+262/564 Test #262: T033_ThreadPriority.ProcessPriorityCanBeQueriedAndPreserved ............................................................   Passed    0.01 sec
+        Start 263: T033_ThreadPriority.SetThreadPriorityAboveNormalWorks
+263/564 Test #263: T033_ThreadPriority.SetThreadPriorityAboveNormalWorks ..................................................................   Passed    0.02 sec
+        Start 264: T034_ResolutionChange.BoundedQueueCapacityMatchesSpec
+264/564 Test #264: T034_ResolutionChange.BoundedQueueCapacityMatchesSpec ..................................................................   Passed    0.01 sec
+        Start 265: T035_EncoderFallback.EncoderModeNamesAreCoveredByEnum
+265/564 Test #265: T035_EncoderFallback.EncoderModeNamesAreCoveredByEnum ..................................................................   Passed    0.02 sec
+        Start 266: T035_EncoderFallback.IntelHardwareAdapterPreferredForHardwareEncoding
+266/564 Test #266: T035_EncoderFallback.IntelHardwareAdapterPreferredForHardwareEncoding ..................................................   Passed    0.01 sec
+        Start 267: T035_EncoderFallback.VideoEncoderDefaultIsUninitialised
+267/564 Test #267: T035_EncoderFallback.VideoEncoderDefaultIsUninitialised ................................................................   Passed    0.01 sec
+        Start 268: AudioQueueRecovery.BuffersTwentySecondsOfTenMillisecondPackets
+268/564 Test #268: AudioQueueRecovery.BuffersTwentySecondsOfTenMillisecondPackets .........................................................   Passed    0.01 sec
+        Start 269: AudioWriteSchedule.CatchesUpBeyondFourBlocksWhenVideoIsAhead
+269/564 Test #269: AudioWriteSchedule.CatchesUpBeyondFourBlocksWhenVideoIsAhead ...........................................................   Passed    0.01 sec
+        Start 270: AudioWriteSchedule.BoundsWorkAndHandlesMissingVideo
+270/564 Test #270: AudioWriteSchedule.BoundsWorkAndHandlesMissingVideo ....................................................................   Passed    0.01 sec
+        Start 271: RecordingStopBoundary.DelayedStopDispatchKeepsFailureCutoffAndWaitsForProducers
+271/564 Test #271: RecordingStopBoundary.DelayedStopDispatchKeepsFailureCutoffAndWaitsForProducers ........................................   Passed    0.01 sec
+        Start 272: CaptureCadenceTest.KeepsNearlySixtyHertzFramesAtSixtyFps
+272/564 Test #272: CaptureCadenceTest.KeepsNearlySixtyHertzFramesAtSixtyFps ...............................................................   Passed    0.01 sec
+        Start 273: CaptureCadenceTest.CountsFramesRejectedByCadenceLimit
+273/564 Test #273: CaptureCadenceTest.CountsFramesRejectedByCadenceLimit ..................................................................   Passed    0.01 sec
+        Start 274: CaptureCadenceTest.LimitsOneHundredTwentyHertzToSixtyFps
+274/564 Test #274: CaptureCadenceTest.LimitsOneHundredTwentyHertzToSixtyFps ...............................................................   Passed    0.01 sec
+        Start 275: CaptureCadenceTest.RateChangeAndLongGapDoNotCreateCatchUpBurst
+275/564 Test #275: CaptureCadenceTest.RateChangeAndLongGapDoNotCreateCatchUpBurst .........................................................   Passed    0.01 sec
+        Start 276: T037_Telemetry.InitialSnapshotIsAllZeros
+276/564 Test #276: T037_Telemetry.InitialSnapshotIsAllZeros ...............................................................................   Passed    0.01 sec
+        Start 277: T037_Telemetry.CountersIncrementCorrectly
+277/564 Test #277: T037_Telemetry.CountersIncrementCorrectly ..............................................................................   Passed    0.01 sec
+        Start 278: T037_Telemetry.ResetClearsAllCounters
+278/564 Test #278: T037_Telemetry.ResetClearsAllCounters ..................................................................................   Passed    0.01 sec
+        Start 279: T037_Telemetry.BacklogSetAndReflectedInSnapshot
+279/564 Test #279: T037_Telemetry.BacklogSetAndReflectedInSnapshot ........................................................................   Passed    0.01 sec
+        Start 280: T037_Telemetry.EncoderModeLabelStrings
+280/564 Test #280: T037_Telemetry.EncoderModeLabelStrings .................................................................................   Passed    0.01 sec
+        Start 281: M4FixedFramePacer.ProducesExactThirtyAndSixtyFpsDeadlines
+281/564 Test #281: M4FixedFramePacer.ProducesExactThirtyAndSixtyFpsDeadlines ..............................................................   Passed    0.01 sec
+        Start 282: M4FixedFramePacer.HoldsOriginFrameUntilOpeningSlotIsScheduled
+282/564 Test #282: M4FixedFramePacer.HoldsOriginFrameUntilOpeningSlotIsScheduled ..........................................................   Passed    0.01 sec
+        Start 283: M4FixedFramePacer.StopsRegularCfrDeadlinesAtStopRequestButAllowsDrain
+283/564 Test #283: M4FixedFramePacer.StopsRegularCfrDeadlinesAtStopRequestButAllowsDrain ..................................................   Passed    0.01 sec
+        Start 284: M4FixedFramePacer.FinalPendingSlotMustNotStartAfterStopCutoff
+284/564 Test #284: M4FixedFramePacer.FinalPendingSlotMustNotStartAfterStopCutoff ..........................................................   Passed    0.01 sec
+        Start 285: M4FixedFramePacer.FinalPendingAdmissionRequiresStopAndAvailableCapacity
+285/564 Test #285: M4FixedFramePacer.FinalPendingAdmissionRequiresStopAndAvailableCapacity ................................................   Passed    0.01 sec
+        Start 286: M4FixedFramePacer.FinalAudioWatermarkIsBoundedByStopCutoff
+286/564 Test #286: M4FixedFramePacer.FinalAudioWatermarkIsBoundedByStopCutoff .............................................................   Passed    0.01 sec
+        Start 287: M4FixedFramePacer.StartupVideoTimeoutRequiresMissingOriginAndElapsedLimit
+287/564 Test #287: M4FixedFramePacer.StartupVideoTimeoutRequiresMissingOriginAndElapsedLimit ..............................................   Passed    0.02 sec
+        Start 288: M4FixedFramePacer.StaticScreenRepeatsOnlyOnOutputDeadlines
+288/564 Test #288: M4FixedFramePacer.StaticScreenRepeatsOnlyOnOutputDeadlines .............................................................   Passed    0.01 sec
+        Start 289: M4FixedFramePacer.SkipsMissedSlotsWithoutCatchupBurst
+289/564 Test #289: M4FixedFramePacer.SkipsMissedSlotsWithoutCatchupBurst ..................................................................   Passed    0.01 sec
+        Start 290: M4FixedFramePacer.ReportsExactDeadlinesForMostRecentSkippedSlots
+290/564 Test #290: M4FixedFramePacer.ReportsExactDeadlinesForMostRecentSkippedSlots .......................................................   Passed    0.01 sec
+        Start 291: M4FixedFramePacer.LateWakeAtRoundedThirtyFpsDeadlineDoesNotCatchUp
+291/564 Test #291: M4FixedFramePacer.LateWakeAtRoundedThirtyFpsDeadlineDoesNotCatchUp .....................................................   Passed    0.01 sec
+        Start 292: M4FixedFramePacer.ResetReanchorsAfterPause
+292/564 Test #292: M4FixedFramePacer.ResetReanchorsAfterPause .............................................................................   Passed    0.01 sec
+        Start 293: M4FixedFramePacer.EmitsFinalPendingFrameAtNextSlot
+293/564 Test #293: M4FixedFramePacer.EmitsFinalPendingFrameAtNextSlot .....................................................................   Passed    0.01 sec
+        Start 294: M4FixedFramePacer.DoesNotEmitInvalidTimestampBeforeTimelineStarts
+294/564 Test #294: M4FixedFramePacer.DoesNotEmitInvalidTimestampBeforeTimelineStarts ......................................................   Passed    0.01 sec
+        Start 295: M4FixedFramePacer.BackfillsStartupHoldOnTheCfrGridWithoutCountingLoss
+295/564 Test #295: M4FixedFramePacer.BackfillsStartupHoldOnTheCfrGridWithoutCountingLoss ..................................................   Passed    0.01 sec
+        Start 296: M4FixedFramePacer.PauseResumeReanchorDoesNotReenableStartupBootstrap
+296/564 Test #296: M4FixedFramePacer.PauseResumeReanchorDoesNotReenableStartupBootstrap ...................................................   Passed    0.01 sec
+        Start 297: M4FixedFramePacer.StartupBackfillStopsAfterOneSecondAndCountsLaterMisses
+297/564 Test #297: M4FixedFramePacer.StartupBackfillStopsAfterOneSecondAndCountsLaterMisses ...............................................   Passed    0.01 sec
+        Start 298: M4FixedFramePacer.DoesNotExceedRequestedRateDuringIrregularArrivals
+298/564 Test #298: M4FixedFramePacer.DoesNotExceedRequestedRateDuringIrregularArrivals ....................................................   Passed    0.02 sec
+        Start 299: M4PipelineWake.NotificationBeforeWaitIsNotLost
+299/564 Test #299: M4PipelineWake.NotificationBeforeWaitIsNotLost .........................................................................   Passed    0.01 sec
+        Start 300: M4PipelineWake.ProductionDeadlineWaitUsesAbsoluteQpcDeadline
+300/564 Test #300: M4PipelineWake.ProductionDeadlineWaitUsesAbsoluteQpcDeadline ...........................................................   Passed    0.07 sec
+        Start 301: M4PipelineWake.ProductionDeadlineWaitStillHonorsPipelineNotifications
+301/564 Test #301: M4PipelineWake.ProductionDeadlineWaitStillHonorsPipelineNotifications ..................................................   Passed    0.04 sec
+        Start 302: M4PipelineWake.QueuePushNotifiesSharedConsumer
+302/564 Test #302: M4PipelineWake.QueuePushNotifiesSharedConsumer .........................................................................   Passed    0.01 sec
+        Start 303: M4PipelineWake.QueueCoalescesSignalsUntilItBecomesNonEmptyAgain
+303/564 Test #303: M4PipelineWake.QueueCoalescesSignalsUntilItBecomesNonEmptyAgain ........................................................   Passed    0.01 sec
+        Start 304: M4PipelineWake.TracksNotificationSourcesIndependently
+304/564 Test #304: M4PipelineWake.TracksNotificationSourcesIndependently ..................................................................   Passed    0.01 sec
+        Start 305: T039_DeviceLost.DeviceLostFlagInitiallyFalse
+305/564 Test #305: T039_DeviceLost.DeviceLostFlagInitiallyFalse ...........................................................................   Passed    0.01 sec
+        Start 306: T042_PowerMode.IsOnAcPowerDoesNotCrash
+306/564 Test #306: T042_PowerMode.IsOnAcPowerDoesNotCrash .................................................................................   Passed    0.01 sec
+        Start 307: T042_PowerMode.ClampForPowerOnACReturnsRequestedProfile
+307/564 Test #307: T042_PowerMode.ClampForPowerOnACReturnsRequestedProfile ................................................................   Passed    0.01 sec
+        Start 308: T042_PowerMode.BatteryProfileClampsToHardwareEncoderCompatibleDimensions
+308/564 Test #308: T042_PowerMode.BatteryProfileClampsToHardwareEncoderCompatibleDimensions ...............................................   Passed    0.01 sec
+        Start 309: T042_PowerMode.ExplicitACPowerStateKeepsHighQualityProfile
+309/564 Test #309: T042_PowerMode.ExplicitACPowerStateKeepsHighQualityProfile .............................................................   Passed    0.01 sec
+        Start 310: T042_PowerMode.ExplicitBatteryPowerStateClampsBeforeCaptureAllocation
+310/564 Test #310: T042_PowerMode.ExplicitBatteryPowerStateClampsBeforeCaptureAllocation ..................................................   Passed    0.01 sec
+        Start 311: T042_PowerMode.HighQualityProfileBypassesBatteryClamp
+311/564 Test #311: T042_PowerMode.HighQualityProfileBypassesBatteryClamp ..................................................................   Passed    0.01 sec
+        Start 312: T042_PowerMode.BaseQualityStillClampsOnBattery
+312/564 Test #312: T042_PowerMode.BaseQualityStillClampsOnBattery .........................................................................   Passed    0.01 sec
+        Start 313: T042_PowerMode.CameraPreviewUsesEfficiencyIntervals
+313/564 Test #313: T042_PowerMode.CameraPreviewUsesEfficiencyIntervals ....................................................................   Passed    0.01 sec
+        Start 314: T042_PowerMode.CameraPreviewUsesHighQualityProfileOnAnyPowerState
+314/564 Test #314: T042_PowerMode.CameraPreviewUsesHighQualityProfileOnAnyPowerState ......................................................   Passed    0.01 sec
+        Start 315: T042_PowerMode.CameraPreviewProcessingSkipsFramesBeforeInterval
+315/564 Test #315: T042_PowerMode.CameraPreviewProcessingSkipsFramesBeforeInterval ........................................................   Passed    0.01 sec
+        Start 316: T042_PowerMode.CameraPreviewTuningOnlyReappliesWhenProfileChanges
+316/564 Test #316: T042_PowerMode.CameraPreviewTuningOnlyReappliesWhenProfileChanges ......................................................   Passed    0.01 sec
+        Start 317: T042_PowerMode.CameraReadFailureBackoffIncreasesAndCaps
+317/564 Test #317: T042_PowerMode.CameraReadFailureBackoffIncreasesAndCaps ................................................................   Passed    0.01 sec
+        Start 318: T042_PowerMode.CameraReadFailureStopsAfterPersistentFailures
+318/564 Test #318: T042_PowerMode.CameraReadFailureStopsAfterPersistentFailures ...........................................................   Passed    0.01 sec
+        Start 319: CameraOverlayRuntime.CaptureRequiresVisibleOverlayAndEnabledCamera
+319/564 Test #319: CameraOverlayRuntime.CaptureRequiresVisibleOverlayAndEnabledCamera .....................................................   Passed    0.01 sec
+        Start 320: CameraOverlayRuntime.StaleGenerationCannotPublishAfterToggleOrRestart
+320/564 Test #320: CameraOverlayRuntime.StaleGenerationCannotPublishAfterToggleOrRestart ..................................................   Passed    0.01 sec
+        Start 321: CameraOverlaySizing.AllowsCompactFreeResizeAtDpiScales
+321/564 Test #321: CameraOverlaySizing.AllowsCompactFreeResizeAtDpiScales .................................................................   Passed    0.01 sec
+        Start 322: CameraOverlaySizing.AllEightBordersAndCornersAreResizeHandles
+322/564 Test #322: CameraOverlaySizing.AllEightBordersAndCornersAreResizeHandles ..........................................................   Passed    0.01 sec
+        Start 323: CameraOverlayLifecycle.StartDuringWorkerExitIsReconciled
+323/564 Test #323: CameraOverlayLifecycle.StartDuringWorkerExitIsReconciled ...............................................................   Passed    0.01 sec
+        Start 324: CameraOverlayLifecycle.StaleFailureCannotDisableNewGeneration
+324/564 Test #324: CameraOverlayLifecycle.StaleFailureCannotDisableNewGeneration ..........................................................   Passed    0.01 sec
+        Start 325: CameraOverlayLifecycle.ShutdownRejectsRestartAndFailurePublication
+325/564 Test #325: CameraOverlayLifecycle.ShutdownRejectsRestartAndFailurePublication .....................................................   Passed    0.01 sec
+        Start 326: CameraOverlayLifecycle.OffRemainsStoppingUntilWorkerReleasesDevice
+326/564 Test #326: CameraOverlayLifecycle.OffRemainsStoppingUntilWorkerReleasesDevice .....................................................   Passed    0.01 sec
+        Start 327: CameraOverlayLifecycle.ShutdownCompletesOnlyAfterWorkerAndDeviceRelease
+327/564 Test #327: CameraOverlayLifecycle.ShutdownCompletesOnlyAfterWorkerAndDeviceRelease ................................................   Passed    0.01 sec
+        Start 328: CameraCaptureWaitEvents.StopSignalWakesTheWorkerWithoutAComCall
+328/564 Test #328: CameraCaptureWaitEvents.StopSignalWakesTheWorkerWithoutAComCall ........................................................   Passed    0.01 sec
+        Start 329: CameraCaptureWaitEvents.ReadCompletionIsNotFlushCompletion
+329/564 Test #329: CameraCaptureWaitEvents.ReadCompletionIsNotFlushCompletion .............................................................   Passed    0.05 sec
+        Start 330: CameraOverlayUiState.MinimizeRestorePreservesCameraPreference
+330/564 Test #330: CameraOverlayUiState.MinimizeRestorePreservesCameraPreference ..........................................................   Passed    0.01 sec
+        Start 331: CameraOverlayUiState.ControlsRevealForPointerOrKeyboardFocusOnly
+331/564 Test #331: CameraOverlayUiState.ControlsRevealForPointerOrKeyboardFocusOnly .......................................................   Passed    0.01 sec
+        Start 332: T043_WGCConsent.IsWGCSupportedDoesNotCrash
+332/564 Test #332: T043_WGCConsent.IsWGCSupportedDoesNotCrash .............................................................................   Passed    0.03 sec
+        Start 333: T044_AudioMixing.FindsClosestTimestampCompatibleLoopbackPacket
+333/564 Test #333: T044_AudioMixing.FindsClosestTimestampCompatibleLoopbackPacket .........................................................   Passed    0.01 sec
+        Start 334: AudioPacketOriginTest.RebasesPacketAfterSharedOrigin
+334/564 Test #334: AudioPacketOriginTest.RebasesPacketAfterSharedOrigin ...................................................................   Passed    0.01 sec
+        Start 335: AudioPacketOriginTest.TrimsCrossingPacketAtSampleBoundary
+335/564 Test #335: AudioPacketOriginTest.TrimsCrossingPacketAtSampleBoundary ..............................................................   Passed    0.01 sec
+        Start 336: AudioPacketOriginTest.DiscardsPacketEntirelyBeforeSharedOrigin
+336/564 Test #336: AudioPacketOriginTest.DiscardsPacketEntirelyBeforeSharedOrigin .........................................................   Passed    0.01 sec
+        Start 337: AudioPacketOriginTest.DiscardsPacketWhenOriginFallsAfterItsLastSample
+337/564 Test #337: AudioPacketOriginTest.DiscardsPacketWhenOriginFallsAfterItsLastSample ..................................................   Passed    0.01 sec
+        Start 338: AudioPacketOriginTest.RejectsMalformedPacketWithoutMutatingIt
+338/564 Test #338: AudioPacketOriginTest.RejectsMalformedPacketWithoutMutatingIt ..........................................................   Passed    0.01 sec
+        Start 339: AudioMixerBoundsTest.DropsOldestPacketsAtDurationLimitAndReportsLoss
+339/564 Test #339: AudioMixerBoundsTest.DropsOldestPacketsAtDurationLimitAndReportsLoss ...................................................   Passed    0.01 sec
+        Start 340: AudioMixerBoundsTest.RejectsSingleOversizedPacket
+340/564 Test #340: AudioMixerBoundsTest.RejectsSingleOversizedPacket ......................................................................   Passed    0.01 sec
+        Start 341: AudioMixerBoundsTest.RejectsMalformedPacketWithoutGrowingQueue
+341/564 Test #341: AudioMixerBoundsTest.RejectsMalformedPacketWithoutGrowingQueue .........................................................   Passed    0.01 sec
+        Start 342: AudioMixerBoundsTest.EnforcesPacketCountCapForTinyPackets
+342/564 Test #342: AudioMixerBoundsTest.EnforcesPacketCountCapForTinyPackets ..............................................................   Passed    0.02 sec
+        Start 343: AudioMixerLossPolicyTest.IsolatedPacketLossDoesNotRequireStop
+343/564 Test #343: AudioMixerLossPolicyTest.IsolatedPacketLossDoesNotRequireStop ..........................................................   Passed    0.01 sec
+        Start 344: AudioMixerLossPolicyTest.UsesBoundedStorageSuitableForTheEncodeThreadStack
+344/564 Test #344: AudioMixerLossPolicyTest.UsesBoundedStorageSuitableForTheEncodeThreadStack .............................................   Passed    0.01 sec
+        Start 345: AudioMixerLossPolicyTest.ResetRestoresFreshWindowAfterLossThresholdLatches
+345/564 Test #345: AudioMixerLossPolicyTest.ResetRestoresFreshWindowAfterLossThresholdLatches .............................................   Passed    0.01 sec
+        Start 346: AudioMixerLossPolicyTest.PersistentLossWithinWindowRequiresStop
+346/564 Test #346: AudioMixerLossPolicyTest.PersistentLossWithinWindowRequiresStop ........................................................   Passed    0.01 sec
+        Start 347: AudioMixerLossPolicyTest.LossWindowExpiresBeforeNewEvents
+347/564 Test #347: AudioMixerLossPolicyTest.LossWindowExpiresBeforeNewEvents ..............................................................   Passed    0.01 sec
+        Start 348: AudioMixerLossPolicyTest.HighEventRateDoesNotEvictSmallLosses
+348/564 Test #348: AudioMixerLossPolicyTest.HighEventRateDoesNotEvictSmallLosses ..........................................................   Passed    0.01 sec
+        Start 349: AudioMixerLossPolicyTest.ExactFiveSecondBoundaryExpiresEarlierLoss
+349/564 Test #349: AudioMixerLossPolicyTest.ExactFiveSecondBoundaryExpiresEarlierLoss .....................................................   Passed    0.02 sec
+        Start 350: AudioSourceHealthTest.DetectsMissingMicrophonePacketAfterStartupGrace
+350/564 Test #350: AudioSourceHealthTest.DetectsMissingMicrophonePacketAfterStartupGrace ..................................................   Passed    0.02 sec
+        Start 351: AudioSourceHealthTest.LoopbackWithoutPlaybackIsNotMisclassifiedAsStarved
+351/564 Test #351: AudioSourceHealthTest.LoopbackWithoutPlaybackIsNotMisclassifiedAsStarved ...............................................   Passed    0.01 sec
+        Start 352: AudioSourceHealthTest.WorkerFailureIsDetectedEvenBeforeFirstLoopbackPacket
+352/564 Test #352: AudioSourceHealthTest.WorkerFailureIsDetectedEvenBeforeFirstLoopbackPacket .............................................   Passed    0.01 sec
+        Start 353: AudioSourceHealthTest.SeparatesTerminalWasapiErrorsFromRecoverableBufferErrors
+353/564 Test #353: AudioSourceHealthTest.SeparatesTerminalWasapiErrorsFromRecoverableBufferErrors .........................................   Passed    0.01 sec
+        Start 354: AudioSourceHealthTest.PacketActivityRestartsStarvationDeadline
+354/564 Test #354: AudioSourceHealthTest.PacketActivityRestartsStarvationDeadline .........................................................   Passed    0.01 sec
+        Start 355: AudioCaptureWorkerTerminationTest.TerminalGetBufferErrorLeavesOuterEventLoop
+355/564 Test #355: AudioCaptureWorkerTerminationTest.TerminalGetBufferErrorLeavesOuterEventLoop ...........................................   Passed    0.01 sec
+        Start 356: AudioCaptureWorkerTerminationTest.RepeatedRecoverableErrorsEscalateButSingleErrorDoesNot
+356/564 Test #356: AudioCaptureWorkerTerminationTest.RepeatedRecoverableErrorsEscalateButSingleErrorDoesNot ...............................   Passed    0.01 sec
+        Start 357: RecordingDrainPolicyTest.UpstreamStopKeepsAcceptedOutputDrainEligible
+357/564 Test #357: RecordingDrainPolicyTest.UpstreamStopKeepsAcceptedOutputDrainEligible ..................................................   Passed    0.01 sec
+        Start 358: AudioMixerLossAccountingTest.PartiallyLateFramesAreNotCountedAgainOnEviction
+358/564 Test #358: AudioMixerLossAccountingTest.PartiallyLateFramesAreNotCountedAgainOnEviction ...........................................   Passed    0.01 sec
+        Start 359: AudioMixerLossAccountingTest.EvictionExcludesPartiallyLateAndAlreadyMixedFrames
+359/564 Test #359: AudioMixerLossAccountingTest.EvictionExcludesPartiallyLateAndAlreadyMixedFrames ........................................   Passed    0.01 sec
+        Start 360: AudioMixerTimelineTest.PreservesTimelineAcrossSilenceGap
+360/564 Test #360: AudioMixerTimelineTest.PreservesTimelineAcrossSilenceGap ...............................................................   Passed    0.01 sec
+        Start 361: AudioMixerTimelineTest.EmitsBoundedSilenceWhenNoSourcePacketArrives
+361/564 Test #361: AudioMixerTimelineTest.EmitsBoundedSilenceWhenNoSourcePacketArrives ....................................................   Passed    0.01 sec
+        Start 362: AudioMixerTimelineTest.RepeatedWatermarkDoesNotAdvanceDuringPause
+362/564 Test #362: AudioMixerTimelineTest.RepeatedWatermarkDoesNotAdvanceDuringPause ......................................................   Passed    0.01 sec
+        Start 363: AudioMixerTimelineTest.AdaptiveAdmissionBoundsWholePcmBlockBeforeConsuming
+363/564 Test #363: AudioMixerTimelineTest.AdaptiveAdmissionBoundsWholePcmBlockBeforeConsuming .............................................   Passed    0.01 sec
+        Start 364: AudioMixerTimelineTest.AddsLeadingAndTrailingSilenceAroundLateSource
+364/564 Test #364: AudioMixerTimelineTest.AddsLeadingAndTrailingSilenceAroundLateSource ...................................................   Passed    0.01 sec
+        Start 365: AudioMixerTimelineTest.ReportsAudioPacketsThatArriveAfterTheirTimelineWasEmitted
+365/564 Test #365: AudioMixerTimelineTest.ReportsAudioPacketsThatArriveAfterTheirTimelineWasEmitted .......................................   Passed    0.01 sec
+        Start 366: AudioMixerTimelineTest.QueuedStartupAudioSurvivesVideoOriginAndLeadingWatermark
+366/564 Test #366: AudioMixerTimelineTest.QueuedStartupAudioSurvivesVideoOriginAndLeadingWatermark ........................................   Passed    0.01 sec
+        Start 367: AudioEngineStartupTest.RejectsStartBeforeSuccessfulInitialization
+367/564 Test #367: AudioEngineStartupTest.RejectsStartBeforeSuccessfulInitialization ......................................................   Passed    0.02 sec
+        Start 368: M5PowerSnapshot.MapsAcBatteryUpsAndUnknownWithoutTreatingUnknownAsAc
+368/564 Test #368: M5PowerSnapshot.MapsAcBatteryUpsAndUnknownWithoutTreatingUnknownAsAc ...................................................   Passed    0.01 sec
+        Start 369: M5PowerSnapshot.FirstApiFailureStaysUnknownAndLaterFailureKeepsLastValidObservation
+369/564 Test #369: M5PowerSnapshot.FirstApiFailureStaysUnknownAndLaterFailureKeepsLastValidObservation ....................................   Passed    0.01 sec
+        Start 370: M5PowerSnapshot.DuplicateAndRapidNotificationsAreCountedAndLatestStateWins
+370/564 Test #370: M5PowerSnapshot.DuplicateAndRapidNotificationsAreCountedAndLatestStateWins .............................................   Passed    0.01 sec
+        Start 371: M5PowerSnapshot.MissedNotificationIsRecoveredByReconciliation
+371/564 Test #371: M5PowerSnapshot.MissedNotificationIsRecoveredByReconciliation ..........................................................   Passed    0.01 sec
+        Start 372: M5PowerSnapshot.ResumeReconciliationRecordsProvenanceAndNotificationLatency
+372/564 Test #372: M5PowerSnapshot.ResumeReconciliationRecordsProvenanceAndNotificationLatency ............................................   Passed    0.01 sec
+        Start 373: M5PowerSnapshot.StaleNotificationCannotOverrideANewerApiObservation
+373/564 Test #373: M5PowerSnapshot.StaleNotificationCannotOverrideANewerApiObservation ....................................................   Passed    0.01 sec
+        Start 374: M5PowerSnapshot.NewerApiSampleWinsAndUpsRemainsMoreSpecificThanBatteryApiState
+374/564 Test #374: M5PowerSnapshot.NewerApiSampleWinsAndUpsRemainsMoreSpecificThanBatteryApiState .........................................   Passed    0.01 sec
+        Start 375: M5PowerSnapshot.NotificationLatencyIsHistoricalAndReconciliationTimeAdvances
+375/564 Test #375: M5PowerSnapshot.NotificationLatencyIsHistoricalAndReconciliationTimeAdvances ...........................................   Passed    0.01 sec
+        Start 376: M5PowerSnapshot.TransitionHistoryUsesItsOwnNotificationAndCurrentObservationTime
+376/564 Test #376: M5PowerSnapshot.TransitionHistoryUsesItsOwnNotificationAndCurrentObservationTime .......................................   Passed    0.01 sec
+        Start 377: M5PowerPolicy.CfrAndAdaptiveSharePreserveAndClampSemantics
+377/564 Test #377: M5PowerPolicy.CfrAndAdaptiveSharePreserveAndClampSemantics .............................................................   Passed    0.01 sec
+        Start 378: M5PowerMonitor.StartsReconcilesAndStopsRepeatedlyDuringStateObservation
+378/564 Test #378: M5PowerMonitor.StartsReconcilesAndStopsRepeatedlyDuringStateObservation ................................................   Passed    0.02 sec
+        Start 379: QPCClockTest.FrequencyIsPositive
+379/564 Test #379: QPCClockTest.FrequencyIsPositive .......................................................................................   Passed    0.01 sec
+        Start 380: QPCClockTest.TimestampsAreMonotonic
+380/564 Test #380: QPCClockTest.TimestampsAreMonotonic ....................................................................................   Passed    0.01 sec
+        Start 381: QPCClockTest.NanosecondResolution
+381/564 Test #381: QPCClockTest.NanosecondResolution ......................................................................................   Passed    0.01 sec
+        Start 382: QPCClockTest.HnsConversionWorks
+382/564 Test #382: QPCClockTest.HnsConversionWorks ........................................................................................   Passed    0.01 sec
+        Start 383: QPCClockTest.MillisecondTimingAccuracy
+383/564 Test #383: QPCClockTest.MillisecondTimingAccuracy .................................................................................   Passed    0.07 sec
+        Start 384: QPCClockTest.TicksToHnsConsistent
+384/564 Test #384: QPCClockTest.TicksToHnsConsistent ......................................................................................   Passed    0.01 sec
+        Start 385: RecordingDestinationPolicy.LocalSelectionNeverStartsCloudEvenWithStaleUrl
+385/564 Test #385: RecordingDestinationPolicy.LocalSelectionNeverStartsCloudEvenWithStaleUrl ..............................................   Passed    0.01 sec
+        Start 386: RecordingDestinationPolicy.LocalSelectionWithoutUrlStaysLocal
+386/564 Test #386: RecordingDestinationPolicy.LocalSelectionWithoutUrlStaysLocal ..........................................................   Passed    0.01 sec
+        Start 387: RecordingDestinationPolicy.YouTubeRequiresExplicitSelectionAndConfiguration
+387/564 Test #387: RecordingDestinationPolicy.YouTubeRequiresExplicitSelectionAndConfiguration ............................................   Passed    0.01 sec
+        Start 388: RecordingDestinationPolicy.BothStartsIndependentLocalAndCloudOutputs
+388/564 Test #388: RecordingDestinationPolicy.BothStartsIndependentLocalAndCloudOutputs ...................................................   Passed    0.01 sec
+        Start 389: RecordingDestinationPolicy.YouTubeOnlyDoesNotStartLocalOutput
+389/564 Test #389: RecordingDestinationPolicy.YouTubeOnlyDoesNotStartLocalOutput ..........................................................   Passed    0.01 sec
+        Start 390: RecordingOutcomeTest.SuccessfulCleanFinalizationIsComplete
+390/564 Test #390: RecordingOutcomeTest.SuccessfulCleanFinalizationIsComplete .............................................................   Passed    0.01 sec
+        Start 391: RecordingOutcomeTest.FinalizedContainerWithKnownMediaLossIsIncomplete
+391/564 Test #391: RecordingOutcomeTest.FinalizedContainerWithKnownMediaLossIsIncomplete ..................................................   Passed    0.01 sec
+        Start 392: RecordingOutcomeTest.StreamSpecificWriterQueueRejectionIsMediaLoss
+392/564 Test #392: RecordingOutcomeTest.StreamSpecificWriterQueueRejectionIsMediaLoss .....................................................   Passed    0.01 sec
+        Start 393: RecordingOutcomeTest.InvalidWriterSampleIsMediaLoss
+393/564 Test #393: RecordingOutcomeTest.InvalidWriterSampleIsMediaLoss ....................................................................   Passed    0.01 sec
+        Start 394: RecordingOutcomeTest.TerminalPipelineFailureIsIncompleteEvenIfCountersReconcile
+394/564 Test #394: RecordingOutcomeTest.TerminalPipelineFailureIsIncompleteEvenIfCountersReconcile ........................................   Passed    0.01 sec
+        Start 395: RecordingOutcomeTest.MissedFixedFrameSlotsMakeFinalizedRecordingIncomplete
+395/564 Test #395: RecordingOutcomeTest.MissedFixedFrameSlotsMakeFinalizedRecordingIncomplete .............................................   Passed    0.01 sec
+        Start 396: RecordingOutcomeTest.OnlyMissedVideoDeadlinesAreEligibleForSavedWithWarningUi
+396/564 Test #396: RecordingOutcomeTest.OnlyMissedVideoDeadlinesAreEligibleForSavedWithWarningUi ..........................................   Passed    0.01 sec
+        Start 397: RecordingOutcomeTest.UnsubmittedVideoFrameMakesFinalizedRecordingIncomplete
+397/564 Test #397: RecordingOutcomeTest.UnsubmittedVideoFrameMakesFinalizedRecordingIncomplete ............................................   Passed    0.01 sec
+        Start 398: RecordingOutcomeTest.CaptureResizeFailureMakesFinalizedRecordingIncomplete
+398/564 Test #398: RecordingOutcomeTest.CaptureResizeFailureMakesFinalizedRecordingIncomplete .............................................   Passed    0.01 sec
+        Start 399: RecordingOutcomeTest.TextureAcquisitionFailureMakesFinalizedRecordingIncomplete
+399/564 Test #399: RecordingOutcomeTest.TextureAcquisitionFailureMakesFinalizedRecordingIncomplete ........................................   Passed    0.01 sec
+        Start 400: RecordingOutcomeTest.FinalizedContainerWithAbandonedEncoderInputsIsIncomplete
+400/564 Test #400: RecordingOutcomeTest.FinalizedContainerWithAbandonedEncoderInputsIsIncomplete ..........................................   Passed    0.01 sec
+        Start 401: RecordingOutcomeTest.DeferredEncoderInputIsNotLossUntilAbandoned
+401/564 Test #401: RecordingOutcomeTest.DeferredEncoderInputIsNotLossUntilAbandoned .......................................................   Passed    0.01 sec
+        Start 402: RecordingOutcomeTest.SuccessfullyRetriedEncoderInputsAreNotMediaLoss
+402/564 Test #402: RecordingOutcomeTest.SuccessfullyRetriedEncoderInputsAreNotMediaLoss ...................................................   Passed    0.01 sec
+        Start 403: RecordingOutcomeTest.TransientEncoderBackpressureIsNotLossUntilAbandoned
+403/564 Test #403: RecordingOutcomeTest.TransientEncoderBackpressureIsNotLossUntilAbandoned ...............................................   Passed    0.01 sec
+        Start 404: RecordingOutcomeTest.MissingAudioSourceIsReportedAsIncomplete
+404/564 Test #404: RecordingOutcomeTest.MissingAudioSourceIsReportedAsIncomplete ..........................................................   Passed    0.01 sec
+        Start 405: RecordingOutcomeTest.AudioResamplerFailureMakesFinalizedRecordingIncomplete
+405/564 Test #405: RecordingOutcomeTest.AudioResamplerFailureMakesFinalizedRecordingIncomplete ............................................   Passed    0.01 sec
+        Start 406: RecordingOutcomeTest.AudioMixerOverflowMakesFinalizedRecordingIncomplete
+406/564 Test #406: RecordingOutcomeTest.AudioMixerOverflowMakesFinalizedRecordingIncomplete ...............................................   Passed    0.01 sec
+        Start 407: RecordingOutcomeTest.LateAudioMixerFramesMakeFinalizedRecordingIncomplete
+407/564 Test #407: RecordingOutcomeTest.LateAudioMixerFramesMakeFinalizedRecordingIncomplete ..............................................   Passed    0.01 sec
+        Start 408: RecordingOutcomeTest.EncoderInputPreparationFailureMakesRecordingIncomplete
+408/564 Test #408: RecordingOutcomeTest.EncoderInputPreparationFailureMakesRecordingIncomplete ............................................   Passed    0.01 sec
+        Start 409: RecordingOutcomeTest.EncoderOutputFailureMakesRecordingIncomplete
+409/564 Test #409: RecordingOutcomeTest.EncoderOutputFailureMakesRecordingIncomplete ......................................................   Passed    0.01 sec
+        Start 410: RecordingOutcomeTest.EncoderSchedulerFailureMakesRecordingIncomplete
+410/564 Test #410: RecordingOutcomeTest.EncoderSchedulerFailureMakesRecordingIncomplete ...................................................   Passed    0.01 sec
+        Start 411: RecordingOutcomeTest.EncoderTimestampLedgerFailureMakesRecordingIncomplete
+411/564 Test #411: RecordingOutcomeTest.EncoderTimestampLedgerFailureMakesRecordingIncomplete .............................................   Passed    0.01 sec
+        Start 412: RecordingOutcomeTest.FinalizeFailureTakesPrecedence
+412/564 Test #412: RecordingOutcomeTest.FinalizeFailureTakesPrecedence ....................................................................   Passed    0.01 sec
+        Start 413: RecordingOutcomeTest.NonMediaDiagnosticWarningDoesNotClaimCompleteWithoutWarnings
+413/564 Test #413: RecordingOutcomeTest.NonMediaDiagnosticWarningDoesNotClaimCompleteWithoutWarnings ......................................   Passed    0.01 sec
+        Start 414: RecoveryActionsTest.UnvalidatedRecoveryNeverPromotesPartialOrOverwritesFinal
+414/564 Test #414: RecoveryActionsTest.UnvalidatedRecoveryNeverPromotesPartialOrOverwritesFinal ...........................................   Passed    0.02 sec
+        Start 415: RecoveryActionsTest.InspectEmptyPartialIsReadOnlyAndNotValidated
+415/564 Test #415: RecoveryActionsTest.InspectEmptyPartialIsReadOnlyAndNotValidated .......................................................   Passed    0.02 sec
+        Start 416: RecoveryActionsTest.InspectCorruptPartialDoesNotClaimItIsMedia
+416/564 Test #416: RecoveryActionsTest.InspectCorruptPartialDoesNotClaimItIsMedia .........................................................   Passed    0.01 sec
+        Start 417: RecoveryActionsTest.InspectRejectsMissingAndUnrelatedPaths
+417/564 Test #417: RecoveryActionsTest.InspectRejectsMissingAndUnrelatedPaths .............................................................   Passed    0.01 sec
+        Start 418: RecoveryActionsTest.InspectRejectsDirectoryNamedAsPartial
+418/564 Test #418: RecoveryActionsTest.InspectRejectsDirectoryNamedAsPartial ..............................................................   Passed    0.01 sec
+        Start 419: RecoveryActionsTest.DeleteRejectsUnrelatedPathAndDirectory
+419/564 Test #419: RecoveryActionsTest.DeleteRejectsUnrelatedPathAndDirectory .............................................................   Passed    0.02 sec
+        Start 420: RecoveryActionsTest.DeleteRequiresExplicitConfirmation
+420/564 Test #420: RecoveryActionsTest.DeleteRequiresExplicitConfirmation .................................................................   Passed    0.01 sec
+        Start 421: RecoveryActionsTest.DeleteDoesNotRemoveFileOwnedByAnotherOpenHandle
+421/564 Test #421: RecoveryActionsTest.DeleteDoesNotRemoveFileOwnedByAnotherOpenHandle ....................................................   Passed    0.02 sec
+        Start 422: RecoveryActionsTest.ExplicitDeleteRemovesOnlyTheSelectedPartial
+422/564 Test #422: RecoveryActionsTest.ExplicitDeleteRemovesOnlyTheSelectedPartial ........................................................   Passed    0.02 sec
+        Start 423: ResourceMetricsTest.DxgiFieldsDescribeProcessUsageInBytes
+423/564 Test #423: ResourceMetricsTest.DxgiFieldsDescribeProcessUsageInBytes ..............................................................   Passed    0.01 sec
+        Start 424: ResourceMetricsTest.UnavailableDxgiSampleIsExplicit
+424/564 Test #424: ResourceMetricsTest.UnavailableDxgiSampleIsExplicit ....................................................................   Passed    0.01 sec
+        Start 425: SessionDiagnosticsTest.PathForOutputReplacesMp4Suffix
+425/564 Test #425: SessionDiagnosticsTest.PathForOutputReplacesMp4Suffix ..................................................................   Passed    0.01 sec
+        Start 426: SessionDiagnosticsTest.PathForOutputAppendsWhenSuffixIsDifferent
+426/564 Test #426: SessionDiagnosticsTest.PathForOutputAppendsWhenSuffixIsDifferent .......................................................   Passed    0.01 sec
+        Start 427: SessionDiagnosticsTest.StartSummaryIncludesHardwareProfileAndPowerState
+427/564 Test #427: SessionDiagnosticsTest.StartSummaryIncludesHardwareProfileAndPowerState ................................................   Passed    0.01 sec
+        Start 428: SessionDiagnosticsTest.StopSummaryMarksIncompleteEncoderDrain
+428/564 Test #428: SessionDiagnosticsTest.StopSummaryMarksIncompleteEncoderDrain ..........................................................   Passed    0.01 sec
+        Start 429: SessionDiagnosticsTest.WritesStructuredRecordingTimingSidecarWithPauseIntervals
+429/564 Test #429: SessionDiagnosticsTest.WritesStructuredRecordingTimingSidecarWithPauseIntervals ........................................   Passed    0.02 sec
+        Start 430: SessionDiagnosticsTest.WritesBoundedAudioPathTraceDirectlyWithCompleteCounts
+430/564 Test #430: SessionDiagnosticsTest.WritesBoundedAudioPathTraceDirectlyWithCompleteCounts ...........................................   Passed    0.04 sec
+        Start 431: SessionDiagnosticsTest.AudioPathTraceArtifactReportsSourceBufferDrops
+431/564 Test #431: SessionDiagnosticsTest.AudioPathTraceArtifactReportsSourceBufferDrops ..................................................   Passed    0.02 sec
+        Start 432: SessionDiagnosticsTest.WritesIncidentTraceWithOverwriteAndFirstIncidentCounts
+432/564 Test #432: SessionDiagnosticsTest.WritesIncidentTraceWithOverwriteAndFirstIncidentCounts ..........................................   Passed    0.02 sec
+        Start 433: SessionDiagnosticsTest.StopSummaryIncludesCaptureSetupFailures
+433/564 Test #433: SessionDiagnosticsTest.StopSummaryIncludesCaptureSetupFailures .........................................................   Passed    0.01 sec
+        Start 434: SessionDiagnosticsTest.StopSummaryReportsMissedFixedFrameSlots
+434/564 Test #434: SessionDiagnosticsTest.StopSummaryReportsMissedFixedFrameSlots .........................................................   Passed    0.01 sec
+        Start 435: SessionMachineTest.StartsInIdle
+435/564 Test #435: SessionMachineTest.StartsInIdle ........................................................................................   Passed    0.01 sec
+        Start 436: SessionMachineTest.IdleToRecording
+436/564 Test #436: SessionMachineTest.IdleToRecording .....................................................................................   Passed    0.01 sec
+        Start 437: SessionMachineTest.RecordingToPaused
+437/564 Test #437: SessionMachineTest.RecordingToPaused ...................................................................................   Passed    0.01 sec
+        Start 438: SessionMachineTest.ClockBoundaryActionRunsBeforeStateIsPublished
+438/564 Test #438: SessionMachineTest.ClockBoundaryActionRunsBeforeStateIsPublished .......................................................   Passed    0.01 sec
+        Start 439: SessionMachineTest.FailedClockBoundaryActionRollsBackStateTransition
+439/564 Test #439: SessionMachineTest.FailedClockBoundaryActionRollsBackStateTransition ...................................................   Passed    0.01 sec
+        Start 440: SessionMachineTest.StateActionRunsOnlyForExpectedState
+440/564 Test #440: SessionMachineTest.StateActionRunsOnlyForExpectedState .................................................................   Passed    0.01 sec
+        Start 441: SessionMachineTest.PausedToRecording
+441/564 Test #441: SessionMachineTest.PausedToRecording ...................................................................................   Passed    0.01 sec
+        Start 442: SessionMachineTest.RecordingToStopping
+442/564 Test #442: SessionMachineTest.RecordingToStopping .................................................................................   Passed    0.01 sec
+        Start 443: SessionMachineTest.StopBetweenRegularFrameAdmissionAndSubmissionIsLinearized
+443/564 Test #443: SessionMachineTest.StopBetweenRegularFrameAdmissionAndSubmissionIsLinearized ...........................................   Passed    0.01 sec
+        Start 444: SessionMachineTest.StopCannotPassAdaptiveSchedulingAdmissionInProgress
+444/564 Test #444: SessionMachineTest.StopCannotPassAdaptiveSchedulingAdmissionInProgress .................................................   Passed    0.01 sec
+        Start 445: SessionMachineTest.PausedToStopping
+445/564 Test #445: SessionMachineTest.PausedToStopping ....................................................................................   Passed    0.01 sec
+        Start 446: SessionMachineTest.StoppingToIdle
+446/564 Test #446: SessionMachineTest.StoppingToIdle ......................................................................................   Passed    0.01 sec
+        Start 447: SessionMachineTest.FullCycle
+447/564 Test #447: SessionMachineTest.FullCycle ...........................................................................................   Passed    0.01 sec
+        Start 448: SessionMachineTest.IdleCannotPause
+448/564 Test #448: SessionMachineTest.IdleCannotPause .....................................................................................   Passed    0.01 sec
+        Start 449: SessionMachineTest.IdleCannotStop
+449/564 Test #449: SessionMachineTest.IdleCannotStop ......................................................................................   Passed    0.01 sec
+        Start 450: SessionMachineTest.IdleCannotResume
+450/564 Test #450: SessionMachineTest.IdleCannotResume ....................................................................................   Passed    0.01 sec
+        Start 451: SessionMachineTest.IdleCannotFinalize
+451/564 Test #451: SessionMachineTest.IdleCannotFinalize ..................................................................................   Passed    0.01 sec
+        Start 452: SessionMachineTest.RecordingCannotStart
+452/564 Test #452: SessionMachineTest.RecordingCannotStart ................................................................................   Passed    0.01 sec
+        Start 453: SessionMachineTest.RecordingCannotResume
+453/564 Test #453: SessionMachineTest.RecordingCannotResume ...............................................................................   Passed    0.01 sec
+        Start 454: SessionMachineTest.PausedCannotStart
+454/564 Test #454: SessionMachineTest.PausedCannotStart ...................................................................................   Passed    0.01 sec
+        Start 455: SessionMachineTest.PausedCannotPause
+455/564 Test #455: SessionMachineTest.PausedCannotPause ...................................................................................   Passed    0.01 sec
+        Start 456: SessionMachineTest.StoppingCannotStart
+456/564 Test #456: SessionMachineTest.StoppingCannotStart .................................................................................   Passed    0.01 sec
+        Start 457: SessionMachineTest.StoppingCannotStop
+457/564 Test #457: SessionMachineTest.StoppingCannotStop ..................................................................................   Passed    0.01 sec
+        Start 458: SessionMachineTest.CallbackFiredOnTransition
+458/564 Test #458: SessionMachineTest.CallbackFiredOnTransition ...........................................................................   Passed    0.01 sec
+        Start 459: SessionMachineTest.CallbackNotFiredOnInvalidTransition
+459/564 Test #459: SessionMachineTest.CallbackNotFiredOnInvalidTransition .................................................................   Passed    0.01 sec
+        Start 460: StopFlowTest.FirstStopRequestStartsFinalizationWithoutExit
+460/564 Test #460: StopFlowTest.FirstStopRequestStartsFinalizationWithoutExit .............................................................   Passed    0.01 sec
+        Start 461: StopFlowTest.CloseWhileRecordingStartsFinalizationAndDefersExit
+461/564 Test #461: StopFlowTest.CloseWhileRecordingStartsFinalizationAndDefersExit ........................................................   Passed    0.01 sec
+        Start 462: StopFlowTest.CloseWhileStoppingDoesNotStartDuplicateFinalization
+462/564 Test #462: StopFlowTest.CloseWhileStoppingDoesNotStartDuplicateFinalization .......................................................   Passed    0.01 sec
+        Start 463: StorageManagerTest.DefaultDirectoryResolved
+463/564 Test #463: StorageManagerTest.DefaultDirectoryResolved ............................................................................   Passed    0.02 sec
+        Start 464: StorageManagerTest.SetCustomDirectory
+464/564 Test #464: StorageManagerTest.SetCustomDirectory ..................................................................................   Passed    0.02 sec
+        Start 465: StorageManagerTest.SetCustomDirectoryPreservesFilesystemErrorAndCurrentPath
+465/564 Test #465: StorageManagerTest.SetCustomDirectoryPreservesFilesystemErrorAndCurrentPath ............................................   Passed    0.02 sec
+        Start 466: StorageManagerTest.GenerateUniqueFilenames
+466/564 Test #466: StorageManagerTest.GenerateUniqueFilenames .............................................................................   Passed    0.02 sec
+        Start 467: StorageManagerTest.FilenameFormat
+467/564 Test #467: StorageManagerTest.FilenameFormat ......................................................................................   Passed    0.02 sec
+        Start 468: StorageManagerTest.PartialToFinal
+468/564 Test #468: StorageManagerTest.PartialToFinal ......................................................................................   Passed    0.01 sec
+        Start 469: StorageManagerTest.PartialToFinalLeavesNonSuffixUnchanged
+469/564 Test #469: StorageManagerTest.PartialToFinalLeavesNonSuffixUnchanged ..............................................................   Passed    0.01 sec
+        Start 470: StorageManagerTest.PartialToFinalLeavesUnrelatedPathUnchanged
+470/564 Test #470: StorageManagerTest.PartialToFinalLeavesUnrelatedPathUnchanged ..........................................................   Passed    0.01 sec
+        Start 471: StorageManagerTest.DiskSpaceCheck
+471/564 Test #471: StorageManagerTest.DiskSpaceCheck ......................................................................................   Passed    0.02 sec
+        Start 472: StorageManagerTest.FindOrphanedFiles
+472/564 Test #472: StorageManagerTest.FindOrphanedFiles ...................................................................................   Passed    0.02 sec
+        Start 473: SyncManagerTest.AnchorPTSIsZero
+473/564 Test #473: SyncManagerTest.AnchorPTSIsZero ........................................................................................   Passed    0.01 sec
+        Start 474: SyncManagerTest.PTSIncreasesWithTime
+474/564 Test #474: SyncManagerTest.PTSIncreasesWithTime ...................................................................................   Passed    0.04 sec
+        Start 475: SyncManagerTest.PTSIsMonotonic
+475/564 Test #475: SyncManagerTest.PTSIsMonotonic .........................................................................................   Passed    0.20 sec
+        Start 476: SyncManagerTest.PausedTotalInitiallyZero
+476/564 Test #476: SyncManagerTest.PausedTotalInitiallyZero ...............................................................................   Passed    0.01 sec
+        Start 477: SyncManagerTest.PauseAccumulatorGrowsAfterResume
+477/564 Test #477: SyncManagerTest.PauseAccumulatorGrowsAfterResume .......................................................................   Passed    0.08 sec
+        Start 478: SyncManagerTest.PTSSubtractsPauseDuration
+478/564 Test #478: SyncManagerTest.PTSSubtractsPauseDuration ..............................................................................   Passed    0.22 sec
+        Start 479: SyncManagerTest.NowPtsUsedByIdleFrameSchedulingRemovesPauseTime
+479/564 Test #479: SyncManagerTest.NowPtsUsedByIdleFrameSchedulingRemovesPauseTime ........................................................   Passed    0.17 sec
+        Start 480: SyncManagerTest.MultiplePauseCyclesAccumulate
+480/564 Test #480: SyncManagerTest.MultiplePauseCyclesAccumulate ..........................................................................   Passed    0.18 sec
+        Start 481: SyncManagerTest.ResumeWithoutPauseIsNoop
+481/564 Test #481: SyncManagerTest.ResumeWithoutPauseIsNoop ...............................................................................   Passed    0.01 sec
+        Start 482: SyncManagerTest.ToPtsConvertsQPCCorrectly
+482/564 Test #482: SyncManagerTest.ToPtsConvertsQPCCorrectly ..............................................................................   Passed    0.01 sec
+        Start 483: SyncManagerTest.PTSNonNegativeDuringPause
+483/564 Test #483: SyncManagerTest.PTSNonNegativeDuringPause ..............................................................................   Passed    0.05 sec
+        Start 484: SyncManagerTest.ConcurrentPauseResumeAndTimestampReadsRemainSafe
+484/564 Test #484: SyncManagerTest.ConcurrentPauseResumeAndTimestampReadsRemainSafe .......................................................   Passed    0.01 sec
+        Start 485: SyncManagerTest.CapturedVideoTimestampExcludesCompletedPauseIntervals
+485/564 Test #485: SyncManagerTest.CapturedVideoTimestampExcludesCompletedPauseIntervals ..................................................   Passed    0.01 sec
+        Start 486: SyncManagerTest.CapturedVideoDuringPauseIsRejectedAndResumeMapsContinuously
+486/564 Test #486: SyncManagerTest.CapturedVideoDuringPauseIsRejectedAndResumeMapsContinuously ............................................   Passed    0.01 sec
+        Start 487: SyncManagerTest.TimestampMapperReportsPauseRejectionSeparatelyFromMissingMetadata
+487/564 Test #487: SyncManagerTest.TimestampMapperReportsPauseRejectionSeparatelyFromMissingMetadata ......................................   Passed    0.02 sec
+        Start 488: SyncManagerTest.AudioPacketOverlappingPauseIsRejected
+488/564 Test #488: SyncManagerTest.AudioPacketOverlappingPauseIsRejected ..................................................................   Passed    0.02 sec
+        Start 489: SyncManagerTest.ExportsExactQpcBoundariesForMultiplePauses
+489/564 Test #489: SyncManagerTest.ExportsExactQpcBoundariesForMultiplePauses .............................................................   Passed    0.01 sec
+        Start 490: SyncManagerTest.ExportsOpenPauseWithExplicitMissingEnd
+490/564 Test #490: SyncManagerTest.ExportsOpenPauseWithExplicitMissingEnd .................................................................   Passed    0.01 sec
+        Start 491: TrackedSurfaceSampleTest.ReturnsSurfaceLeaseAfterMediaFoundationReleasesSample
+491/564 Test #491: TrackedSurfaceSampleTest.ReturnsSurfaceLeaseAfterMediaFoundationReleasesSample .........................................   Passed    0.03 sec
+        Start 492: TrackedSurfaceSampleTest.PoolHighWaterSurvivesCaptureTeardownAndLateLeaseRelease
+492/564 Test #492: TrackedSurfaceSampleTest.PoolHighWaterSurvivesCaptureTeardownAndLateLeaseRelease .......................................   Passed    0.01 sec
+        Start 493: TranscriptionJobProcessTest.StartupDeadlineCancelsPendingWorkerReadAndTerminatesChild
+493/564 Test #493: TranscriptionJobProcessTest.StartupDeadlineCancelsPendingWorkerReadAndTerminatesChild ..................................   Passed    0.20 sec
+        Start 494: TranscriptionJobProcessTest.CancellationAfterModelStartTerminatesOwnedWorkerProcess
+494/564 Test #494: TranscriptionJobProcessTest.CancellationAfterModelStartTerminatesOwnedWorkerProcess ....................................   Passed    0.08 sec
+        Start 495: TranscriptionJobProcessTest.MalformedWorkerEventCannotReportCompletion
+495/564 Test #495: TranscriptionJobProcessTest.MalformedWorkerEventCannotReportCompletion .................................................   Passed    0.04 sec
+        Start 496: UiThemeTest.PrimaryButtonUsesAccentHierarchy
+496/564 Test #496: UiThemeTest.PrimaryButtonUsesAccentHierarchy ...........................................................................   Passed    0.01 sec
+        Start 497: UiThemeTest.SecondaryButtonKeepsSubtleNativeContrast
+497/564 Test #497: UiThemeTest.SecondaryButtonKeepsSubtleNativeContrast ...................................................................   Passed    0.01 sec
+        Start 498: UiThemeTest.DisabledButtonUsesMutedAccessibleState
+498/564 Test #498: UiThemeTest.DisabledButtonUsesMutedAccessibleState .....................................................................   Passed    0.01 sec
+        Start 499: UiThemeTest.GeometryStaysCompactAndStable
+499/564 Test #499: UiThemeTest.GeometryStaysCompactAndStable ..............................................................................   Passed    0.01 sec
+        Start 500: UiThemeTest.OverlayCloseTargetIsInsetAndClickable
+500/564 Test #500: UiThemeTest.OverlayCloseTargetIsInsetAndClickable ......................................................................   Passed    0.01 sec
+        Start 501: UiThemeTest.CameraOverlayControlsAreAccessibleAndDoNotOverlap
+501/564 Test #501: UiThemeTest.CameraOverlayControlsAreAccessibleAndDoNotOverlap ..........................................................   Passed    0.01 sec
+        Start 502: UiThemeTest.CameraOverlayHeaderHasNoVisibleTitleAndUsesIconTargets
+502/564 Test #502: UiThemeTest.CameraOverlayHeaderHasNoVisibleTitleAndUsesIconTargets .....................................................   Passed    0.01 sec
+        Start 503: UiThemeTest.OverlayCameraActionIsCenteredUnderNoFrameText
+503/564 Test #503: UiThemeTest.OverlayCameraActionIsCenteredUnderNoFrameText ..............................................................   Passed    0.01 sec
+        Start 504: UiThemeTest.OverlayCameraActionClampsInsideNarrowContent
+504/564 Test #504: UiThemeTest.OverlayCameraActionClampsInsideNarrowContent ...............................................................   Passed    0.01 sec
+        Start 505: UiThemeTest.MainWindowMinimumSizeAllowsResizableChrome
+505/564 Test #505: UiThemeTest.MainWindowMinimumSizeAllowsResizableChrome .................................................................   Passed    0.01 sec
+        Start 506: UiThemeTest.StatusVisualKeepsIdleQuiet
+506/564 Test #506: UiThemeTest.StatusVisualKeepsIdleQuiet .................................................................................   Passed    0.01 sec
+        Start 507: UiThemeTest.StatusPillUsesContentWidthAndClampsLongLabels
+507/564 Test #507: UiThemeTest.StatusPillUsesContentWidthAndClampsLongLabels ..............................................................   Passed    0.01 sec
+        Start 508: UiThemeTest.StatusVisualAnimatesRecordingOnlyWhenMotionAllowed
+508/564 Test #508: UiThemeTest.StatusVisualAnimatesRecordingOnlyWhenMotionAllowed .........................................................   Passed    0.01 sec
+        Start 509: UiThemeTest.StatusPulseFallsBackToStaticWhenReducedMotion
+509/564 Test #509: UiThemeTest.StatusPulseFallsBackToStaticWhenReducedMotion ..............................................................   Passed    0.01 sec
+        Start 510: UiThemeTest.StatusVisualProvidesDistinctPausedAndStoppingTone
+510/564 Test #510: UiThemeTest.StatusVisualProvidesDistinctPausedAndStoppingTone ..........................................................   Passed    0.01 sec
+        Start 511: UiThemeTest.RecordingResultsHaveDistinctLabelsAndStatusTones
+511/564 Test #511: UiThemeTest.RecordingResultsHaveDistinctLabelsAndStatusTones ...........................................................   Passed    0.01 sec
+        Start 512: WgcDirtyRegionPolicy.DistinguishesUnsupportedUnavailableAndApiFailure
+512/564 Test #512: WgcDirtyRegionPolicy.DistinguishesUnsupportedUnavailableAndApiFailure ..................................................   Passed    0.01 sec
+        Start 513: WgcDirtyRegionPolicy.DistinguishesModeMismatchAndInvalidRectangles
+513/564 Test #513: WgcDirtyRegionPolicy.DistinguishesModeMismatchAndInvalidRectangles .....................................................   Passed    0.01 sec
+        Start 514: WgcDirtyRegionPolicy.EmptyAndNonemptyMetadataAreDistinct
+514/564 Test #514: WgcDirtyRegionPolicy.EmptyAndNonemptyMetadataAreDistinct ...............................................................   Passed    0.01 sec
+        Start 515: WgcDirtyRegionPolicy.OnlySkipsKnownEmptyFramesAfterCompleteOpeningImage
+515/564 Test #515: WgcDirtyRegionPolicy.OnlySkipsKnownEmptyFramesAfterCompleteOpeningImage ................................................   Passed    0.01 sec
+        Start 516: WgcDirtyRegionPolicy.ResizeOrCaptureRecreationForcesAFullConversion
+516/564 Test #516: WgcDirtyRegionPolicy.ResizeOrCaptureRecreationForcesAFullConversion ....................................................   Passed    0.01 sec
+        Start 517: WgcDirtyRegionPolicy.UnavailableAndInvalidMetadataAlwaysFallBackToConversion
+517/564 Test #517: WgcDirtyRegionPolicy.UnavailableAndInvalidMetadataAlwaysFallBackToConversion ...........................................   Passed    0.01 sec
+        Start 518: WgcDirtyRegionPolicy.AccumulatedCaptureChangesForceConversion
+518/564 Test #518: WgcDirtyRegionPolicy.AccumulatedCaptureChangesForceConversion ..........................................................   Passed    0.01 sec
+        Start 519: WgcDirtyRegionPolicy.CursorMovementForcesConversion
+519/564 Test #519: WgcDirtyRegionPolicy.CursorMovementForcesConversion ....................................................................   Passed    0.01 sec
+        Start 520: WgcDirtyRegionPolicy.HeartbeatDeadlineForcesFreshConversion
+520/564 Test #520: WgcDirtyRegionPolicy.HeartbeatDeadlineForcesFreshConversion ............................................................   Passed    0.01 sec
+        Start 521: RecordingLifecycle.RequiresLiveConfirmationAndFinalizationOrder
+521/564 Test #521: RecordingLifecycle.RequiresLiveConfirmationAndFinalizationOrder ........................................................   Passed    0.01 sec
+        Start 522: RecordingLifecycle.AllowsLocalRecordingAndBoundedReconnectPath
+522/564 Test #522: RecordingLifecycle.AllowsLocalRecordingAndBoundedReconnectPath .........................................................   Passed    0.01 sec
+        Start 523: RecordingLifecycle.ConcurrentDuplicateTransitionsAreIdempotent
+523/564 Test #523: RecordingLifecycle.ConcurrentDuplicateTransitionsAreIdempotent .........................................................   Passed    0.02 sec
+        Start 524: TranscriptionLifecycle.RetryAndSubtitleStagesAreIndependent
+524/564 Test #524: TranscriptionLifecycle.RetryAndSubtitleStagesAreIndependent ............................................................   Passed    0.01 sec
+        Start 525: RepresentativeInputs/AudioMixerStorageEquivalence.CallerOwnedVectorMatchesFreshVectorBaseline/"silence"
+525/564 Test #525: RepresentativeInputs/AudioMixerStorageEquivalence.CallerOwnedVectorMatchesFreshVectorBaseline/"silence" ................   Passed    0.01 sec
+        Start 526: RepresentativeInputs/AudioMixerStorageEquivalence.CallerOwnedVectorMatchesFreshVectorBaseline/"microphone"
+526/564 Test #526: RepresentativeInputs/AudioMixerStorageEquivalence.CallerOwnedVectorMatchesFreshVectorBaseline/"microphone" .............   Passed    0.02 sec
+        Start 527: RepresentativeInputs/AudioMixerStorageEquivalence.CallerOwnedVectorMatchesFreshVectorBaseline/"loopback"
+527/564 Test #527: RepresentativeInputs/AudioMixerStorageEquivalence.CallerOwnedVectorMatchesFreshVectorBaseline/"loopback" ...............   Passed    0.01 sec
+        Start 528: RepresentativeInputs/AudioMixerStorageEquivalence.CallerOwnedVectorMatchesFreshVectorBaseline/"simultaneous"
+528/564 Test #528: RepresentativeInputs/AudioMixerStorageEquivalence.CallerOwnedVectorMatchesFreshVectorBaseline/"simultaneous" ...........   Passed    0.02 sec
+        Start 529: RepresentativeInputs/AudioMixerStorageEquivalence.CallerOwnedVectorMatchesFreshVectorBaseline/"overlap_out_of_order"
+529/564 Test #529: RepresentativeInputs/AudioMixerStorageEquivalence.CallerOwnedVectorMatchesFreshVectorBaseline/"overlap_out_of_order" ...   Passed    0.02 sec
+        Start 530: RepresentativeInputs/AudioMixerStorageEquivalence.CallerOwnedVectorMatchesFreshVectorBaseline/"clipping"
+530/564 Test #530: RepresentativeInputs/AudioMixerStorageEquivalence.CallerOwnedVectorMatchesFreshVectorBaseline/"clipping" ...............   Passed    0.02 sec
+        Start 531: RepresentativeInputs/AudioMixerStorageEquivalence.InlineArrayMatchesFreshVectorBaseline/"silence"
+531/564 Test #531: RepresentativeInputs/AudioMixerStorageEquivalence.InlineArrayMatchesFreshVectorBaseline/"silence" ......................   Passed    0.01 sec
+        Start 532: RepresentativeInputs/AudioMixerStorageEquivalence.InlineArrayMatchesFreshVectorBaseline/"microphone"
+532/564 Test #532: RepresentativeInputs/AudioMixerStorageEquivalence.InlineArrayMatchesFreshVectorBaseline/"microphone" ...................   Passed    0.02 sec
+        Start 533: RepresentativeInputs/AudioMixerStorageEquivalence.InlineArrayMatchesFreshVectorBaseline/"loopback"
+533/564 Test #533: RepresentativeInputs/AudioMixerStorageEquivalence.InlineArrayMatchesFreshVectorBaseline/"loopback" .....................   Passed    0.02 sec
+        Start 534: RepresentativeInputs/AudioMixerStorageEquivalence.InlineArrayMatchesFreshVectorBaseline/"simultaneous"
+534/564 Test #534: RepresentativeInputs/AudioMixerStorageEquivalence.InlineArrayMatchesFreshVectorBaseline/"simultaneous" .................   Passed    0.02 sec
+        Start 535: RepresentativeInputs/AudioMixerStorageEquivalence.InlineArrayMatchesFreshVectorBaseline/"overlap_out_of_order"
+535/564 Test #535: RepresentativeInputs/AudioMixerStorageEquivalence.InlineArrayMatchesFreshVectorBaseline/"overlap_out_of_order" .........   Passed    0.02 sec
+        Start 536: RepresentativeInputs/AudioMixerStorageEquivalence.InlineArrayMatchesFreshVectorBaseline/"clipping"
+536/564 Test #536: RepresentativeInputs/AudioMixerStorageEquivalence.InlineArrayMatchesFreshVectorBaseline/"clipping" .....................   Passed    0.02 sec
+        Start 537: PipelineWakeProbe.NotificationBeforeWaitIsImmediate
+537/564 Test #537: PipelineWakeProbe.NotificationBeforeWaitIsImmediate ....................................................................   Passed    0.01 sec
+        Start 538: PipelineWakeProbe.NotificationDuringWaitWakesPromptly
+538/564 Test #538: PipelineWakeProbe.NotificationDuringWaitWakesPromptly ..................................................................   Passed    0.02 sec
+        Start 539: PipelineWakeProbe.DeadlineExpiresWithoutGenerationChange
+539/564 Test #539: PipelineWakeProbe.DeadlineExpiresWithoutGenerationChange ...............................................................   Passed    0.05 sec
+        Start 540: PipelineWakeProbe.CreationFailureFallsBackToRemainingDeadline
+540/564 Test #540: PipelineWakeProbe.CreationFailureFallsBackToRemainingDeadline ..........................................................   Passed    0.06 sec
+        Start 541: PipelineWakeProbe.ArmFailureFallsBackWithoutRestartingDeadline
+541/564 Test #541: PipelineWakeProbe.ArmFailureFallsBackWithoutRestartingDeadline .........................................................   Passed    0.12 sec
+        Start 542: PipelineWakeProbe.RepeatedFallbackRetainsRuntimeFailureReason
+542/564 Test #542: PipelineWakeProbe.RepeatedFallbackRetainsRuntimeFailureReason ..........................................................   Passed    0.08 sec
+        Start 543: PipelineWakeProbe.WaitFailureFallsBackAndRecomputesDeadline
+543/564 Test #543: PipelineWakeProbe.WaitFailureFallsBackAndRecomputesDeadline ............................................................   Passed    0.11 sec
+        Start 544: PipelineWakeProbe.StaleNotificationDoesNotMasqueradeAsChange
+544/564 Test #544: PipelineWakeProbe.StaleNotificationDoesNotMasqueradeAsChange ...........................................................   Passed    0.05 sec
+        Start 545: PipelineWakeProbe.StaleTimerSignalIsDrainedBeforeRearming
+545/564 Test #545: PipelineWakeProbe.StaleTimerSignalIsDrainedBeforeRearming ..............................................................   Passed    0.07 sec
+        Start 546: PipelineWakeProbe.MultipleProducersDoNotLoseGenerationChanges
+546/564 Test #546: PipelineWakeProbe.MultipleProducersDoNotLoseGenerationChanges ..........................................................   Passed    0.01 sec
+        Start 547: PipelineWakeProbe.NotificationAfterTimerSelectionIsReconciled
+547/564 Test #547: PipelineWakeProbe.NotificationAfterTimerSelectionIsReconciled ..........................................................   Passed    0.07 sec
+        Start 548: PipelineWakeProbe.SignalFailureStillReturnsAtFiniteDeadline
+548/564 Test #548: PipelineWakeProbe.SignalFailureStillReturnsAtFiniteDeadline ............................................................   Passed    0.13 sec
+        Start 549: PipelineWakeProbe.ReusedSignalReportsTimerModeAndNotificationsPerWait
+549/564 Test #549: PipelineWakeProbe.ReusedSignalReportsTimerModeAndNotificationsPerWait ..................................................   Passed    0.03 sec
+        Start 550: PipelineWakeProbe.CancelFailureDisablesTimerButPreservesNotification
+550/564 Test #550: PipelineWakeProbe.CancelFailureDisablesTimerButPreservesNotification ...................................................   Passed    0.02 sec
+        Start 551: EncoderBackpressureIntegration.ControllerDrainsOutputAndServicesAudioWhileInputCapacityIsFull
+551/564 Test #551: EncoderBackpressureIntegration.ControllerDrainsOutputAndServicesAudioWhileInputCapacityIsFull ..........................   Passed    0.04 sec
+        Start 552: EncoderBackpressureIntegration.FinalWaitRegistrationReceivesCapacityOpenedAfterSubmission
+552/564 Test #552: EncoderBackpressureIntegration.FinalWaitRegistrationReceivesCapacityOpenedAfterSubmission ..............................   Passed    0.01 sec
+        Start 553: EncoderBackpressureIntegration.LifecycleNotificationCancelsCooperativeWaitPromptly
+553/564 Test #553: EncoderBackpressureIntegration.LifecycleNotificationCancelsCooperativeWaitPromptly .....................................   Passed    0.01 sec
+        Start 554: EncoderBackpressureIntegration.BackpressureEpisodesSeparateRecoveryCancellationAndTimeout
+554/564 Test #554: EncoderBackpressureIntegration.BackpressureEpisodesSeparateRecoveryCancellationAndTimeout ..............................   Passed    0.01 sec
+        Start 555: T040_MemorySampler.BoundedQueueNoHeapGrowth
+555/564 Test #555: T040_MemorySampler.BoundedQueueNoHeapGrowth ............................................................................   Passed    0.01 sec
+        Start 556: T040_MemorySampler.ConcurrentPushNeverGrowsBeyondCapacity
+556/564 Test #556: T040_MemorySampler.ConcurrentPushNeverGrowsBeyondCapacity ..............................................................   Passed   36.02 sec
+        Start 557: T040_MemorySampler.AudioQueuePacketBudget
+557/564 Test #557: T040_MemorySampler.AudioQueuePacketBudget ..............................................................................   Passed    0.01 sec
+        Start 558: RecordingFailureDrainIntegration.CfrAudioFailurePreservesAcceptedEncoderOutputs
+558/564 Test #558: RecordingFailureDrainIntegration.CfrAudioFailurePreservesAcceptedEncoderOutputs ........................................   Passed    0.01 sec
+        Start 559: RecordingFailureDrainIntegration.AdaptiveAudioFailurePreservesAcceptedEncoderOutputs
+559/564 Test #559: RecordingFailureDrainIntegration.AdaptiveAudioFailurePreservesAcceptedEncoderOutputs ...................................   Passed    0.01 sec
+        Start 560: RecordingFailureDrainIntegration.WriterFailureDisablesFurtherDrainWrites
+560/564 Test #560: RecordingFailureDrainIntegration.WriterFailureDisablesFurtherDrainWrites ...............................................   Passed    0.01 sec
+        Start 561: RecordingFailureDrainIntegration.AllSinkFailuresDisableFurtherDrainWrites
+561/564 Test #561: RecordingFailureDrainIntegration.AllSinkFailuresDisableFurtherDrainWrites ..............................................   Passed    0.01 sec
+        Start 562: RecordingFailureDrainIntegration.AdaptiveSamplePreparationFailureIsNotSinkFailure
+562/564 Test #562: RecordingFailureDrainIntegration.AdaptiveSamplePreparationFailureIsNotSinkFailure ......................................   Passed    0.01 sec
+        Start 563: T041_StabilityHarness.SimulatedSixtyMinuteAtThirtyFps
+563/564 Test #563: T041_StabilityHarness.SimulatedSixtyMinuteAtThirtyFps ..................................................................   Passed    0.01 sec
+        Start 564: T041_StabilityHarness.SyncManagerPTSMonotonicOverLongSession
+564/564 Test #564: T041_StabilityHarness.SyncManagerPTSMonotonicOverLongSession ...........................................................   Passed    0.01 sec
+
+100% tests passed out of 564
+
+Total Test time (real) =  49.57 sec

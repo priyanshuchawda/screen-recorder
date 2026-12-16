@@ -95,6 +95,11 @@ public:
     }
     void cancel_transcription() noexcept { transcription_job_.cancel(); }
     bool transcription_running() const noexcept { return transcription_job_.is_running(); }
+    ID3D11Device* shared_d3d_device() const noexcept { return probe_.d3d_device.Get(); }
+    ID3D11DeviceContext* shared_d3d_context() const noexcept { return probe_.d3d_context.Get(); }
+    IMFDXGIDeviceManager* shared_dxgi_device_manager() const noexcept {
+        return probe_.dxgi_device_manager.Get();
+    }
     bool transcription_retry_available() const noexcept {
         return transcription_job_.retry_available();
     }

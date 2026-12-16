@@ -2063,6 +2063,12 @@ int WINAPI wWinMain(
             }
         }
     );
+    if (!g_camera_overlay.set_shared_d3d_resources(
+            g_controller.shared_d3d_device(),
+            g_controller.shared_d3d_context(),
+            g_controller.shared_dxgi_device_manager())) {
+        SR_LOG_WARN(L"CameraOverlay: shared recorder D3D11 resources were unavailable; camera may create a private device");
+    }
     g_controller.set_automatic_transcription_enabled(
         g_settings.automatic_transcription_enabled);
 #if !defined(SR_LOCAL_DESKTOP_UI_SMOKE)

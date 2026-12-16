@@ -9,6 +9,7 @@
 #include <mfreadwrite.h>
 #include <mferror.h>
 #include <d3d11.h>
+#include <d3d11_1.h>
 #include <shellapi.h>
 #include <commctrl.h>
 #include <wrl/client.h>
@@ -70,6 +71,14 @@ struct CameraD3D11Manager {
     ComPtr<IMFDXGIDeviceManager> manager;
     UINT reset_token = 0;
 
+    void use_existing_device(ID3D11Device* shared_device,
+                             ID3D11DeviceContext* shared_context,
+                             IMFDXGIDeviceManager* shared_manager) {
+        device = shared_device;
+        context = shared_context;
+        manager = shared_manager;
+    }
+
     HRESULT initialize() {
         constexpr D3D_FEATURE_LEVEL levels[] = {
             D3D_FEATURE_LEVEL_11_1,
@@ -89,6 +98,9 @@ struct CameraD3D11Manager {
                 &device, &selected, &context);
         }
         if (FAILED(hr)) return hr;
+        ComPtr<ID3D10Multithread> multithread;
+        if (SUCCEEDED(device.As(&multithread)) && multithread)
+            multithread->SetMultithreadProtected(TRUE);
         hr = MFCreateDXGIDeviceManager(&reset_token, &manager);
         if (SUCCEEDED(hr)) hr = manager->ResetDevice(device.Get(), reset_token);
         return hr;
@@ -284,6 +296,10 @@ public:
         : owner_(owner), generation_(generation), width_(width), height_(height),
           default_stride_(default_stride) {}
 
+    void set_gpu_context(ID3D11DeviceContext* context) {
+        gpu_context_ = context;
+    }
+
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** object) override {
         if (!object) return E_POINTER;
         *object = nullptr;
@@ -349,7 +365,10 @@ public:
             const int interval = owner_->capture_interval_ms_.load(std::memory_order_relaxed);
             if (CameraOverlay::should_process_preview_frame(now, last_processed_ms_, interval)) {
                 owner_->process_camera_sample(sample, reader_.Get(), generation_, width_, height_,
-                                              default_stride_, reusable_frame_);
+                    default_stride_, gpu_context_.Get(), gpu_readback_texture_,
+                    generation_for_buffer_report_, last_buffer_kind_, last_buffer_format_,
+                    last_buffer_same_device_, last_buffer_width_, last_buffer_height_,
+                    reusable_frame_);
                 last_processed_ms_ = now;
             }
         }
@@ -521,6 +540,14 @@ private:
     std::atomic<bool> stopping_{ false };
     bool flush_started_ = false;
     CameraCaptureWaitEvents signals_;
+    ComPtr<ID3D11DeviceContext> gpu_context_;
+    ComPtr<ID3D11Texture2D> gpu_readback_texture_;
+    UINT64 generation_for_buffer_report_ = UINT64_MAX;
+    int last_buffer_kind_ = -1;
+    DXGI_FORMAT last_buffer_format_ = DXGI_FORMAT_UNKNOWN;
+    bool last_buffer_same_device_ = false;
+    UINT32 last_buffer_width_ = 0;
+    UINT32 last_buffer_height_ = 0;
     std::atomic<HRESULT> terminal_status_{ S_OK };
     ULONGLONG last_processed_ms_ = 0;
     std::vector<uint8_t> reusable_frame_;
@@ -964,11 +991,23 @@ void CameraOverlay::capture_loop() {
         }
 
         CameraD3D11Manager camera_d3d;
-        const HRESULT d3d_hr = camera_d3d.initialize();
+        {
+            std::lock_guard<std::mutex> lock(d3d_resources_mutex_);
+            camera_d3d.use_existing_device(shared_d3d_device_.Get(),
+                                            shared_d3d_context_.Get(),
+                                            shared_dxgi_manager_.Get());
+        }
+        const bool shared_device = camera_d3d.device && camera_d3d.context && camera_d3d.manager;
+        const HRESULT d3d_hr = shared_device ? S_OK : camera_d3d.initialize();
+        if (SUCCEEDED(d3d_hr)) callback->set_gpu_context(camera_d3d.context.Get());
         const bool request_hardware_path = SUCCEEDED(d3d_hr);
         if (!request_hardware_path) {
             SR_LOG_WARN(L"CameraOverlay: D3D11 Media Foundation path unavailable (0x%08X); using CPU reader",
                         d3d_hr);
+        } else {
+            SR_LOG_INFO(L"CameraOverlay: %s D3D11 device for Media Foundation (device=%p)",
+                        shared_device ? L"sharing recorder" : L"using private fallback",
+                        camera_d3d.device.Get());
         }
 
         auto create_reader = [&](bool hardware_path, ComPtr<IMFSourceReader>& reader) -> HRESULT {
@@ -1131,6 +1170,14 @@ void CameraOverlay::process_camera_sample(IMFSample* sample,
                                           UINT32 width,
                                           UINT32 height,
                                           LONG default_stride,
+                                          ID3D11DeviceContext* d3d_context,
+                                          ComPtr<ID3D11Texture2D>& readback_texture,
+                                          UINT64& generation_for_buffer_report,
+                                          int& last_buffer_kind,
+                                          DXGI_FORMAT& last_buffer_format,
+                                          bool& last_buffer_same_device,
+                                          UINT32& last_buffer_width,
+                                          UINT32& last_buffer_height,
                                           std::vector<uint8_t>& reusable_frame) {
     if (!sample || width == 0 || height == 0 || width > 4096 || height > 2160 ||
         !capture_is_current(generation)) return;
@@ -1150,73 +1197,169 @@ void CameraOverlay::process_camera_sample(IMFSample* sample,
         return;
     }
 
-    ComPtr<IMFMediaBuffer> buffer;
-    HRESULT hr = sample->ConvertToContiguousBuffer(&buffer);
-    if (FAILED(hr) || !buffer) return;
-
-    static std::atomic<bool> camera_buffer_kind_reported{ false };
-    if (!camera_buffer_kind_reported.exchange(true, std::memory_order_acq_rel)) {
-        ComPtr<IMFDXGIBuffer> dxgi_buffer;
-        SR_LOG_INFO(L"CameraOverlay: first RGB32 sample buffer is %s",
-                    SUCCEEDED(buffer.As(&dxgi_buffer)) && dxgi_buffer
-                        ? L"DXGI-backed" : L"system-memory-backed");
-    }
-
     bool copied = false;
-    ComPtr<IMF2DBuffer> buffer_2d;
-    if (SUCCEEDED(buffer.As(&buffer_2d)) && buffer_2d) {
-        DWORD current_len = 0;
-        const HRESULT length_hr = buffer->GetCurrentLength(&current_len);
-        BYTE* scan0 = nullptr;
-        LONG stride = 0;
-        hr = buffer_2d->Lock2D(&scan0, &stride);
-        if (SUCCEEDED(hr)) {
-            if (scan0 && stride != 0) {
-                const int64_t pitch = static_cast<int64_t>(stride);
-                const uint64_t pitch_magnitude = static_cast<uint64_t>(
-                    pitch < 0 ? -pitch : pitch);
-                const size_t rows_before_last = static_cast<size_t>(height - 1);
-                const bool pitch_fits_pointer = rows_before_last == 0 ||
-                    pitch_magnitude <= static_cast<uint64_t>(
-                        std::numeric_limits<ptrdiff_t>::max()) / rows_before_last;
-                const bool buffer_covers_rows = SUCCEEDED(length_hr) &&
-                    pitch_magnitude >= row_bytes && row_bytes <= current_len &&
-                    (rows_before_last == 0 || pitch_magnitude <=
-                        (static_cast<size_t>(current_len) - row_bytes) / rows_before_last);
-                if (pitch_fits_pointer && buffer_covers_rows) {
-                    const ptrdiff_t signed_stride = static_cast<ptrdiff_t>(stride);
-                    for (UINT32 row = 0; row < height; ++row) {
-                        const BYTE* src = scan0 + static_cast<ptrdiff_t>(row) * signed_stride;
-                        std::memcpy(reusable_frame.data() + static_cast<size_t>(row) * row_bytes,
-                                    src, row_bytes);
+    int observed_buffer_kind = 0;
+    DXGI_FORMAT observed_format = DXGI_FORMAT_UNKNOWN;
+    bool observed_same_device = false;
+    UINT32 observed_width = 0;
+    UINT32 observed_height = 0;
+    ComPtr<ID3D11Device> destination_device;
+    if (d3d_context) d3d_context->GetDevice(&destination_device);
+
+    DWORD buffer_count = 0;
+    if (SUCCEEDED(sample->GetBufferCount(&buffer_count))) {
+        for (DWORD index = 0; index < buffer_count; ++index) {
+            ComPtr<IMFMediaBuffer> candidate;
+            if (FAILED(sample->GetBufferByIndex(index, &candidate)) || !candidate) continue;
+            ComPtr<IMFDXGIBuffer> dxgi_buffer;
+            if (FAILED(candidate.As(&dxgi_buffer)) || !dxgi_buffer) continue;
+
+            observed_buffer_kind = 1;
+            ComPtr<ID3D11Texture2D> texture;
+            UINT subresource = 0;
+            HRESULT hr = dxgi_buffer->GetResource(IID_PPV_ARGS(&texture));
+            if (SUCCEEDED(hr)) hr = dxgi_buffer->GetSubresourceIndex(&subresource);
+            if (SUCCEEDED(hr) && texture) {
+                D3D11_TEXTURE2D_DESC source_desc{};
+                texture->GetDesc(&source_desc);
+                observed_format = source_desc.Format;
+                observed_width = source_desc.Width;
+                observed_height = source_desc.Height;
+                ComPtr<ID3D11Device> source_device;
+                texture->GetDevice(&source_device);
+                observed_same_device = source_device && destination_device &&
+                    source_device.Get() == destination_device.Get();
+
+                const bool supported_gpu_rgb = observed_same_device &&
+                    source_desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM &&
+                    source_desc.Width >= width && source_desc.Height >= height &&
+                    source_desc.SampleDesc.Count == 1 && d3d_context;
+                if (supported_gpu_rgb) {
+                    D3D11_TEXTURE2D_DESC readback_desc = source_desc;
+                    readback_desc.MipLevels = 1;
+                    readback_desc.ArraySize = 1;
+                    readback_desc.Usage = D3D11_USAGE_STAGING;
+                    readback_desc.BindFlags = 0;
+                    readback_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                    readback_desc.MiscFlags = 0;
+                    readback_desc.SampleDesc.Count = 1;
+                    readback_desc.SampleDesc.Quality = 0;
+                    bool rebuild_readback = !readback_texture;
+                    if (readback_texture) {
+                        D3D11_TEXTURE2D_DESC current{};
+                        readback_texture->GetDesc(&current);
+                        rebuild_readback = current.Width != readback_desc.Width ||
+                            current.Height != readback_desc.Height ||
+                            current.Format != readback_desc.Format;
                     }
-                    copied = true;
+                    if (rebuild_readback) {
+                        readback_texture.Reset();
+                        if (FAILED(destination_device->CreateTexture2D(
+                                &readback_desc, nullptr, &readback_texture))) {
+                            readback_texture.Reset();
+                        }
+                    }
+                    if (readback_texture) {
+                        d3d_context->CopySubresourceRegion(readback_texture.Get(), 0,
+                            0, 0, 0, texture.Get(), subresource, nullptr);
+                        D3D11_MAPPED_SUBRESOURCE mapped{};
+                        hr = d3d_context->Map(readback_texture.Get(), 0,
+                                              D3D11_MAP_READ, 0, &mapped);
+                        if (SUCCEEDED(hr) && mapped.pData && mapped.RowPitch >= row_bytes) {
+                            for (UINT32 row = 0; row < height; ++row) {
+                                const auto* source = static_cast<const BYTE*>(mapped.pData) +
+                                    static_cast<size_t>(row) * mapped.RowPitch;
+                                std::memcpy(reusable_frame.data() +
+                                    static_cast<size_t>(row) * row_bytes, source, row_bytes);
+                            }
+                            copied = true;
+                            d3d_context->Unmap(readback_texture.Get(), 0);
+                        } else if (SUCCEEDED(hr)) {
+                            d3d_context->Unmap(readback_texture.Get(), 0);
+                        }
+                    }
                 }
             }
-            const HRESULT unlock_hr = buffer_2d->Unlock2D();
-            if (FAILED(unlock_hr)) {
-                SR_LOG_WARN(L"CameraOverlay: Unlock2D failed: 0x%08X", unlock_hr);
-                return;
-            }
+            break; // A sample normally has one video buffer; inspect only the first DXGI surface.
         }
     }
 
+    if (generation_for_buffer_report != generation ||
+        last_buffer_kind != observed_buffer_kind || last_buffer_format != observed_format ||
+        last_buffer_same_device != observed_same_device ||
+        last_buffer_width != observed_width || last_buffer_height != observed_height) {
+        SR_LOG_INFO(L"CameraOverlay: sample_buffer generation=%llu kind=%s format=0x%08X size=%ux%u same_recorder_device=%u gpu_readback=%u",
+            static_cast<unsigned long long>(generation),
+            observed_buffer_kind ? L"DXGI" : L"system-memory",
+            static_cast<unsigned>(observed_format), observed_width, observed_height,
+            observed_same_device ? 1u : 0u, copied ? 1u : 0u);
+        generation_for_buffer_report = generation;
+        last_buffer_kind = observed_buffer_kind;
+        last_buffer_format = observed_format;
+        last_buffer_same_device = observed_same_device;
+        last_buffer_width = observed_width;
+        last_buffer_height = observed_height;
+    }
+
     if (!copied) {
-        BYTE* data = nullptr;
-        DWORD max_len = 0, current_len = 0;
-        hr = buffer->Lock(&data, &max_len, &current_len);
-        if (SUCCEEDED(hr)) {
-            if (data && current_len > 0) {
-                const int64_t stride = default_stride != 0
-                    ? static_cast<int64_t>(default_stride)
-                    : static_cast<int64_t>(row_bytes);
-                copied = copy_camera_rgba_rows(data, current_len, stride,
-                                               width, height, reusable_frame);
+        ComPtr<IMFMediaBuffer> buffer;
+        HRESULT hr = sample->ConvertToContiguousBuffer(&buffer);
+        if (FAILED(hr) || !buffer) return;
+        ComPtr<IMF2DBuffer> buffer_2d;
+        if (SUCCEEDED(buffer.As(&buffer_2d)) && buffer_2d) {
+            DWORD current_len = 0;
+            const HRESULT length_hr = buffer->GetCurrentLength(&current_len);
+            BYTE* scan0 = nullptr;
+            LONG stride = 0;
+            hr = buffer_2d->Lock2D(&scan0, &stride);
+            if (SUCCEEDED(hr)) {
+                if (scan0 && stride != 0) {
+                    const int64_t pitch = static_cast<int64_t>(stride);
+                    const uint64_t pitch_magnitude = static_cast<uint64_t>(
+                        pitch < 0 ? -pitch : pitch);
+                    const size_t rows_before_last = static_cast<size_t>(height - 1);
+                    const bool pitch_fits_pointer = rows_before_last == 0 ||
+                        pitch_magnitude <= static_cast<uint64_t>(
+                            std::numeric_limits<ptrdiff_t>::max()) / rows_before_last;
+                    const bool buffer_covers_rows = SUCCEEDED(length_hr) &&
+                        pitch_magnitude >= row_bytes && row_bytes <= current_len &&
+                        (rows_before_last == 0 || pitch_magnitude <=
+                            (static_cast<size_t>(current_len) - row_bytes) / rows_before_last);
+                    if (pitch_fits_pointer && buffer_covers_rows) {
+                        const ptrdiff_t signed_stride = static_cast<ptrdiff_t>(stride);
+                        for (UINT32 row = 0; row < height; ++row) {
+                            const BYTE* src = scan0 + static_cast<ptrdiff_t>(row) * signed_stride;
+                            std::memcpy(reusable_frame.data() + static_cast<size_t>(row) * row_bytes,
+                                        src, row_bytes);
+                        }
+                        copied = true;
+                    }
+                }
+                const HRESULT unlock_hr = buffer_2d->Unlock2D();
+                if (FAILED(unlock_hr)) {
+                    SR_LOG_WARN(L"CameraOverlay: Unlock2D failed: 0x%08X", unlock_hr);
+                    return;
+                }
             }
-            const HRESULT unlock_hr = buffer->Unlock();
-            if (FAILED(unlock_hr)) {
-                SR_LOG_WARN(L"CameraOverlay: buffer Unlock failed: 0x%08X", unlock_hr);
-                copied = false;
+        }
+
+        if (!copied) {
+            BYTE* data = nullptr;
+            DWORD max_len = 0, current_len = 0;
+            hr = buffer->Lock(&data, &max_len, &current_len);
+            if (SUCCEEDED(hr)) {
+                if (data && current_len > 0) {
+                    const int64_t stride = default_stride != 0
+                        ? static_cast<int64_t>(default_stride)
+                        : static_cast<int64_t>(row_bytes);
+                    copied = copy_camera_rgba_rows(data, current_len, stride,
+                                                   width, height, reusable_frame);
+                }
+                const HRESULT unlock_hr = buffer->Unlock();
+                if (FAILED(unlock_hr)) {
+                    SR_LOG_WARN(L"CameraOverlay: buffer Unlock failed: 0x%08X", unlock_hr);
+                    copied = false;
+                }
             }
         }
     }
@@ -1564,6 +1707,17 @@ void CameraOverlay::set_high_quality(bool enabled) {
     preview_tuning_applied_ = false;
     apply_preview_tuning();
     if (ui_state_.camera_enabled && ui_state_.visible) restart_capture_worker();
+}
+
+bool CameraOverlay::set_shared_d3d_resources(ID3D11Device* device,
+                                            ID3D11DeviceContext* context,
+                                            IMFDXGIDeviceManager* manager) {
+    std::lock_guard<std::mutex> lock(d3d_resources_mutex_);
+    if (capture_lifecycle_.snapshot().worker_active) return false;
+    shared_d3d_device_ = device;
+    shared_d3d_context_ = context;
+    shared_dxgi_manager_ = manager;
+    return device && context && manager;
 }
 
 void CameraOverlay::refresh_power_profile() {
