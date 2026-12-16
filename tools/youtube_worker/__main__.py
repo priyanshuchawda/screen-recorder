@@ -38,7 +38,7 @@ def main() -> int:
     create = sub.add_parser("create-broadcast")
     create.add_argument("--title", required=True)
     create.add_argument("--description", default="")
-    create.add_argument("--privacy", choices=("private", "unlisted", "public"), default="unlisted")
+    create.add_argument("--privacy", choices=("private",), default="private")
     create.add_argument("--resolution", choices=("360p", "480p", "720p", "1080p"), default="720p")
     create.add_argument("--frame-rate", choices=("30fps", "60fps"), default="30fps")
     sub.add_parser("stream-active")
@@ -74,7 +74,7 @@ def main() -> int:
                 }).encode("utf-8")))
                 result = {"broadcast_id": session.broadcast_id,
                           "stream_id": session.stream_id, "watch_url": session.watch_url,
-                          "privacy": args.privacy, "stream_key_stored_with_dpapi": True}
+                          "privacy": "private", "stream_key_stored_with_dpapi": True}
             elif args.command == "stream-active":
                 session = _read_session()
                 result = {"stream_active": api.stream_active(session["stream_id"])}

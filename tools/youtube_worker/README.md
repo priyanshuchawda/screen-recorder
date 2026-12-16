@@ -44,8 +44,14 @@ uv run --no-project --python C:\Tools\python-stack\environments\inference\.venv\
 
 `youtube_api.py` implements channel lookup, broadcast/stream creation and
 binding, stream-active checks, explicit state transitions, and timed SRT/VTT
-caption upload. Visibility defaults to unlisted; public is never implicit.
-It rejects subtitle files with no valid cue timing. Qwen's current validated
+caption upload. Broadcast creation is private-only and fails closed unless the
+API response confirms private visibility. It keeps auto-start and auto-stop
+disabled, enables DVR and recording from start, and uses normal latency. The
+worker is opt-in: account authorization occurs only after the user clicks
+Connect, and creating/starting a broadcast requires an explicit app action.
+The API worker is not yet connected to the desktop Start/Stop lifecycle; the
+current desktop stream path still requires an RTMPS URL. It rejects subtitle
+files with no valid cue timing. Qwen's current validated
 OpenVINO path returns text without proven timestamps, so caption generation
 is intentionally unavailable until a compatible forced aligner is approved
 and validated.

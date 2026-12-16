@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -17,7 +17,8 @@ class BroadcastSession:
     broadcast_id: str
     stream_id: str
     ingest_url: str
-    stream_key: str
+    # Never allow accidental logging through dataclass repr().
+    stream_key: str = field(repr=False)
     watch_url: str
 
 
@@ -55,11 +56,11 @@ class YouTubeLiveClient:
                 "title": item.get("snippet", {}).get("title", "")}
 
     def create_broadcast(
-        self, *, title: str, description: str = "", privacy: str = "unlisted",
+        self, *, title: str, description: str = "", privacy: str = "private",
         resolution: str = "1080p", frame_rate: str = "30fps",
     ) -> BroadcastSession:
-        if privacy not in {"private", "unlisted", "public"}:
-            raise ValueError("Visibility must be private, unlisted, or public")
+        if privacy != "private":
+            raise ValueError("ScreenRecorder only creates private broadcasts")
         if not title.strip():
             raise ValueError("A video title is required")
         start_time = (datetime.now(timezone.utc) + timedelta(minutes=2))
@@ -69,11 +70,23 @@ class YouTubeLiveClient:
             body={"snippet": {"title": title.strip(), "description": description,
                               "scheduledStartTime": start_time},
                   "status": {"privacyStatus": privacy, "selfDeclaredMadeForKids": False},
-                  "contentDetails": {"enableAutoStart": False, "enableAutoStop": False}},
+                  "contentDetails": {"enableAutoStart": False, "enableAutoStop": False,
+                                      "enableDvr": True, "recordFromStart": True,
+                                      "latencyPreference": "normal",
+                                      "monitorStream": {"enableMonitorStream": True}}},
         ))
         broadcast_id = broadcast.get("id", "")
         if not broadcast_id:
             raise YouTubeApiError("YouTube did not return a broadcast ID")
+        actual_privacy = broadcast.get("status", {}).get("privacyStatus")
+        if actual_privacy != "private":
+            # Fail closed: never connect the encoder unless YouTube confirms
+            # that the event itself is private.
+            try:
+                _execute(self._service.liveBroadcasts().delete(id=broadcast_id))
+            except Exception:
+                pass
+            raise YouTubeApiError("YouTube did not confirm private broadcast visibility")
         stream = _execute(self._service.liveStreams().insert(
             part="snippet,cdn,contentDetails,status",
             body={"snippet": {"title": f"{title.strip()} stream"},
