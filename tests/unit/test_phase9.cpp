@@ -664,6 +664,13 @@ TEST(T042_PowerMode, CameraPreviewProcessingSkipsFramesBeforeInterval) {
     EXPECT_TRUE(sr::CameraOverlay::should_process_preview_frame(1000, 1000, 0));
 }
 
+TEST(CameraOverlayRuntime, BusyGpuPreviewReadbackIsSkippedWithoutBlocking) {
+    EXPECT_TRUE(sr::CameraOverlay::preview_readback_is_busy(
+        DXGI_ERROR_WAS_STILL_DRAWING));
+    EXPECT_FALSE(sr::CameraOverlay::preview_readback_is_busy(S_OK));
+    EXPECT_FALSE(sr::CameraOverlay::preview_readback_is_busy(E_FAIL));
+}
+
 TEST(T042_PowerMode, CameraPreviewTuningOnlyReappliesWhenProfileChanges) {
     EXPECT_TRUE(sr::CameraOverlay::should_reapply_preview_tuning(
         false, false, false, false, false));

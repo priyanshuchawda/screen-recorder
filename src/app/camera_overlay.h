@@ -303,6 +303,9 @@ public:
                last_processed_ms == 0 ||
                now_ms - last_processed_ms >= static_cast<unsigned long long>(interval_ms);
     }
+    static constexpr bool preview_readback_is_busy(HRESULT result) noexcept {
+        return result == DXGI_ERROR_WAS_STILL_DRAWING;
+    }
     static bool should_reapply_preview_tuning(bool already_applied,
                                               bool previous_on_battery,
                                               bool previous_high_quality,
@@ -418,6 +421,7 @@ private:
     std::atomic<bool> composition_exclusion_applied_{ false };
     std::atomic<bool> recording_camera_sample_reported_{ false };
     std::atomic<bool> recording_camera_buffer_reported_{ false };
+    std::atomic<uint64_t> preview_readback_busy_count_{ 0 };
 };
 
 } // namespace sr

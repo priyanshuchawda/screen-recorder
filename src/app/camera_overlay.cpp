@@ -1363,7 +1363,8 @@ void CameraOverlay::process_camera_sample(IMFSample* sample,
                             0, 0, 0, texture.Get(), subresource, nullptr);
                         D3D11_MAPPED_SUBRESOURCE mapped{};
                         hr = d3d_context->Map(readback_texture.Get(), 0,
-                                              D3D11_MAP_READ, 0, &mapped);
+                                              D3D11_MAP_READ,
+                                              D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
                         if (SUCCEEDED(hr) && mapped.pData && mapped.RowPitch >= row_bytes) {
                             for (UINT32 row = 0; row < height; ++row) {
                                 const auto* source = static_cast<const BYTE*>(mapped.pData) +
@@ -1375,6 +1376,20 @@ void CameraOverlay::process_camera_sample(IMFSample* sample,
                             d3d_context->Unmap(readback_texture.Get(), 0);
                         } else if (SUCCEEDED(hr)) {
                             d3d_context->Unmap(readback_texture.Get(), 0);
+                        } else if (CameraOverlay::preview_readback_is_busy(hr)) {
+                            // Preview is opportunistic. Never block the shared
+                            // immediate context while WGC and recording use it.
+                            // A later camera sample will schedule a fresh copy.
+                            const uint64_t skipped =
+                                preview_readback_busy_count_.fetch_add(
+                                    1, std::memory_order_relaxed) + 1;
+                            if (skipped == 1 || (skipped % 100) == 0) {
+                                SR_LOG_INFO(L"event=camera_preview_readback_skipped reason=gpu_busy count=%llu",
+                                    static_cast<unsigned long long>(skipped));
+                            }
+                        } else {
+                            SR_LOG_WARN(L"event=camera_preview_readback_failed hr=0x%08X",
+                                        static_cast<unsigned>(hr));
                         }
                     }
                 }
