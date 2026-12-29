@@ -1241,12 +1241,15 @@ private:
         const auto encoder_element = named_encoder_element(encoder);
         std::string video;
         if (!with_camera && encoder.hardware) {
-            // This is the normal laptop path: PipeWire negotiates DMA-BUF and
+            // Let PipeWire negotiate its variable capture cadence, then use
+            // metadata-only frame dropping to match the recording profile.
             // VA post-processing feeds Intel's low-power encoder on the GPU.
             video = std::format(
-                "{}! vapostproc name=video_vpp ! video/x-raw(memory:VAMemory),format=NV12,width={},height={},framerate={}/1 "
+                "{}! videorate drop-only=true ! video/x-raw,framerate={}/1 "
+                "! vapostproc name=video_vpp ! video/x-raw(memory:VAMemory),format=NV12,width={},height={},framerate={}/1 "
                 "! {} ! identity name=encoded_counter signal-handoffs=true ! h264parse config-interval=-1 ! queue name=encoded_video_queue max-size-buffers=3 leaky=downstream ! mux. ",
-                source, active_profile.width, active_profile.height, active_profile.fps, encoder_element);
+                source, active_profile.fps, active_profile.width, active_profile.height,
+                active_profile.fps, encoder_element);
         } else if (with_camera) {
             const int camera_width = active_profile.high_quality ? 1280 : active_profile.battery_saver ? 160 : 320;
             const int camera_height = active_profile.high_quality ? 720 : active_profile.battery_saver ? 90 : 180;
