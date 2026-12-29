@@ -1,12 +1,13 @@
 # Fedora Screen Recorder
 
-A native C++20 Fedora 44 GNOME/Wayland application. It uses the desktop portal to let the user select a screen or a window, receives the permitted video through PipeWire, and writes H.264/AAC MP4s with GStreamer. There is no scripting runtime in the recording path.
+A native C++23 Fedora GNOME/Wayland application. It uses the desktop portal to let the user select a screen or a window, receives the permitted video through PipeWire, and writes H.264/AAC MP4s with GStreamer. There is no scripting runtime in the recording path.
 
 ## Native stack
 
-- C++20 + CMake/Ninja
+- C++23 + CMake/Ninja
 - GTK4/libadwaita UI and `xdg-desktop-portal`/libportal source selection
-- PipeWire DMA-BUF transport and GStreamer muxing
+- Portal-authorized PipeWire capture and GStreamer muxing, with negotiated
+  memory-path tracing (the current portal source is not proven zero-copy)
 - Intel Iris Xe `vah264lpenc` low-power H.264 first; Quick Sync/VA-API/OpenH264 fallbacks in that order
 - V4L2 camera and PipeWire Pulse monitor audio, both opt-in
 
@@ -21,7 +22,7 @@ The Fedora version intentionally mirrors the Windows project’s laptop policy.
 | Battery Saver | 640×360 | 15 | 1 Mbps | Explicit low-cost mode; HQ takes precedence |
 | High quality | 1920×1080 | 30 / 60 | 8 / 10 Mbps | Explicit opt-in; unchanged on battery |
 
-The camera PiP is off by default. The app discovers V4L2 camera paths and persists the selected device. When enabled it uses a bounded two-frame path at 320×180/10 FPS in efficiency mode, 160×90/5 FPS in Battery Saver, or a 1280×720/30 FPS HQ profile. It is deliberately separate from the normal zero/low-copy Intel encode path, because compositing a camera frame costs power. **Live camera preview** is separate from PiP and is enabled by default when a camera is available: it opens a movable GTK window at launch and stays visible while recording. When PiP is enabled, the recording pipeline tees one camera capture to the MP4 compositor and the preview, so it never competes for the camera device. The preview always targets 1280×720 at 30 FPS, independent of the active power profile; Battery Saver still applies to recording, encoding, and the recorded camera PiP. Its one-buffer leaky queues always favor the newest frame. Closing the window turns the preview off persistently.
+The camera PiP is off by default. The app discovers V4L2 camera paths and persists the selected device. When enabled it uses a bounded two-frame path at 320×180/10 FPS in efficiency mode, 160×90/5 FPS in Battery Saver, or a 1280×720/30 FPS HQ profile. It stays separate from the no-camera VA processing path because webcam composition adds work. **Live camera preview** is separate from PiP and is enabled by default when a camera is available: it opens a movable GTK window at launch and stays visible while recording. When PiP is enabled, the recording pipeline tees one camera capture to the MP4 compositor and the preview, so it never competes for the camera device. The preview always targets 1280×720 at 30 FPS, independent of the active power profile; Battery Saver still applies to recording, encoding, and the recorded camera PiP. Its one-buffer leaky queues always favor the newest frame. Closing the window turns the preview off persistently.
 
 The preview is an independent movable and resizable window with a compact 304×192 default and explicit minimize, maximize/restore, and close controls. It fills its user-selected shape rather than showing letterbox bands. It also watches its own GStreamer errors: if a V4L2 device is disconnected or the preview ends, the app closes the preview cleanly and tells you how to reopen it after reconnecting the device.
 
@@ -112,7 +113,7 @@ sudo dnf install gcc-c++ cmake ninja-build pkgconf-pkg-config \
 
 For this Intel Iris Xe laptop, the RPM Fusion packages `intel-media-driver` and `gstreamer1-plugins-bad-freeworld` enable the verified H.264 VA low-power encoder. The app refreshes the GStreamer registry at launch, then selects it automatically and falls back safely if unavailable.
 
-Available encoders are tried in a hardware-first order (VA low-power, Quick Sync, then VA-API). If one fails while the pipeline starts or before its first encoded frame, the app keeps the existing portal session and retries the next candidate, ending with OpenH264 rather than losing the recording attempt. Once a frame is encoded, the partial-file safety model takes precedence and the recording is preserved rather than replaced.
+Available encoders are tried in a hardware-first order (VA low-power, Quick Sync, then VA-API). Hardware encoders explicitly request CBR, a profile bitrate and a two-second maximum keyframe interval; the OpenH264 fallback explicitly requests bitrate mode. If one fails while the pipeline starts or before its first encoded frame, the app keeps the existing portal session and retries the next candidate, ending with OpenH264 rather than losing the recording attempt. Once a frame is encoded, the partial-file safety model takes precedence and the recording is preserved rather than replaced.
 
 ## Behavior and safeguards
 
@@ -177,6 +178,11 @@ app, runs every GoogleTest, verifies the GTK4 preview sink and desktop metadata,
 checks the RPM helper syntax, and produces a native RPM. The repository-owned
 Fedora and Windows GitHub Actions workflows are intentionally disabled; checks
 are performed on the Fedora development laptop instead.
+
+When the optional `ffmpeg-devel` package is installed, CMake also builds and
+runs the existing cross-platform FFmpeg FLV/RTMPS sink tests on Fedora. The
+recorder itself does not require FFmpeg development headers unless that
+experimental sink is integrated into the product.
 
 After a window-shell change, also run this graphical-session smoke test. It
 starts the real application for four seconds with preview disabled, and fails

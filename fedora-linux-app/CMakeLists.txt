@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 project(FedoraScreenRecorder VERSION 0.1.5 LANGUAGES CXX)
 
-set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
@@ -12,6 +12,9 @@ pkg_check_modules(GSTREAMER REQUIRED IMPORTED_TARGET gstreamer-1.0)
 pkg_check_modules(GSTREAMER_VIDEO REQUIRED IMPORTED_TARGET
     gstreamer-video-1.0 gstreamer-allocators-1.0)
 pkg_check_modules(PORTAL REQUIRED IMPORTED_TARGET libportal libportal-gtk4)
+# Optional in Fedora builds. When FFmpeg development files are installed,
+# compile and exercise the portable Windows FLV/RTMPS worker on Linux too.
+pkg_check_modules(FFMPEG QUIET IMPORTED_TARGET libavformat libavcodec libavutil)
 
 add_executable(fedora-screen-recorder src/main.cpp src/portal_restore_token.cpp)
 target_link_libraries(fedora-screen-recorder PRIVATE
@@ -37,6 +40,20 @@ if(BUILD_TESTING)
     add_executable(fedora-pipeline-memory-trace-tests tests/pipeline_memory_trace_test.cpp)
     add_executable(fedora-portal-restore-token-tests
         tests/portal_restore_token_test.cpp src/portal_restore_token.cpp)
+    if(FFMPEG_FOUND)
+        add_library(fedora-ffmpeg-streaming STATIC
+            ../src/streaming/ffmpeg_flv_sink.cpp)
+        target_include_directories(fedora-ffmpeg-streaming PUBLIC
+            ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+        target_link_libraries(fedora-ffmpeg-streaming PUBLIC PkgConfig::FFMPEG)
+        add_executable(fedora-ffmpeg-sink-tests
+            ../tests/unit/test_ffmpeg_flv_sink.cpp)
+        target_include_directories(fedora-ffmpeg-sink-tests PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+        target_link_libraries(fedora-ffmpeg-sink-tests PRIVATE
+            fedora-ffmpeg-streaming GTest::gtest_main)
+        gtest_discover_tests(fedora-ffmpeg-sink-tests DISCOVERY_TIMEOUT 30)
+    endif()
     target_include_directories(fedora-profile-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_include_directories(fedora-camera-device-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_include_directories(fedora-telemetry-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

@@ -27,7 +27,7 @@ Requires:       xdg-desktop-portal
 Requires:       xdg-desktop-portal-gnome
 
 %description
-Fedora Screen Recorder is a native C++20 GNOME/Wayland screen recorder. It
+Fedora Screen Recorder is a native C++23 GNOME/Wayland screen recorder. It
 uses the desktop portal and PipeWire for consented capture and GStreamer for
 power-aware H.264/AAC MP4 recording.
 
