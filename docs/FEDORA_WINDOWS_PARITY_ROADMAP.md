@@ -68,6 +68,12 @@ must not compromise local recording when the network stalls or disconnects.
   while Render/3D moved from 0.18% to 4.81%. This synthetic test does not
   measure picture quality or the portal path, so the production default stays
   unchanged pending representative screen-content quality and contention tests.
+  The benchmark now also accepts `--quality-check`, which runs separate
+  lossless PNG fixture passes and compares fast scaling with default output via
+  FFmpeg PSNR/SSIM. Three 60-frame synthetic patterns were bit-identical on
+  this machine (infinite PSNR, SSIM 1.0); this checks relative output only and
+  does not establish portal-image quality or justify changing the production
+  scaling method.
 - A standalone 20-second moving VA test used 1080p BGRA input, VA VPP scaling
   to 720p NV12, `vah264lpenc` CBR at 8 Mbps and a 2-second GOP. It produced 600
   H.264 frames at 30 FPS, measured 7.60 Mbps, and passed a full FFmpeg decode.
