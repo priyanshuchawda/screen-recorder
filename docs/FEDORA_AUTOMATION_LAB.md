@@ -29,6 +29,22 @@ GNOME's screen-sharing dialog remains visible and controls the authorized
 source. The helper chooses the built-in display and activates Share through
 AT-SPI. Dogtail and PyGObject must be available to `/usr/bin/python3`.
 
+For a controlled moving workload, start the GTK fixture in another terminal
+before starting the recorder:
+
+```bash
+scripts/fedora-motion-fixture.py --duration 45 --rate 60 \
+  --metrics /tmp/fedora-motion-fixture.json
+scripts/fedora-display-record.py start
+# Wait for the fixture to finish, then:
+scripts/fedora-display-record.py stop
+```
+
+The fixture draws large moving bands and reports its GLib update callback rate
+and 95th percentile callback interval. Those numbers describe the fixture
+window only; they do not prove recorded FPS or distinct encoded frames. Check
+the MP4 with `ffprobe` and compare it with the app's captured/encoded counters.
+
 ## Useful Linux probes
 
 Run these alongside a recording to inspect live load:
