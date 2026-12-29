@@ -130,6 +130,15 @@ QoS drops; without a moving fixture this is not evidence of a 30-FPS workload
 or of lost frames. Next, use a controlled moving window to check cadence, then
 profile CPU/GPU and inspect the source `fd` type/import behavior.
 
+**Moving fixture (2026-12-29):** added `scripts/fedora-motion-fixture.py` so a
+repeatable 60 Hz changing window can be paired with portal captures. Its
+90-second callback run reported 5,221 updates (58.01 Hz observed, 17.33 ms
+95th-percentile callback interval). The paired recorder attempt did not start:
+GNOME returned `Session creation inhibited`, so that run produced no pipeline
+or FPS evidence. A separate Brave-owned portal session was present; its portal
+type was not identified and it was left untouched. Retry the recorder pairing
+when the desktop portal accepts a new ScreenCast session.
+
 ### F3 — Recording profile parity
 
 1. Add user-selectable 360p, 480p, 720p and 1080p profiles alongside 30/60
