@@ -92,6 +92,8 @@ if(BUILD_TESTING)
     target_include_directories(fedora-camera-composition-policy-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_include_directories(fedora-camera-pipeline-builder-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_include_directories(fedora-pipeline-memory-trace-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_include_directories(fedora-gstreamer-queue-backpressure-tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_include_directories(fedora-pipewire-capture-policy-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_include_directories(fedora-queue-diagnostics-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_include_directories(fedora-portal-restore-token-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

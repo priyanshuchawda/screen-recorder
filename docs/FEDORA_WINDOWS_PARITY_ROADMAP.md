@@ -197,6 +197,12 @@ when a session stops. Overrun counts are explicitly marked `not-traced` unless
 snapshot makes sustained and failure runs reviewable; it does not substitute
 for the controlled slow-writer recording test in F2.
 
+The headless backpressure test now attaches the same queue tracer and snapshot
+helper used by the application. Its delayed sink causes real GStreamer queue
+overruns; the test verifies that the persisted snapshot reports those overruns
+and retains the configured two-buffer limit while the newest frame is still
+delivered.
+
 **Synthetic Intel VA gate (2026-12-30):** `verify-intel-va.sh` now explicitly
 requests CBR and verifies all 60 frames in an 848×480/30 H.264 clip. The local
 hardware run passed. This proves the installed VA low-power encoder accepts the
