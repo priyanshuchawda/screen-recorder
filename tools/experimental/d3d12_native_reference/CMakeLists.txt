@@ -21,7 +21,7 @@ target_include_directories(d3d12_native_h264_reference PRIVATE
     ${UPSTREAM_DIR}/private
     ${UPSTREAM_DIR}/thirdparty
 )
-target_compile_features(d3d12_native_h264_reference PRIVATE cxx_std_20)
+target_compile_features(d3d12_native_h264_reference PRIVATE cxx_std_23)
 target_compile_definitions(d3d12_native_h264_reference PRIVATE NOMINMAX)
 target_link_libraries(d3d12_native_h264_reference PRIVATE d3d12 dxgi dxguid)
 

@@ -16,8 +16,10 @@ import { repository } from "../../data/site";
       Built in the open.<br /><span class="accent-word">Join in.</span>
     </h1><p class="guide-lead">
       ScreenRecorder has separate native Windows and Fedora implementations.
-      The Windows recorder uses C++23; Fedora remains on C++20. The static website
-      lives in its own <code>website/</code> directory.
+      Both native recorder applications use C++23. Windows uses its Win32,
+      Direct3D 11 and Media Foundation stack; Fedora uses GTK4, PipeWire and
+      GStreamer. The static website lives in its own <code>website/</code>
+      directory.
     </p><h2>Windows build</h2><ul class="guide-list">
       <li>Windows 10/11 x64</li><li>
         Visual Studio 2026 / Build Tools 18 with C++ workload

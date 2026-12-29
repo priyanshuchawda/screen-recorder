@@ -4,13 +4,13 @@
 
 ScreenRecorder is a free, MIT-licensed screen recording application designed for low overhead and straightforward local recording. It prioritizes hardware H.264 encoding, including Intel Quick Sync on compatible Intel Iris Xe and integrated graphics, and records your screen, microphone, system audio and optional webcam overlay to MP4. It is a lightweight alternative to OBS Studio for everyday recording when you do not need a full streaming and scene-composition suite.
 
-The Windows application is built in native C++23 with Win32, Windows Graphics Capture (WGC), Direct3D 11 (D3D11), Media Foundation and WASAPI. The separate Fedora edition remains on its existing C++20 toolchain and uses GTK4, libadwaita, PipeWire, GStreamer and hardware encoding through VA-API or Quick Sync where available.
+Both native recorder applications use C++23. Windows uses Win32, Windows Graphics Capture (WGC), Direct3D 11 (D3D11), Media Foundation and WASAPI. Fedora uses GTK4, libadwaita, the ScreenCast portal, PipeWire, GStreamer and hardware encoding through VA-API or Quick Sync where available.
 
 [![Download Windows](https://img.shields.io/badge/Download-Windows%20x64-0078D4?style=for-the-badge&logo=windows)](https://github.com/priyanshuchawda/screen-recorder/releases/download/v0.3.17/ScreenRecorder-0.3.17-windows-x64.zip)
 [![Download Fedora](https://img.shields.io/badge/Download-Fedora%2044-51A2DA?style=for-the-badge&logo=fedora&logoColor=white)](https://github.com/priyanshuchawda/screen-recorder/releases/download/fedora-v0.1.5/fedora-screen-recorder-0.1.5-1.fc44.x86_64.rpm)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-[![C++23 Windows](https://img.shields.io/badge/C%2B%2B-23%20Windows-00599C?logo=cplusplus)](CMakeLists.txt)
+[![C++23 native apps](https://img.shields.io/badge/C%2B%2B-23%20native%20apps-00599C?logo=cplusplus)](CMakeLists.txt)
 [![GitHub stars](https://img.shields.io/github/stars/priyanshuchawda/screen-recorder?style=flat)](https://github.com/priyanshuchawda/screen-recorder/stargazers)
 [![GitHub downloads](https://img.shields.io/github/downloads/priyanshuchawda/screen-recorder/total)](https://github.com/priyanshuchawda/screen-recorder/releases)
 
@@ -268,7 +268,7 @@ flowchart LR
     F --> G[Local recording]
 ```
 
-The Fedora implementation uses C++20, GTK4/libadwaita, libportal, PipeWire DMA-BUF transport where supported, GStreamer, VA-API and V4L2. See the [native Fedora stack](fedora-linux-app/README.md#native-stack) for encoder selection, preview behavior and power management.
+The Fedora implementation uses C++23, GTK4/libadwaita, libportal, PipeWire, GStreamer, VA-API and V4L2. Its portal-to-encoder memory path is instrumented, and DMA-BUF zero-copy capture remains under measurement. See the [native Fedora stack](fedora-linux-app/README.md#native-stack) for encoder selection, preview behavior and power management.
 
 ## Build from source
 
