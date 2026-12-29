@@ -16,6 +16,8 @@
 #include "camera_preview_policy.h"
 #include "recording_faults.h"
 #include "encoder_policy.h"
+#include "camera_composition_policy.h"
+#include "camera_pipeline_builder.h"
 #include "recording_clock.h"
 #include "pipeline_memory_trace.h"
 #include "pipewire_capture_policy.h"
@@ -157,6 +159,7 @@ bool has_element(const char* name) {
 using sr::fedora::RecordingProfile;
 
 struct EncoderChoice {
+    sr::fedora::EncoderKind kind{sr::fedora::EncoderKind::OpenH264};
     std::string element;
     std::string name;
     bool hardware;
@@ -206,16 +209,16 @@ std::vector<EncoderChoice> choose_encoders(const RecordingProfile& profile) {
     for (const auto kind : available) {
         switch (kind) {
             case sr::fedora::EncoderKind::VaLowPower:
-                candidates.push_back({sr::fedora::encoder_pipeline_fragment(kind, profile.bitrate_kbps, profile.fps), "Intel VA-API low-power H.264", true});
+                candidates.push_back({kind, sr::fedora::encoder_pipeline_fragment(kind, profile.bitrate_kbps, profile.fps), "Intel VA-API low-power H.264", true});
                 break;
             case sr::fedora::EncoderKind::QuickSync:
-                candidates.push_back({sr::fedora::encoder_pipeline_fragment(kind, profile.bitrate_kbps, profile.fps), "Intel Quick Sync H.264", true});
+                candidates.push_back({kind, sr::fedora::encoder_pipeline_fragment(kind, profile.bitrate_kbps, profile.fps), "Intel Quick Sync H.264", true});
                 break;
             case sr::fedora::EncoderKind::VaApi:
-                candidates.push_back({sr::fedora::encoder_pipeline_fragment(kind, profile.bitrate_kbps, profile.fps), "VA-API H.264", true});
+                candidates.push_back({kind, sr::fedora::encoder_pipeline_fragment(kind, profile.bitrate_kbps, profile.fps), "VA-API H.264", true});
                 break;
             case sr::fedora::EncoderKind::OpenH264:
-                candidates.push_back({sr::fedora::encoder_pipeline_fragment(kind, profile.bitrate_kbps, profile.fps), "OpenH264 software fallback", false});
+                candidates.push_back({kind, sr::fedora::encoder_pipeline_fragment(kind, profile.bitrate_kbps, profile.fps), "OpenH264 software fallback", false});
                 break;
         }
     }
@@ -287,6 +290,8 @@ void attach_pipeline_queue_trace(GstElement* pipeline, const char* queue_name, s
 void attach_pipeline_queue_traces(GstElement* pipeline) {
     attach_pipeline_queue_trace(pipeline, "raw_video_queue", "raw-video");
     attach_pipeline_queue_trace(pipeline, "encoded_video_queue", "encoded-video");
+    attach_pipeline_queue_trace(pipeline, "screen_gpu_queue", "camera-screen-gpu");
+    attach_pipeline_queue_trace(pipeline, "camera_record_gpu_queue", "camera-record-gpu");
     attach_pipeline_queue_trace(pipeline, "camera_source_queue", "camera-source");
     attach_pipeline_queue_trace(pipeline, "camera_record_queue", "camera-record");
     attach_pipeline_queue_trace(pipeline, "camera_record_input_queue", "camera-record-input");
@@ -462,6 +467,11 @@ void attach_pipeline_memory_trace(GstElement* pipeline) {
     attach_pipeline_trace_probe(pipeline, "screen_capture_source", "src", "pipewire-source");
     attach_pipeline_trace_probe(pipeline, "video_vpp", "sink", "vpp-input");
     attach_pipeline_trace_probe(pipeline, "video_vpp", "src", "vpp-output");
+    attach_pipeline_trace_probe(pipeline, "screen_vpp", "sink", "camera-screen-vpp-input");
+    attach_pipeline_trace_probe(pipeline, "screen_vpp", "src", "camera-screen-vpp-output");
+    attach_pipeline_trace_probe(pipeline, "camera_vpp", "sink", "camera-vpp-input");
+    attach_pipeline_trace_probe(pipeline, "camera_vpp", "src", "camera-vpp-output");
+    attach_pipeline_trace_probe(pipeline, "camera_compositor", "src", "camera-compositor-output");
     attach_pipeline_trace_probe(pipeline, "video_encoder", "sink", "encoder-input");
     attach_pipeline_trace_probe(pipeline, "video_encoder", "src", "encoder-output");
 }
@@ -527,6 +537,9 @@ private:
     bool pipewire_dmabuf_probe_enabled_{};
     bool active_pipewire_dmabuf_probe_{};
     bool pipewire_dmabuf_probe_fell_back_{};
+    bool va_camera_compositor_requested_{};
+    bool active_va_camera_compositor_{};
+    bool va_camera_compositor_fell_back_{};
     AppSettings settings_;
     RecordingProfile active_profile_{848, 480, 30, 4000, false, false, true};
     std::optional<EncoderChoice> active_encoder_;
@@ -1389,6 +1402,9 @@ private:
             pipewire_dmabuf_probe_enabled_ =
                 g_strcmp0(g_getenv("SCREEN_RECORDER_EXPERIMENTAL_PIPEWIRE_DMABUF"), "1") == 0;
             pipewire_dmabuf_probe_fell_back_ = false;
+            va_camera_compositor_requested_ =
+                g_strcmp0(g_getenv("SCREEN_RECORDER_EXPERIMENTAL_VA_CAMERA_COMPOSITOR"), "1") == 0;
+            va_camera_compositor_fell_back_ = false;
         }
         GVariant* streams = xdp_session_get_streams(session_);
         if (!streams || g_variant_n_children(streams) == 0) {
@@ -1419,6 +1435,9 @@ private:
         const bool with_system_audio = gtk_switch_get_active(audio_switch_);
         const bool with_microphone = gtk_switch_get_active(microphone_switch_);
         const bool with_camera = gtk_switch_get_active(camera_switch_);
+        active_va_camera_compositor_ = sr::fedora::should_use_experimental_va_camera_compositor(
+            va_camera_compositor_requested_ && !va_camera_compositor_fell_back_,
+            with_camera, encoder.kind);
         active_pipewire_dmabuf_probe_ =
             pipewire_dmabuf_probe_enabled_ && !with_camera && encoder.hardware;
         const bool with_live_camera_preview = with_camera && settings_.camera_preview && has_element("gtk4paintablesink");
@@ -1449,6 +1468,31 @@ private:
                 "! {} ! identity name=encoded_counter signal-handoffs=true ! h264parse config-interval=-1 ! queue name=encoded_video_queue max-size-buffers=3 leaky=downstream ! mux. ",
                 source, active_profile.fps, active_profile.width, active_profile.height,
                 active_profile.fps, encoder_element);
+        } else if (with_camera && active_va_camera_compositor_) {
+            const int camera_width = active_profile.high_quality ? 1280 : active_profile.battery_saver ? 160 : 320;
+            const int camera_height = active_profile.high_quality ? 720 : active_profile.battery_saver ? 90 : 180;
+            const int camera_fps = active_profile.high_quality ? 30 : active_profile.battery_saver ? 5 : 10;
+            const auto live_preview = sr::fedora::camera_preview_for(active_profile);
+            const std::string preview_branch = with_live_camera_preview ? std::format(
+                "camera_tee. ! queue name=camera_preview_queue max-size-buffers={} max-size-bytes=0 max-size-time=0 leaky=downstream "
+                "! videoconvert ! videoscale ! videorate name=camera_preview_rate drop-only=true "
+                "! video/x-raw,format=BGRA,width={},height={},framerate={}/1 "
+                "! gtk4paintablesink name=recording_camera_preview_sink sync=false ",
+                sr::fedora::kCameraPreviewQueueBuffers,
+                live_preview.width, live_preview.height, live_preview.fps) : "";
+            const auto camera_source = std::format(
+                "v4l2src device=\"{}\" do-timestamp=true ! queue name=camera_source_queue "
+                "max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream "
+                "! videoconvert ! tee name=camera_tee ", camera_device);
+            const auto encoded_output = std::format(
+                "! {} ! identity name=encoded_counter signal-handoffs=true "
+                "! h264parse config-interval=-1 "
+                "! queue name=encoded_video_queue max-size-buffers=3 leaky=downstream ! mux.",
+                encoder_element);
+            video = sr::fedora::build_va_camera_composition_graph({
+                source, camera_source, preview_branch, encoded_output,
+                active_profile.width, active_profile.height, active_profile.fps,
+                camera_width, camera_height, camera_fps});
         } else if (with_camera) {
             const int camera_width = active_profile.high_quality ? 1280 : active_profile.battery_saver ? 160 : 320;
             const int camera_height = active_profile.high_quality ? 720 : active_profile.battery_saver ? 90 : 180;
@@ -1504,6 +1548,14 @@ private:
         if (!pipeline_) {
             const auto detail = std::string{error ? error->message : "unknown error"};
             g_clear_error(&error);
+            if (active_va_camera_compositor_) {
+                g_warning("experimental VA camera compositor could not parse; retrying software composition error=%s",
+                          detail.c_str());
+                active_va_camera_compositor_ = false;
+                va_camera_compositor_fell_back_ = true;
+                set_status("GPU camera composition setup failed; retrying software composition.");
+                return start_pipeline(candidate_index, true);
+            }
             if (active_pipewire_dmabuf_probe_) {
                 active_pipewire_dmabuf_probe_ = false;
                 pipewire_dmabuf_probe_enabled_ = false;
@@ -1585,6 +1637,20 @@ private:
                           failed_encoder.c_str());
             }
             gst_object_unref(failed_bus);
+            const bool retry_software_camera_composition =
+                sr::fedora::should_retry_software_camera_compositor(
+                    active_va_camera_compositor_,
+                    encoded_frames_.load(std::memory_order_relaxed),
+                    failed_source_name);
+            if (retry_software_camera_composition) {
+                g_warning("experimental VA camera compositor failed during startup; retrying software composition source=%s",
+                          failed_source_name.c_str());
+                cleanup_pipeline(false);
+                active_va_camera_compositor_ = false;
+                va_camera_compositor_fell_back_ = true;
+                set_status("GPU camera composition failed during startup; retrying software composition.");
+                return start_pipeline(candidate_index, true);
+            }
             if (sr::fedora::should_retry_without_pipewire_dmabuf(
                     active_pipewire_dmabuf_probe_,
                     encoded_frames_.load(std::memory_order_relaxed),
@@ -1614,7 +1680,12 @@ private:
         active_audio_ = with_system_audio || with_microphone;
         active_camera_ = with_camera;
         write_diagnostics("START", active_profile, encoder, with_system_audio || with_microphone, with_camera);
-        set_status(std::format("Recording to {} ({})", std::filesystem::path(final_path_for(partial_path_)).filename().string(), encoder.name));
+        const std::string camera_composition_status = active_va_camera_compositor_
+            ? " · experimental VA camera composition"
+            : va_camera_compositor_fell_back_ ? " · software camera composition fallback" : "";
+        set_status(std::format("Recording to {} ({}){}",
+            std::filesystem::path(final_path_for(partial_path_)).filename().string(),
+            encoder.name, camera_composition_status));
         timer_ = g_timeout_add(250, update_timer, this);
         disk_check_ = g_timeout_add_seconds(10, check_disk_space, this);
         power_check_ = g_timeout_add_seconds(10, check_power_state, this);
@@ -1639,10 +1710,16 @@ private:
                     active_pipewire_dmabuf_probe_, pipewire_dmabuf_probe_fell_back_,
                     pipewire_dmabuf_probe_enabled_)
              << '\n';
+        file << "camera_compositor="
+             << (!with_camera ? "not-applicable" : active_va_camera_compositor_
+                     ? "va-experimental" : "software") << '\n'
+             << "camera_compositor_fell_back="
+             << (va_camera_compositor_fell_back_ ? "true" : "false") << '\n';
         if (pipeline_) {
             for (const char* queue_name : {
                      "raw_video_queue", "encoded_video_queue", "camera_source_queue",
                      "camera_record_queue", "camera_record_input_queue", "camera_preview_queue",
+                     "screen_gpu_queue", "camera_record_gpu_queue",
                      "aac_packet_queue", "system_audio_input_queue", "microphone_input_queue"}) {
                 GstElement* queue = gst_bin_get_by_name(GST_BIN(pipeline_), queue_name);
                 if (!queue) continue;
@@ -1762,6 +1839,29 @@ private:
                 const auto source_name = std::string{source ? source : "unknown"};
                 const auto fault = sr::fedora::classify_recording_fault(source_name);
                 const auto detail = std::string{error ? error->message : "unknown error"};
+                const bool retry_software_camera_composition = !self->stopping_ &&
+                    sr::fedora::should_retry_software_camera_compositor(
+                        self->active_va_camera_compositor_,
+                        self->encoded_frames_.load(std::memory_order_relaxed),
+                        source_name);
+                if (retry_software_camera_composition) {
+                    self->write_fault_diagnostics(fault, source_name, detail);
+                    g_warning("experimental VA camera composition failed before encoded output; retrying software composition error=%s debug=%s",
+                              detail.c_str(), debug ? debug : "unavailable");
+                    g_clear_error(&error);
+                    g_free(debug);
+                    self->bus_watch_ = 0;
+                    self->recording_ = false;
+                    self->cleanup_pipeline(false);
+                    self->active_va_camera_compositor_ = false;
+                    self->va_camera_compositor_fell_back_ = true;
+                    self->set_status("GPU camera composition failed before encoding; retrying software composition.");
+                    if (!self->start_pipeline(self->active_candidate_index_, true)) {
+                        self->close_session();
+                        self->set_controls(false);
+                    }
+                    return G_SOURCE_REMOVE;
+                }
                 const bool retry_without_dmabuf = !self->stopping_ &&
                     sr::fedora::should_retry_without_pipewire_dmabuf(
                         self->active_pipewire_dmabuf_probe_,

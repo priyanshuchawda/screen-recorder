@@ -1,0 +1,96 @@
+#include "camera_pipeline_builder.h"
+
+#include <gst/gst.h>
+#include <gtest/gtest.h>
+
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <string>
+
+namespace {
+
+struct GstPipelineUnref {
+    void operator()(GstElement* pipeline) const {
+        if (pipeline) gst_object_unref(pipeline);
+    }
+};
+
+void count_handoff(GstElement*, GstBuffer*, GstPad*, gpointer data) {
+    static_cast<std::atomic_uint64_t*>(data)->fetch_add(1, std::memory_order_relaxed);
+}
+
+}  // namespace
+
+TEST(CameraPipelineBuilder, KeepsThirtyFpsScreenAndTenFpsCameraInVaMemory) {
+    gst_init(nullptr, nullptr);
+    const auto has_factory = [](const char* name) {
+        GstElementFactory* factory = gst_element_factory_find(name);
+        if (!factory) return false;
+        gst_object_unref(factory);
+        return true;
+    };
+    if (!has_factory("vapostproc") || !has_factory("vacompositor")) {
+        GTEST_SKIP() << "GStreamer VA post-processing/composition is unavailable";
+    }
+
+    const auto graph = sr::fedora::build_va_camera_composition_graph({
+        "videotestsrc num-buffers=60 pattern=smpte ! "
+        "video/x-raw,format=BGRA,width=848,height=480,framerate=30/1 ",
+        "videotestsrc num-buffers=20 pattern=ball ! "
+        "video/x-raw,format=BGRA,width=320,height=180,framerate=10/1 ! tee name=camera_tee ",
+        "", "! fakesink name=output sync=false signal-handoffs=true",
+        848, 480, 30, 320, 180, 10});
+
+    GError* error = nullptr;
+    GstElement* parsed = gst_parse_launch(graph.c_str(), &error);
+    if (error) {
+        const std::string detail{error->message};
+        g_clear_error(&error);
+        if (parsed) gst_object_unref(parsed);
+        FAIL() << detail;
+    }
+    ASSERT_NE(parsed, nullptr);
+    std::unique_ptr<GstElement, GstPipelineUnref> pipeline(parsed);
+
+    GstElement* output = gst_bin_get_by_name(GST_BIN(pipeline.get()), "output");
+    ASSERT_NE(output, nullptr);
+    std::unique_ptr<GstElement, GstPipelineUnref> output_ref(output);
+    std::atomic_uint64_t output_frames{};
+    g_signal_connect(output, "handoff", G_CALLBACK(count_handoff), &output_frames);
+
+    ASSERT_NE(gst_element_set_state(pipeline.get(), GST_STATE_PLAYING),
+              GST_STATE_CHANGE_FAILURE);
+    GstBus* bus = gst_element_get_bus(pipeline.get());
+    GstMessage* message = gst_bus_timed_pop_filtered(
+        bus, 15 * GST_SECOND,
+        static_cast<GstMessageType>(GST_MESSAGE_EOS | GST_MESSAGE_ERROR));
+    gst_object_unref(bus);
+    ASSERT_NE(message, nullptr) << "synthetic VA camera graph did not finish";
+    if (GST_MESSAGE_TYPE(message) == GST_MESSAGE_ERROR) {
+        GError* pipeline_error = nullptr;
+        gchar* debug = nullptr;
+        gst_message_parse_error(message, &pipeline_error, &debug);
+        const std::string detail = pipeline_error ? pipeline_error->message : "unknown error";
+        g_clear_error(&pipeline_error);
+        g_free(debug);
+        gst_message_unref(message);
+        FAIL() << detail;
+    }
+    gst_message_unref(message);
+
+    EXPECT_GE(output_frames.load(std::memory_order_relaxed), 60U);
+    EXPECT_LE(output_frames.load(std::memory_order_relaxed), 70U);
+    GstPad* sink_pad = gst_element_get_static_pad(output, "sink");
+    ASSERT_NE(sink_pad, nullptr);
+    GstCaps* caps = gst_pad_get_current_caps(sink_pad);
+    gst_object_unref(sink_pad);
+    ASSERT_NE(caps, nullptr);
+    gchar* caps_text = gst_caps_to_string(caps);
+    const std::string negotiated_caps = caps_text ? caps_text : "";
+    g_free(caps_text);
+    gst_caps_unref(caps);
+    EXPECT_NE(negotiated_caps.find("memory:VAMemory"), std::string::npos);
+    EXPECT_NE(negotiated_caps.find("NV12"), std::string::npos);
+    gst_element_set_state(pipeline.get(), GST_STATE_NULL);
+}

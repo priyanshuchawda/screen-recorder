@@ -217,6 +217,17 @@ with `cmake --build build --target fedora-compositor-benchmark` followed by
 `./build/fedora-compositor-benchmark --runs 5 --frames 600`; use `--backend va`
 or `--backend cpu` for separate GPU-monitor samples.
 
+**Experimental app camera route (2026-12-30):** setting
+`SCREEN_RECORDER_EXPERIMENTAL_VA_CAMERA_COMPOSITOR=1` opts into VA VPP and
+`vacompositor` only when PiP is enabled and a VA encoder is selected. Setup or
+pre-first-frame VA composition failures retry with the existing software
+compositor. The default path is unchanged. A C++23 GStreamer builder test
+passes synthetic 30 FPS screen and 10 FPS camera sources through NV12
+`VAMemory`; `verify-intel-va.sh` encoded and fully decoded 63 output frames for
+the same cadence. This does not validate live camera import, zero-copy, visual
+quality or sustained performance; the manual portal/V4L2 comparison remains
+required.
+
 **Probe implementation (2026-12-30):** a local, opt-in PipeWire DMA-BUF caps
 request and pre-encode fallback policy are implemented and unit tested. The
 test suite also parses the generated GStreamer caps filter. A local template
@@ -271,6 +282,11 @@ unless the recorded clip actually sustains it on this workload.
 4. Test camera disabled/enabled, preview enabled/closed and PiP in the same
    controlled desktop fixture. Keep camera work bounded and separate from the
    no-camera video path.
+5. Compare the opt-in VA camera-compositor route with the default software
+   route using camera-enabled portal recordings. Inspect negotiated memory,
+   queue/QoS counters, CPU and GPU engines, output decode and visible PiP
+   quality. Keep the experiment disabled by default until live V4L2 behavior
+   and sustained recordings are measured.
 
 **Gate:** each source combination produces the expected streams, stable timing,
 no unbounded queues and clearly reported source errors.
