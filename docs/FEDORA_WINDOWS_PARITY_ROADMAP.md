@@ -153,7 +153,8 @@ remain open; only the partial-file safety portion of F1 is complete.
    VAMemory pad templates or a hardware encoder name.
 5. Keep bounded queues and preserve frame freshness. Change queue sizes or
    leaky behavior only after a controlled slow-encoder/writer test and output
-   decode/timestamp checks.
+   decode/timestamp checks. Record each active queue's configured buffer,
+   byte, and time limits with the session so its effective bound is visible.
 6. Compare VA scaling methods using `scripts/fedora-vapostproc-benchmark.py`;
    keep wall time, CPU time, VideoEnhance, Render/3D and output quality
    separate. Do not select the fast method from throughput alone.

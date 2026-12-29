@@ -124,6 +124,10 @@ Available encoders are tried in a hardware-first order (VA low-power, Quick Sync
 - The microphone track is optional and passes through a light expander/noise gate before mixing.
 - Pause/resume uses a monotonic clock with sub-second accounting, so repeated short pauses do not inflate the displayed recording duration.
 - Every recording has a neighboring `.diagnostics.txt` file with selected encoder, power state, profile, audio/camera choices, completion status, PipeWire captured-frame count, encoded-frame count, audio-buffer count, and GStreamer QoS drops.
+- The diagnostics sidecar records each active GStreamer queue's configured
+  buffer, byte, and time limits at startup. This exposes default limits that
+  can become the active bound at larger resolutions; queue policy is not
+  changed automatically.
 - The app checks free storage every 10 seconds and safely stops below 500 MB.
 - Recording options and the selected output folder persist in `~/.config/fedora-screen-recorder/settings.ini`.
 - The GTK title bar is draggable and includes explicit minimize, maximize/restore, and close controls.

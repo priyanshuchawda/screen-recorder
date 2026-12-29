@@ -19,6 +19,7 @@
 #include "recording_clock.h"
 #include "pipeline_memory_trace.h"
 #include "pipewire_capture_policy.h"
+#include "queue_diagnostics.h"
 #include "portal_restore_token.h"
 
 #include <chrono>
@@ -1635,6 +1636,26 @@ private:
                     active_pipewire_dmabuf_probe_, pipewire_dmabuf_probe_fell_back_,
                     pipewire_dmabuf_probe_enabled_)
              << '\n';
+        if (pipeline_) {
+            for (const char* queue_name : {
+                     "raw_video_queue", "encoded_video_queue", "camera_source_queue",
+                     "camera_record_queue", "camera_record_input_queue", "camera_preview_queue",
+                     "aac_packet_queue", "system_audio_input_queue", "microphone_input_queue"}) {
+                GstElement* queue = gst_bin_get_by_name(GST_BIN(pipeline_), queue_name);
+                if (!queue) continue;
+                guint max_buffers = 0;
+                guint max_bytes = 0;
+                guint64 max_time_ns = 0;
+                g_object_get(queue,
+                             "max-size-buffers", &max_buffers,
+                             "max-size-bytes", &max_bytes,
+                             "max-size-time", &max_time_ns,
+                             nullptr);
+                file << "queue_config " << sr::fedora::format_queue_limits(
+                    {queue_name, max_buffers, max_bytes, max_time_ns}) << '\n';
+                gst_object_unref(queue);
+            }
+        }
         if (with_camera) file << "camera_device=" << selected_camera_device() << '\n';
     }
 
