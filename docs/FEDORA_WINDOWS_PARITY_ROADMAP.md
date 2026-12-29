@@ -38,11 +38,18 @@ must not compromise local recording when the network stalls or disconnects.
   selected encoder was Intel VA low-power H.264. This proves VA-backed memory
   from VPP output to encoder input; it does not prove zero-copy import from
   PipeWire or tell whether the portal `fd` buffer was mapped/copied.
+- The installed `pipewiresrc` is PipeWire 1.6.12. Its `always-copy` property
+  is deprecated and already defaults to false; the video buffer pool is also
+  enabled by default. Neither setting proves DMA-BUF negotiation. PipeWire's
+  current guide requires compatible producer/consumer format and modifier
+  negotiation, with shared-memory fallback. Keep the existing fallback and
+  validate a modifier-aware path with a real portal session before changing
+  production capture caps.
 - The installed GStreamer VA low-power and regular H.264 encoders expose CBR
   on this iHD device; `qsvh264enc` exposes CBR but defaults to VBR. Current
   upstream `vah264lpenc` documentation lists CQP as the generic default. Fedora
   now requests rate control explicitly for every encoder candidate.
-- Fedora is now configured for C++23. The app and all 41 unit tests build and
+- Fedora is now configured for C++23. The app and all 49 unit tests build and
   pass with both GCC 16.2.1 and Clang 23.1.8 on this development system.
 - The existing Windows FFmpeg FLV sink and its nine unit tests now build and
   pass on Fedora against FFmpeg 9.0.3 using POSIX sockets. This proves the
@@ -53,6 +60,14 @@ must not compromise local recording when the network stalls or disconnects.
   converts timestamps through the sample TIME segment. A short installed
   VA-H.264 and FFmpeg-AAC probe passed; all eight adapter tests pass. The
   adapter is a tested bridge component and is not yet connected to the app.
+- A repeatable `scripts/fedora-vapostproc-benchmark.py` compares the default
+  and fast VA scaling methods with wall time, child CPU time and Intel engine
+  samples. In three alternating 300-frame 1080p-to-720p runs, fast reduced
+  median wall time from 2.035 s to 1.854 s, while median CPU time changed from
+  1.612 s to 1.614 s. Median VideoEnhance activity moved from 13.56% to 0%,
+  while Render/3D moved from 0.18% to 4.81%. This synthetic test does not
+  measure picture quality or the portal path, so the production default stays
+  unchanged pending representative screen-content quality and contention tests.
 - A standalone 20-second moving VA test used 1080p BGRA input, VA VPP scaling
   to 720p NV12, `vah264lpenc` CBR at 8 Mbps and a 2-second GOP. It produced 600
   H.264 frames at 30 FPS, measured 7.60 Mbps, and passed a full FFmpeg decode.
@@ -60,10 +75,10 @@ must not compromise local recording when the network stalls or disconnects.
   VideoEnhance averaged 3.19% (4.43% peak). This proves the synthetic VA/VPP
   encode path, not portal import, sustained screen capture, or 1080p60.
 - `fedora-recorder-doctor.sh` and `fedora-recording-smoke.sh` provide repeatable
-  inventory and end-to-end checks. `verify-local.sh` passed 41/41 tests, GTK
+  inventory and end-to-end checks. `verify-local.sh` passed 49/49 tests, GTK
   smoke, metadata checks and an RPM build with GCC 16.2.1 after the C++23 and
   streaming-test changes. Clang 23.1.8 independently built the app and test
-  targets and passed the same 41/41 unit tests.
+  targets and passed the same 49/49 unit tests.
 - The Windows README reports 360p/480p/720p/1080p profiles, 30/60 FPS, WASAPI
   mic/loopback mixing, pause/resume, mute, camera overlay, low-disk handling
   and detailed session diagnostics. Its five-minute 1080p60 test averaged
@@ -139,6 +154,9 @@ remain open; only the partial-file safety portion of F1 is complete.
 5. Keep bounded queues and preserve frame freshness. Change queue sizes or
    leaky behavior only after a controlled slow-encoder/writer test and output
    decode/timestamp checks.
+6. Compare VA scaling methods using `scripts/fedora-vapostproc-benchmark.py`;
+   keep wall time, CPU time, VideoEnhance, Render/3D and output quality
+   separate. Do not select the fast method from throughput alone.
 
 **Gate:** a short plus sustained representative capture reports the actual
 buffer route, hardware encoder, effective FPS, queue/QoS counts, valid MP4 and
@@ -281,6 +299,8 @@ measured word/segment alignment, not synthetic evenly spaced timestamps.
 - [XDG ScreenCast portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.ScreenCast.html)
 - [XDG GlobalShortcuts portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.GlobalShortcuts.html)
 - [PipeWire DMA-BUF sharing and modifier negotiation](https://docs.pipewire.org/devel/page_dma_buf.html)
+- [GStreamer DMA-BUF memory and DRM modifier negotiation](https://gstreamer.freedesktop.org/documentation/additional/design/dmabuf.html)
+- [PipeWire GStreamer source implementation](https://github.com/PipeWire/pipewire/blob/master/src/gst/gstpipewiresrc.c)
 - [GStreamer VA library and memory behavior](https://gstreamer.freedesktop.org/documentation/valib/index.html)
 - [GStreamer `vah264lpenc`](https://gstreamer.freedesktop.org/documentation/va/vah264lpenc.html)
 - [GStreamer `rtmp2sink`](https://gstreamer.freedesktop.org/documentation/rtmp2/rtmp2sink.html)
