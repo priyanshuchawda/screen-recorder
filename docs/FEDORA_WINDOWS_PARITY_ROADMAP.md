@@ -31,11 +31,14 @@ parity requirement.
   drops. That short clip does not establish sustained performance.
 - The latest capture had camera PiP and system audio enabled. It is not a clean
   no-camera baseline and does not prove the exact CPU/GPU memory route.
-- The app has opt-in CAPS/allocation/first-buffer instrumentation. The latest
-  short smoke had that trace disabled, so actual PipeWire, VPP and encoder
-  memory types/modifiers remain an open evidence item.
+- An opt-in trace run on an 848×480/30 AC profile with camera and audio off
+  observed portal source BGRA in `fd` memory with no `GstDmaBuf` memories,
+  then NV12 `VAMemory` at both VPP output and hardware encoder input. The
+  selected encoder was Intel VA low-power H.264. This proves VA-backed memory
+  from VPP output to encoder input; it does not prove zero-copy import from
+  PipeWire or tell whether the portal `fd` buffer was mapped/copied.
 - `fedora-recorder-doctor.sh` and `fedora-recording-smoke.sh` provide repeatable
-  inventory and end-to-end checks. `verify-local.sh` passed 25/25 tests, GTK
+  inventory and end-to-end checks. `verify-local.sh` passed 28/28 tests, GTK
   smoke, metadata checks and an RPM build after the latest application change.
 - The Windows README reports 360p/480p/720p/1080p profiles, 30/60 FPS, WASAPI
   mic/loopback mixing, pause/resume, mute, camera overlay, low-disk handling
@@ -53,7 +56,7 @@ parity requirement.
 | Audio | WASAPI mic + loopback, timestamp-aligned mix, gain/limiting | PipeWire system audio + optional mic, AAC; different processing | Verify sync, track contents, mute semantics and speech quality; document intentional Linux differences. |
 | Pause / resume / mute | Implemented | UI actions exist | Test short repeated pauses, stop while paused, and audio continuity in saved files. |
 | Camera | Optional webcam overlay, high-quality profile | Optional PiP plus independent preview | Test on/off combinations and quantify its extra CPU/GPU work. |
-| Disk / recovery | Low-space stop; partials stay unverified, no rename-only recovery | Low-space stop; current recovery action renames `.partial.mp4` | Fix the unsafe promotion first; preserve, inspect and label partials honestly. |
+| Disk / recovery | Low-space stop; partials stay unverified, no rename-only recovery | Low-space stop; partials are kept by default and deletion is confirmed | Safety parity is in place; media repair/validation remains future work. |
 | Diagnostics | Per-session counters, progress and encoder-stall monitoring | Sidecar counters/profile/encoder plus opt-in pipeline and queue traces | Add a structured summary for memory path, stalls, timing and fault stage. |
 | Global stop key | No comparable stable feature documented | Helper can activate Stop through AT-SPI; app has no portal shortcut | Add user-bound XDG GlobalShortcuts stop action as a Linux-native improvement. |
 | Streaming / AI | In-progress Windows prototype docs, not stable production parity | Not implemented | Defer until local recording correctness and performance gates pass. |
@@ -71,7 +74,7 @@ parity requirement.
   clips contain the full selected display and remain in the user's output
   folder for inspection.
 
-### F1 — Recovery correctness and lifecycle parity: first code milestone
+### F1 — Recovery correctness and lifecycle parity: partial recovery safety complete
 
 1. Remove rename-only promotion of orphan `.partial.mp4` files. A partial MP4
    may lack its final index/metadata even when it is nonempty.
@@ -87,7 +90,16 @@ parity requirement.
 **Gate:** no unfinalized file is labeled as a successful MP4; every normal stop
 produces a finalized/decodeable file; all failure outcomes preserve evidence.
 
-### F2 — Prove and optimize the capture-to-encoder path
+**Evidence (2026-12-29):** the Fedora UI now keeps interrupted files by default,
+explains that they may not play, and requires a second destructive confirmation
+before deleting a selected partial and its diagnostics. It rejects symlinks and
+does not touch finalized MP4s. Five recovery tests pass; the live GTK review,
+Keep, and two-step Delete paths were exercised against a synthetic dummy file.
+Media validation/repair is still not implemented, so Keep remains the default.
+Pause/resume, disk-low, portal cancellation and finalization lifecycle cases
+remain open; only the partial-file safety portion of F1 is complete.
+
+### F2 — Prove and optimize the capture-to-encoder path: in progress
 
 1. Run a no-camera, no-microphone full-display baseline with
    `SCREEN_RECORDER_TRACE_MEMORY=1`; repeat with camera PiP enabled.
@@ -106,6 +118,17 @@ produces a finalized/decodeable file; all failure outcomes preserve evidence.
 **Gate:** a short plus sustained representative capture reports the actual
 buffer route, hardware encoder, effective FPS, queue/QoS counts, valid MP4 and
 independently decoded video. Compare enabled/disabled trace overhead.
+
+**First trace (2026-12-29):** portal source CAPS were BGRA 1920×1080 at a
+variable maximum cadence; source `GstMemory` was `fd`, not `GstDmaBuf`, with no
+DRM modifier reported. `vapostproc` output and encoder input both negotiated
+NV12 `memory:VAMemory` at 848×480/30. The encoder emitted H.264 and sidecar
+selected Intel VA low-power hardware encoding. The allocation query reported
+no explicit pool or allocator parameters at the sampled pads. A static desktop
+run produced 56 source buffers, 53 encoded frames over 9.07 seconds, and zero
+QoS drops; without a moving fixture this is not evidence of a 30-FPS workload
+or of lost frames. Next, use a controlled moving window to check cadence, then
+profile CPU/GPU and inspect the source `fd` type/import behavior.
 
 ### F3 — Recording profile parity
 
