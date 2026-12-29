@@ -310,14 +310,6 @@ struct PipelineTraceProbe {
     std::atomic_bool buffer_reported{};
 };
 
-std::string caps_to_string(const GstCaps* caps) {
-    if (!caps) return "unavailable";
-    gchar* raw = gst_caps_to_string(caps);
-    std::string result = raw ? raw : "unavailable";
-    g_free(raw);
-    return result;
-}
-
 std::string allocation_query_summary(GstQuery* query) {
     std::string result = std::format(
         "pools={} allocator_params={}",
@@ -347,36 +339,6 @@ std::string allocation_query_summary(GstQuery* query) {
     return result;
 }
 
-std::string video_plane_layout(GstBuffer* buffer) {
-    GstVideoMeta* meta = gst_buffer_get_video_meta(buffer);
-    if (!meta) return {};
-
-    std::string result = std::format("planes={} offsets=", meta->n_planes);
-    for (guint plane = 0; plane < meta->n_planes; ++plane) {
-        if (plane != 0) result += ',';
-        result += std::to_string(meta->offset[plane]);
-    }
-    result += " strides=";
-    for (guint plane = 0; plane < meta->n_planes; ++plane) {
-        if (plane != 0) result += ',';
-        result += std::to_string(meta->stride[plane]);
-    }
-    return result;
-}
-
-std::string drm_format_from_caps(const GstCaps* caps) {
-    if (!caps || !gst_video_is_dma_drm_caps(caps)) return {};
-
-    GstVideoInfoDmaDrm info{};
-    gst_video_info_dma_drm_init(&info);
-    if (!gst_video_info_dma_drm_from_caps(&info, caps)) return {};
-
-    gchar* raw = gst_video_dma_drm_fourcc_to_string(info.drm_fourcc, info.drm_modifier);
-    std::string result = raw ? raw : "unavailable";
-    g_free(raw);
-    return result;
-}
-
 GstPadProbeReturn trace_pipeline_pad(GstPad* pad, GstPadProbeInfo* info, gpointer data) {
     auto* context = static_cast<PipelineTraceProbe*>(data);
     const auto probe_type = GST_PAD_PROBE_INFO_TYPE(info);
@@ -388,7 +350,8 @@ GstPadProbeReturn trace_pipeline_pad(GstPad* pad, GstPadProbeInfo* info, gpointe
             GstCaps* caps = nullptr;
             gst_event_parse_caps(event, &caps);
             g_message("pipeline-memory caps stage=%s pad=%s caps=%s",
-                      context->stage.c_str(), GST_PAD_NAME(pad), caps_to_string(caps).c_str());
+                      context->stage.c_str(), GST_PAD_NAME(pad),
+                      sr::fedora::pipeline_caps_to_string(caps).c_str());
         }
     }
 
@@ -406,33 +369,8 @@ GstPadProbeReturn trace_pipeline_pad(GstPad* pad, GstPadProbeInfo* info, gpointe
         !context->buffer_reported.exchange(true, std::memory_order_relaxed)) {
         GstBuffer* buffer = GST_PAD_PROBE_INFO_BUFFER(info);
         GstCaps* caps = gst_pad_get_current_caps(pad);
-        std::string memory_types;
-        guint dmabuf_count = 0;
-        const guint memory_count = buffer ? gst_buffer_n_memory(buffer) : 0;
-        for (guint index = 0; index < memory_count; ++index) {
-            GstMemory* memory = gst_buffer_peek_memory(buffer, index);
-            if (index != 0) memory_types += ',';
-            const char* memory_type = memory && memory->allocator
-                ? memory->allocator->mem_type : "unknown";
-            memory_types += memory_type;
-            if (memory && gst_is_dmabuf_memory(memory)) ++dmabuf_count;
-        }
-
-        std::string drm_format = drm_format_from_caps(caps);
-        const auto pts = buffer && GST_BUFFER_PTS_IS_VALID(buffer)
-            ? static_cast<std::int64_t>(GST_BUFFER_PTS(buffer)) : -1;
-        const auto duration = buffer && GST_BUFFER_DURATION_IS_VALID(buffer)
-            ? static_cast<std::int64_t>(GST_BUFFER_DURATION(buffer)) : -1;
-        const auto buffer_offset = buffer && GST_BUFFER_OFFSET(buffer) != GST_BUFFER_OFFSET_NONE
-            ? static_cast<std::int64_t>(GST_BUFFER_OFFSET(buffer)) : -1;
-        const auto buffer_offset_end = buffer && GST_BUFFER_OFFSET_END(buffer) != GST_BUFFER_OFFSET_NONE
-            ? static_cast<std::int64_t>(GST_BUFFER_OFFSET_END(buffer)) : -1;
-        const std::string caps_summary = caps_to_string(caps);
-        const std::string plane_layout = buffer ? video_plane_layout(buffer) : std::string{};
-        const sr::fedora::PipelineMemoryObservation observation{
-            context->stage, caps_summary, memory_types, drm_format, plane_layout,
-            memory_count, dmabuf_count, buffer ? gst_buffer_get_size(buffer) : 0,
-            buffer_offset, buffer_offset_end, pts, duration};
+        const auto observation = sr::fedora::observe_pipeline_memory(
+            context->stage, caps, buffer);
         const auto summary = sr::fedora::format_pipeline_memory_observation(observation);
         g_message("pipeline-memory buffer pad=%s %s", GST_PAD_NAME(pad), summary.c_str());
         if (caps) gst_caps_unref(caps);
