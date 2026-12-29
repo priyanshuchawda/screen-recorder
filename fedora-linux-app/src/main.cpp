@@ -2,7 +2,10 @@
 // Wayland source selection remains owned by GNOME's ScreenCast portal.
 
 #include <adwaita.h>
+#include <gst/allocators/gstdmabuf.h>
 #include <gst/gst.h>
+#include <gst/video/gstvideometa.h>
+#include <gst/video/video-info-dma.h>
 #include <libportal/portal.h>
 #include <libportal-gtk4/portal-gtk4.h>
 
@@ -14,6 +17,7 @@
 #include "recording_faults.h"
 #include "encoder_policy.h"
 #include "recording_clock.h"
+#include "pipeline_memory_trace.h"
 
 #include <chrono>
 #include <algorithm>
@@ -204,6 +208,181 @@ std::string named_encoder_element(const EncoderChoice& encoder) {
     const auto separator = encoder.element.find(' ');
     if (separator == std::string::npos) return encoder.element + " name=video_encoder";
     return encoder.element.substr(0, separator) + " name=video_encoder" + encoder.element.substr(separator);
+}
+
+bool pipeline_memory_trace_enabled() {
+    const char* value = g_getenv("SCREEN_RECORDER_TRACE_MEMORY");
+    return value && (g_strcmp0(value, "1") == 0 || g_ascii_strcasecmp(value, "true") == 0);
+}
+
+struct PipelineTraceProbe {
+    explicit PipelineTraceProbe(std::string stage_name) : stage(std::move(stage_name)) {}
+
+    std::string stage;
+    std::atomic_bool caps_reported{};
+    std::atomic_bool allocation_reported{};
+    std::atomic_bool buffer_reported{};
+};
+
+std::string caps_to_string(const GstCaps* caps) {
+    if (!caps) return "unavailable";
+    gchar* raw = gst_caps_to_string(caps);
+    std::string result = raw ? raw : "unavailable";
+    g_free(raw);
+    return result;
+}
+
+std::string allocation_query_summary(GstQuery* query) {
+    std::string result = std::format(
+        "pools={} allocator_params={}",
+        gst_query_get_n_allocation_pools(query),
+        gst_query_get_n_allocation_params(query));
+
+    const guint pool_count = gst_query_get_n_allocation_pools(query);
+    for (guint index = 0; index < pool_count; ++index) {
+        GstBufferPool* pool = nullptr;
+        guint size = 0;
+        guint minimum = 0;
+        guint maximum = 0;
+        gst_query_parse_nth_allocation_pool(query, index, &pool, &size, &minimum, &maximum);
+        const char* pool_name = pool ? GST_OBJECT_NAME(pool) : "default";
+        result += std::format(" pool[{}]={}:size={},min={},max={}",
+                              index, pool_name, size, minimum, maximum);
+    }
+
+    const guint allocator_count = gst_query_get_n_allocation_params(query);
+    for (guint index = 0; index < allocator_count; ++index) {
+        GstAllocator* allocator = nullptr;
+        GstAllocationParams params{};
+        gst_query_parse_nth_allocation_param(query, index, &allocator, &params);
+        const char* allocator_type = allocator ? allocator->mem_type : "default";
+        result += std::format(" allocator[{}]={}", index, allocator_type);
+    }
+    return result;
+}
+
+std::string video_plane_layout(GstBuffer* buffer) {
+    GstVideoMeta* meta = gst_buffer_get_video_meta(buffer);
+    if (!meta) return {};
+
+    std::string result = std::format("planes={} offsets=", meta->n_planes);
+    for (guint plane = 0; plane < meta->n_planes; ++plane) {
+        if (plane != 0) result += ',';
+        result += std::to_string(meta->offset[plane]);
+    }
+    result += " strides=";
+    for (guint plane = 0; plane < meta->n_planes; ++plane) {
+        if (plane != 0) result += ',';
+        result += std::to_string(meta->stride[plane]);
+    }
+    return result;
+}
+
+std::string drm_format_from_caps(const GstCaps* caps) {
+    if (!caps || !gst_video_is_dma_drm_caps(caps)) return {};
+
+    GstVideoInfoDmaDrm info{};
+    gst_video_info_dma_drm_init(&info);
+    if (!gst_video_info_dma_drm_from_caps(&info, caps)) return {};
+
+    gchar* raw = gst_video_dma_drm_fourcc_to_string(info.drm_fourcc, info.drm_modifier);
+    std::string result = raw ? raw : "unavailable";
+    g_free(raw);
+    return result;
+}
+
+GstPadProbeReturn trace_pipeline_pad(GstPad* pad, GstPadProbeInfo* info, gpointer data) {
+    auto* context = static_cast<PipelineTraceProbe*>(data);
+    const auto probe_type = GST_PAD_PROBE_INFO_TYPE(info);
+
+    if ((probe_type & GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM) != 0) {
+        GstEvent* event = GST_PAD_PROBE_INFO_EVENT(info);
+        if (event && GST_EVENT_TYPE(event) == GST_EVENT_CAPS &&
+            !context->caps_reported.exchange(true, std::memory_order_relaxed)) {
+            GstCaps* caps = nullptr;
+            gst_event_parse_caps(event, &caps);
+            g_message("pipeline-memory caps stage=%s pad=%s caps=%s",
+                      context->stage.c_str(), GST_PAD_NAME(pad), caps_to_string(caps).c_str());
+        }
+    }
+
+    if ((probe_type & (GST_PAD_PROBE_TYPE_QUERY_DOWNSTREAM | GST_PAD_PROBE_TYPE_QUERY_UPSTREAM)) != 0) {
+        GstQuery* query = GST_PAD_PROBE_INFO_QUERY(info);
+        if (query && GST_QUERY_TYPE(query) == GST_QUERY_ALLOCATION &&
+            !context->allocation_reported.exchange(true, std::memory_order_relaxed)) {
+            g_message("pipeline-memory allocation stage=%s pad=%s %s",
+                      context->stage.c_str(), GST_PAD_NAME(pad),
+                      allocation_query_summary(query).c_str());
+        }
+    }
+
+    if ((probe_type & GST_PAD_PROBE_TYPE_BUFFER) != 0 &&
+        !context->buffer_reported.exchange(true, std::memory_order_relaxed)) {
+        GstBuffer* buffer = GST_PAD_PROBE_INFO_BUFFER(info);
+        GstCaps* caps = gst_pad_get_current_caps(pad);
+        std::string memory_types;
+        guint dmabuf_count = 0;
+        const guint memory_count = buffer ? gst_buffer_n_memory(buffer) : 0;
+        for (guint index = 0; index < memory_count; ++index) {
+            GstMemory* memory = gst_buffer_peek_memory(buffer, index);
+            if (index != 0) memory_types += ',';
+            const char* memory_type = memory && memory->allocator
+                ? memory->allocator->mem_type : "unknown";
+            memory_types += memory_type;
+            if (memory && gst_is_dmabuf_memory(memory)) ++dmabuf_count;
+        }
+
+        std::string drm_format = drm_format_from_caps(caps);
+        const auto pts = buffer && GST_BUFFER_PTS_IS_VALID(buffer)
+            ? static_cast<std::int64_t>(GST_BUFFER_PTS(buffer)) : -1;
+        const auto duration = buffer && GST_BUFFER_DURATION_IS_VALID(buffer)
+            ? static_cast<std::int64_t>(GST_BUFFER_DURATION(buffer)) : -1;
+        const auto buffer_offset = buffer && GST_BUFFER_OFFSET(buffer) != GST_BUFFER_OFFSET_NONE
+            ? static_cast<std::int64_t>(GST_BUFFER_OFFSET(buffer)) : -1;
+        const auto buffer_offset_end = buffer && GST_BUFFER_OFFSET_END(buffer) != GST_BUFFER_OFFSET_NONE
+            ? static_cast<std::int64_t>(GST_BUFFER_OFFSET_END(buffer)) : -1;
+        const std::string caps_summary = caps_to_string(caps);
+        const std::string plane_layout = buffer ? video_plane_layout(buffer) : std::string{};
+        const sr::fedora::PipelineMemoryObservation observation{
+            context->stage, caps_summary, memory_types, drm_format, plane_layout,
+            memory_count, dmabuf_count, buffer ? gst_buffer_get_size(buffer) : 0,
+            buffer_offset, buffer_offset_end, pts, duration};
+        const auto summary = sr::fedora::format_pipeline_memory_observation(observation);
+        g_message("pipeline-memory buffer pad=%s %s", GST_PAD_NAME(pad), summary.c_str());
+        if (caps) gst_caps_unref(caps);
+    }
+    return GST_PAD_PROBE_OK;
+}
+
+void destroy_pipeline_trace_probe(gpointer data) {
+    delete static_cast<PipelineTraceProbe*>(data);
+}
+
+void attach_pipeline_trace_probe(GstElement* pipeline, const char* element_name,
+                                 const char* pad_name, std::string stage) {
+    GstElement* element = gst_bin_get_by_name(GST_BIN(pipeline), element_name);
+    if (!element) return;
+    GstPad* pad = gst_element_get_static_pad(element, pad_name);
+    gst_object_unref(element);
+    if (!pad) return;
+
+    const auto probe_types = static_cast<GstPadProbeType>(
+        GST_PAD_PROBE_TYPE_BUFFER | GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM |
+        GST_PAD_PROBE_TYPE_QUERY_DOWNSTREAM | GST_PAD_PROBE_TYPE_QUERY_UPSTREAM);
+    auto* context = new PipelineTraceProbe(std::move(stage));
+    if (gst_pad_add_probe(pad, probe_types, trace_pipeline_pad,
+                          context, destroy_pipeline_trace_probe) == 0) {
+        delete context;
+    }
+    gst_object_unref(pad);
+}
+
+void attach_pipeline_memory_trace(GstElement* pipeline) {
+    attach_pipeline_trace_probe(pipeline, "screen_capture_source", "src", "pipewire-source");
+    attach_pipeline_trace_probe(pipeline, "video_vpp", "sink", "vpp-input");
+    attach_pipeline_trace_probe(pipeline, "video_vpp", "src", "vpp-output");
+    attach_pipeline_trace_probe(pipeline, "video_encoder", "sink", "encoder-input");
+    attach_pipeline_trace_probe(pipeline, "video_encoder", "src", "encoder-output");
 }
 
 class RecorderWindow {
@@ -993,7 +1172,7 @@ private:
         }
         gchar* escaped_path = g_strescape(partial_path_.c_str(), nullptr);
         const auto source = std::format(
-            "pipewiresrc fd={} path={} do-timestamp=true ! identity name=captured_counter signal-handoffs=true "
+            "pipewiresrc name=screen_capture_source fd={} path={} do-timestamp=true ! identity name=captured_counter signal-handoffs=true "
             "! queue max-size-buffers=3 max-size-time=2000000000 leaky=downstream ",
             remote_fd_, node_id);
         const auto encoder_element = named_encoder_element(encoder);
@@ -1002,7 +1181,7 @@ private:
             // This is the normal laptop path: PipeWire negotiates DMA-BUF and
             // VA post-processing feeds Intel's low-power encoder on the GPU.
             video = std::format(
-                "{}! vapostproc ! video/x-raw(memory:VAMemory),format=NV12,width={},height={},framerate={}/1 "
+                "{}! vapostproc name=video_vpp ! video/x-raw(memory:VAMemory),format=NV12,width={},height={},framerate={}/1 "
                 "! {} ! identity name=encoded_counter signal-handoffs=true ! h264parse config-interval=-1 ! queue max-size-buffers=3 leaky=downstream ! mux. ",
                 source, active_profile.width, active_profile.height, active_profile.fps, encoder_element);
         } else if (with_camera) {
@@ -1068,6 +1247,11 @@ private:
             }
             set_status(std::format("Could not create recording pipeline: {}", detail));
             return false;
+        }
+        if (pipeline_memory_trace_enabled()) {
+            g_message("pipeline-memory tracing enabled; bounded caps/allocation/buffer observations per available video pad; "
+                      "PipeWire SPA sync-timeline negotiation is not inspected by this GStreamer pad trace");
+            attach_pipeline_memory_trace(pipeline_);
         }
         captured_frames_.store(0, std::memory_order_relaxed);
         encoded_frames_.store(0, std::memory_order_relaxed);
@@ -1138,6 +1322,7 @@ private:
              << "video=" << active_profile.width << 'x' << active_profile.height << '@' << active_profile.fps
              << " bitrate_kbps=" << active_profile.bitrate_kbps << '\n'
              << "system_audio=" << (with_audio ? "on" : "off") << " camera_overlay=" << (with_camera ? "on" : "off") << '\n';
+        file << "pipeline_memory_trace=" << (pipeline_memory_trace_enabled() ? "enabled" : "disabled") << '\n';
         if (with_camera) file << "camera_device=" << selected_camera_device() << '\n';
     }
 

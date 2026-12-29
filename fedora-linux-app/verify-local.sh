@@ -6,7 +6,7 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 build_dir="$root/build"
 
-cmake -S "$root" -B "$build_dir" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON
+cmake -U 'ADWAITA_*' -S "$root" -B "$build_dir" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON
 cmake --build "$build_dir"
 ctest --test-dir "$build_dir" --output-on-failure
 "$root/verify-ui-runtime.sh" "$build_dir/fedora-screen-recorder"

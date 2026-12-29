@@ -9,6 +9,8 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(GTK4 REQUIRED IMPORTED_TARGET gtk4)
 pkg_check_modules(ADWAITA REQUIRED IMPORTED_TARGET libadwaita-1)
 pkg_check_modules(GSTREAMER REQUIRED IMPORTED_TARGET gstreamer-1.0)
+pkg_check_modules(GSTREAMER_VIDEO REQUIRED IMPORTED_TARGET
+    gstreamer-video-1.0 gstreamer-allocators-1.0)
 pkg_check_modules(PORTAL REQUIRED IMPORTED_TARGET libportal libportal-gtk4)
 
 add_executable(fedora-screen-recorder src/main.cpp)
@@ -16,6 +18,7 @@ target_link_libraries(fedora-screen-recorder PRIVATE
     PkgConfig::GTK4
     PkgConfig::ADWAITA
     PkgConfig::GSTREAMER
+    PkgConfig::GSTREAMER_VIDEO
     PkgConfig::PORTAL
 )
 target_compile_options(fedora-screen-recorder PRIVATE -Wall -Wextra -Wpedantic)
@@ -31,6 +34,7 @@ if(BUILD_TESTING)
     add_executable(fedora-recording-fault-tests tests/recording_faults_test.cpp)
     add_executable(fedora-encoder-policy-tests tests/encoder_policy_test.cpp)
     add_executable(fedora-recording-clock-tests tests/recording_clock_test.cpp)
+    add_executable(fedora-pipeline-memory-trace-tests tests/pipeline_memory_trace_test.cpp)
     target_include_directories(fedora-profile-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_include_directories(fedora-camera-device-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_include_directories(fedora-telemetry-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -39,6 +43,7 @@ if(BUILD_TESTING)
     target_include_directories(fedora-recording-fault-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_include_directories(fedora-encoder-policy-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_include_directories(fedora-recording-clock-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_include_directories(fedora-pipeline-memory-trace-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(fedora-profile-tests PRIVATE GTest::gtest_main)
     target_link_libraries(fedora-camera-device-tests PRIVATE GTest::gtest_main)
     target_link_libraries(fedora-telemetry-tests PRIVATE GTest::gtest_main)
@@ -47,6 +52,7 @@ if(BUILD_TESTING)
     target_link_libraries(fedora-recording-fault-tests PRIVATE GTest::gtest_main)
     target_link_libraries(fedora-encoder-policy-tests PRIVATE GTest::gtest_main)
     target_link_libraries(fedora-recording-clock-tests PRIVATE GTest::gtest_main)
+    target_link_libraries(fedora-pipeline-memory-trace-tests PRIVATE GTest::gtest_main)
     include(GoogleTest)
     gtest_discover_tests(fedora-profile-tests)
     gtest_discover_tests(fedora-camera-device-tests)
@@ -56,6 +62,7 @@ if(BUILD_TESTING)
     gtest_discover_tests(fedora-recording-fault-tests)
     gtest_discover_tests(fedora-encoder-policy-tests)
     gtest_discover_tests(fedora-recording-clock-tests)
+    gtest_discover_tests(fedora-pipeline-memory-trace-tests)
 endif()
 
 include(GNUInstallDirs)
