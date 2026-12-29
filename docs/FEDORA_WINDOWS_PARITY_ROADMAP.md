@@ -142,8 +142,11 @@ before deleting a selected partial and its diagnostics. It rejects symlinks and
 does not touch finalized MP4s. Five recovery tests pass; the live GTK review,
 Keep, and two-step Delete paths were exercised against a synthetic dummy file.
 Media validation/repair is still not implemented, so Keep remains the default.
-Pause/resume, disk-low, portal cancellation and finalization lifecycle cases
-remain open; only the partial-file safety portion of F1 is complete.
+Pause/resume, portal cancellation and finalization lifecycle cases remain open.
+The periodic disk reserve check now stops safely below 500 MB and also stops
+when free space cannot be queried; boundary and query-failure policy tests
+cover both cases. A live disk-low UI validation remains outstanding, so only
+the policy and stop path are implemented here.
 
 ### F2 — Prove and optimize the capture-to-encoder path: in progress
 
