@@ -134,9 +134,12 @@ Available encoders are tried in a hardware-first order (VA low-power, Quick Sync
 - Pause/resume uses a monotonic clock with sub-second accounting, so repeated short pauses do not inflate the displayed recording duration.
 - Every recording has a neighboring `.diagnostics.txt` file with selected encoder, power state, profile, audio/camera choices, completion status, PipeWire captured-frame count, encoded-frame count, audio-buffer count, and GStreamer QoS drops.
 - The diagnostics sidecar records each active GStreamer queue's configured
-  buffer, byte, and time limits at startup. This exposes default limits that
-  can become the active bound at larger resolutions; queue policy is not
-  changed automatically.
+  buffer, byte, and time limits at startup, then records final levels and
+  overrun totals when queue tracing is enabled. The bounded H.264 packet queue
+  blocks instead of dropping compressed access units; backpressure reaches the
+  upstream raw-frame queue, where leaky behavior preserves fresh video safely.
+  A synthetic delayed-mux test confirms the queue stays bounded and the
+  finalized MP4 decodes every access unit that reached the H.264 queue.
 - The app checks free storage every 10 seconds and safely stops below 500 MB.
 - Recording options and the selected output folder persist in `~/.config/fedora-screen-recorder/settings.ini`.
 - The GTK title bar is draggable and includes explicit minimize, maximize/restore, and close controls.
