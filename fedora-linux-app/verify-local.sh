@@ -8,6 +8,7 @@ build_dir="$root/build"
 
 cmake -U 'ADWAITA_*' -S "$root" -B "$build_dir" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON
 cmake --build "$build_dir"
+cmake --build "$build_dir" --target fedora-compositor-benchmark
 ctest --test-dir "$build_dir" --output-on-failure
 "$root/verify-ui-runtime.sh" "$build_dir/fedora-screen-recorder"
 gst-inspect-1.0 gtk4paintablesink >/dev/null

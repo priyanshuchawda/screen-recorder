@@ -176,6 +176,9 @@ stop/finalization timing still needs manual validation.
    route and falls back to ordinary PipeWire caps for pre-encode capture/VPP
    setup failures. Pair it with `SCREEN_RECORDER_TRACE_MEMORY=1`; the request
    itself is not evidence of DMA-BUF negotiation or zero-copy.
+8. Use the native C++23 `fedora-compositor-benchmark` target to compare the
+   software compositor plus NV12 conversion with VA VPP plus `vacompositor`.
+   Keep this synthetic benchmark separate from the live camera path.
 
 **Gate:** a short plus sustained representative capture reports the actual
 buffer route, hardware encoder, effective FPS, queue/QoS counts, valid MP4 and
@@ -198,6 +201,21 @@ the composite in NV12 `VAMemory`, then encodes and fully decodes 60 H.264
 frames. The local hardware run passed. This establishes a usable GPU-compositor
 experiment for a future camera branch; it does not establish that V4L2 camera
 buffers import directly or that live PiP is zero-copy or faster.
+
+**Native compositor comparison (2026-12-30):** a C++23 benchmark runs both
+moving inputs through software composition plus NV12 conversion or through VA
+VPP and `vacompositor`, and rejects any run that does not emit the requested
+frame count. Five alternating 600-frame runs delivered all frames: median wall
+time was 0.540 s CPU versus 0.380 s VA; process CPU was 1.018 s versus 0.482 s.
+Separate three-run 1800-frame probes measured the VA process at 1.071 s median
+wall and 1.361 s process CPU; per-client `intel_gpu_top` samples showed median
+VideoEnhance 35.35% and Render/3D 19.62%. The CPU compositor produced no
+per-client GPU samples in that monitor run. These are unsynchronized synthetic
+fixtures, not camera or screen capture measurements; they justify an opt-in
+live experiment, not a production path change. Reproduce the 600-frame run
+with `cmake --build build --target fedora-compositor-benchmark` followed by
+`./build/fedora-compositor-benchmark --runs 5 --frames 600`; use `--backend va`
+or `--backend cpu` for separate GPU-monitor samples.
 
 **Probe implementation (2026-12-30):** a local, opt-in PipeWire DMA-BUF caps
 request and pre-encode fallback policy are implemented and unit tested. The
