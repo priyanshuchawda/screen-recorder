@@ -147,6 +147,10 @@ The periodic disk reserve check now stops safely below 500 MB and also stops
 when free space cannot be queried; boundary and query-failure policy tests
 cover both cases. A live disk-low UI validation remains outstanding, so only
 the policy and stop path are implemented here.
+Stop now treats a rejected EOS event as a failed finalization and has a
+30-second watchdog if the muxer never returns EOS. Both cases preserve the
+`.partial.mp4`, and closing the window waits for that outcome. Live portal
+stop/finalization timing still needs manual validation.
 
 ### F2 — Prove and optimize the capture-to-encoder path: in progress
 

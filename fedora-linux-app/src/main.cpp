@@ -40,6 +40,7 @@
 namespace {
 
 constexpr char kAppId[] = "io.github.screenrecorder.Fedora";
+constexpr guint kFinalizationTimeoutSeconds = 30;
 
 struct AppSettings {
     bool system_audio{true};
@@ -510,6 +511,7 @@ private:
     guint timer_{};
     guint disk_check_{};
     guint power_check_{};
+    guint finalization_timeout_{};
     int remote_fd_{-1};
     std::string partial_path_;
     sr::fedora::RecordingClock recording_clock_;
@@ -1881,6 +1883,16 @@ private:
         gtk_button_set_label(self->mute_button_, self->muted_ ? "Unmute" : "Mute");
     }
 
+    static gboolean on_finalize_timeout(gpointer data) {
+        auto* self = static_cast<RecorderWindow*>(data);
+        self->finalization_timeout_ = 0;
+        if (!self->stopping_) return G_SOURCE_REMOVE;
+        g_warning("recording finalization timed out after %u seconds; preserving partial output",
+                  kFinalizationTimeoutSeconds);
+        self->finish_recording(false, "MP4 finalization timed out.");
+        return G_SOURCE_REMOVE;
+    }
+
     static void on_stop(GtkButton*, gpointer data) {
         auto* self = static_cast<RecorderWindow*>(data);
         if (!self->pipeline_ || self->stopping_) return;
@@ -1889,7 +1901,13 @@ private:
         gtk_widget_set_sensitive(GTK_WIDGET(self->pause_button_), FALSE);
         gtk_widget_set_sensitive(GTK_WIDGET(self->mute_button_), FALSE);
         self->set_status("Finalizing MP4…");
-        gst_element_send_event(self->pipeline_, gst_event_new_eos());
+        if (!gst_element_send_event(self->pipeline_, gst_event_new_eos())) {
+            g_warning("recording pipeline rejected EOS; preserving partial output");
+            self->finish_recording(false, "MP4 finalization could not start.");
+            return;
+        }
+        self->finalization_timeout_ = g_timeout_add_seconds(
+            kFinalizationTimeoutSeconds, on_finalize_timeout, self);
     }
 
     void finish_recording(bool completed, std::string_view failure_message = {}) {
@@ -1931,6 +1949,10 @@ private:
             g_source_remove(power_check_);
             power_check_ = 0;
         }
+        if (finalization_timeout_) {
+            g_source_remove(finalization_timeout_);
+            finalization_timeout_ = 0;
+        }
         if (bus_watch_) {
             g_source_remove(bus_watch_);
             bus_watch_ = 0;
@@ -1959,8 +1981,8 @@ private:
 
     static gboolean on_close(GtkWindow*, gpointer data) {
         auto* self = static_cast<RecorderWindow*>(data);
-        if (self->recording_ && !self->stopping_) {
-            on_stop(nullptr, self);
+        if (self->recording_) {
+            if (!self->stopping_) on_stop(nullptr, self);
             return TRUE;
         }
         return FALSE;
