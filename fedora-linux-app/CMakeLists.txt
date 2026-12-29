@@ -9,6 +9,7 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(GTK4 REQUIRED IMPORTED_TARGET gtk4)
 pkg_check_modules(ADWAITA REQUIRED IMPORTED_TARGET libadwaita-1)
 pkg_check_modules(GSTREAMER REQUIRED IMPORTED_TARGET gstreamer-1.0)
+pkg_check_modules(GSTREAMER_APP REQUIRED IMPORTED_TARGET gstreamer-app-1.0)
 pkg_check_modules(GSTREAMER_VIDEO REQUIRED IMPORTED_TARGET
     gstreamer-video-1.0 gstreamer-allocators-1.0)
 pkg_check_modules(PORTAL REQUIRED IMPORTED_TARGET libportal libportal-gtk4)
@@ -40,6 +41,8 @@ if(BUILD_TESTING)
     add_executable(fedora-pipeline-memory-trace-tests tests/pipeline_memory_trace_test.cpp)
     add_executable(fedora-pipewire-capture-policy-tests tests/pipewire_capture_policy_test.cpp)
     add_executable(fedora-queue-diagnostics-tests tests/queue_diagnostics_test.cpp)
+    add_executable(fedora-gstreamer-queue-backpressure-tests
+        tests/gstreamer_queue_backpressure_test.cpp)
     add_executable(fedora-portal-restore-token-tests
         tests/portal_restore_token_test.cpp src/portal_restore_token.cpp)
     add_library(fedora-gst-packet-bridge STATIC
@@ -90,6 +93,8 @@ if(BUILD_TESTING)
     target_link_libraries(fedora-pipewire-capture-policy-tests PRIVATE
         GTest::gtest_main PkgConfig::GSTREAMER)
     target_link_libraries(fedora-queue-diagnostics-tests PRIVATE GTest::gtest_main)
+    target_link_libraries(fedora-gstreamer-queue-backpressure-tests PRIVATE
+        GTest::gtest_main PkgConfig::GSTREAMER PkgConfig::GSTREAMER_APP)
     target_link_libraries(fedora-portal-restore-token-tests PRIVATE GTest::gtest_main)
     include(GoogleTest)
     gtest_discover_tests(fedora-profile-tests)
@@ -103,6 +108,7 @@ if(BUILD_TESTING)
     gtest_discover_tests(fedora-pipeline-memory-trace-tests)
     gtest_discover_tests(fedora-pipewire-capture-policy-tests)
     gtest_discover_tests(fedora-queue-diagnostics-tests)
+    gtest_discover_tests(fedora-gstreamer-queue-backpressure-tests)
     gtest_discover_tests(fedora-portal-restore-token-tests)
 endif()
 

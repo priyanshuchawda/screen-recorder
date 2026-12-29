@@ -168,6 +168,12 @@ remain open; only the partial-file safety portion of F1 is complete.
 buffer route, hardware encoder, effective FPS, queue/QoS counts, valid MP4 and
 independently decoded video. Compare enabled/disabled trace overhead.
 
+**Headless queue test (2026-12-30):** a C++23 GStreamer test pushes 40
+synthetic buffers through a two-buffer `leaky=downstream` queue with a delayed
+consumer. It observes the configured level ceiling, overrun events, drops, and
+delivery of the newest buffer; 20 repeated runs passed. This validates queue
+semantics only, not the recorder's muxed MP4 path or a live writer stall.
+
 **Probe implementation (2026-12-30):** a local, opt-in PipeWire DMA-BUF caps
 request and pre-encode fallback policy are implemented and unit tested. The
 test suite also parses the generated GStreamer caps filter. A local template
