@@ -207,6 +207,27 @@ offsets/strides when `GstVideoMeta` is attached, and PTS/duration. It never maps
 raw pixels. PipeWire SPA timeline-sync negotiation is not inspected by this
 GStreamer-pad trace.
 
+An additional **experimental** capture negotiation probe can request
+`video/x-raw(memory:DMABuf),format=DMA_DRM` from PipeWire on the no-camera
+hardware path. It is disabled by default and does not prove that DMA-BUF was
+negotiated or imported by VA-API. Pair it with the memory trace and inspect the
+source and VPP input observations:
+
+```bash
+SCREEN_RECORDER_EXPERIMENTAL_PIPEWIRE_DMABUF=1 \
+SCREEN_RECORDER_TRACE_MEMORY=1 ./build/fedora-screen-recorder
+```
+
+If pipeline parsing, startup, or capture/VPP fails before the first encoded
+frame, the app retries once with ordinary PipeWire caps and the same encoder.
+An encoder error does not trigger this retry. The diagnostics sidecar records
+`attempted`, `baseline-retry`, or `not-applicable`; `attempted` describes the
+request only. The retry restores ordinary caps negotiation; PipeWire may still
+choose DMA-BUF on its own. Treat the probe as successful only when the trace confirms
+`GstDmaBuf` memory at the source and the expected imported memory at the VA
+processing input. This interactive portal run is intentionally left for the
+later manual validation gate.
+
 For opt-in queue saturation observations, launch with:
 
 ```bash

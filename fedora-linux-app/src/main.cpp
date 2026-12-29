@@ -18,6 +18,7 @@
 #include "encoder_policy.h"
 #include "recording_clock.h"
 #include "pipeline_memory_trace.h"
+#include "pipewire_capture_policy.h"
 #include "portal_restore_token.h"
 
 #include <chrono>
@@ -519,6 +520,9 @@ private:
     bool restore_token_attempted_{};
     bool remember_capture_source_for_session_{};
     bool recovery_prompt_open_{};
+    bool pipewire_dmabuf_probe_enabled_{};
+    bool active_pipewire_dmabuf_probe_{};
+    bool pipewire_dmabuf_probe_fell_back_{};
     AppSettings settings_;
     RecordingProfile active_profile_{848, 480, 30, 4000, false, false, true};
     std::optional<EncoderChoice> active_encoder_;
@@ -1377,6 +1381,11 @@ private:
     }
 
     bool start_pipeline(std::size_t candidate_index = 0, bool reuse_output_path = false) {
+        if (!reuse_output_path) {
+            pipewire_dmabuf_probe_enabled_ =
+                g_strcmp0(g_getenv("SCREEN_RECORDER_EXPERIMENTAL_PIPEWIRE_DMABUF"), "1") == 0;
+            pipewire_dmabuf_probe_fell_back_ = false;
+        }
         GVariant* streams = xdp_session_get_streams(session_);
         if (!streams || g_variant_n_children(streams) == 0) {
             set_status("The portal did not provide a video stream.");
@@ -1386,7 +1395,7 @@ private:
         GVariant* properties = nullptr;
         g_variant_get_child(streams, 0, "(u@a{sv})", &node_id, &properties);
         g_variant_unref(properties);
-        remote_fd_ = xdp_session_open_pipewire_remote(session_);
+        if (remote_fd_ < 0) remote_fd_ = xdp_session_open_pipewire_remote(session_);
         if (remote_fd_ < 0) {
             set_status("Could not open the portal's PipeWire connection.");
             return false;
@@ -1406,6 +1415,8 @@ private:
         const bool with_system_audio = gtk_switch_get_active(audio_switch_);
         const bool with_microphone = gtk_switch_get_active(microphone_switch_);
         const bool with_camera = gtk_switch_get_active(camera_switch_);
+        active_pipewire_dmabuf_probe_ =
+            pipewire_dmabuf_probe_enabled_ && !with_camera && encoder.hardware;
         const bool with_live_camera_preview = with_camera && settings_.camera_preview && has_element("gtk4paintablesink");
         const auto camera_device = selected_camera_device();
         if (with_camera && (camera_device.empty() || !std::filesystem::exists(camera_device))) {
@@ -1413,10 +1424,15 @@ private:
             return false;
         }
         gchar* escaped_path = g_strescape(partial_path_.c_str(), nullptr);
+        const auto capture_memory_caps = sr::fedora::pipewire_dmabuf_caps_fragment(
+            active_pipewire_dmabuf_probe_);
         const auto source = std::format(
-            "pipewiresrc name=screen_capture_source fd={} path={} do-timestamp=true ! identity name=captured_counter signal-handoffs=true "
+            "pipewiresrc name=screen_capture_source fd={} path={} do-timestamp=true ! {}identity name=captured_counter signal-handoffs=true "
             "! queue name=raw_video_queue max-size-buffers=3 max-size-time=2000000000 leaky=downstream ",
-            remote_fd_, node_id);
+            remote_fd_, node_id, capture_memory_caps);
+        if (active_pipewire_dmabuf_probe_) {
+            g_message("experimental PipeWire DMA-BUF caps requested; verify negotiated caps and GstDmaBuf memories before treating the path as active");
+        }
         const auto encoder_element = named_encoder_element(encoder);
         std::string video;
         if (!with_camera && encoder.hardware) {
@@ -1484,6 +1500,13 @@ private:
         if (!pipeline_) {
             const auto detail = std::string{error ? error->message : "unknown error"};
             g_clear_error(&error);
+            if (active_pipewire_dmabuf_probe_) {
+                active_pipewire_dmabuf_probe_ = false;
+                pipewire_dmabuf_probe_enabled_ = false;
+                pipewire_dmabuf_probe_fell_back_ = true;
+                set_status("DMA-BUF pipeline setup failed; retrying normal PipeWire negotiation.");
+                return start_pipeline(candidate_index, true);
+            }
             if (candidate_index + 1 < candidates.size()) {
                 set_status(std::format("{} was unavailable; retrying {}…", encoder.name, candidates[candidate_index + 1].name));
                 return start_pipeline(candidate_index + 1, true);
@@ -1539,12 +1562,16 @@ private:
             const bool has_fallback = candidate_index + 1 < candidates.size();
             GstBus* failed_bus = gst_element_get_bus(pipeline_);
             GstMessage* failed_message = gst_bus_pop_filtered(failed_bus, GST_MESSAGE_ERROR);
+            std::string failed_source_name{"unknown"};
             if (failed_message) {
                 GError* failure = nullptr;
                 gchar* debug = nullptr;
                 gst_message_parse_error(failed_message, &failure, &debug);
-                g_warning("encoder startup failed encoder=%s error=%s debug=%s",
-                          failed_encoder.c_str(), failure ? failure->message : "unknown",
+                const auto* failed_source = GST_OBJECT_NAME(GST_MESSAGE_SRC(failed_message));
+                failed_source_name = failed_source ? failed_source : "unknown";
+                g_warning("recording pipeline startup failed encoder=%s source=%s error=%s debug=%s",
+                          failed_encoder.c_str(), failed_source ? failed_source : "unknown",
+                          failure ? failure->message : "unknown",
                           debug ? debug : "unavailable");
                 g_clear_error(&failure);
                 g_free(debug);
@@ -1554,6 +1581,17 @@ private:
                           failed_encoder.c_str());
             }
             gst_object_unref(failed_bus);
+            if (sr::fedora::should_retry_without_pipewire_dmabuf(
+                    active_pipewire_dmabuf_probe_,
+                    encoded_frames_.load(std::memory_order_relaxed),
+                    failed_source_name)) {
+                cleanup_pipeline(false);
+                active_pipewire_dmabuf_probe_ = false;
+                pipewire_dmabuf_probe_enabled_ = false;
+                pipewire_dmabuf_probe_fell_back_ = true;
+                set_status("DMA-BUF capture setup failed; retrying normal PipeWire memory negotiation.");
+                return start_pipeline(candidate_index, true);
+            }
             cleanup_pipeline(!has_fallback);
             if (has_fallback) {
                 set_status(std::format("{} could not start; retrying {}…", failed_encoder, candidates[candidate_index + 1].name));
@@ -1592,6 +1630,11 @@ private:
              << " bitrate_kbps=" << active_profile.bitrate_kbps << '\n'
              << "system_audio=" << (with_audio ? "on" : "off") << " camera_overlay=" << (with_camera ? "on" : "off") << '\n';
         file << "pipeline_memory_trace=" << (pipeline_memory_trace_enabled() ? "enabled" : "disabled") << '\n';
+        file << "pipewire_dmabuf_probe="
+             << sr::fedora::pipewire_dmabuf_probe_status(
+                    active_pipewire_dmabuf_probe_, pipewire_dmabuf_probe_fell_back_,
+                    pipewire_dmabuf_probe_enabled_)
+             << '\n';
         if (with_camera) file << "camera_device=" << selected_camera_device() << '\n';
     }
 
@@ -1689,6 +1732,30 @@ private:
                 const auto source_name = std::string{source ? source : "unknown"};
                 const auto fault = sr::fedora::classify_recording_fault(source_name);
                 const auto detail = std::string{error ? error->message : "unknown error"};
+                const bool retry_without_dmabuf = !self->stopping_ &&
+                    sr::fedora::should_retry_without_pipewire_dmabuf(
+                        self->active_pipewire_dmabuf_probe_,
+                        self->encoded_frames_.load(std::memory_order_relaxed),
+                        source_name);
+                if (retry_without_dmabuf) {
+                    self->write_fault_diagnostics(fault, source_name, detail);
+                    g_warning("experimental PipeWire DMA-BUF path failed before encoded output; retrying normal capture caps error=%s debug=%s",
+                              detail.c_str(), debug ? debug : "unavailable");
+                    g_clear_error(&error);
+                    g_free(debug);
+                    self->bus_watch_ = 0;
+                    self->recording_ = false;
+                    self->cleanup_pipeline(false);
+                    self->active_pipewire_dmabuf_probe_ = false;
+                    self->pipewire_dmabuf_probe_enabled_ = false;
+                    self->pipewire_dmabuf_probe_fell_back_ = true;
+                    self->set_status("DMA-BUF capture failed before encoding; retrying normal PipeWire memory negotiation.");
+                    if (!self->start_pipeline(self->active_candidate_index_, true)) {
+                        self->close_session();
+                        self->set_controls(false);
+                    }
+                    return G_SOURCE_REMOVE;
+                }
                 const auto retry_encoder = source_name == "video_encoder" && !self->stopping_ &&
                     sr::fedora::should_retry_encoder_startup(
                         self->encoded_frames_.load(std::memory_order_relaxed),
