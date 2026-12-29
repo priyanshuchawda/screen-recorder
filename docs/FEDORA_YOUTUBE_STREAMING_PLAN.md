@@ -35,8 +35,19 @@ VA processing, GNOME credential storage, and Fedora UI integration native.
   existing unit tests pass with both compilers. It is wired into the Fedora
   test build as an optional target; no runtime dependency has been added to
   the recorder. This establishes source/test portability, not RTMPS operation.
-  The installed GStreamer RTMPS path avoids this build dependency but still
-  needs reconnection and branch-isolation tests.
+- The installed GStreamer RTMPS path avoids an FFmpeg build dependency but
+  still needs reconnection and branch-isolation tests.
+- A Fedora GStreamer packet adapter now translates fixed `h264parse` AVC and
+  `aacparse` raw caps plus `codec_data` into the Windows `EncodedTrackFormat`
+  and copies encoded access units into `EncodedPacket`. It maps buffer PTS/DTS
+  through each `GstSample` TIME segment before converting nanoseconds to the
+  shared 100-ns clock. This matters on the installed VA encoder: a synthetic
+  run emitted its first H.264 PTS/DTS at 3,600,000,000,000,000 ns with a
+  matching segment start, so the packet must begin at running time zero.
+  Eight adapter tests cover video/audio caps, packet metadata, timestamp
+  offset, keyframe flags, malformed framing and missing timestamps; a short
+  synthetic VA H.264 plus FFmpeg AAC probe passed through the adapter. The
+  adapter is not yet connected to the recorder or network sink.
 
 ## Target data flow
 
@@ -97,8 +108,11 @@ URL/key must never appear in logs, diagnostics, shell history, or crash text.
    9.0.3 with GCC and Clang. Do not change the Windows implementation merely
    to make the first Fedora port fit. Sink selection and RTMPS validation
    remain open.
-2. In parallel, validate GStreamer `h264parse` AVCC output, AAC raw access
-   units, codec configuration, PTS/DTS/duration and keyframe metadata.
+2. **First adapter pass complete:** GStreamer AVC and AAC raw caps, codec
+   configuration, access-unit payload, PTS/DTS/duration and keyframe metadata
+   are converted to the shared packet contract; synthetic installed-encoder
+   samples passed. Next validate both tracks from the app's actual recording
+   graph, including pause/resume and A/V running-time alignment.
 3. Compare two options with identical H.264/AAC input:
    - independent GStreamer `flvmux ! rtmp2sink` branch;
    - GStreamer appsink packet adapter feeding the existing bounded FFmpeg sink.
