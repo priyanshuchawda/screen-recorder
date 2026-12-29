@@ -126,7 +126,7 @@ Available encoders are tried in a hardware-first order (VA low-power, Quick Sync
 - The app checks free storage every 10 seconds and safely stops below 500 MB.
 - Recording options and the selected output folder persist in `~/.config/fedora-screen-recorder/settings.ini`.
 - The GTK title bar is draggable and includes explicit minimize, maximize/restore, and close controls.
-- Existing `.partial.mp4` files are detected at startup. The current Fedora recovery action renames them without validating MP4 structure; the result may still be unplayable. This is a known safety gap tracked in the [Fedora/Windows parity roadmap](../docs/FEDORA_WINDOWS_PARITY_ROADMAP.md). Windows keeps interrupted files unverified and does not promote them by rename alone.
+- Existing `.partial.mp4` files are detected at startup and kept unchanged by default. Review offers a second explicit confirmation before deleting selected partial files and their diagnostics. Fedora never promotes an unfinished MP4 by renaming it; the file may still be unplayable until media validation/repair is implemented.
 - PipeWire, camera, audio, encoder, and output failures are classified in the UI and recorded as a `FAULT` block in diagnostics. The app never reopens a portal or device automatically; the user explicitly selects **Record** to retry.
 - The default destination is `~/Videos/Screen Recordings`.
 

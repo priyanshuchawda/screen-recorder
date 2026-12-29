@@ -517,6 +517,7 @@ private:
     bool camera_preview_from_recording_{};
     bool restore_token_attempted_{};
     bool remember_capture_source_for_session_{};
+    bool recovery_prompt_open_{};
     AppSettings settings_;
     RecordingProfile active_profile_{848, 480, 30, 4000, false, false, true};
     std::optional<EncoderChoice> active_encoder_;
@@ -664,9 +665,9 @@ private:
         gtk_widget_add_css_class(GTK_WIDGET(status_label_), "dim-label");
         append(GTK_BOX(content), GTK_WIDGET(status_label_));
 
-        recovery_button_ = GTK_BUTTON(gtk_button_new_with_label("Recover unfinished recordings"));
+        recovery_button_ = GTK_BUTTON(gtk_button_new_with_label("Review unfinished recordings"));
         gtk_widget_set_halign(GTK_WIDGET(recovery_button_), GTK_ALIGN_START);
-        g_signal_connect(recovery_button_, "clicked", G_CALLBACK(on_recover_orphans), this);
+        g_signal_connect(recovery_button_, "clicked", G_CALLBACK(on_review_orphans), this);
         append(GTK_BOX(content), GTK_WIDGET(recovery_button_));
 
         auto* controls = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
@@ -830,28 +831,109 @@ private:
         std::error_code error;
         orphaned_recordings_.clear();
         for (const auto& entry : std::filesystem::directory_iterator(output_directory(), error)) {
-            if (entry.is_regular_file() && entry.path().filename().string().ends_with(".partial.mp4")) {
+            if (sr::fedora::inspect_orphan_partial(entry.path()) ==
+                sr::fedora::OrphanInspection::UnfinishedFile) {
                 orphaned_recordings_.push_back(entry.path());
             }
         }
         gtk_widget_set_visible(GTK_WIDGET(recovery_button_), !orphaned_recordings_.empty());
         if (!orphaned_recordings_.empty()) {
             const auto count = orphaned_recordings_.size();
-            set_status(std::format("Found {} unfinished recording{}; choose Recover to rename safely.", count, count == 1 ? "" : "s"));
+            set_status(std::format(
+                "Found {} unfinished recording{}; an interrupted MP4 may be unplayable. Review before deleting.",
+                count, count == 1 ? "" : "s"));
         }
     }
 
-    static void on_recover_orphans(GtkButton*, gpointer data) {
-        auto* self = static_cast<RecorderWindow*>(data);
-        unsigned recovered = 0;
-        unsigned skipped = 0;
-        for (const auto& partial : self->orphaned_recordings_) {
-            if (sr::fedora::recover_partial_recording(partial) == sr::fedora::RecoveryResult::Recovered) ++recovered;
-            else ++skipped;
+    static void present_recovery_alert(RecorderWindow* self, const char* heading,
+                                       const std::string& body, bool confirm_delete) {
+        auto* dialog = ADW_ALERT_DIALOG(adw_alert_dialog_new(heading, body.c_str()));
+        if (confirm_delete) {
+            adw_alert_dialog_add_responses(dialog,
+                "cancel", "Keep files", "delete", "Delete files", nullptr);
+            adw_alert_dialog_set_response_appearance(dialog, "delete", ADW_RESPONSE_DESTRUCTIVE);
+            adw_alert_dialog_set_default_response(dialog, "cancel");
+            adw_alert_dialog_set_close_response(dialog, "cancel");
+        } else {
+            adw_alert_dialog_add_responses(dialog,
+                "keep", "Keep files", "delete", "Delete…", nullptr);
+            adw_alert_dialog_set_response_appearance(dialog, "delete", ADW_RESPONSE_DESTRUCTIVE);
+            adw_alert_dialog_set_default_response(dialog, "keep");
+            adw_alert_dialog_set_close_response(dialog, "keep");
         }
+
+        if (auto* application = gtk_window_get_application(self->window_)) {
+            g_application_hold(G_APPLICATION(application));
+        }
+        adw_alert_dialog_choose(dialog, GTK_WIDGET(self->window_), nullptr,
+            confirm_delete ? on_delete_confirmation_response : on_orphan_review_response, self);
+        g_object_unref(dialog);
+    }
+
+    static void on_review_orphans(GtkButton*, gpointer data) {
+        auto* self = static_cast<RecorderWindow*>(data);
+        if (self->recovery_prompt_open_ || self->orphaned_recordings_.empty()) return;
+        self->recovery_prompt_open_ = true;
+        const auto count = self->orphaned_recordings_.size();
+        self->present_recovery_alert(
+            self, "Unfinished recordings",
+            std::format(
+                "{} interrupted recording{} will be kept unchanged unless you confirm deletion. "
+                "Renaming a partial MP4 does not repair missing file metadata, so it may not play.",
+                count, count == 1 ? "" : "s"), false);
+    }
+
+    static void on_orphan_review_response(GObject* source, GAsyncResult* result, gpointer data) {
+        auto* self = static_cast<RecorderWindow*>(data);
+        const char* response = adw_alert_dialog_choose_finish(
+            ADW_ALERT_DIALOG(source), result);
+        if (g_strcmp0(response, "delete") == 0 && !self->orphaned_recordings_.empty()) {
+            const auto count = self->orphaned_recordings_.size();
+            self->present_recovery_alert(
+                self, "Delete unfinished recordings?",
+                std::format(
+                    "Delete {} unfinished recording{} and the associated diagnostics files? "
+                    "This cannot be undone. Finalized MP4 recordings will not be touched.",
+                    count, count == 1 ? "" : "s"), true);
+        } else {
+            self->recovery_prompt_open_ = false;
+            self->set_status(std::format("Kept {} unfinished recording{} unchanged.",
+                self->orphaned_recordings_.size(),
+                self->orphaned_recordings_.size() == 1 ? "" : "s"));
+        }
+        if (auto* application = gtk_window_get_application(self->window_)) {
+            g_application_release(G_APPLICATION(application));
+        }
+    }
+
+    static void on_delete_confirmation_response(GObject* source, GAsyncResult* result, gpointer data) {
+        auto* self = static_cast<RecorderWindow*>(data);
+        const char* response = adw_alert_dialog_choose_finish(
+            ADW_ALERT_DIALOG(source), result);
+        unsigned deleted = 0;
+        unsigned kept = 0;
+        if (g_strcmp0(response, "delete") == 0) {
+            for (const auto& partial : self->orphaned_recordings_) {
+                if (sr::fedora::delete_orphan_partial(partial, true) ==
+                    sr::fedora::DeleteOrphanResult::Deleted) {
+                    ++deleted;
+                } else {
+                    ++kept;
+                }
+            }
+        } else {
+            kept = static_cast<unsigned>(self->orphaned_recordings_.size());
+        }
+        self->recovery_prompt_open_ = false;
         self->report_orphaned_recordings();
-        self->set_status(std::format("Recovered {} unfinished recording{}; {} skipped to avoid data loss.",
-            recovered, recovered == 1 ? "" : "s", skipped));
+        if (deleted > 0 || kept > 0) {
+            self->set_status(std::format(
+                "Deleted {} confirmed unfinished recording{}; {} kept or skipped. No partial was renamed.",
+                deleted, deleted == 1 ? "" : "s", kept));
+        }
+        if (auto* application = gtk_window_get_application(self->window_)) {
+            g_application_release(G_APPLICATION(application));
+        }
     }
 
     void set_controls(bool is_recording) {
@@ -870,7 +952,8 @@ private:
         gtk_widget_set_sensitive(GTK_WIDGET(camera_preview_switch_), !is_recording && !camera_devices_.empty());
         gtk_widget_set_sensitive(GTK_WIDGET(preview_camera_button_), !is_recording && !camera_devices_.empty());
         gtk_widget_set_sensitive(GTK_WIDGET(choose_folder_button_), !is_recording);
-        gtk_widget_set_sensitive(GTK_WIDGET(recovery_button_), !is_recording && !orphaned_recordings_.empty());
+        gtk_widget_set_sensitive(GTK_WIDGET(recovery_button_),
+            !is_recording && !recovery_prompt_open_ && !orphaned_recordings_.empty());
         gtk_widget_set_sensitive(GTK_WIDGET(fps_dropdown_), !is_recording);
         if (!is_recording) open_configured_camera_preview();
     }

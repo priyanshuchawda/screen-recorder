@@ -15,22 +15,57 @@ protected:
     void TearDown() override { std::filesystem::remove_all(root); }
 };
 
-TEST_F(RecoveryActionsTest, RenamesPartialAndDiagnosticsTogether) {
+TEST_F(RecoveryActionsTest, IdentifiesPartialWithoutChangingIt) {
     const auto partial = root / "capture.partial.mp4";
     std::ofstream(partial) << "partial";
     std::ofstream(partial.string() + ".diagnostics.txt") << "diagnostics";
 
-    EXPECT_EQ(sr::fedora::recover_partial_recording(partial), sr::fedora::RecoveryResult::Recovered);
-    EXPECT_TRUE(std::filesystem::exists(root / "capture.mp4"));
-    EXPECT_TRUE(std::filesystem::exists(root / "capture.mp4.diagnostics.txt"));
+    EXPECT_EQ(sr::fedora::inspect_orphan_partial(partial), sr::fedora::OrphanInspection::UnfinishedFile);
+    EXPECT_TRUE(std::filesystem::exists(partial));
+    EXPECT_TRUE(std::filesystem::exists(partial.string() + ".diagnostics.txt"));
+    EXPECT_FALSE(std::filesystem::exists(root / "capture.mp4"));
 }
 
-TEST_F(RecoveryActionsTest, RefusesToOverwriteCompletedRecording) {
+TEST_F(RecoveryActionsTest, DeletionRequiresExplicitConfirmation) {
     const auto partial = root / "capture.partial.mp4";
-    std::ofstream partial_file{partial};
-    std::ofstream completed_file{root / "capture.mp4"};
-    EXPECT_EQ(sr::fedora::recover_partial_recording(partial), sr::fedora::RecoveryResult::Collision);
+    std::ofstream(partial) << "partial";
+    std::ofstream(partial.string() + ".diagnostics.txt") << "diagnostics";
+
+    EXPECT_EQ(sr::fedora::delete_orphan_partial(partial),
+              sr::fedora::DeleteOrphanResult::ConfirmationRequired);
     EXPECT_TRUE(std::filesystem::exists(partial));
+    EXPECT_TRUE(std::filesystem::exists(partial.string() + ".diagnostics.txt"));
+}
+
+TEST_F(RecoveryActionsTest, ConfirmedDeletionRemovesOnlyThePartialAndSidecar) {
+    const auto partial = root / "capture.partial.mp4";
+    const auto completed = root / "capture.mp4";
+    std::ofstream(partial) << "partial";
+    std::ofstream(partial.string() + ".diagnostics.txt") << "diagnostics";
+    std::ofstream(completed) << "completed";
+
+    EXPECT_EQ(sr::fedora::delete_orphan_partial(partial, true),
+              sr::fedora::DeleteOrphanResult::Deleted);
+    EXPECT_FALSE(std::filesystem::exists(partial));
+    EXPECT_FALSE(std::filesystem::exists(partial.string() + ".diagnostics.txt"));
+    EXPECT_TRUE(std::filesystem::exists(completed));
+}
+
+TEST_F(RecoveryActionsTest, RejectsSymlinkAndNonPartialPaths) {
+    const auto target = root / "capture.mp4";
+    const auto link = root / "capture.partial.mp4";
+    std::ofstream(target) << "completed";
+    std::filesystem::create_symlink(target, link);
+
+    EXPECT_EQ(sr::fedora::inspect_orphan_partial(link), sr::fedora::OrphanInspection::Invalid);
+    EXPECT_EQ(sr::fedora::delete_orphan_partial(link, true), sr::fedora::DeleteOrphanResult::Invalid);
+    EXPECT_TRUE(std::filesystem::exists(target));
+    EXPECT_EQ(sr::fedora::inspect_orphan_partial(target), sr::fedora::OrphanInspection::Invalid);
+}
+
+TEST_F(RecoveryActionsTest, ReportsMissingPartial) {
+    EXPECT_EQ(sr::fedora::inspect_orphan_partial(root / "missing.partial.mp4"),
+              sr::fedora::OrphanInspection::Missing);
 }
 
 }  // namespace
