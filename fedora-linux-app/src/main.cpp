@@ -22,6 +22,7 @@
 #include "pipeline_memory_trace.h"
 #include "pipewire_capture_policy.h"
 #include "pipeline_queue_trace.h"
+#include "encoded_queue_policy.h"
 #include "portal_restore_token.h"
 #include "disk_space_policy.h"
 
@@ -1364,9 +1365,9 @@ private:
             video = std::format(
                 "{}! videorate name=video_rate drop-only=true ! video/x-raw,framerate={}/1 "
                 "! vapostproc name=video_vpp ! video/x-raw(memory:VAMemory),format=NV12,width={},height={},framerate={}/1 "
-                "! {} ! identity name=encoded_counter signal-handoffs=true ! h264parse config-interval=-1 ! queue name=encoded_video_queue max-size-buffers=3 leaky=downstream ! mux. ",
+                "! {} ! identity name=encoded_counter signal-handoffs=true ! h264parse config-interval=-1 ! {} ! mux. ",
                 source, active_profile.fps, active_profile.width, active_profile.height,
-                active_profile.fps, encoder_element);
+                active_profile.fps, encoder_element, sr::fedora::kEncodedVideoQueueFragment);
         } else if (with_camera && active_va_camera_compositor_) {
             const int camera_width = active_profile.high_quality ? 1280 : active_profile.battery_saver ? 160 : 320;
             const int camera_height = active_profile.high_quality ? 720 : active_profile.battery_saver ? 90 : 180;
@@ -1386,8 +1387,8 @@ private:
             const auto encoded_output = std::format(
                 "! {} ! identity name=encoded_counter signal-handoffs=true "
                 "! h264parse config-interval=-1 "
-                "! queue name=encoded_video_queue max-size-buffers=3 leaky=downstream ! mux.",
-                encoder_element);
+                "! {} ! mux.", encoder_element,
+                sr::fedora::kEncodedVideoQueueFragment);
             video = sr::fedora::build_va_camera_composition_graph({
                 source, camera_source, preview_branch, encoded_output,
                 active_profile.width, active_profile.height, active_profile.fps,
@@ -1407,20 +1408,22 @@ private:
             video = std::format(
                 "{}! videoconvert ! videoscale ! videorate name=video_rate ! video/x-raw,format=I420,width={},height={},framerate={}/1 "
                 "! queue name=camera_record_queue max-size-buffers=3 leaky=downstream ! compositor name=mix sink_1::xpos=24 sink_1::ypos=24 "
-                "! videoconvert ! {} ! identity name=encoded_counter signal-handoffs=true ! h264parse config-interval=-1 ! queue name=encoded_video_queue ! mux. "
+                "! videoconvert ! {} ! identity name=encoded_counter signal-handoffs=true ! h264parse config-interval=-1 ! {} ! mux. "
                 "v4l2src device=\"{}\" do-timestamp=true ! queue name=camera_source_queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream "
                 "! videoconvert ! tee name=camera_tee "
                 "camera_tee. ! queue name=camera_record_input_queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream "
                 "! videoscale ! videorate name=camera_record_rate ! video/x-raw,format=I420,width={},height={},framerate={}/1 "
                 "! mix. {}",
                 source, active_profile.width, active_profile.height, active_profile.fps, encoder_element,
+                sr::fedora::kEncodedVideoQueueFragment,
                 camera_device, camera_width, camera_height, camera_fps, preview_branch);
         } else {
             // Software fallback retains the same bounded, scaled pipeline.
             video = std::format(
                 "{}! videoconvert ! videoscale ! videorate name=video_rate ! video/x-raw,format=I420,width={},height={},framerate={}/1 "
-                "! {} ! identity name=encoded_counter signal-handoffs=true ! h264parse config-interval=-1 ! queue name=encoded_video_queue max-size-buffers=3 leaky=downstream ! mux. ",
-                source, active_profile.width, active_profile.height, active_profile.fps, encoder_element);
+                "! {} ! identity name=encoded_counter signal-handoffs=true ! h264parse config-interval=-1 ! {} ! mux. ",
+                source, active_profile.width, active_profile.height, active_profile.fps,
+                encoder_element, sr::fedora::kEncodedVideoQueueFragment);
         }
         std::string audio;
         if (with_system_audio || with_microphone) {

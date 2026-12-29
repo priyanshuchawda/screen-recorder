@@ -164,10 +164,11 @@ stop/finalization timing still needs manual validation.
 4. If the source delivers SHM/system memory, measure conversion/copy costs and
    test explicit GstVA import only where supported. Do not infer zero-copy from
    VAMemory pad templates or a hardware encoder name.
-5. Keep bounded queues and preserve frame freshness. Change queue sizes or
-   leaky behavior only after a controlled slow-encoder/writer test and output
-   decode/timestamp checks. Record each active queue's configured buffer,
-   byte, and time limits with the session so its effective bound is visible.
+5. Keep bounded queues and preserve frame freshness. The H.264 queue blocks to
+   retain compressed buffers; upstream raw queues remain leaky. Confirm this
+   with delayed mux-input, decode, timestamps and sidecar queue state before
+   measuring actual filesystem stalls. Record every queue's buffer, byte and
+   time limits so the effective bound is visible.
 6. Compare VA scaling methods using `scripts/fedora-vapostproc-benchmark.py`;
    keep wall time, CPU time, VideoEnhance, Render/3D and output quality
    separate. Do not select the fast method from throughput alone.
@@ -202,6 +203,17 @@ helper used by the application. Its delayed sink causes real GStreamer queue
 overruns; the test verifies that the persisted snapshot reports those overruns
 and retains the configured two-buffer limit while the newest frame is still
 delivered.
+
+**Encoded queue policy (2026-12-30):** the H.264 output queue is bounded to
+three encoded buffers with blocking backpressure and no byte/time limit. It no
+longer drops compressed H.264 buffers. The upstream raw-frame queue retains
+its leaky freshness policy, so slow downstream work drops old raw frames
+before encoding. A synthetic OpenH264 test delays MP4 mux input by 50 ms per
+frame, observes both raw and encoded queue overruns, verifies all frames that
+reach the encoded queue emerge from it, and fully decodes every encoded frame
+from the finalized MP4. Some of the 60 source frames are dropped before
+encoding to preserve freshness. This checks queue and mux/decode behavior; the
+actual filesystem slow-write and portal recording tests remain open.
 
 **Synthetic Intel VA gate (2026-12-30):** `verify-intel-va.sh` now explicitly
 requests CBR and verifies all 60 frames in an 848×480/30 H.264 clip. The local

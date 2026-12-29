@@ -1,13 +1,17 @@
 #include "pipeline_queue_trace.h"
+#include "encoded_queue_policy.h"
 
 #include <gst/app/gstappsrc.h>
 #include <gst/gst.h>
 #include <gtest/gtest.h>
+#include <glib/gstdio.h>
 
 #include <atomic>
 #include <cstdint>
+#include <format>
 #include <memory>
 #include <string>
+#include <unistd.h>
 
 namespace {
 
@@ -30,6 +34,17 @@ void record_handoff(GstElement*, GstBuffer* buffer, GstPad*, gpointer data) {
     auto* state = static_cast<QueueTestState*>(data);
     state->delivered_buffers.fetch_add(1, std::memory_order_relaxed);
     state->last_delivered_offset.store(GST_BUFFER_OFFSET(buffer), std::memory_order_relaxed);
+}
+
+void count_buffer_handoff(GstElement*, GstBuffer*, GstPad*, gpointer data) {
+    static_cast<std::atomic_uint64_t*>(data)->fetch_add(1, std::memory_order_relaxed);
+}
+
+GstPadProbeReturn count_buffer_probe(GstPad*, GstPadProbeInfo* info, gpointer data) {
+    if ((GST_PAD_PROBE_INFO_TYPE(info) & GST_PAD_PROBE_TYPE_BUFFER) != 0) {
+        static_cast<std::atomic_uint64_t*>(data)->fetch_add(1, std::memory_order_relaxed);
+    }
+    return GST_PAD_PROBE_OK;
 }
 
 struct GstObjectUnref {
@@ -121,4 +136,144 @@ TEST(GStreamerQueueBackpressure, LeakyQueueStaysBoundedAndKeepsNewestBuffers) {
     EXPECT_GT(state.delivered_buffers.load(std::memory_order_relaxed), 0U);
     EXPECT_LT(state.delivered_buffers.load(std::memory_order_relaxed), input_buffers);
     EXPECT_EQ(state.last_delivered_offset.load(std::memory_order_relaxed), input_buffers - 1);
+}
+
+TEST(GStreamerQueueBackpressure, SlowMp4MuxInputPreservesEveryEncodedAccessUnit) {
+    gst_init(nullptr, nullptr);
+    const auto has_factory = [](const char* name) {
+        GstElementFactory* factory = gst_element_factory_find(name);
+        if (!factory) return false;
+        gst_object_unref(factory);
+        return true;
+    };
+    if (!has_factory("openh264enc") || !has_factory("openh264dec") ||
+        !has_factory("mp4mux")) {
+        GTEST_SKIP() << "OpenH264 and MP4 GStreamer plugins are required";
+    }
+
+    char path_template[] = "/tmp/fedora-recorder-slow-writer-XXXXXX";
+    const int output_fd = g_mkstemp(path_template);
+    ASSERT_GE(output_fd, 0);
+    close(output_fd);
+    const std::string output_path{path_template};
+    const auto description = std::format(
+        "videotestsrc is-live=true num-buffers=60 pattern=ball ! "
+        "video/x-raw,format=I420,width=320,height=240,framerate=30/1 ! "
+        "queue name=raw_video_queue max-size-buffers=3 max-size-bytes=0 "
+        "max-size-time=0 leaky=downstream ! "
+        "openh264enc bitrate=500000 gop-size=60 ! h264parse config-interval=-1 ! "
+        "{} ! "
+        "identity name=slow_writer sleep-time=50000 ! "
+        "mp4mux faststart=true ! filesink location=\"{}\" sync=false",
+        sr::fedora::kEncodedVideoQueueFragment, output_path);
+
+    GError* error = nullptr;
+    GstElement* parsed = gst_parse_launch(description.c_str(), &error);
+    if (error) {
+        const std::string detail{error->message};
+        g_clear_error(&error);
+        if (parsed) gst_object_unref(parsed);
+        g_remove(output_path.c_str());
+        FAIL() << detail;
+    }
+    ASSERT_NE(parsed, nullptr);
+    std::unique_ptr<GstElement, GstObjectUnref> pipeline(parsed);
+    GstElement* writer_queue = gst_bin_get_by_name(GST_BIN(pipeline.get()),
+                                                    "encoded_video_queue");
+    GstElement* raw_queue = gst_bin_get_by_name(GST_BIN(pipeline.get()), "raw_video_queue");
+    ASSERT_NE(writer_queue, nullptr);
+    ASSERT_NE(raw_queue, nullptr);
+    std::unique_ptr<GstElement, GstObjectUnref> writer_queue_ref(writer_queue);
+    std::unique_ptr<GstElement, GstObjectUnref> raw_queue_ref(raw_queue);
+
+    std::atomic_uint64_t encoded_input_buffers{};
+    std::atomic_uint64_t encoded_output_buffers{};
+    GstPad* queue_sink_pad = gst_element_get_static_pad(writer_queue, "sink");
+    GstPad* queue_src_pad = gst_element_get_static_pad(writer_queue, "src");
+    ASSERT_NE(queue_sink_pad, nullptr);
+    ASSERT_NE(queue_src_pad, nullptr);
+    gst_pad_add_probe(queue_sink_pad, GST_PAD_PROBE_TYPE_BUFFER,
+                      count_buffer_probe, &encoded_input_buffers, nullptr);
+    gst_pad_add_probe(queue_src_pad, GST_PAD_PROBE_TYPE_BUFFER,
+                      count_buffer_probe, &encoded_output_buffers, nullptr);
+    gst_object_unref(queue_sink_pad);
+    gst_object_unref(queue_src_pad);
+    sr::fedora::attach_pipeline_queue_trace(writer_queue, "slow-mp4-writer");
+    sr::fedora::attach_pipeline_queue_trace(raw_queue, "slow-mp4-raw-capture");
+
+    ASSERT_NE(gst_element_set_state(pipeline.get(), GST_STATE_PLAYING),
+              GST_STATE_CHANGE_FAILURE);
+    GstBus* bus = gst_element_get_bus(pipeline.get());
+    GstMessage* message = gst_bus_timed_pop_filtered(
+        bus, 15 * GST_SECOND,
+        static_cast<GstMessageType>(GST_MESSAGE_EOS | GST_MESSAGE_ERROR));
+    gst_object_unref(bus);
+    ASSERT_NE(message, nullptr) << "slow-writer MP4 pipeline did not finish";
+    if (GST_MESSAGE_TYPE(message) == GST_MESSAGE_ERROR) {
+        GError* pipeline_error = nullptr;
+        gchar* debug = nullptr;
+        gst_message_parse_error(message, &pipeline_error, &debug);
+        const std::string detail = pipeline_error ? pipeline_error->message : "unknown GStreamer error";
+        g_clear_error(&pipeline_error);
+        g_free(debug);
+        gst_message_unref(message);
+        FAIL() << detail;
+    }
+    gst_message_unref(message);
+    const auto queue_snapshot = sr::fedora::pipeline_queue_snapshot(writer_queue, true);
+    const auto raw_queue_snapshot = sr::fedora::pipeline_queue_snapshot(raw_queue, true);
+    const auto encoded_input_count = encoded_input_buffers.load(std::memory_order_relaxed);
+    const auto encoded_output_count = encoded_output_buffers.load(std::memory_order_relaxed);
+    gst_element_set_state(pipeline.get(), GST_STATE_NULL);
+    pipeline.reset();
+
+    ASSERT_TRUE(queue_snapshot.overrun_events.has_value());
+    ASSERT_TRUE(raw_queue_snapshot.overrun_events.has_value());
+    EXPECT_GT(*queue_snapshot.overrun_events, 0U);
+    EXPECT_GT(*raw_queue_snapshot.overrun_events, 0U);
+    EXPECT_EQ(queue_snapshot.limits.max_buffers, 3U);
+    EXPECT_EQ(queue_snapshot.limits.max_bytes, 0U);
+    EXPECT_EQ(queue_snapshot.limits.max_time_ns, 0U);
+    EXPECT_GT(encoded_input_count, 0U);
+    EXPECT_LT(encoded_input_count, 60U)
+        << "raw-frame queue should shed stale frames while the writer is slow";
+    EXPECT_EQ(encoded_output_count, encoded_input_count)
+        << "the blocking encoded queue must not discard H.264 access units";
+
+    const auto decode_description = std::format(
+        "filesrc location=\"{}\" ! qtdemux name=demux "
+        "demux.video_0 ! h264parse ! openh264dec ! "
+        "fakesink name=decoded sync=false signal-handoffs=true", output_path);
+    parsed = gst_parse_launch(decode_description.c_str(), &error);
+    if (error) {
+        const std::string detail{error->message};
+        g_clear_error(&error);
+        if (parsed) gst_object_unref(parsed);
+        g_remove(output_path.c_str());
+        FAIL() << detail;
+    }
+    ASSERT_NE(parsed, nullptr);
+    std::unique_ptr<GstElement, GstObjectUnref> decoder(parsed);
+    GstElement* decoded_sink = gst_bin_get_by_name(GST_BIN(decoder.get()), "decoded");
+    ASSERT_NE(decoded_sink, nullptr);
+    std::unique_ptr<GstElement, GstObjectUnref> decoded_sink_ref(decoded_sink);
+    std::atomic_uint64_t decoded_frames{};
+    g_signal_connect(decoded_sink, "handoff", G_CALLBACK(count_buffer_handoff),
+                     &decoded_frames);
+    ASSERT_NE(gst_element_set_state(decoder.get(), GST_STATE_PLAYING),
+              GST_STATE_CHANGE_FAILURE);
+    bus = gst_element_get_bus(decoder.get());
+    message = gst_bus_timed_pop_filtered(
+        bus, 10 * GST_SECOND,
+        static_cast<GstMessageType>(GST_MESSAGE_EOS | GST_MESSAGE_ERROR));
+    gst_object_unref(bus);
+    ASSERT_NE(message, nullptr) << "slow-writer MP4 output did not decode";
+    const bool decode_succeeded = GST_MESSAGE_TYPE(message) == GST_MESSAGE_EOS;
+    gst_message_unref(message);
+    gst_element_set_state(decoder.get(), GST_STATE_NULL);
+    EXPECT_TRUE(decode_succeeded);
+    EXPECT_EQ(decoded_frames.load(std::memory_order_relaxed), encoded_output_count);
+    EXPECT_LT(decoded_frames.load(std::memory_order_relaxed), 60U)
+        << "the raw-frame queue should drop stale input under the forced writer delay";
+    g_remove(output_path.c_str());
 }
