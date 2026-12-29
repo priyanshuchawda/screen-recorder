@@ -11,7 +11,10 @@ Move the Windows target to stable C++23 with a pinned, supported MSVC toolset. K
 
 This work makes no claim of improved recording speed, battery life or GPU utilization. The C++23 mode, compiler and test framework are build-quality changes; the only application behavior change reports an output-directory error and retains the previously active directory.
 
-The separate Fedora implementation remains C++20 and is outside this Windows migration.
+This document records the Windows-only migration completed on 2026-12-06. The
+separate Fedora implementation was C++20 at that time; it has since moved to
+C++23 in its own platform-specific work. Current parity and validation status
+is tracked in `FEDORA_WINDOWS_PARITY_ROADMAP.md`.
 
 ## Repository audit summary
 
@@ -72,7 +75,7 @@ GitHub announced that Visual Studio 2027 images are available and Visual Studio 
 | `src/app/main.cpp` | Report startup/settings folder errors and retain the active folder instead of silently ignoring a failed selection. |
 | `tests/unit/test_storage_manager.cpp` | Add a failure-path test verifying preserved filesystem error and unchanged active folder; assert success in existing storage tests. |
 | `tests/unit/test_fault_tolerance.cpp` | Assert test directory setup succeeded before evaluating orphan results. |
-| `README.md`, `BUILD_NOTES.md`, website development page | Document separate Windows C++23 and Fedora C++20 status, supported toolchain, presets, output paths and the executable's Visual C++ runtime prerequisite. |
+| `README.md`, `BUILD_NOTES.md`, website development page | At the time of this Windows migration, document separate Windows C++23 and Fedora C++20 status, supported toolchain, presets, output paths and the executable's Visual C++ runtime prerequisite. Fedora later moved to C++23 in its independent update. |
 | `docs/CPP23_WINDOWS_TOOLCHAIN_MODERNIZATION.md` | Record scope, research, decisions, results and remaining limits. |
 
 The new storage test was run first against the old boolean interface and failed to compile when it tried to inspect `.error()`. After converting the API and call sites to `std::expected`, that test passed. This verifies the test was exercising the new error contract rather than only duplicating a success case.

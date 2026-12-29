@@ -1,16 +1,16 @@
 {
-  "updatedAt": "2026-12-05T18:49:58.821Z",
+  "updatedAt": "2026-12-29T19:57:39.846Z",
   "windows": {
-    "version": "0.3.17",
-    "tag": "v0.3.17",
-    "title": "Screen Recorder v0.3.17",
-    "name": "ScreenRecorder-0.3.17-windows-x64.zip",
-    "url": "https://github.com/priyanshuchawda/screen-recorder/releases/download/v0.3.17/ScreenRecorder-0.3.17-windows-x64.zip",
-    "sizeBytes": 135000,
-    "sha256": "c45b707f2f5a3183cce01f7f2598ddd3a2c3f71787b6f4ab5e12dbd9325c8a46",
-    "publishedAt": "2026-11-25T14:35:05Z",
-    "releaseUrl": "https://github.com/priyanshuchawda/screen-recorder/releases/tag/v0.3.17",
-    "body": "## Highlights\n\n- Improve audio/video timestamp alignment after slow mux writes so queued audio can catch up without starving video submission.\n- Increase the bounded audio packet reserve to absorb brief writer stalls.\n- Stop a recording and save the remaining output when audio packets are lost; add audio/video timestamps to diagnostics.\n\n## Validation\n\n- Windows x64 Release build completed with CMake and Visual Studio 18.\n- All 164 CTest checks passed locally.\n- CPack ZIP verified to contain `ScreenRecorder.exe`, `README.md`, and `LICENSE`; its executable matches the tested Release build.\n- Hardware compatibility and performance vary by system; no new benchmark claims are made in this release.\r\n"
+    "version": "0.3.18",
+    "tag": "v0.3.18",
+    "title": "Screen Recorder v0.3.18",
+    "name": "ScreenRecorder-0.3.18-windows-x64.zip",
+    "url": "https://github.com/priyanshuchawda/screen-recorder/releases/download/v0.3.18/ScreenRecorder-0.3.18-windows-x64.zip",
+    "sizeBytes": 393889,
+    "sha256": "ba35a5c7c380d0eaf4c1a96e18cb7b6b2a7ae52fd25b0ad9dfc106f28649d2d1",
+    "publishedAt": "2026-12-19T13:40:13Z",
+    "releaseUrl": "https://github.com/priyanshuchawda/screen-recorder/releases/tag/v0.3.18",
+    "body": "## Highlights\n\n- Add destination selection and a dark staged resolution picker to the Windows recorder.\n- Add a manual YouTube RTMPS cloud recording prototype with bounded audio retention and reconnect handling.\n- Modernize the Windows build to C++23 and the validated Visual Studio 2026 / MSVC 14.52 toolchain.\n- Improve capture UI sizing, DPI behavior, audio and video continuity, diagnostics, and camera overlay resizing.\n- Keep native D3D12 capture and encoding work experimental; it is not the default recording path.\n\n## Validation\n\n- Windows x64 Release build completed locally with MSVC 19.52.37032 and Windows SDK 10.0.28000.0, targeting Windows 10.0.26100.\n- All 553 Release CTest checks passed.\n- Packaged as `ScreenRecorder-0.3.18-windows-x64.zip`.\n- SHA-256: `BA35A5C7C380D0EAF4C1A96E18CB7B6B2A7AE52FD25B0AD9DFC106F28649D2D1`.\n- Hardware performance varies by device; this release does not claim new real-device performance results."
   },
   "fedora": {
     "version": "0.1.5",
@@ -26,6 +26,18 @@
   },
   "history": {
     "windows": [
+      {
+        "version": "0.3.18",
+        "tag": "v0.3.18",
+        "title": "Screen Recorder v0.3.18",
+        "name": "ScreenRecorder-0.3.18-windows-x64.zip",
+        "url": "https://github.com/priyanshuchawda/screen-recorder/releases/download/v0.3.18/ScreenRecorder-0.3.18-windows-x64.zip",
+        "sizeBytes": 393889,
+        "sha256": "ba35a5c7c380d0eaf4c1a96e18cb7b6b2a7ae52fd25b0ad9dfc106f28649d2d1",
+        "publishedAt": "2026-12-19T13:40:13Z",
+        "releaseUrl": "https://github.com/priyanshuchawda/screen-recorder/releases/tag/v0.3.18",
+        "body": "## Highlights\n\n- Add destination selection and a dark staged resolution picker to the Windows recorder.\n- Add a manual YouTube RTMPS cloud recording prototype with bounded audio retention and reconnect handling.\n- Modernize the Windows build to C++23 and the validated Visual Studio 2026 / MSVC 14.52 toolchain.\n- Improve capture UI sizing, DPI behavior, audio and video continuity, diagnostics, and camera overlay resizing.\n- Keep native D3D12 capture and encoding work experimental; it is not the default recording path.\n\n## Validation\n\n- Windows x64 Release build completed locally with MSVC 19.52.37032 and Windows SDK 10.0.28000.0, targeting Windows 10.0.26100.\n- All 553 Release CTest checks passed.\n- Packaged as `ScreenRecorder-0.3.18-windows-x64.zip`.\n- SHA-256: `BA35A5C7C380D0EAF4C1A96E18CB7B6B2A7AE52FD25B0AD9DFC106F28649D2D1`.\n- Hardware performance varies by device; this release does not claim new real-device performance results."
+      },
       {
         "version": "0.3.17",
         "tag": "v0.3.17",
@@ -85,18 +97,6 @@
         "publishedAt": "2026-11-07T05:21:36Z",
         "releaseUrl": "https://github.com/priyanshuchawda/screen-recorder/releases/tag/v0.3.13",
         "body": "Windows x64 release built from commit 1188652.\n\nHighlights:\n- Align microphone and desktop audio using WASAPI QPC timestamps.\n- Preserve quiet speech without a hard audio gate.\n- Preserve recording timeline when frames are dropped.\n- Keep high-quality frame rate available on battery.\r\n"
-      },
-      {
-        "version": "0.3.12",
-        "tag": "v0.3.12",
-        "title": "Screen Recorder v0.3.12",
-        "name": "ScreenRecorder-0.3.12-windows-x64.zip",
-        "url": "https://github.com/priyanshuchawda/screen-recorder/releases/download/v0.3.12/ScreenRecorder-0.3.12-windows-x64.zip",
-        "sizeBytes": 111558,
-        "sha256": "196f5ad38ad9ed82a600ee4193a07f72f36b30ea71ebd4c3e190e571bbe3dc09",
-        "publishedAt": "2026-10-08T09:55:51Z",
-        "releaseUrl": "https://github.com/priyanshuchawda/screen-recorder/releases/tag/v0.3.12",
-        "body": "Adds selectable 360p, 480p, 720p, and 1080p recording resolutions with resolution-specific bitrates and a resolution selector in Settings."
       }
     ],
     "fedora": [
