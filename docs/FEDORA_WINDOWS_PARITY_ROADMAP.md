@@ -48,6 +48,11 @@ must not compromise local recording when the network stalls or disconnects.
   pass on Fedora against FFmpeg 9.0.3 using POSIX sockets. This proves the
   source/test path is portable on the current Linux toolchain; it does not
   select the sink for production or prove RTMPS/YouTube behavior.
+- A Fedora GStreamer-to-Windows-packet adapter extracts AVC/AAC codec
+  configuration and compressed access units, carries keyframe flags, and
+  converts timestamps through the sample TIME segment. A short installed
+  VA-H.264 and FFmpeg-AAC probe passed; all eight adapter tests pass. The
+  adapter is a tested bridge component and is not yet connected to the app.
 - A standalone 20-second moving VA test used 1080p BGRA input, VA VPP scaling
   to 720p NV12, `vah264lpenc` CBR at 8 Mbps and a 2-second GOP. It produced 600
   H.264 frames at 30 FPS, measured 7.60 Mbps, and passed a full FFmpeg decode.

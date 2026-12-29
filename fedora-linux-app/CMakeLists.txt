@@ -40,6 +40,16 @@ if(BUILD_TESTING)
     add_executable(fedora-pipeline-memory-trace-tests tests/pipeline_memory_trace_test.cpp)
     add_executable(fedora-portal-restore-token-tests
         tests/portal_restore_token_test.cpp src/portal_restore_token.cpp)
+    add_library(fedora-gst-packet-bridge STATIC
+        ../src/streaming/gst_encoded_packet_adapter.cpp)
+    target_include_directories(fedora-gst-packet-bridge PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+    target_link_libraries(fedora-gst-packet-bridge PUBLIC PkgConfig::GSTREAMER)
+    add_executable(fedora-gst-packet-bridge-tests
+        tests/gst_encoded_packet_adapter_test.cpp)
+    target_link_libraries(fedora-gst-packet-bridge-tests PRIVATE
+        fedora-gst-packet-bridge GTest::gtest_main)
+    gtest_discover_tests(fedora-gst-packet-bridge-tests DISCOVERY_TIMEOUT 30)
     if(FFMPEG_FOUND)
         add_library(fedora-ffmpeg-streaming STATIC
             ../src/streaming/ffmpeg_flv_sink.cpp)
