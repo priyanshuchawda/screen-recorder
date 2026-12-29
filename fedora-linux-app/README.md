@@ -146,6 +146,26 @@ Install `python3-dogtail` if Dogtail is unavailable, then run:
 `start` selects **Built-in display** and activates **Share**. Run `stop` in a
 later command after the desired capture interval; it waits for MP4 finalization.
 
+For a repeatable end-to-end check, use the smoke wrapper. It starts the same
+portal-mediated display capture, records for the requested number of seconds,
+stops cleanly, and verifies the finalized H.264 MP4 with `ffprobe`:
+
+```bash
+../scripts/fedora-recording-smoke.sh 5
+```
+
+To inspect the current desktop/media stack without recording or changing
+settings, run:
+
+```bash
+../scripts/fedora-recorder-doctor.sh
+```
+
+The doctor reports portal interface versions, PipeWire services/nodes, Intel
+VA-API profiles, available GStreamer elements, and local tracing tools.
+See the repository's [Fedora automation and capture lab](../docs/FEDORA_AUTOMATION_LAB.md)
+for live GPU/PipeWire probes and FreeFall-inspired follow-up ideas.
+
 ## Validation
 
 ```bash
