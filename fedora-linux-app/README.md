@@ -250,7 +250,8 @@ the portable check:
 ./verify-intel-va.sh
 ```
 
-It uses the app's private refreshed GStreamer registry, records a one-second
-VA low-power H.264 clip, and verifies its codec, 848×480 dimensions, and 30 FPS
-with `ffprobe`. It is intentionally Intel-specific and is not required on
+It uses the app's private refreshed GStreamer registry, records a two-second
+VA low-power H.264 CBR clip with a two-second GOP, and verifies its codec,
+848×480 dimensions, 30 FPS, and all 60 decoded frames with `ffprobe`. It is
+intentionally Intel-specific and is not required on
 systems that use the OpenH264 fallback.

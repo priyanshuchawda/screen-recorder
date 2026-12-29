@@ -174,6 +174,11 @@ consumer. It observes the configured level ceiling, overrun events, drops, and
 delivery of the newest buffer; 20 repeated runs passed. This validates queue
 semantics only, not the recorder's muxed MP4 path or a live writer stall.
 
+**Synthetic Intel VA gate (2026-12-30):** `verify-intel-va.sh` now explicitly
+requests CBR and verifies all 60 frames in an 848×480/30 H.264 clip. The local
+hardware run passed. This proves the installed VA low-power encoder accepts the
+configured synthetic path; it does not prove portal capture performance.
+
 **Probe implementation (2026-12-30):** a local, opt-in PipeWire DMA-BUF caps
 request and pre-encode fallback policy are implemented and unit tested. The
 test suite also parses the generated GStreamer caps filter. A local template
