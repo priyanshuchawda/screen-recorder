@@ -32,9 +32,9 @@ Small policy headers under `src/` cover encoder choice, profile selection, captu
 
 ## Current production video path
 
-The screen source is selected by the portal, then the app launches `pipewiresrc` against the returned remote FD and stream node. The normal no-camera hardware branch is:
+The screen source is selected by the portal, then the app launches `pipewiresrc` against the returned remote FD and stream node. The current no-camera hardware candidate is:
 
-`pipewiresrc -> bounded leaky queue -> vapostproc -> NV12 VAMemory caps -> selected hardware encoder -> h264parse -> bounded leaky queue -> mp4mux`
+`pipewiresrc -> bounded leaky queue -> videorate (drop-only) -> vapostproc -> NV12 VAMemory caps -> selected hardware encoder -> h264parse -> bounded leaky queue -> mp4mux`
 
 Encoder preference is Intel VA low-power H.264, Quick Sync H.264, regular VA-API H.264, then OpenH264 software. The no-camera hardware branch is designed for GPU processing. Camera PiP currently takes a distinct conversion/compositor path. Audio uses PipeWire Pulse sources and GStreamer AAC; local MP4 goes to a `.partial.mp4` and is renamed only after successful EOS handling.
 
@@ -61,13 +61,13 @@ These are the values reported by Fedora sensors; the owner reports Windows readi
 
 ## Next work
 
-F1 adds opt-in, low-overhead diagnostics to the existing pipeline without changing default caps or buffer ownership. It samples each available source/VPP/encoder pad once and records CAPS, one allocation query, allocator names, DMA-BUF counts, DRM format/modifier where caps expose them, plane layout where `GstVideoMeta` exposes it, and PTS/duration. It never maps pixels and states that PipeWire SPA timeline synchronization is not visible through this pad trace. Formatting tests pass. `verify-intel-va.sh` produced and independently inspected a 30-frame 848x480 H.264/30 FPS file. A portal-consented app capture remains to collect actual source/VPP/encoder observations and validate the finished file independently.
+F1 instrumentation samples each available source/VPP/encoder pad once and records CAPS, allocation, memory type, DMA-BUF counts, DRM format/modifier, plane layout and timestamps without mapping pixels. Three portal-authorized synthetic-window clips have been captured. The observed app path fell back to OpenH264 after PipeWire negotiation errors; the intended VA/VPP path has not passed. Two earlier clips were independently decoded. The user deferred further portal tests until their later manual run, so the recent retry-FD and variable-cadence changes have build-only evidence.
 
 ## Evidence limits
 
-The documented `verify-local.sh` gate completed successfully after clearing stale cached libadwaita pkg-config include data: app build, 21/21 CTest cases, GTK runtime smoke, desktop/AppStream metadata, and native RPM build. No Fedora system packages were added or upgraded. A tiny synthetic VA hardware encode passed. Two portal-selected test clips finalized and independently decoded; the latest was 848x480 H.264 at 30 FPS, 1,732 frames over 57.73 seconds. Both selected OpenH264 software. The live trace captured source caps as 1920x1080 BGRx, `memory_types=fd`, `dmabuf_memories=0`, and encoder input as system-memory I420. It did not show a VPP stage, so the active application path was not GPU-resident. The first clip's diagnostics recorded 610 source buffers and 556 encoded buffers; the second recorded 1,404 and 1,732 respectively. The count difference is explained by the software branch's `videorate` mapping the source cadence to the fixed 30 FPS output and does not by itself establish unexplained frame loss. No queue overrun report appeared in the second trace. PipeWire SPA sync timeline metadata remains unobserved.
+The documented `verify-local.sh` gate completed before the latest F2 source changes: app build, 21/21 CTest cases, GTK runtime smoke, desktop/AppStream metadata, and native RPM build. No Fedora system packages were added or upgraded. A tiny synthetic VA hardware encode passed. Three portal-selected test clips finalized; the first two were independently decoded. The latest full diagnostic trace captured source caps as 1920x1080 BGRx, `memory_types=fd`, `dmabuf_memories=0`, and encoder input as system-memory I420. All hardware candidates failed with `stream error: no more input formats`; OpenH264 was selected. The active application path had no VPP stage and was not GPU-resident. Its sidecar counted 1,404 captured and 1,732 encoded frames over 57.73 seconds; software `videorate` can duplicate frames to meet fixed 30 FPS, so that count difference alone does not establish unexplained loss. No queue overrun report appeared. The latest post-change builds passed, but the full test suite was not rerun after F2 edits. PipeWire SPA sync timeline metadata remains unobserved.
 
-## F2 source audit notes (no runtime behavior changed)
+## F2 source audit notes and diagnostics
 
 - The current screen source sets `do-timestamp=true`. GStreamer defines this as timestamping outgoing buffers from pipeline running time. Preserve or change it only after observing whether the portal/PipeWire source already supplies capture timestamps and checking A/V alignment.
 - The raw screen queue is bounded to three buffers and two seconds, with downstream leaking enabled. GStreamer queues stop at the first configured size boundary, including the default 10 MiB byte limit when `max-size-bytes` is not overridden. At target resolutions, the byte limit may be the active bound before three frames; this must be measured with actual negotiated buffers.
