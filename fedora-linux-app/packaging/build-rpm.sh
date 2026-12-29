@@ -26,7 +26,7 @@ cp -a "$app_root/CMakeLists.txt" "$app_root/README.md" "$app_root/install.sh" "$
     "$app_root/io.github.screenrecorder.Fedora.desktop" \
     "$app_root/io.github.screenrecorder.Fedora.metainfo.xml" \
     "$app_root/io.github.screenrecorder.Fedora.svg" \
-    "$app_root/src" "$app_root/tests" "$source_root/"
+    "$app_root/src" "$app_root/tests" "$app_root/tools" "$source_root/"
 cp "$repo_root/LICENSE" "$source_root/LICENSE"
 
 tar -C "$stage" -czf "$topdir/SOURCES/fedora-screen-recorder-$version.tar.gz" \

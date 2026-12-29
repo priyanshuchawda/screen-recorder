@@ -26,6 +26,12 @@ target_link_libraries(fedora-screen-recorder PRIVATE
 )
 target_compile_options(fedora-screen-recorder PRIVATE -Wall -Wextra -Wpedantic)
 
+add_executable(fedora-compositor-benchmark EXCLUDE_FROM_ALL
+    tools/compositor_benchmark.cpp)
+target_link_libraries(fedora-compositor-benchmark PRIVATE
+    PkgConfig::GSTREAMER PkgConfig::GSTREAMER_VIDEO)
+target_compile_options(fedora-compositor-benchmark PRIVATE -Wall -Wextra -Wpedantic)
+
 include(CTest)
 if(BUILD_TESTING)
     find_package(GTest REQUIRED)
