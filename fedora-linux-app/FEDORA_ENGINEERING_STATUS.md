@@ -66,3 +66,13 @@ F1 adds opt-in, low-overhead diagnostics to the existing pipeline without changi
 ## Evidence limits
 
 The documented `verify-local.sh` gate completed successfully after clearing stale cached libadwaita pkg-config include data: app build, 21/21 CTest cases, GTK runtime smoke, desktop/AppStream metadata, and native RPM build. No Fedora system packages were added or upgraded. A tiny synthetic hardware encode passed. No real portal-selected capture has yet been made, so the real source DMA-BUF negotiation, PipeWire sync behavior, and complete app capture-to-encoder path remain unverified.
+
+## F2 source audit notes (no runtime behavior changed)
+
+- The current screen source sets `do-timestamp=true`. GStreamer defines this as timestamping outgoing buffers from pipeline running time. Preserve or change it only after observing whether the portal/PipeWire source already supplies capture timestamps and checking A/V alignment.
+- The raw screen queue is bounded to three buffers and two seconds, with downstream leaking enabled. GStreamer queues stop at the first configured size boundary, including the default 10 MiB byte limit when `max-size-bytes` is not overridden. At target resolutions, the byte limit may be the active bound before three frames; this must be measured with actual negotiated buffers.
+- The encoded H.264 queue is also downstream-leaky. If it ever fills, it can drop encoded access units. Do not treat the existing queue configuration as lossless; F2 should measure queue occupancy/drops and verify resulting timestamps and decode behavior under a controlled slow-writer fault before changing policy.
+- The optional audio input queues are downstream-leaky and the post-AAC queue is non-leaky with GStreamer defaults. A/V behavior when either path applies backpressure needs separate counters and known-timing evidence.
+- Local `gst-inspect-1.0` confirms PipeWire 1.6.12 `pipewiresrc` exposes `use-bufferpool`, `fd`, `target-object`, and generic `ANY` source caps; this describes available controls/templates only. Its installed strings include DMA-BUF support strings, but no `SyncTimeline` text was found. Neither observation proves how the portal stream negotiates or synchronizes buffers.
+
+Next F1 evidence action remains a short portal-consented synthetic-window recording with `SCREEN_RECORDER_TRACE_MEMORY=1`. Next F2 code task is to add opt-in queue-level/drop and per-stage timestamp observations, then use controlled fixtures to decide whether any queue policy needs changing. Avoid changing queue behavior based on source inspection alone.
