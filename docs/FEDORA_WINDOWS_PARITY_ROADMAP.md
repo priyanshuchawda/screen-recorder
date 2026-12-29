@@ -1,7 +1,7 @@
 # Fedora Windows Parity and Linux Performance Roadmap
 
-Updated: 2026-12-29
-Baseline: `main` at `f023382`
+Updated: 2026-12-30
+Baseline: Fedora `main` at `8bd0aad`
 Scope: Fedora GNOME Wayland recording app in `fedora-linux-app/` compared with
 the Windows app and its checked-in implementation/docs.
 
@@ -14,12 +14,13 @@ Direct3D or Media Foundation APIs into Linux. Fedora already offers portal-based
 monitor/window selection and Linux-specific preview/portal behavior; keep those
 strengths.
 
-Keep the default recording path simple and hardware-first. Prove timing,
-buffer ownership, memory type, queue bounds, finalization and actual resource
-use before adding another backend or changing a default. The Windows source and
-root README remain the baseline for existing behavior; the README's
-cloud/transcription work is still a prototype roadmap, not a stable feature
-parity requirement.
+Keep Fedora hardware-first and split the next cycle into two active tracks:
+capture/GPU performance and YouTube streaming. Share platform-independent
+contracts and proven lifecycle ideas with Windows where that lowers risk, but
+keep GNOME portal, PipeWire, VA-API and Linux secret storage native. Prove
+timing, buffer ownership, memory type, queue bounds, finalization and actual
+resource use before promoting a backend or performance claim. Streaming work
+must not compromise local recording when the network stalls or disconnects.
 
 ## Current evidence
 
@@ -37,9 +38,27 @@ parity requirement.
   selected encoder was Intel VA low-power H.264. This proves VA-backed memory
   from VPP output to encoder input; it does not prove zero-copy import from
   PipeWire or tell whether the portal `fd` buffer was mapped/copied.
+- The installed GStreamer VA low-power and regular H.264 encoders expose CBR
+  on this iHD device; `qsvh264enc` exposes CBR but defaults to VBR. Current
+  upstream `vah264lpenc` documentation lists CQP as the generic default. Fedora
+  now requests rate control explicitly for every encoder candidate.
+- Fedora is now configured for C++23. The app and all 41 unit tests build and
+  pass with both GCC 16.2.1 and Clang 23.1.8 on this development system.
+- The existing Windows FFmpeg FLV sink and its nine unit tests now build and
+  pass on Fedora against FFmpeg 9.0.3 using POSIX sockets. This proves the
+  source/test path is portable on the current Linux toolchain; it does not
+  select the sink for production or prove RTMPS/YouTube behavior.
+- A standalone 20-second moving VA test used 1080p BGRA input, VA VPP scaling
+  to 720p NV12, `vah264lpenc` CBR at 8 Mbps and a 2-second GOP. It produced 600
+  H.264 frames at 30 FPS, measured 7.60 Mbps, and passed a full FFmpeg decode.
+  During 24 half-second GPU samples, Video averaged 2.79% (3.65% peak) and
+  VideoEnhance averaged 3.19% (4.43% peak). This proves the synthetic VA/VPP
+  encode path, not portal import, sustained screen capture, or 1080p60.
 - `fedora-recorder-doctor.sh` and `fedora-recording-smoke.sh` provide repeatable
-  inventory and end-to-end checks. `verify-local.sh` passed 28/28 tests, GTK
-  smoke, metadata checks and an RPM build after the latest application change.
+  inventory and end-to-end checks. `verify-local.sh` passed 41/41 tests, GTK
+  smoke, metadata checks and an RPM build with GCC 16.2.1 after the C++23 and
+  streaming-test changes. Clang 23.1.8 independently built the app and test
+  targets and passed the same 41/41 unit tests.
 - The Windows README reports 360p/480p/720p/1080p profiles, 30/60 FPS, WASAPI
   mic/loopback mixing, pause/resume, mute, camera overlay, low-disk handling
   and detailed session diagnostics. Its five-minute 1080p60 test averaged
@@ -59,7 +78,8 @@ parity requirement.
 | Disk / recovery | Low-space stop; partials stay unverified, no rename-only recovery | Low-space stop; partials are kept by default and deletion is confirmed | Safety parity is in place; media repair/validation remains future work. |
 | Diagnostics | Per-session counters, progress and encoder-stall monitoring | Sidecar counters/profile/encoder plus opt-in pipeline and queue traces | Add a structured summary for memory path, stalls, timing and fault stage. |
 | Global stop key | No comparable stable feature documented | Helper can activate Stop through AT-SPI; app has no portal shortcut | Add user-bound XDG GlobalShortcuts stop action as a Linux-native improvement. |
-| Streaming / AI | In-progress Windows prototype docs, not stable production parity | Not implemented | Defer until local recording correctness and performance gates pass. |
+| YouTube streaming | Windows packet sink, bounded reconnecting worker and OAuth prototype; production broadcast not proven | Not implemented | Start a parallel Linux-native track; validate CBR, packet framing, RTMPS, isolation and private API lifecycle. |
+| AI transcription | Windows prototype with timing/storage work still under validation | Not implemented | Keep separate from streaming and local-recording gates. |
 
 ## Milestones
 
@@ -197,13 +217,40 @@ path as the UI button.
 - Keep Vulkan to a demonstrated interop/composition need. The selected Intel
   device has no Vulkan Video encode support; do not make it a roadmap gate.
 
-### F7 — Cloud, hybrid and transcription: separate product work
+### Parallel YouTube track — prototype prerequisites: in progress
 
-The Windows YouTube/ASR plan still has unverified production packet fanout,
-OAuth, live publishing and caption timing. Do not call it parity or port it as
-one large milestone. First prove local H.264/AAC packets, bounded fanout and
-timestamps on Windows; then design Linux sinks independently. Any real YouTube
-test requires an authorized private/unlisted account path. Timed captions need
+1. Make encoder rate control explicit. Hardware H.264 candidates request CBR;
+   OpenH264 requests bitrate mode. Keep the two-second GOP derived from the
+   selected frame rate. The GStreamer docs and the Intel-specific installed
+   property default differ, so do not depend on either default.
+2. Preserve one encoded H.264/AAC output for local and cloud destinations when
+   their resolution, frame rate, profile, bitrate and audio format match.
+   Give local MP4 and network output independent bounded consumers; a stalled
+   network consumer must not block local recording.
+3. Compare installed `flvmux ! rtmp2sink` with the Windows
+   `EncodedPacketSink`/`FfmpegFlvSink` design. The GStreamer sink advertises
+   RTMPS; the C++ FFmpeg sink and its existing unit tests now build and pass on
+   Fedora with optional FFmpeg development files. Neither option has yet been
+   selected or validated as a live RTMPS branch.
+4. Adapt GStreamer H.264 AVCC and AAC raw access units, codec configuration,
+   timestamps and keyframe flags to the chosen sink. Reuse the Windows packet
+   and workflow contracts if their Linux build proves portable; keep the
+   transport worker isolated from UI and capture threads.
+5. Implement YouTube Live API create/bind/test/start/stop lifecycle with
+   explicit private visibility, system-browser OAuth, loopback redirect and
+   Secret Service storage. Never log the ingestion URL or stream key.
+6. Start at 720p30, 8 Mbps H.264 CBR, 2-second keyframes and 128-kbps stereo
+   AAC. Add a real private test only after local FLV, reconnect and API mock
+   tests pass and the user authorizes the account flow.
+
+**Current prerequisite evidence (2026-12-30):** upstream YouTube settings
+recommend CBR, a 2-second keyframe interval and 8 Mbps for 720p30 H.264. The
+standalone VA VPP/encoder test above met the initial bitrate/FPS/decode gate.
+There is no Fedora RTMPS sink adapter, OAuth flow or authorized YouTube test
+yet. This track is active alongside F2; the real portal capture remains subject
+to the unresolved GNOME `Session creation inhibited` condition recorded above.
+
+AI transcription remains a separate future track; timed captions require
 measured word/segment alignment, not synthetic evenly spaced timestamps.
 
 ## Performance and quality comparison rules
@@ -230,6 +277,11 @@ measured word/segment alignment, not synthetic evenly spaced timestamps.
 - [XDG GlobalShortcuts portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.GlobalShortcuts.html)
 - [PipeWire DMA-BUF sharing and modifier negotiation](https://docs.pipewire.org/devel/page_dma_buf.html)
 - [GStreamer VA library and memory behavior](https://gstreamer.freedesktop.org/documentation/valib/index.html)
+- [GStreamer `vah264lpenc`](https://gstreamer.freedesktop.org/documentation/va/vah264lpenc.html)
+- [GStreamer `rtmp2sink`](https://gstreamer.freedesktop.org/documentation/rtmp2/rtmp2sink.html)
+- [YouTube live encoder settings](https://support.google.com/youtube/answer/2853702)
+- [YouTube RTMPS ingestion](https://developers.google.com/youtube/data/live/guides/rtmps-ingestion)
+- [YouTube Live broadcast and stream implementation](https://developers.google.com/youtube/data/live/guides/implementation/broadcasts-and-streams)
 - [FreeFall Linux client reference](https://github.com/walidboulanouar/freefall/tree/main/clients)
 - The actual Windows source modules (`src/capture`, `src/encoder`, `src/audio`,
   `src/controller`, `src/storage`) and project root `README.md` are the product

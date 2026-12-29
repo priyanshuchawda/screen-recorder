@@ -1,5 +1,13 @@
+#ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 
 #include <gtest/gtest.h>
 
@@ -15,6 +23,24 @@
 
 namespace sr {
 namespace {
+
+#ifdef _WIN32
+using SocketHandle = SOCKET;
+using SocketLength = int;
+constexpr SocketHandle kInvalidSocket = INVALID_SOCKET;
+constexpr int kShutdownBoth = SD_BOTH;
+
+bool socket_call_failed(int result) { return result == SOCKET_ERROR; }
+void close_socket(SocketHandle socket) { closesocket(socket); }
+#else
+using SocketHandle = int;
+using SocketLength = socklen_t;
+constexpr SocketHandle kInvalidSocket = -1;
+constexpr int kShutdownBoth = SHUT_RDWR;
+
+bool socket_call_failed(int result) { return result < 0; }
+void close_socket(SocketHandle socket) { ::close(socket); }
+#endif
 
 EncodedTrackFormat make_video(EncodedFraming framing = EncodedFraming::H264Avcc) {
     EncodedTrackFormat format;
@@ -48,25 +74,29 @@ class StalledRtmpPeer {
 public:
     explicit StalledRtmpPeer(bool disconnect_after_accept = false)
         : disconnect_after_accept_(disconnect_after_accept) {
-        wsa_started_ = WSAStartup(MAKEWORD(2, 2), &wsa_data_) == 0;
+#ifdef _WIN32
+        socket_layer_started_ = WSAStartup(MAKEWORD(2, 2), &wsa_data_) == 0;
+#else
+        socket_layer_started_ = true;
+#endif
     }
     ~StalledRtmpPeer() { stop(); }
     StalledRtmpPeer(const StalledRtmpPeer&) = delete;
     StalledRtmpPeer& operator=(const StalledRtmpPeer&) = delete;
 
     bool start() {
-        if (!wsa_started_) return false;
-        listener_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-        if (listener_ == INVALID_SOCKET) return false;
+        if (!socket_layer_started_) return false;
+        listener_ = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (listener_ == kInvalidSocket) return false;
         sockaddr_in address{};
         address.sin_family = AF_INET;
         address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         address.sin_port = 0;
-        if (bind(listener_, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) ==
-                SOCKET_ERROR || listen(listener_, 1) == SOCKET_ERROR) return false;
-        int length = sizeof(address);
-        if (getsockname(listener_, reinterpret_cast<sockaddr*>(&address), &length) ==
-                SOCKET_ERROR) return false;
+        if (socket_call_failed(bind(listener_, reinterpret_cast<const sockaddr*>(&address), sizeof(address))) ||
+            socket_call_failed(listen(listener_, 1))) return false;
+        SocketLength length = sizeof(address);
+        if (socket_call_failed(getsockname(listener_, reinterpret_cast<sockaddr*>(&address), &length)))
+            return false;
         port_ = ntohs(address.sin_port);
         worker_ = std::thread([this] {
             fd_set readable;
@@ -75,24 +105,28 @@ public:
                 FD_ZERO(&readable);
                 FD_SET(listener_, &readable);
                 timeval timeout = poll_timeout;
+#ifdef _WIN32
                 const int ready = select(0, &readable, nullptr, nullptr, &timeout);
-                if (ready == SOCKET_ERROR) return;
+#else
+                const int ready = select(listener_ + 1, &readable, nullptr, nullptr, &timeout);
+#endif
+                if (socket_call_failed(ready)) return;
                 if (ready == 0) continue;
                 client_ = accept(listener_, nullptr, nullptr);
-                if (client_ == INVALID_SOCKET) return;
+                if (client_ == kInvalidSocket) return;
                 client_accepted_.store(true, std::memory_order_release);
                 if (disconnect_after_accept_) {
-                    shutdown(client_, SD_BOTH);
-                    closesocket(client_);
-                    client_ = INVALID_SOCKET;
+                    shutdown(client_, kShutdownBoth);
+                    close_socket(client_);
+                    client_ = kInvalidSocket;
                     return;
                 }
                 // Deliberately never complete the RTMP handshake or read data.
                 while (!stopping_.load(std::memory_order_acquire))
                     std::this_thread::sleep_for(std::chrono::milliseconds(2));
-                shutdown(client_, SD_BOTH);
-                closesocket(client_);
-                client_ = INVALID_SOCKET;
+                shutdown(client_, kShutdownBoth);
+                close_socket(client_);
+                client_ = kInvalidSocket;
                 return;
             }
         });
@@ -109,24 +143,28 @@ public:
     void stop() noexcept {
         stopping_.store(true, std::memory_order_release);
         if (worker_.joinable()) worker_.join();
-        if (listener_ != INVALID_SOCKET) {
-            closesocket(listener_);
-            listener_ = INVALID_SOCKET;
+        if (listener_ != kInvalidSocket) {
+            close_socket(listener_);
+            listener_ = kInvalidSocket;
         }
-        if (wsa_started_) {
+#ifdef _WIN32
+        if (socket_layer_started_) {
             WSACleanup();
-            wsa_started_ = false;
+            socket_layer_started_ = false;
         }
+#endif
     }
 
 private:
+#ifdef _WIN32
     WSADATA wsa_data_{};
-    SOCKET listener_ = INVALID_SOCKET;
-    SOCKET client_ = INVALID_SOCKET;
+#endif
+    SocketHandle listener_ = kInvalidSocket;
+    SocketHandle client_ = kInvalidSocket;
     uint16_t port_ = 0;
     std::atomic<bool> stopping_{false};
     std::atomic<bool> client_accepted_{false};
-    bool wsa_started_ = false;
+    bool socket_layer_started_ = false;
     bool disconnect_after_accept_ = false;
     std::thread worker_;
 };

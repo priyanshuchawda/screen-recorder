@@ -1,4 +1,4 @@
-// Fedora Screen Recorder: C++20 + GTK4 + xdg-desktop-portal + PipeWire/GStreamer.
+// Fedora Screen Recorder: C++23 + GTK4 + xdg-desktop-portal + PipeWire/GStreamer.
 // Wayland source selection remains owned by GNOME's ScreenCast portal.
 
 #include <adwaita.h>
@@ -192,25 +192,26 @@ RecordingProfile selected_profile(bool high_quality, bool battery_saver, int fps
 }
 
 std::vector<EncoderChoice> choose_encoders(const RecordingProfile& profile) {
-    // The Iris Xe driver exposes VA low-power H.264. These branches preserve
-    // DMABUF/VAMemory through vapostproc, avoiding a CPU encoder on the normal
-    // no-camera path. OpenH264 is a portable fallback only.
+    // Prefer Intel VA low-power H.264. The no-camera hardware branch uses VA
+    // post-processing and requests VA-backed NV12 encoder input. The portal's
+    // source-FD import/copy behavior is measured separately by the opt-in trace.
+    // OpenH264 is a portable fallback only.
     std::vector<EncoderChoice> candidates;
     const auto available = sr::fedora::encoder_candidates({
         has_element("vah264lpenc"), has_element("qsvh264enc"), has_element("vah264enc"), has_element("openh264enc")});
     for (const auto kind : available) {
         switch (kind) {
             case sr::fedora::EncoderKind::VaLowPower:
-                candidates.push_back({std::format("vah264lpenc bitrate={} key-int-max={}", profile.bitrate_kbps, profile.fps * 2), "Intel VA-API low-power H.264", true});
+                candidates.push_back({sr::fedora::encoder_pipeline_fragment(kind, profile.bitrate_kbps, profile.fps), "Intel VA-API low-power H.264", true});
                 break;
             case sr::fedora::EncoderKind::QuickSync:
-                candidates.push_back({std::format("qsvh264enc bitrate={} gop-size={}", profile.bitrate_kbps, profile.fps * 2), "Intel Quick Sync H.264", true});
+                candidates.push_back({sr::fedora::encoder_pipeline_fragment(kind, profile.bitrate_kbps, profile.fps), "Intel Quick Sync H.264", true});
                 break;
             case sr::fedora::EncoderKind::VaApi:
-                candidates.push_back({std::format("vah264enc bitrate={} key-int-max={}", profile.bitrate_kbps, profile.fps * 2), "VA-API H.264", true});
+                candidates.push_back({sr::fedora::encoder_pipeline_fragment(kind, profile.bitrate_kbps, profile.fps), "VA-API H.264", true});
                 break;
             case sr::fedora::EncoderKind::OpenH264:
-                candidates.push_back({std::format("openh264enc bitrate={} gop-size={} complexity=low", profile.bitrate_kbps * 1000, profile.fps * 2), "OpenH264 software fallback", false});
+                candidates.push_back({sr::fedora::encoder_pipeline_fragment(kind, profile.bitrate_kbps, profile.fps), "OpenH264 software fallback", false});
                 break;
         }
     }
