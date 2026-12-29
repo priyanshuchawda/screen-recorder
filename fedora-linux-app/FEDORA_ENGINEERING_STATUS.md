@@ -34,7 +34,7 @@ The Fedora application remains a separate native implementation from Windows. It
 4. GStreamer pipeline assembly, profile selection, encoder fallback, audio/camera branches, bus errors, and EOS/finalization.
 5. Diagnostics sidecar and app-local settings/output paths.
 
-Small policy headers under `src/` cover encoder choice, profile selection, capture/recording clock policy, telemetry, fault classification, recovery actions, camera selection and camera preview. Eight unit-test targets were present at baseline; F1 adds a ninth diagnostics formatter target. Packaging is split between user-local install helpers and an RPM recipe. `verify-local.sh` builds/tests, runs a GTK runtime smoke, validates desktop/AppStream metadata and builds an RPM; `verify-intel-va.sh` performs a bounded 30-frame hardware encode.
+Small policy headers under `src/` cover encoder choice, profile selection, capture/recording clock policy, telemetry, fault classification, recovery actions, camera selection and camera preview. Eight unit-test targets were present at baseline; F1 adds a ninth diagnostics formatter target. Packaging is split between user-local install helpers and an RPM recipe. `verify-local.sh` builds/tests, runs a GTK runtime smoke, validates desktop/AppStream metadata and builds an RPM; `verify-intel-va.sh` performs a bounded 60-frame CBR hardware encode.
 
 ## Current production video path
 
