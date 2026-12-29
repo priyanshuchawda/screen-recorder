@@ -12,7 +12,9 @@ scripts/fedora-recording-smoke.sh 5
 ```
 
 The doctor is read-only. It inventories the session, portal interfaces,
-PipeWire services and nodes, Intel VA-API profiles, and GStreamer elements.
+PipeWire services and nodes, Intel VA-API profiles, GStreamer version, and the
+capture, VA-processing, composition, encoder, and optional DMA-BUF helper
+elements.
 The smoke test invokes the portal-mediated full-display helper, records for the
 requested interval, waits for MP4 finalization, then verifies H.264 video and
 dimensions with `ffprobe`. It leaves the clip and diagnostics in the recorder's
