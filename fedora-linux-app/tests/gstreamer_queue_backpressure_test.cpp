@@ -1,3 +1,5 @@
+#include "pipeline_queue_trace.h"
+
 #include <gst/app/gstappsrc.h>
 #include <gst/gst.h>
 #include <gtest/gtest.h>
@@ -10,16 +12,10 @@
 namespace {
 
 struct QueueTestState {
-    std::atomic_uint64_t overrun_events{};
     std::atomic_uint64_t delivered_buffers{};
     std::atomic_uint64_t last_delivered_offset{GST_BUFFER_OFFSET_NONE};
     std::atomic_uint max_level_buffers{};
 };
-
-void record_overrun(GstElement*, gpointer data) {
-    auto* state = static_cast<QueueTestState*>(data);
-    state->overrun_events.fetch_add(1, std::memory_order_relaxed);
-}
 
 void record_level_change(GObject* object, GParamSpec*, gpointer data) {
     auto* state = static_cast<QueueTestState*>(data);
@@ -75,7 +71,7 @@ TEST(GStreamerQueueBackpressure, LeakyQueueStaysBoundedAndKeepsNewestBuffers) {
     std::unique_ptr<GstElement, GstObjectUnref> sink_ref(sink);
 
     QueueTestState state;
-    g_signal_connect(queue, "overrun", G_CALLBACK(record_overrun), &state);
+    sr::fedora::attach_pipeline_queue_trace(queue, "backpressure-test");
     g_signal_connect(queue, "notify::current-level-buffers",
                      G_CALLBACK(record_level_change), &state);
     g_signal_connect(sink, "handoff", G_CALLBACK(record_handoff), &state);
@@ -111,9 +107,15 @@ TEST(GStreamerQueueBackpressure, LeakyQueueStaysBoundedAndKeepsNewestBuffers) {
         FAIL() << detail;
     }
     gst_message_unref(message);
+    const auto queue_snapshot = sr::fedora::pipeline_queue_snapshot(queue, true);
     gst_element_set_state(pipeline.get(), GST_STATE_NULL);
 
-    EXPECT_GT(state.overrun_events.load(std::memory_order_relaxed), 0U);
+    ASSERT_TRUE(queue_snapshot.overrun_events.has_value());
+    EXPECT_GT(*queue_snapshot.overrun_events, 0U);
+    EXPECT_EQ(queue_snapshot.limits.max_buffers, 2U);
+    EXPECT_EQ(queue_snapshot.limits.max_bytes, 0U);
+    EXPECT_EQ(queue_snapshot.limits.max_time_ns, 0U);
+    EXPECT_LE(queue_snapshot.current_buffers, 2U);
     EXPECT_GT(state.max_level_buffers.load(std::memory_order_relaxed), 0U);
     EXPECT_LE(state.max_level_buffers.load(std::memory_order_relaxed), 2U);
     EXPECT_GT(state.delivered_buffers.load(std::memory_order_relaxed), 0U);
