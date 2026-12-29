@@ -157,10 +157,21 @@ remain open; only the partial-file safety portion of F1 is complete.
 6. Compare VA scaling methods using `scripts/fedora-vapostproc-benchmark.py`;
    keep wall time, CPU time, VideoEnhance, Render/3D and output quality
    separate. Do not select the fast method from throughput alone.
+7. The disabled-by-default `SCREEN_RECORDER_EXPERIMENTAL_PIPEWIRE_DMABUF=1`
+   probe requests modifier-negotiated DMA-BUF caps on the no-camera hardware
+   route and falls back to ordinary PipeWire caps for pre-encode capture/VPP
+   setup failures. Pair it with `SCREEN_RECORDER_TRACE_MEMORY=1`; the request
+   itself is not evidence of DMA-BUF negotiation or zero-copy.
 
 **Gate:** a short plus sustained representative capture reports the actual
 buffer route, hardware encoder, effective FPS, queue/QoS counts, valid MP4 and
 independently decoded video. Compare enabled/disabled trace overhead.
+
+**Probe implementation (2026-12-30):** a local, opt-in PipeWire DMA-BUF caps
+request and pre-encode fallback policy are implemented and unit tested. The
+manual portal run remains outstanding. No new claim is made about DMA-BUF
+negotiation, VA import, zero-copy, or performance until its source/VPP trace is
+captured and reviewed.
 
 **First trace (2026-12-29):** portal source CAPS were BGRA 1920×1080 at a
 variable maximum cadence; source `GstMemory` was `fd`, not `GstDmaBuf`, with no
