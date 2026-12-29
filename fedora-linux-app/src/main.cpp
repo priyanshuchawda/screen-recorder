@@ -18,6 +18,7 @@
 #include "encoder_policy.h"
 #include "recording_clock.h"
 #include "pipeline_memory_trace.h"
+#include "portal_restore_token.h"
 
 #include <chrono>
 #include <algorithm>
@@ -44,6 +45,7 @@ struct AppSettings {
     bool battery_saver{};
     bool camera{};
     bool camera_preview{true};
+    bool remember_capture_source{};
     std::string camera_device;
     int fps{30};
     std::string output_dir;
@@ -51,6 +53,11 @@ struct AppSettings {
 
 std::filesystem::path settings_path() {
     return std::filesystem::path(g_get_user_config_dir()) / "fedora-screen-recorder" / "settings.ini";
+}
+
+std::filesystem::path portal_restore_token_path() {
+    return std::filesystem::path(g_get_user_state_dir()) /
+           "fedora-screen-recorder" / "portal-restore.token";
 }
 
 AppSettings load_settings() {
@@ -64,6 +71,11 @@ AppSettings load_settings() {
         settings.high_quality = g_key_file_get_boolean(key_file, "Video", "high_quality", nullptr);
         settings.battery_saver = g_key_file_get_boolean(key_file, "Video", "battery_saver", nullptr);
         settings.camera = g_key_file_get_boolean(key_file, "Camera", "enabled", nullptr);
+        GError* restore_error = nullptr;
+        const bool remember_capture_source = g_key_file_get_boolean(
+            key_file, "ScreenCapture", "remember_source", &restore_error);
+        if (!restore_error) settings.remember_capture_source = remember_capture_source;
+        g_clear_error(&restore_error);
         GError* preview_error = nullptr;
         const bool camera_preview = g_key_file_get_boolean(key_file, "Camera", "preview", &preview_error);
         if (!preview_error) settings.camera_preview = camera_preview;
@@ -91,6 +103,7 @@ void save_settings(const AppSettings& settings) {
     g_key_file_set_boolean(key_file, "Video", "high_quality", settings.high_quality);
     g_key_file_set_boolean(key_file, "Video", "battery_saver", settings.battery_saver);
     g_key_file_set_boolean(key_file, "Camera", "enabled", settings.camera);
+    g_key_file_set_boolean(key_file, "ScreenCapture", "remember_source", settings.remember_capture_source);
     g_key_file_set_boolean(key_file, "Camera", "preview", settings.camera_preview);
     g_key_file_set_string(key_file, "Camera", "device", settings.camera_device.c_str());
     g_key_file_set_integer(key_file, "Video", "fps", settings.fps);
@@ -501,6 +514,7 @@ private:
     // True when the visible preview is a branch of pipeline_ rather than its
     // own V4L2 pipeline. Closing that window must not stop the recording.
     bool camera_preview_from_recording_{};
+    bool restore_token_attempted_{};
     AppSettings settings_;
     RecordingProfile active_profile_{848, 480, 30, 4000, false, false, true};
     std::optional<EncoderChoice> active_encoder_;
@@ -525,6 +539,7 @@ private:
     GtkSwitch* battery_saver_switch_{};
     GtkSwitch* camera_switch_{};
     GtkSwitch* camera_preview_switch_{};
+    GtkSwitch* remember_capture_source_switch_{};
     GtkDropDown* camera_device_dropdown_{};
     GtkDropDown* fps_dropdown_{};
     GtkLabel* profile_label_{};
@@ -534,6 +549,7 @@ private:
     GtkButton* preferences_button_{};
     GtkButton* preview_camera_button_{};
     GtkButton* choose_folder_button_{};
+    GtkButton* forget_capture_source_button_{};
     GtkButton* maximize_window_button_{};
     GtkButton* camera_preview_maximize_button_{};
     AdwPreferencesDialog* settings_dialog_{};
@@ -690,6 +706,26 @@ private:
         adw_dialog_set_content_height(ADW_DIALOG(settings_dialog_), 620);
         adw_preferences_dialog_set_search_enabled(settings_dialog_, FALSE);
 
+        auto* screen_page = ADW_PREFERENCES_PAGE(adw_preferences_page_new());
+        adw_preferences_page_set_title(screen_page, "Screen capture");
+        adw_preferences_page_set_icon_name(screen_page, "video-display-symbolic");
+        auto* screen_group = make_preferences_group(
+            "GNOME screen permission", "The portal controls which screen or window this app can capture.");
+        remember_capture_source_switch_ = add_switch_row(
+            screen_group, "Remember screen/window selection",
+            "Let GNOME restore this approved source on later recordings. Revoke the permission in GNOME Settings.",
+            settings_.remember_capture_source);
+        auto* forget_row = make_action_row(
+            "Saved source token", "Remove this app's token so GNOME asks for a source again next time.");
+        forget_capture_source_button_ = GTK_BUTTON(gtk_button_new_with_label("Forget"));
+        gtk_widget_set_sensitive(GTK_WIDGET(forget_capture_source_button_),
+            sr::fedora::load_portal_restore_token(portal_restore_token_path()).has_value());
+        adw_action_row_add_suffix(forget_row, GTK_WIDGET(forget_capture_source_button_));
+        adw_action_row_set_activatable_widget(forget_row, GTK_WIDGET(forget_capture_source_button_));
+        adw_preferences_group_add(screen_group, GTK_WIDGET(forget_row));
+        adw_preferences_page_add(screen_page, screen_group);
+        adw_preferences_dialog_add(settings_dialog_, screen_page);
+
         auto* recording_page = ADW_PREFERENCES_PAGE(adw_preferences_page_new());
         adw_preferences_page_set_title(recording_page, "Recording");
         adw_preferences_page_set_icon_name(recording_page, "media-record-symbolic");
@@ -766,11 +802,20 @@ private:
         g_signal_connect(high_quality_switch_, "notify::active", G_CALLBACK(on_settings_changed), this);
         g_signal_connect(battery_saver_switch_, "notify::active", G_CALLBACK(on_settings_changed), this);
         g_signal_connect(camera_switch_, "notify::active", G_CALLBACK(on_settings_changed), this);
+        g_signal_connect(remember_capture_source_switch_, "notify::active", G_CALLBACK(on_settings_changed), this);
         g_signal_connect(camera_preview_switch_, "notify::active", G_CALLBACK(on_camera_preview_changed), this);
         g_signal_connect(camera_device_dropdown_, "notify::selected", G_CALLBACK(on_camera_device_changed), this);
         g_signal_connect(fps_dropdown_, "notify::selected", G_CALLBACK(on_fps_changed), this);
         g_signal_connect(preview_camera_button_, "clicked", G_CALLBACK(on_preview_camera), this);
         g_signal_connect(choose_folder_button_, "clicked", G_CALLBACK(on_choose_folder), this);
+        g_signal_connect(forget_capture_source_button_, "clicked", G_CALLBACK(on_forget_capture_source), this);
+    }
+
+    static void on_forget_capture_source(GtkButton*, gpointer data) {
+        auto* self = static_cast<RecorderWindow*>(data);
+        sr::fedora::clear_portal_restore_token(portal_restore_token_path());
+        gtk_widget_set_sensitive(GTK_WIDGET(self->forget_capture_source_button_), FALSE);
+        self->set_status("Saved screen/window token removed. GNOME may still show its permission in Privacy settings.");
     }
 
     void set_status(const std::string& text) { gtk_label_set_text(status_label_, text.c_str()); }
@@ -854,8 +899,14 @@ private:
         settings_.battery_saver = gtk_switch_get_active(battery_saver_switch_);
         settings_.camera = gtk_switch_get_active(camera_switch_);
         settings_.camera_preview = gtk_switch_get_active(camera_preview_switch_);
+        settings_.remember_capture_source = gtk_switch_get_active(remember_capture_source_switch_);
         settings_.camera_device = selected_camera_device();
         settings_.fps = gtk_drop_down_get_selected(fps_dropdown_) == 1 ? 60 : 30;
+        if (!settings_.remember_capture_source) {
+            sr::fedora::clear_portal_restore_token(portal_restore_token_path());
+        }
+        gtk_widget_set_sensitive(GTK_WIDGET(forget_capture_source_button_),
+            sr::fedora::load_portal_restore_token(portal_restore_token_path()).has_value());
         save_settings(settings_);
     }
 
@@ -1159,11 +1210,22 @@ private:
         if (gtk_switch_get_active(self->camera_switch_)) self->stop_camera_preview();
         adw_dialog_close(ADW_DIALOG(self->settings_dialog_));
         self->set_controls(true);
-        self->set_status("Choose a display or window in the GNOME dialog…");
+        std::optional<std::string> restore_token;
+        if (gtk_switch_get_active(self->remember_capture_source_switch_)) {
+            restore_token = sr::fedora::load_portal_restore_token(portal_restore_token_path());
+        } else {
+            sr::fedora::clear_portal_restore_token(portal_restore_token_path());
+        }
+        self->restore_token_attempted_ = restore_token.has_value();
+        self->set_status(restore_token
+            ? "Restoring your saved GNOME screen/window choice…"
+            : "Choose a display or window in the GNOME dialog…");
         xdp_portal_create_screencast_session(
             self->portal_, static_cast<XdpOutputType>(XDP_OUTPUT_MONITOR | XDP_OUTPUT_WINDOW),
-            XDP_SCREENCAST_FLAG_NONE, XDP_CURSOR_MODE_EMBEDDED, XDP_PERSIST_MODE_NONE,
-            nullptr, nullptr, on_session_created, self);
+            XDP_SCREENCAST_FLAG_NONE, XDP_CURSOR_MODE_EMBEDDED,
+            gtk_switch_get_active(self->remember_capture_source_switch_)
+                ? XDP_PERSIST_MODE_PERSISTENT : XDP_PERSIST_MODE_NONE,
+            restore_token ? restore_token->c_str() : nullptr, nullptr, on_session_created, self);
     }
 
     static void on_session_created(GObject* source, GAsyncResult* result, gpointer data) {
@@ -1171,6 +1233,11 @@ private:
         GError* error = nullptr;
         self->session_ = xdp_portal_create_screencast_session_finish(XDP_PORTAL(source), result, &error);
         if (!self->session_) {
+            if (self->restore_token_attempted_) {
+                sr::fedora::clear_portal_restore_token(portal_restore_token_path());
+                gtk_widget_set_sensitive(GTK_WIDGET(self->forget_capture_source_button_), FALSE);
+            }
+            self->restore_token_attempted_ = false;
             self->set_status(std::format("Screen sharing was cancelled: {}", error ? error->message : "unknown error"));
             g_clear_error(&error);
             self->set_controls(false);
@@ -1185,11 +1252,29 @@ private:
         auto* self = static_cast<RecorderWindow*>(data);
         GError* error = nullptr;
         if (!xdp_session_start_finish(XDP_SESSION(source), result, &error)) {
+            if (self->restore_token_attempted_) {
+                sr::fedora::clear_portal_restore_token(portal_restore_token_path());
+                gtk_widget_set_sensitive(GTK_WIDGET(self->forget_capture_source_button_), FALSE);
+            }
+            self->restore_token_attempted_ = false;
             self->set_status(std::format("Screen sharing was cancelled: {}", error ? error->message : "unknown error"));
             g_clear_error(&error);
             self->close_session();
             self->set_controls(false);
             return;
+        }
+        self->restore_token_attempted_ = false;
+        if (self->settings_.remember_capture_source &&
+            xdp_session_get_persist_mode(self->session_) == XDP_PERSIST_MODE_PERSISTENT) {
+            gchar* token = xdp_session_get_restore_token(self->session_);
+            if (token && sr::fedora::save_portal_restore_token(portal_restore_token_path(), token)) {
+                gtk_widget_set_sensitive(GTK_WIDGET(self->forget_capture_source_button_), TRUE);
+            } else {
+                sr::fedora::clear_portal_restore_token(portal_restore_token_path());
+                gtk_widget_set_sensitive(GTK_WIDGET(self->forget_capture_source_button_), FALSE);
+                g_warning("GNOME did not provide a reusable screen capture token; the next start may ask again");
+            }
+            g_free(token);
         }
         if (!self->start_pipeline()) {
             self->close_session();

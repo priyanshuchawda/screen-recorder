@@ -116,8 +116,8 @@ Available encoders are tried in a hardware-first order (VA low-power, Quick Sync
 
 ## Behavior and safeguards
 
-- The main window is intentionally a compact recording dashboard. **Recording settings** opens native GNOME preference pages for audio, video and power, camera, and storage, so configuration does not obscure recording controls.
-- Screen/window selection is always mediated by GNOME; no capture permission is retained.
+- The main window is intentionally a compact recording dashboard. **Recording settings** opens native GNOME preference pages for screen capture, audio, video and power, camera, and storage, so configuration does not obscure recording controls.
+- Screen/window selection is always mediated by GNOME. **Remember screen/window selection** is opt-in; when GNOME grants persistence, the app securely stores the portal restore token under the user's state directory so later recordings can reuse that approved source without reopening the picker. The token is stored with owner-only permissions. Turn the option off or choose **Forget** to make the app ask again; revoke the desktop permission in GNOME Settings to remove the portal grant itself.
 - The red recording file is written as `*.partial.mp4` and renamed to `.mp4` only after GStreamer sends EOS and the MP4 is finalized.
 - System-audio capture uses the PipeWire Pulse monitor (`@DEFAULT_MONITOR@`), not the microphone source.
 - The microphone track is optional and passes through a light expander/noise gate before mixing.
