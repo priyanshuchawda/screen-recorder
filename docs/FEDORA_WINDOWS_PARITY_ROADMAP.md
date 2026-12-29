@@ -169,9 +169,11 @@ independently decoded video. Compare enabled/disabled trace overhead.
 
 **Probe implementation (2026-12-30):** a local, opt-in PipeWire DMA-BUF caps
 request and pre-encode fallback policy are implemented and unit tested. The
-manual portal run remains outstanding. No new claim is made about DMA-BUF
-negotiation, VA import, zero-copy, or performance until its source/VPP trace is
-captured and reviewed.
+test suite also parses the generated GStreamer caps filter. A local template
+audit shows both installed `vapostproc` and `vah264lpenc` advertise DMA-BUF
+input; this establishes compatibility candidates only. The manual portal run
+remains outstanding. No new claim is made about DMA-BUF negotiation, VA import,
+zero-copy, or performance until its source/VPP trace is captured and reviewed.
 
 **First trace (2026-12-29):** portal source CAPS were BGRA 1920×1080 at a
 variable maximum cadence; source `GstMemory` was `fd`, not `GstDmaBuf`, with no

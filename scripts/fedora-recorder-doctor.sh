@@ -58,8 +58,10 @@ fi
 
 section 'GStreamer elements'
 if have gst-inspect-1.0; then
+    gst-inspect-1.0 --version 2>&1 | sed -n '1,2p'
     for element in pipewiresrc vah264lpenc vah264enc vaapih264enc \
-                   gtk4paintablesink x264enc openh264enc avenc_aac; do
+                   vapostproc vacompositor udmabufupload gtk4paintablesink \
+                   x264enc openh264enc avenc_aac; do
         if gst-inspect-1.0 "$element" >/dev/null 2>&1; then
             printf '%-22s available\n' "$element"
         else

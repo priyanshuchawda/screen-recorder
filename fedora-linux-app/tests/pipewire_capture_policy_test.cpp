@@ -1,11 +1,30 @@
 #include "pipewire_capture_policy.h"
 
+#include <gst/gst.h>
 #include <gtest/gtest.h>
+
+#include <string>
 
 TEST(PipeWireCapturePolicy, AddsDmaBufCapsOnlyWhenExplicitlyRequested) {
     EXPECT_TRUE(sr::fedora::pipewire_dmabuf_caps_fragment(false).empty());
     EXPECT_EQ(sr::fedora::pipewire_dmabuf_caps_fragment(true),
               "capsfilter name=pipewire_dmabuf_caps caps=\"video/x-raw(memory:DMABuf),format=DMA_DRM\" ! ");
+}
+
+TEST(PipeWireCapturePolicy, GStreamerParsesTheExperimentalCapsFilter) {
+    gst_init(nullptr, nullptr);
+    const auto description = std::string{"fakesrc ! "} +
+        std::string{sr::fedora::pipewire_dmabuf_caps_fragment(true)} + "fakesink";
+    GError* error = nullptr;
+    GstElement* pipeline = gst_parse_launch(description.c_str(), &error);
+    if (error) {
+        const std::string detail{error->message};
+        g_clear_error(&error);
+        if (pipeline) gst_object_unref(pipeline);
+        FAIL() << detail;
+    }
+    ASSERT_NE(pipeline, nullptr);
+    gst_object_unref(pipeline);
 }
 
 TEST(PipeWireCapturePolicy, RetriesBaselineCapsForPreEncodeCaptureOrVppErrors) {
