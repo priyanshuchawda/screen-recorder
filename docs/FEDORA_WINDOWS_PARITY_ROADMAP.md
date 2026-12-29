@@ -188,6 +188,13 @@ requests CBR and verifies all 60 frames in an 848×480/30 H.264 clip. The local
 hardware run passed. This proves the installed VA low-power encoder accepts the
 configured synthetic path; it does not prove portal capture performance.
 
+**Synthetic VA composition check (2026-12-30):** the same gate now feeds two
+independent moving test sources through `vapostproc` into `vacompositor`, keeps
+the composite in NV12 `VAMemory`, then encodes and fully decodes 60 H.264
+frames. The local hardware run passed. This establishes a usable GPU-compositor
+experiment for a future camera branch; it does not establish that V4L2 camera
+buffers import directly or that live PiP is zero-copy or faster.
+
 **Probe implementation (2026-12-30):** a local, opt-in PipeWire DMA-BUF caps
 request and pre-encode fallback policy are implemented and unit tested. The
 test suite also parses the generated GStreamer caps filter. A local template
