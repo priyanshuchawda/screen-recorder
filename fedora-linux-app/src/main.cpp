@@ -482,6 +482,7 @@ public:
             xdp_session_close(session_);
             g_object_unref(session_);
         }
+        g_clear_object(&settings_dialog_);
         g_clear_object(&portal_);
     }
 
@@ -515,6 +516,7 @@ private:
     // own V4L2 pipeline. Closing that window must not stop the recording.
     bool camera_preview_from_recording_{};
     bool restore_token_attempted_{};
+    bool remember_capture_source_for_session_{};
     AppSettings settings_;
     RecordingProfile active_profile_{848, 480, 30, 4000, false, false, true};
     std::optional<EncoderChoice> active_encoder_;
@@ -700,7 +702,11 @@ private:
     }
 
     void build_preferences_dialog() {
-        settings_dialog_ = ADW_PREFERENCES_DIALOG(adw_preferences_dialog_new());
+        // Keep the dialog and its settings widgets alive while it is closed
+        // during a recording. Portal callbacks update the Forget button and
+        // may finish after the dialog has been dismissed.
+        settings_dialog_ = ADW_PREFERENCES_DIALOG(
+            g_object_ref_sink(adw_preferences_dialog_new()));
         adw_dialog_set_title(ADW_DIALOG(settings_dialog_), "Recording settings");
         adw_dialog_set_content_width(ADW_DIALOG(settings_dialog_), 620);
         adw_dialog_set_content_height(ADW_DIALOG(settings_dialog_), 620);
@@ -1211,7 +1217,9 @@ private:
         adw_dialog_close(ADW_DIALOG(self->settings_dialog_));
         self->set_controls(true);
         std::optional<std::string> restore_token;
-        if (gtk_switch_get_active(self->remember_capture_source_switch_)) {
+        self->remember_capture_source_for_session_ =
+            gtk_switch_get_active(self->remember_capture_source_switch_);
+        if (self->remember_capture_source_for_session_) {
             restore_token = sr::fedora::load_portal_restore_token(portal_restore_token_path());
         } else {
             sr::fedora::clear_portal_restore_token(portal_restore_token_path());
@@ -1223,7 +1231,7 @@ private:
         xdp_portal_create_screencast_session(
             self->portal_, static_cast<XdpOutputType>(XDP_OUTPUT_MONITOR | XDP_OUTPUT_WINDOW),
             XDP_SCREENCAST_FLAG_NONE, XDP_CURSOR_MODE_EMBEDDED,
-            gtk_switch_get_active(self->remember_capture_source_switch_)
+            self->remember_capture_source_for_session_
                 ? XDP_PERSIST_MODE_PERSISTENT : XDP_PERSIST_MODE_NONE,
             restore_token ? restore_token->c_str() : nullptr, nullptr, on_session_created, self);
     }
@@ -1264,8 +1272,8 @@ private:
             return;
         }
         self->restore_token_attempted_ = false;
-        if (self->settings_.remember_capture_source &&
-            xdp_session_get_persist_mode(self->session_) == XDP_PERSIST_MODE_PERSISTENT) {
+        if (self->remember_capture_source_for_session_ &&
+            xdp_session_get_persist_mode(self->session_) != XDP_PERSIST_MODE_NONE) {
             gchar* token = xdp_session_get_restore_token(self->session_);
             if (token && sr::fedora::save_portal_restore_token(portal_restore_token_path(), token)) {
                 gtk_widget_set_sensitive(GTK_WIDGET(self->forget_capture_source_button_), TRUE);
@@ -1275,6 +1283,8 @@ private:
                 g_warning("GNOME did not provide a reusable screen capture token; the next start may ask again");
             }
             g_free(token);
+        } else if (self->remember_capture_source_for_session_) {
+            g_message("GNOME did not grant reusable screen capture access; the next start will ask again");
         }
         if (!self->start_pipeline()) {
             self->close_session();
