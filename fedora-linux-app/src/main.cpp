@@ -21,6 +21,7 @@
 #include "pipewire_capture_policy.h"
 #include "queue_diagnostics.h"
 #include "portal_restore_token.h"
+#include "disk_space_policy.h"
 
 #include <chrono>
 #include <algorithm>
@@ -1705,8 +1706,14 @@ private:
         auto* self = static_cast<RecorderWindow*>(data);
         std::error_code error;
         const auto space = std::filesystem::space(std::filesystem::path(self->partial_path_).parent_path(), error);
-        if (!error && space.available < 500ULL * 1024ULL * 1024ULL) {
+        const auto state = sr::fedora::disk_space_state(!error, space.available);
+        if (state == sr::fedora::DiskSpaceState::low) {
             self->set_status("Less than 500 MB free — stopping safely to protect the recording.");
+            on_stop(nullptr, self);
+            return G_SOURCE_REMOVE;
+        }
+        if (state == sr::fedora::DiskSpaceState::unavailable) {
+            self->set_status("Could not verify free space — stopping safely to protect the recording.");
             on_stop(nullptr, self);
             return G_SOURCE_REMOVE;
         }
