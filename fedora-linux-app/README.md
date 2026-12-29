@@ -130,6 +130,22 @@ Available encoders are tried in a hardware-first order (VA low-power, Quick Sync
 - PipeWire, camera, audio, encoder, and output failures are classified in the UI and recorded as a `FAULT` block in diagnostics. The app never reopens a portal or device automatically; the user explicitly selects **Record** to retry.
 - The default destination is `~/Videos/Screen Recordings`.
 
+### Full-display automation
+
+On a running GNOME Wayland session, the repository helper can start and stop a
+full-display recording from the terminal. It uses Dogtail/AT-SPI accessibility
+actions to activate the recorder and GNOME's ScreenCast dialog; the portal
+still displays its consent dialog and remains in control of screen permission.
+Install `python3-dogtail` if Dogtail is unavailable, then run:
+
+```bash
+../scripts/fedora-display-record.py start
+../scripts/fedora-display-record.py stop
+```
+
+`start` selects **Built-in display** and activates **Share**. Run `stop` in a
+later command after the desired capture interval; it waits for MP4 finalization.
+
 ## Validation
 
 ```bash
