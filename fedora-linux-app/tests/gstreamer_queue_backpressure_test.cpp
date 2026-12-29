@@ -234,6 +234,11 @@ TEST(GStreamerQueueBackpressure, SlowMp4MuxInputPreservesEveryEncodedAccessUnit)
     EXPECT_EQ(queue_snapshot.limits.max_buffers, 3U);
     EXPECT_EQ(queue_snapshot.limits.max_bytes, 0U);
     EXPECT_EQ(queue_snapshot.limits.max_time_ns, 0U);
+    EXPECT_EQ(raw_queue_snapshot.limits.max_buffers, 3U);
+    EXPECT_EQ(raw_queue_snapshot.limits.max_bytes, 0U);
+    EXPECT_EQ(raw_queue_snapshot.limits.max_time_ns, 0U);
+    EXPECT_LE(queue_snapshot.current_buffers, queue_snapshot.limits.max_buffers);
+    EXPECT_LE(raw_queue_snapshot.current_buffers, raw_queue_snapshot.limits.max_buffers);
     EXPECT_GT(encoded_input_count, 0U);
     EXPECT_LT(encoded_input_count, 60U)
         << "raw-frame queue should shed stale frames while the writer is slow";
