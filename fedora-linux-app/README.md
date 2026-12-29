@@ -165,11 +165,21 @@ offsets/strides when `GstVideoMeta` is attached, and PTS/duration. It never maps
 raw pixels. PipeWire SPA timeline-sync negotiation is not inspected by this
 GStreamer-pad trace.
 
+For opt-in queue saturation observations, launch with:
+
+```bash
+SCREEN_RECORDER_TRACE_QUEUES=1 ./build/fedora-screen-recorder
+```
+
+When a named recording queue reports overrun, the app logs its saturation-event
+count and current buffer, byte, and time levels. Reports are throttled to at
+most one per second per queue. This measures backpressure signals; it does not
+claim an exact count of dropped video frames.
+
 For this Intel Iris Xe Fedora laptop, run the optional hardware-path gate after
 the portable check:
 
 ```bash
-sudo dnf install ffmpeg-free
 ./verify-intel-va.sh
 ```
 

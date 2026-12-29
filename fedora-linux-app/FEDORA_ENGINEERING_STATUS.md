@@ -8,7 +8,7 @@ Base: `main` at `8295664`
 
 ## Current milestone
 
-F0 baseline and setup inventory are complete. F1 opt-in first-buffer memory/caps/allocation instrumentation is implemented and its portable formatter tests pass. The independent 30-frame VA H.264 encode gate passes. A portal-consented application run is still needed to collect actual source/VPP/encoder observations. Per the owner's 2026-12-29 direction, the unusual Fedora SSD sensor values are non-blocking; no thermal mitigation or platform changes are in scope.
+F0 baseline and setup inventory are complete. F1 opt-in first-buffer memory/caps/allocation instrumentation is implemented and the portable formatter tests pass. A portal-consented app run is now recorded, but it did not use the intended hardware encoder path: the source exported BGRx in `fd` memory (not GstDmaBuf), and the final active encoder was OpenH264 software. The standalone synthetic VA encode passes, so this is an app/portal negotiation problem to diagnose. Per the owner's 2026-12-29 direction, the unusual Fedora SSD sensor values are non-blocking; no thermal mitigation or platform changes are in scope.
 
 ## Checkout and setup
 
@@ -65,7 +65,7 @@ F1 adds opt-in, low-overhead diagnostics to the existing pipeline without changi
 
 ## Evidence limits
 
-The documented `verify-local.sh` gate completed successfully after clearing stale cached libadwaita pkg-config include data: app build, 21/21 CTest cases, GTK runtime smoke, desktop/AppStream metadata, and native RPM build. No Fedora system packages were added or upgraded. A tiny synthetic hardware encode passed. No real portal-selected capture has yet been made, so the real source DMA-BUF negotiation, PipeWire sync behavior, and complete app capture-to-encoder path remain unverified.
+The documented `verify-local.sh` gate completed successfully after clearing stale cached libadwaita pkg-config include data: app build, 21/21 CTest cases, GTK runtime smoke, desktop/AppStream metadata, and native RPM build. No Fedora system packages were added or upgraded. A tiny synthetic VA hardware encode passed. Two portal-selected test clips finalized and independently decoded; the latest was 848x480 H.264 at 30 FPS, 1,732 frames over 57.73 seconds. Both selected OpenH264 software. The live trace captured source caps as 1920x1080 BGRx, `memory_types=fd`, `dmabuf_memories=0`, and encoder input as system-memory I420. It did not show a VPP stage, so the active application path was not GPU-resident. The first clip's diagnostics recorded 610 source buffers and 556 encoded buffers; the second recorded 1,404 and 1,732 respectively. The count difference is explained by the software branch's `videorate` mapping the source cadence to the fixed 30 FPS output and does not by itself establish unexplained frame loss. No queue overrun report appeared in the second trace. PipeWire SPA sync timeline metadata remains unobserved.
 
 ## F2 source audit notes (no runtime behavior changed)
 
@@ -75,4 +75,4 @@ The documented `verify-local.sh` gate completed successfully after clearing stal
 - The optional audio input queues are downstream-leaky and the post-AAC queue is non-leaky with GStreamer defaults. A/V behavior when either path applies backpressure needs separate counters and known-timing evidence.
 - Local `gst-inspect-1.0` confirms PipeWire 1.6.12 `pipewiresrc` exposes `use-bufferpool`, `fd`, `target-object`, and generic `ANY` source caps; this describes available controls/templates only. Its installed strings include DMA-BUF support strings, but no `SyncTimeline` text was found. Neither observation proves how the portal stream negotiates or synchronizes buffers.
 
-Next F1 evidence action remains a short portal-consented synthetic-window recording with `SCREEN_RECORDER_TRACE_MEMORY=1`. Next F2 code task is to add opt-in queue-level/drop and per-stage timestamp observations, then use controlled fixtures to decide whether any queue policy needs changing. Avoid changing queue behavior based on source inspection alone.
+The first F2 diagnostics code now names the main video/audio queues and supports throttled saturation reports with their current buffer, byte, and time levels through `SCREEN_RECORDER_TRACE_QUEUES=1`; the live clip did not trigger an overrun. Encoder retry failures were not logged by the prior app, so the current source change adds detailed startup error logging before retry. Rebuild and capture another portal trace to identify why VA candidates fail, then investigate whether PipeWire's `fd` buffer is a memfd or an exportable/importable DMA-BUF and whether GstVA can consume it without a system-memory conversion. Do not change default queue or encoder policy until the failure and memory path are understood.

@@ -215,6 +215,69 @@ bool pipeline_memory_trace_enabled() {
     return value && (g_strcmp0(value, "1") == 0 || g_ascii_strcasecmp(value, "true") == 0);
 }
 
+bool pipeline_queue_trace_enabled() {
+    const char* value = g_getenv("SCREEN_RECORDER_TRACE_QUEUES");
+    return value && (g_strcmp0(value, "1") == 0 || g_ascii_strcasecmp(value, "true") == 0);
+}
+
+struct PipelineQueueTrace {
+    explicit PipelineQueueTrace(std::string stage_name) : stage(std::move(stage_name)) {}
+
+    std::string stage;
+    std::atomic_uint64_t overrun_events{};
+    std::atomic_int64_t last_report_us{};
+};
+
+void trace_queue_overrun(GstElement* queue, gpointer data) {
+    auto* context = static_cast<PipelineQueueTrace*>(data);
+    const auto overrun_events = context->overrun_events.fetch_add(1, std::memory_order_relaxed) + 1;
+    const auto now_us = g_get_monotonic_time();
+    auto previous_report_us = context->last_report_us.load(std::memory_order_relaxed);
+    if (now_us - previous_report_us < G_USEC_PER_SEC ||
+        !context->last_report_us.compare_exchange_strong(previous_report_us, now_us,
+                                                         std::memory_order_relaxed)) {
+        return;
+    }
+
+    guint level_buffers = 0;
+    guint level_bytes = 0;
+    guint64 level_time = 0;
+    g_object_get(queue,
+                 "current-level-buffers", &level_buffers,
+                 "current-level-bytes", &level_bytes,
+                 "current-level-time", &level_time,
+                 nullptr);
+    g_message("pipeline-queue saturation queue=%s stage=%s overrun_events=%" G_GUINT64_FORMAT
+              " level_buffers=%u level_bytes=%u level_time_ns=%" G_GUINT64_FORMAT,
+              GST_OBJECT_NAME(queue), context->stage.c_str(), overrun_events,
+              level_buffers, level_bytes, level_time);
+}
+
+void destroy_pipeline_queue_trace(gpointer data, GClosure*) {
+    delete static_cast<PipelineQueueTrace*>(data);
+}
+
+void attach_pipeline_queue_trace(GstElement* pipeline, const char* queue_name, std::string stage) {
+    GstElement* queue = gst_bin_get_by_name(GST_BIN(pipeline), queue_name);
+    if (!queue) return;
+    auto* context = new PipelineQueueTrace(std::move(stage));
+    g_signal_connect_data(queue, "overrun", G_CALLBACK(trace_queue_overrun), context,
+                          destroy_pipeline_queue_trace, G_CONNECT_DEFAULT);
+    gst_object_unref(queue);
+}
+
+void attach_pipeline_queue_traces(GstElement* pipeline) {
+    attach_pipeline_queue_trace(pipeline, "raw_video_queue", "raw-video");
+    attach_pipeline_queue_trace(pipeline, "encoded_video_queue", "encoded-video");
+    attach_pipeline_queue_trace(pipeline, "camera_source_queue", "camera-source");
+    attach_pipeline_queue_trace(pipeline, "camera_record_queue", "camera-record");
+    attach_pipeline_queue_trace(pipeline, "camera_record_input_queue", "camera-record-input");
+    attach_pipeline_queue_trace(pipeline, "camera_preview_queue", "camera-preview");
+    attach_pipeline_queue_trace(pipeline, "aac_packet_queue", "aac-packets");
+    attach_pipeline_queue_trace(pipeline, "system_audio_input_queue", "system-audio-input");
+    attach_pipeline_queue_trace(pipeline, "microphone_input_queue", "microphone-input");
+}
+
 struct PipelineTraceProbe {
     explicit PipelineTraceProbe(std::string stage_name) : stage(std::move(stage_name)) {}
 
@@ -1173,7 +1236,7 @@ private:
         gchar* escaped_path = g_strescape(partial_path_.c_str(), nullptr);
         const auto source = std::format(
             "pipewiresrc name=screen_capture_source fd={} path={} do-timestamp=true ! identity name=captured_counter signal-handoffs=true "
-            "! queue max-size-buffers=3 max-size-time=2000000000 leaky=downstream ",
+            "! queue name=raw_video_queue max-size-buffers=3 max-size-time=2000000000 leaky=downstream ",
             remote_fd_, node_id);
         const auto encoder_element = named_encoder_element(encoder);
         std::string video;
@@ -1182,7 +1245,7 @@ private:
             // VA post-processing feeds Intel's low-power encoder on the GPU.
             video = std::format(
                 "{}! vapostproc name=video_vpp ! video/x-raw(memory:VAMemory),format=NV12,width={},height={},framerate={}/1 "
-                "! {} ! identity name=encoded_counter signal-handoffs=true ! h264parse config-interval=-1 ! queue max-size-buffers=3 leaky=downstream ! mux. ",
+                "! {} ! identity name=encoded_counter signal-handoffs=true ! h264parse config-interval=-1 ! queue name=encoded_video_queue max-size-buffers=3 leaky=downstream ! mux. ",
                 source, active_profile.width, active_profile.height, active_profile.fps, encoder_element);
         } else if (with_camera) {
             const int camera_width = active_profile.high_quality ? 1280 : active_profile.battery_saver ? 160 : 320;
@@ -1190,7 +1253,7 @@ private:
             const int camera_fps = active_profile.high_quality ? 30 : active_profile.battery_saver ? 5 : 10;
             const auto live_preview = sr::fedora::camera_preview_for(active_profile);
             const std::string preview_branch = with_live_camera_preview ? std::format(
-                "camera_tee. ! queue max-size-buffers={} max-size-bytes=0 max-size-time=0 leaky=downstream "
+                "camera_tee. ! queue name=camera_preview_queue max-size-buffers={} max-size-bytes=0 max-size-time=0 leaky=downstream "
                 "! videoconvert ! videoscale ! videorate drop-only=true "
                 "! video/x-raw,format=BGRA,width={},height={},framerate={}/1 "
                 "! gtk4paintablesink name=recording_camera_preview_sink sync=false ",
@@ -1198,11 +1261,11 @@ private:
                 live_preview.width, live_preview.height, live_preview.fps) : "";
             video = std::format(
                 "{}! videoconvert ! videoscale ! videorate ! video/x-raw,format=I420,width={},height={},framerate={}/1 "
-                "! queue max-size-buffers=3 leaky=downstream ! compositor name=mix sink_1::xpos=24 sink_1::ypos=24 "
-                "! videoconvert ! {} ! identity name=encoded_counter signal-handoffs=true ! h264parse config-interval=-1 ! queue ! mux. "
-                "v4l2src device=\"{}\" do-timestamp=true ! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream "
+                "! queue name=camera_record_queue max-size-buffers=3 leaky=downstream ! compositor name=mix sink_1::xpos=24 sink_1::ypos=24 "
+                "! videoconvert ! {} ! identity name=encoded_counter signal-handoffs=true ! h264parse config-interval=-1 ! queue name=encoded_video_queue ! mux. "
+                "v4l2src device=\"{}\" do-timestamp=true ! queue name=camera_source_queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream "
                 "! videoconvert ! tee name=camera_tee "
-                "camera_tee. ! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream "
+                "camera_tee. ! queue name=camera_record_input_queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream "
                 "! videoscale ! videorate ! video/x-raw,format=I420,width={},height={},framerate={}/1 "
                 "! mix. {}",
                 source, active_profile.width, active_profile.height, active_profile.fps, encoder_element,
@@ -1211,22 +1274,22 @@ private:
             // Software fallback retains the same bounded, scaled pipeline.
             video = std::format(
                 "{}! videoconvert ! videoscale ! videorate ! video/x-raw,format=I420,width={},height={},framerate={}/1 "
-                "! {} ! identity name=encoded_counter signal-handoffs=true ! h264parse config-interval=-1 ! queue max-size-buffers=3 leaky=downstream ! mux. ",
+                "! {} ! identity name=encoded_counter signal-handoffs=true ! h264parse config-interval=-1 ! queue name=encoded_video_queue max-size-buffers=3 leaky=downstream ! mux. ",
                 source, active_profile.width, active_profile.height, active_profile.fps, encoder_element);
         }
         std::string audio;
         if (with_system_audio || with_microphone) {
             audio = "audiomixer name=audio_mix ! audioconvert ! audioresample ! "
                     "audio/x-raw,format=F32LE,rate=48000,channels=2 ! volume name=audio_volume ! "
-                    "avenc_aac bitrate=128000 ! aacparse ! identity name=audio_counter signal-handoffs=true ! queue ! mux. ";
+                    "avenc_aac bitrate=128000 ! aacparse ! identity name=audio_counter signal-handoffs=true ! queue name=aac_packet_queue ! mux. ";
             if (with_system_audio) {
                 // The Pulse compatibility monitor is the PipeWire desktop-output
                 // loopback; the ordinary default source would be the microphone.
-                audio += "pulsesrc device=@DEFAULT_MONITOR@ do-timestamp=true ! queue max-size-buffers=12 "
+                audio += "pulsesrc device=@DEFAULT_MONITOR@ do-timestamp=true ! queue name=system_audio_input_queue max-size-buffers=12 "
                          "max-size-time=2000000000 leaky=downstream ! audioconvert ! audioresample ! audio_mix. ";
             }
             if (with_microphone) {
-                audio += "pulsesrc do-timestamp=true ! queue max-size-buffers=12 max-size-time=2000000000 leaky=downstream "
+                audio += "pulsesrc do-timestamp=true ! queue name=microphone_input_queue max-size-buffers=12 max-size-time=2000000000 leaky=downstream "
                          "! audioconvert ! audioresample ! audiodynamic mode=expander threshold=0.02 ratio=4 "
                          "characteristics=soft-knee ! audio_mix. ";
             }
@@ -1252,6 +1315,10 @@ private:
             g_message("pipeline-memory tracing enabled; bounded caps/allocation/buffer observations per available video pad; "
                       "PipeWire SPA sync-timeline negotiation is not inspected by this GStreamer pad trace");
             attach_pipeline_memory_trace(pipeline_);
+        }
+        if (pipeline_queue_trace_enabled()) {
+            g_message("pipeline-queue tracing enabled; logs queue saturation and sampled levels at most once per second");
+            attach_pipeline_queue_traces(pipeline_);
         }
         captured_frames_.store(0, std::memory_order_relaxed);
         encoded_frames_.store(0, std::memory_order_relaxed);
@@ -1285,6 +1352,23 @@ private:
         }
         if (gst_element_set_state(pipeline_, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) {
             const auto failed_encoder = encoder.name;
+            GstBus* failed_bus = gst_element_get_bus(pipeline_);
+            GstMessage* failed_message = gst_bus_pop_filtered(failed_bus, GST_MESSAGE_ERROR);
+            if (failed_message) {
+                GError* failure = nullptr;
+                gchar* debug = nullptr;
+                gst_message_parse_error(failed_message, &failure, &debug);
+                g_warning("encoder startup failed encoder=%s error=%s debug=%s",
+                          failed_encoder.c_str(), failure ? failure->message : "unknown",
+                          debug ? debug : "unavailable");
+                g_clear_error(&failure);
+                g_free(debug);
+                gst_message_unref(failed_message);
+            } else {
+                g_warning("encoder startup failed encoder=%s state-change-failure-without-bus-error",
+                          failed_encoder.c_str());
+            }
+            gst_object_unref(failed_bus);
             cleanup_pipeline();
             if (candidate_index + 1 < candidates.size()) {
                 set_status(std::format("{} could not start; retrying {}…", failed_encoder, candidates[candidate_index + 1].name));
@@ -1405,6 +1489,8 @@ private:
                 if (retry_encoder) {
                     const auto next_index = self->active_candidate_index_ + 1;
                     const auto failed_encoder = self->active_encoder_.value_or(EncoderChoice{}).name;
+                    g_warning("encoder runtime startup failed encoder=%s error=%s debug=%s",
+                              failed_encoder.c_str(), detail.c_str(), debug ? debug : "unavailable");
                     g_clear_error(&error);
                     g_free(debug);
                     self->bus_watch_ = 0;
