@@ -1,4 +1,10 @@
-# Fedora Engineering Status
+# Historical Fedora Engineering Status Snapshot
+
+> Archived snapshot from branch `feat/fedora-pipeline-memory-trace` at base
+> `8295664`; this is not the current `main` status. It predates the later
+> hardware-encode smoke, portal automation and toolbox merges. Use the
+> [current Fedora/Windows parity roadmap](../docs/FEDORA_WINDOWS_PARITY_ROADMAP.md)
+> as the source of truth for current evidence and next milestones.
 
 Updated: 2026-12-29
 
