@@ -1245,7 +1245,7 @@ private:
             // metadata-only frame dropping to match the recording profile.
             // VA post-processing feeds Intel's low-power encoder on the GPU.
             video = std::format(
-                "{}! videorate drop-only=true ! video/x-raw,framerate={}/1 "
+                "{}! videorate name=video_rate drop-only=true ! video/x-raw,framerate={}/1 "
                 "! vapostproc name=video_vpp ! video/x-raw(memory:VAMemory),format=NV12,width={},height={},framerate={}/1 "
                 "! {} ! identity name=encoded_counter signal-handoffs=true ! h264parse config-interval=-1 ! queue name=encoded_video_queue max-size-buffers=3 leaky=downstream ! mux. ",
                 source, active_profile.fps, active_profile.width, active_profile.height,
@@ -1257,26 +1257,26 @@ private:
             const auto live_preview = sr::fedora::camera_preview_for(active_profile);
             const std::string preview_branch = with_live_camera_preview ? std::format(
                 "camera_tee. ! queue name=camera_preview_queue max-size-buffers={} max-size-bytes=0 max-size-time=0 leaky=downstream "
-                "! videoconvert ! videoscale ! videorate drop-only=true "
+                "! videoconvert ! videoscale ! videorate name=camera_preview_rate drop-only=true "
                 "! video/x-raw,format=BGRA,width={},height={},framerate={}/1 "
                 "! gtk4paintablesink name=recording_camera_preview_sink sync=false ",
                 sr::fedora::kCameraPreviewQueueBuffers,
                 live_preview.width, live_preview.height, live_preview.fps) : "";
             video = std::format(
-                "{}! videoconvert ! videoscale ! videorate ! video/x-raw,format=I420,width={},height={},framerate={}/1 "
+                "{}! videoconvert ! videoscale ! videorate name=video_rate ! video/x-raw,format=I420,width={},height={},framerate={}/1 "
                 "! queue name=camera_record_queue max-size-buffers=3 leaky=downstream ! compositor name=mix sink_1::xpos=24 sink_1::ypos=24 "
                 "! videoconvert ! {} ! identity name=encoded_counter signal-handoffs=true ! h264parse config-interval=-1 ! queue name=encoded_video_queue ! mux. "
                 "v4l2src device=\"{}\" do-timestamp=true ! queue name=camera_source_queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream "
                 "! videoconvert ! tee name=camera_tee "
                 "camera_tee. ! queue name=camera_record_input_queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream "
-                "! videoscale ! videorate ! video/x-raw,format=I420,width={},height={},framerate={}/1 "
+                "! videoscale ! videorate name=camera_record_rate ! video/x-raw,format=I420,width={},height={},framerate={}/1 "
                 "! mix. {}",
                 source, active_profile.width, active_profile.height, active_profile.fps, encoder_element,
                 camera_device, camera_width, camera_height, camera_fps, preview_branch);
         } else {
             // Software fallback retains the same bounded, scaled pipeline.
             video = std::format(
-                "{}! videoconvert ! videoscale ! videorate ! video/x-raw,format=I420,width={},height={},framerate={}/1 "
+                "{}! videoconvert ! videoscale ! videorate name=video_rate ! video/x-raw,format=I420,width={},height={},framerate={}/1 "
                 "! {} ! identity name=encoded_counter signal-handoffs=true ! h264parse config-interval=-1 ! queue name=encoded_video_queue max-size-buffers=3 leaky=downstream ! mux. ",
                 source, active_profile.width, active_profile.height, active_profile.fps, encoder_element);
         }
@@ -1425,6 +1425,28 @@ private:
              << "encoded_frames=" << snapshot.encoded_frames << '\n'
              << "audio_buffers=" << snapshot.audio_buffers << '\n'
              << "qos_drops=" << snapshot.qos_drops << '\n';
+        if (pipeline_) {
+            for (const char* element_name : {"video_rate", "camera_record_rate", "camera_preview_rate"}) {
+                GstElement* rate = gst_bin_get_by_name(GST_BIN(pipeline_), element_name);
+                if (!rate) continue;
+                guint64 input_frames = 0;
+                guint64 output_frames = 0;
+                guint64 dropped_frames = 0;
+                guint64 duplicated_frames = 0;
+                g_object_get(rate,
+                             "in", &input_frames,
+                             "out", &output_frames,
+                             "drop", &dropped_frames,
+                             "duplicate", &duplicated_frames,
+                             nullptr);
+                file << "videorate." << element_name
+                     << ".in=" << input_frames
+                     << " out=" << output_frames
+                     << " drop=" << dropped_frames
+                     << " duplicate=" << duplicated_frames << '\n';
+                gst_object_unref(rate);
+            }
+        }
     }
 
     void write_fault_diagnostics(const sr::fedora::RecordingFault& fault, std::string_view source_name,
