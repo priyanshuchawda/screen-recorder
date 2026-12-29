@@ -1302,11 +1302,13 @@ private:
         if (!pipeline_) {
             const auto detail = std::string{error ? error->message : "unknown error"};
             g_clear_error(&error);
-            close(remote_fd_);
-            remote_fd_ = -1;
             if (candidate_index + 1 < candidates.size()) {
                 set_status(std::format("{} was unavailable; retrying {}…", encoder.name, candidates[candidate_index + 1].name));
                 return start_pipeline(candidate_index + 1, true);
+            }
+            if (remote_fd_ >= 0) {
+                close(remote_fd_);
+                remote_fd_ = -1;
             }
             set_status(std::format("Could not create recording pipeline: {}", detail));
             return false;
@@ -1352,6 +1354,7 @@ private:
         }
         if (gst_element_set_state(pipeline_, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) {
             const auto failed_encoder = encoder.name;
+            const bool has_fallback = candidate_index + 1 < candidates.size();
             GstBus* failed_bus = gst_element_get_bus(pipeline_);
             GstMessage* failed_message = gst_bus_pop_filtered(failed_bus, GST_MESSAGE_ERROR);
             if (failed_message) {
@@ -1369,8 +1372,8 @@ private:
                           failed_encoder.c_str());
             }
             gst_object_unref(failed_bus);
-            cleanup_pipeline();
-            if (candidate_index + 1 < candidates.size()) {
+            cleanup_pipeline(!has_fallback);
+            if (has_fallback) {
                 set_status(std::format("{} could not start; retrying {}…", failed_encoder, candidates[candidate_index + 1].name));
                 return start_pipeline(candidate_index + 1, true);
             }
@@ -1495,7 +1498,7 @@ private:
                     g_free(debug);
                     self->bus_watch_ = 0;
                     self->recording_ = false;
-                    self->cleanup_pipeline();
+                    self->cleanup_pipeline(false);
                     self->set_status(std::format("{} failed before the first frame; trying the next H.264 encoder…", failed_encoder));
                     if (!self->start_pipeline(next_index, true)) {
                         self->close_session();
@@ -1616,7 +1619,7 @@ private:
         }
     }
 
-    void cleanup_pipeline() {
+    void cleanup_pipeline(bool close_remote_fd = true) {
         if (timer_) {
             g_source_remove(timer_);
             timer_ = 0;
@@ -1641,7 +1644,7 @@ private:
             gst_object_unref(pipeline_);
             pipeline_ = nullptr;
         }
-        if (remote_fd_ >= 0) {
+        if (close_remote_fd && remote_fd_ >= 0) {
             close(remote_fd_);
             remote_fd_ = -1;
         }
