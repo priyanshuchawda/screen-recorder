@@ -6,6 +6,8 @@ Branch: `feat/fedora-pipeline-memory-trace`
 
 Base: `main` at `8295664`
 
+Current HEAD: `cb3168a`
+
 ## Current milestone
 
 F0 baseline and setup inventory are complete. F1 opt-in first-buffer memory/caps/allocation instrumentation is implemented and the portable formatter tests pass. A portal-consented app run is now recorded, but it did not use the intended hardware encoder path: the source exported BGRx in `fd` memory (not GstDmaBuf), and the final active encoder was OpenH264 software. The standalone synthetic VA encode passes, so this is an app/portal negotiation problem to diagnose. Per the owner's 2026-12-29 direction, the unusual Fedora SSD sensor values are non-blocking; no thermal mitigation or platform changes are in scope.
