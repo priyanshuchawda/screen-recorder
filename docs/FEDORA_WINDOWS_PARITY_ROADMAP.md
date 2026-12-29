@@ -190,6 +190,13 @@ consumer. It observes the configured level ceiling, overrun events, drops, and
 delivery of the newest buffer; 20 repeated runs passed. This validates queue
 semantics only, not the recorder's muxed MP4 path or a live writer stall.
 
+**Queue sidecar snapshots (2026-12-30):** each active queue's configured
+limits, final buffer/byte/time level and traced overrun count are now recorded
+when a session stops. Overrun counts are explicitly marked `not-traced` unless
+`SCREEN_RECORDER_TRACE_QUEUES=1` was enabled for that session. The final
+snapshot makes sustained and failure runs reviewable; it does not substitute
+for the controlled slow-writer recording test in F2.
+
 **Synthetic Intel VA gate (2026-12-30):** `verify-intel-va.sh` now explicitly
 requests CBR and verifies all 60 frames in an 848×480/30 H.264 clip. The local
 hardware run passed. This proves the installed VA low-power encoder accepts the

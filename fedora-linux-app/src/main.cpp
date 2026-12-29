@@ -274,7 +274,7 @@ void trace_queue_overrun(GstElement* queue, gpointer data) {
               level_buffers, level_bytes, level_time);
 }
 
-void destroy_pipeline_queue_trace(gpointer data, GClosure*) {
+void destroy_pipeline_queue_trace(gpointer data) {
     delete static_cast<PipelineQueueTrace*>(data);
 }
 
@@ -282,8 +282,9 @@ void attach_pipeline_queue_trace(GstElement* pipeline, const char* queue_name, s
     GstElement* queue = gst_bin_get_by_name(GST_BIN(pipeline), queue_name);
     if (!queue) return;
     auto* context = new PipelineQueueTrace(std::move(stage));
-    g_signal_connect_data(queue, "overrun", G_CALLBACK(trace_queue_overrun), context,
-                          destroy_pipeline_queue_trace, G_CONNECT_DEFAULT);
+    g_object_set_data_full(G_OBJECT(queue), "sr-pipeline-queue-trace", context,
+                           destroy_pipeline_queue_trace);
+    g_signal_connect(queue, "overrun", G_CALLBACK(trace_queue_overrun), context);
     gst_object_unref(queue);
 }
 
@@ -1685,8 +1686,41 @@ private:
              << "captured_frames=" << snapshot.captured_frames << '\n'
              << "encoded_frames=" << snapshot.encoded_frames << '\n'
              << "audio_buffers=" << snapshot.audio_buffers << '\n'
-             << "qos_drops=" << snapshot.qos_drops << '\n';
+             << "qos_drops=" << snapshot.qos_drops << '\n'
+             << "queue_overrun_trace="
+             << (pipeline_queue_trace_enabled() ? "enabled" : "disabled") << '\n';
         if (pipeline_) {
+            for (const char* queue_name : {
+                     "raw_video_queue", "encoded_video_queue", "camera_source_queue",
+                     "camera_record_queue", "camera_record_input_queue", "camera_preview_queue",
+                     "screen_gpu_queue", "camera_record_gpu_queue",
+                     "aac_packet_queue", "system_audio_input_queue", "microphone_input_queue"}) {
+                GstElement* queue = gst_bin_get_by_name(GST_BIN(pipeline_), queue_name);
+                if (!queue) continue;
+                guint max_buffers = 0;
+                guint max_bytes = 0;
+                guint64 max_time_ns = 0;
+                guint current_buffers = 0;
+                guint current_bytes = 0;
+                guint64 current_time_ns = 0;
+                g_object_get(queue,
+                             "max-size-buffers", &max_buffers,
+                             "max-size-bytes", &max_bytes,
+                             "max-size-time", &max_time_ns,
+                             "current-level-buffers", &current_buffers,
+                             "current-level-bytes", &current_bytes,
+                             "current-level-time", &current_time_ns,
+                             nullptr);
+                const auto* trace = static_cast<const PipelineQueueTrace*>(
+                    g_object_get_data(G_OBJECT(queue), "sr-pipeline-queue-trace"));
+                const auto overruns = pipeline_queue_trace_enabled() && trace
+                    ? std::optional<std::uint64_t>{trace->overrun_events.load(std::memory_order_relaxed)}
+                    : std::nullopt;
+                file << "queue_state " << sr::fedora::format_queue_snapshot({
+                    {queue_name, max_buffers, max_bytes, max_time_ns},
+                    current_buffers, current_bytes, current_time_ns, overruns}) << '\n';
+                gst_object_unref(queue);
+            }
             for (const char* element_name : {"video_rate", "camera_record_rate", "camera_preview_rate"}) {
                 GstElement* rate = gst_bin_get_by_name(GST_BIN(pipeline_), element_name);
                 if (!rate) continue;
