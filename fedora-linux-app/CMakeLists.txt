@@ -107,7 +107,8 @@ if(BUILD_TESTING)
     target_link_libraries(fedora-camera-composition-policy-tests PRIVATE GTest::gtest_main)
     target_link_libraries(fedora-camera-pipeline-builder-tests PRIVATE
         GTest::gtest_main PkgConfig::GSTREAMER)
-    target_link_libraries(fedora-pipeline-memory-trace-tests PRIVATE GTest::gtest_main)
+    target_link_libraries(fedora-pipeline-memory-trace-tests PRIVATE
+        GTest::gtest_main PkgConfig::GSTREAMER_VIDEO)
     target_link_libraries(fedora-pipewire-capture-policy-tests PRIVATE
         GTest::gtest_main PkgConfig::GSTREAMER)
     target_link_libraries(fedora-queue-diagnostics-tests PRIVATE GTest::gtest_main)

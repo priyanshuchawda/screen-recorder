@@ -236,6 +236,13 @@ input; this establishes compatibility candidates only. The manual portal run
 remains outstanding. No new claim is made about DMA-BUF negotiation, VA import,
 zero-copy, or performance until its source/VPP trace is captured and reviewed.
 
+**Trace extraction tests (2026-12-30):** DMA-BUF memory counting, DRM format
+decoding, `GstVideoMeta` plane offsets/strides, buffer size, timestamps, and
+buffer offsets now run through the same helper used by the app's trace probes.
+Tests cover system memory and a `GstDmaBufAllocator`-wrapped file descriptor.
+The latter validates GStreamer reporting and modifier parsing only; it is not
+a kernel-exported GPU buffer or evidence of device import/zero-copy.
+
 **First trace (2026-12-29):** portal source CAPS were BGRA 1920×1080 at a
 variable maximum cadence; source `GstMemory` was `fd`, not `GstDmaBuf`, with no
 DRM modifier reported. `vapostproc` output and encoder input both negotiated
