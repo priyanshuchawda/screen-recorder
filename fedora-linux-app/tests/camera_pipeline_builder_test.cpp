@@ -40,7 +40,13 @@ TEST(CameraPipelineBuilder, KeepsThirtyFpsScreenAndTenFpsCameraInVaMemory) {
         "videotestsrc num-buffers=20 pattern=ball ! "
         "video/x-raw,format=BGRA,width=320,height=180,framerate=10/1 ! tee name=camera_tee ",
         "", "! fakesink name=output sync=false signal-handoffs=true",
-        848, 480, 30, 320, 180, 10});
+        848, 480, 30, 320, 180, 10, true});
+    EXPECT_NE(graph.find("vapostproc name=camera_vpp video-direction=horiz"), std::string::npos);
+    const auto natural_graph = sr::fedora::build_va_camera_composition_graph({
+        "videotestsrc ! video/x-raw,format=BGRA,width=848,height=480,framerate=30/1 ",
+        "videotestsrc ! video/x-raw,format=BGRA,width=320,height=180,framerate=10/1 ! tee name=camera_tee ",
+        "", "! fakesink", 848, 480, 30, 320, 180, 10, false});
+    EXPECT_NE(natural_graph.find("vapostproc name=camera_vpp video-direction=identity"), std::string::npos);
 
     GError* error = nullptr;
     GstElement* parsed = gst_parse_launch(graph.c_str(), &error);

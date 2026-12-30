@@ -11,9 +11,17 @@ constexpr bool encoder_accepts_va_surfaces(EncoderKind encoder) {
     return encoder == EncoderKind::VaLowPower || encoder == EncoderKind::VaApi;
 }
 
-constexpr bool should_use_experimental_va_camera_compositor(
-    bool requested, bool camera_enabled, EncoderKind encoder) {
-    return requested && camera_enabled && encoder_accepts_va_surfaces(encoder);
+constexpr bool va_camera_compositor_enabled_by_default(std::string_view disable_value) {
+    return disable_value != "1";
+}
+
+constexpr bool should_use_va_camera_compositor(
+    bool enabled, bool camera_enabled, EncoderKind encoder) {
+    return enabled && camera_enabled && encoder_accepts_va_surfaces(encoder);
+}
+
+constexpr std::string_view camera_software_flip_fragment(bool horizontal_flip) {
+    return horizontal_flip ? "! videoflip method=horizontal-flip " : "";
 }
 
 constexpr bool should_retry_software_camera_compositor(
