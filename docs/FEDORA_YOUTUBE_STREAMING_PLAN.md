@@ -60,12 +60,17 @@ VA processing, GNOME credential storage, and Fedora UI integration native.
   preserving the local MP4 branch. The URL is cleared from the UI on Record
   and is not persisted. This is a manual-key prototype; OAuth, broadcast
   creation, cloud-only mode, and validated reconnect behavior remain open.
-- The app and publisher build, and all 93 registered Fedora tests pass with
+- The app and publisher build, and all 94 registered Fedora tests pass with
   both GCC and Clang. Regression coverage includes caps-change abort,
   timestamp-gap/keyframe recovery, local RTMP startup deadlines, and
   individually finalized MP4/Matroska fragments with atomic manifest updates.
   This does not validate the real portal-to-network graph, remote reconnect,
   local branch isolation under a live network failure, or a YouTube broadcast.
+- Audio-only microphone/system-input queues and the Opus packet queue now
+  collect low-overhead queue-overrun event counters even when verbose queue
+  tracing is disabled. This reports saturation events, not an exact dropped
+  sample count or missing audio duration; actual microphone continuity and
+  device recovery still require live-device testing.
 - Local video now uses ten-minute MP4 segments and voice archives use
   fifteen-minute Matroska segments through `splitmuxsink` asynchronous
   finalization. The app handles each `splitmuxsink-fragment-closed` message,
