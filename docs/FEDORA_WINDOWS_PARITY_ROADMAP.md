@@ -368,6 +368,15 @@ encoder can handle it. New unit tests cover format-change abort and timestamp
 gap recovery. No real RTMPS receiver or live hardware encoder interruption
 test has been run for this change.
 
+**Audio queue continuity telemetry (2026-12-30):** microphone, system-audio,
+and Opus packet queues now collect lightweight overrun-event counters even
+when verbose pipeline queue logging is off. The counters are written with the
+queue levels into the recording diagnostics sidecar and are covered by a
+synthetic leaky-audio-queue test. An overrun event identifies saturation; it
+does not count exact dropped audio samples or prove the duration of any gap.
+Live microphone/system-audio continuity and device-reconnect behavior remain
+unvalidated.
+
 **DMA-BUF import fix and validation (2026-12-30):** the caps request now
 includes the DRM FourCC/modifier required by PipeWire's GStreamer format
 filter. Because `videorate` cannot consume the imported `DMA_DRM` source on

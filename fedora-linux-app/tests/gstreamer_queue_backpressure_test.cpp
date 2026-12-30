@@ -192,6 +192,56 @@ TEST(GStreamerQueueBackpressure, LeakyQueueStaysBoundedAndKeepsNewestBuffers) {
     EXPECT_EQ(state.last_delivered_offset.load(std::memory_order_relaxed), input_buffers - 1);
 }
 
+TEST(GStreamerQueueBackpressure, CounterOnlyTraceRecordsAudioQueueOverrunsWithoutLogging) {
+    gst_init(nullptr, nullptr);
+
+    GError* error = nullptr;
+    GstElement* parsed = gst_parse_launch(
+        "appsrc name=source format=time block=false max-bytes=0 ! "
+        "queue name=audio max-size-buffers=1 max-size-bytes=0 max-size-time=0 "
+        "leaky=downstream ! identity sleep-time=30000 ! fakesink sync=false",
+        &error);
+    if (error) {
+        const std::string detail{error->message};
+        g_clear_error(&error);
+        if (parsed) gst_object_unref(parsed);
+        FAIL() << detail;
+    }
+    ASSERT_NE(parsed, nullptr);
+    std::unique_ptr<GstElement, GstObjectUnref> pipeline(parsed);
+    GstElement* source = gst_bin_get_by_name(GST_BIN(pipeline.get()), "source");
+    GstElement* queue = gst_bin_get_by_name(GST_BIN(pipeline.get()), "audio");
+    ASSERT_NE(source, nullptr);
+    ASSERT_NE(queue, nullptr);
+    std::unique_ptr<GstElement, GstObjectUnref> source_ref(source);
+    std::unique_ptr<GstElement, GstObjectUnref> queue_ref(queue);
+    sr::fedora::attach_pipeline_queue_trace(queue, "audio-continuity", false);
+
+    ASSERT_NE(gst_element_set_state(pipeline.get(), GST_STATE_PLAYING),
+              GST_STATE_CHANGE_FAILURE);
+    for (std::uint64_t index = 0; index < 20; ++index) {
+        GstBuffer* buffer = gst_buffer_new_allocate(nullptr, 128, nullptr);
+        ASSERT_NE(buffer, nullptr);
+        GST_BUFFER_PTS(buffer) = index * GST_MSECOND;
+        GST_BUFFER_DURATION(buffer) = GST_MSECOND;
+        ASSERT_EQ(gst_app_src_push_buffer(GST_APP_SRC(source), buffer), GST_FLOW_OK);
+    }
+    ASSERT_EQ(gst_app_src_end_of_stream(GST_APP_SRC(source)), GST_FLOW_OK);
+    GstBus* bus = gst_element_get_bus(pipeline.get());
+    GstMessage* message = gst_bus_timed_pop_filtered(
+        bus, 5 * GST_SECOND, static_cast<GstMessageType>(GST_MESSAGE_EOS | GST_MESSAGE_ERROR));
+    gst_object_unref(bus);
+    ASSERT_NE(message, nullptr) << "synthetic audio queue did not finish";
+    const bool reached_eos = GST_MESSAGE_TYPE(message) == GST_MESSAGE_EOS;
+    gst_message_unref(message);
+    gst_element_set_state(pipeline.get(), GST_STATE_NULL);
+
+    EXPECT_TRUE(reached_eos);
+    const auto snapshot = sr::fedora::pipeline_queue_snapshot(queue, true);
+    ASSERT_TRUE(snapshot.overrun_events.has_value());
+    EXPECT_GT(*snapshot.overrun_events, 0U);
+}
+
 TEST(GStreamerQueueBackpressure, SlowMp4MuxInputPreservesEveryEncodedAccessUnit) {
     gst_init(nullptr, nullptr);
     const auto has_factory = [](const char* name) {

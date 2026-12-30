@@ -13,10 +13,11 @@
 namespace sr::fedora {
 
 struct PipelineQueueTraceState {
-    explicit PipelineQueueTraceState(std::string stage_name)
-        : stage(std::move(stage_name)) {}
+    explicit PipelineQueueTraceState(std::string stage_name, bool log_saturation_events)
+        : stage(std::move(stage_name)), log_saturation(log_saturation_events) {}
 
     std::string stage;
+    bool log_saturation{};
     std::atomic_uint64_t overrun_events{};
     std::atomic_int64_t last_report_us{};
 };
@@ -31,6 +32,7 @@ inline void record_pipeline_queue_overrun(GstElement* queue, gpointer data) {
     auto* context = static_cast<PipelineQueueTraceState*>(data);
     const auto overrun_events =
         context->overrun_events.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (!context->log_saturation) return;
     const auto now_us = g_get_monotonic_time();
     auto previous_report_us = context->last_report_us.load(std::memory_order_relaxed);
     if (now_us - previous_report_us < G_USEC_PER_SEC ||
@@ -53,8 +55,9 @@ inline void record_pipeline_queue_overrun(GstElement* queue, gpointer data) {
               level_buffers, level_bytes, level_time);
 }
 
-inline void attach_pipeline_queue_trace(GstElement* queue, std::string stage) {
-    auto* context = new PipelineQueueTraceState(std::move(stage));
+inline void attach_pipeline_queue_trace(GstElement* queue, std::string stage,
+                                        bool log_saturation_events = true) {
+    auto* context = new PipelineQueueTraceState(std::move(stage), log_saturation_events);
     g_object_set_data_full(G_OBJECT(queue), kPipelineQueueTraceDataKey, context,
                            destroy_pipeline_queue_trace_state);
     g_signal_connect(queue, "overrun", G_CALLBACK(record_pipeline_queue_overrun), context);

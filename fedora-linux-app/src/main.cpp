@@ -282,10 +282,11 @@ bool pipeline_queue_trace_enabled() {
     return value && (g_strcmp0(value, "1") == 0 || g_ascii_strcasecmp(value, "true") == 0);
 }
 
-void attach_pipeline_queue_trace(GstElement* pipeline, const char* queue_name, std::string stage) {
+void attach_pipeline_queue_trace(GstElement* pipeline, const char* queue_name, std::string stage,
+                                 bool log_saturation_events = true) {
     GstElement* queue = gst_bin_get_by_name(GST_BIN(pipeline), queue_name);
     if (!queue) return;
-    sr::fedora::attach_pipeline_queue_trace(queue, std::move(stage));
+    sr::fedora::attach_pipeline_queue_trace(queue, std::move(stage), log_saturation_events);
     gst_object_unref(queue);
 }
 
@@ -299,10 +300,17 @@ void attach_pipeline_queue_traces(GstElement* pipeline) {
     attach_pipeline_queue_trace(pipeline, "camera_record_input_queue", "camera-record-input");
     attach_pipeline_queue_trace(pipeline, "camera_preview_queue", "camera-preview");
     attach_pipeline_queue_trace(pipeline, "aac_packet_queue", "aac-packets");
+    attach_pipeline_queue_trace(pipeline, "voice_packet_queue", "voice-packets");
     attach_pipeline_queue_trace(pipeline, "system_audio_input_queue", "system-audio-input");
     attach_pipeline_queue_trace(pipeline, "microphone_input_queue", "microphone-input");
     attach_pipeline_queue_trace(pipeline, "rtmp_video_queue", "rtmps-video-boundary");
     attach_pipeline_queue_trace(pipeline, "rtmp_audio_queue", "rtmps-audio-boundary");
+}
+
+void attach_audio_queue_overrun_counters(GstElement* pipeline) {
+    attach_pipeline_queue_trace(pipeline, "voice_packet_queue", "voice-packets", false);
+    attach_pipeline_queue_trace(pipeline, "system_audio_input_queue", "system-audio-input", false);
+    attach_pipeline_queue_trace(pipeline, "microphone_input_queue", "microphone-input", false);
 }
 
 struct PipelineTraceProbe {
@@ -1523,6 +1531,7 @@ private:
             g_warning("voice archive pipeline parser warning: %s", error->message);
             g_clear_error(&error);
         }
+        attach_audio_queue_overrun_counters(pipeline_);
         captured_frames_.store(0, std::memory_order_relaxed);
         encoded_frames_.store(0, std::memory_order_relaxed);
         audio_buffers_.store(0, std::memory_order_relaxed);
@@ -1810,6 +1819,8 @@ private:
         if (pipeline_queue_trace_enabled()) {
             g_message("pipeline-queue tracing enabled; logs queue saturation and sampled levels at most once per second");
             attach_pipeline_queue_traces(pipeline_);
+        } else {
+            attach_audio_queue_overrun_counters(pipeline_);
         }
         captured_frames_.store(0, std::memory_order_relaxed);
         encoded_frames_.store(0, std::memory_order_relaxed);
@@ -2019,7 +2030,8 @@ private:
              << "audio_buffers=" << snapshot.audio_buffers << '\n'
              << "qos_drops=" << snapshot.qos_drops << '\n'
              << "queue_overrun_trace="
-             << (pipeline_queue_trace_enabled() ? "enabled" : "disabled") << '\n';
+             << (pipeline_queue_trace_enabled() ? "enabled" : "disabled") << '\n'
+             << "audio_queue_overrun_counters=attached_when_queue_present\n";
 #ifdef SR_HAVE_FFMPEG_STREAMING
         if (stream_publisher_) {
             const auto stream = stream_publisher_->snapshot();
@@ -2056,7 +2068,7 @@ private:
                 if (!queue) continue;
                 file << "queue_state " << sr::fedora::format_queue_snapshot(
                     sr::fedora::pipeline_queue_snapshot(
-                        queue, pipeline_queue_trace_enabled())) << '\n';
+                        queue, true)) << '\n';
                 gst_object_unref(queue);
             }
             for (const char* element_name : {"video_rate", "camera_record_rate", "camera_preview_rate"}) {
