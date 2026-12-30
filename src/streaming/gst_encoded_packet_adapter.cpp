@@ -111,6 +111,16 @@ std::optional<EncodedPacket> encoded_packet_from_sample(
     }
     const auto format = encoded_track_format_from_caps(gst_sample_get_caps(sample), kind, error);
     if (!format) return std::nullopt;
+    return encoded_packet_from_sample(sample, *format, sequence, error);
+}
+
+std::optional<EncodedPacket> encoded_packet_from_sample(
+    GstSample* sample, const EncodedTrackFormat& format, uint64_t sequence,
+    std::string* error) {
+    if (!sample || !format.is_valid()) {
+        set_error(error, "sample and valid cached track format are required");
+        return std::nullopt;
+    }
 
     GstBuffer* buffer = gst_sample_get_buffer(sample);
     if (!buffer) {
@@ -127,8 +137,8 @@ std::optional<EncodedPacket> encoded_packet_from_sample(
     const GstClockTime running_dts = gst_segment_to_running_time(
         segment, GST_FORMAT_TIME, GST_BUFFER_DTS(buffer));
     EncodedPacket packet;
-    packet.kind = kind;
-    packet.codec = format->codec;
+    packet.kind = format.kind;
+    packet.codec = format.codec;
     packet.sequence = sequence;
     if (!ns_to_100ns(running_pts, packet.pts_100ns) ||
         !ns_to_100ns(running_dts, packet.dts_100ns) ||
@@ -136,10 +146,10 @@ std::optional<EncodedPacket> encoded_packet_from_sample(
         set_error(error, "encoded sample needs valid running PTS, running DTS, and duration");
         return std::nullopt;
     }
-    packet.keyframe = kind == EncodedTrackKind::Video &&
+    packet.keyframe = format.kind == EncodedTrackKind::Video &&
         !GST_BUFFER_FLAG_IS_SET(buffer, GST_BUFFER_FLAG_DELTA_UNIT);
     packet.payload = copy_buffer(buffer);
-    if (!packet.is_valid() || !format->accepts(packet)) {
+    if (!packet.is_valid() || !format.accepts(packet)) {
         set_error(error, "encoded buffer does not satisfy the packet contract");
         return std::nullopt;
     }

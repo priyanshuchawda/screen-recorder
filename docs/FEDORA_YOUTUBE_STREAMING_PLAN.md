@@ -1,8 +1,9 @@
 # Fedora YouTube Streaming and Hybrid Recording Plan
 
 Updated: 2026-12-30
-Status: parallel prototype track; no Fedora RTMPS adapter, OAuth flow, or
-authorized YouTube broadcast exists yet.
+Status: experimental Fedora app wiring now fans encoded H.264/AAC into the
+portable FFmpeg RTMPS worker. OAuth and an authorized YouTube broadcast are
+still absent; end-to-end capture/network operation has not been validated.
 
 ## Goal
 
@@ -34,7 +35,8 @@ VA processing, GNOME credential storage, and Fedora UI integration native.
   16.2.1 and Clang 23.1.8 against Fedora's FFmpeg 9.0.3 headers, and its nine
   existing unit tests pass with both compilers. It is wired into the Fedora
   test build as an optional target; no runtime dependency has been added to
-  the recorder. This establishes source/test portability, not RTMPS operation.
+  the recorder. The app now links it when FFmpeg development files are
+  available; this establishes build/test wiring, not RTMPS operation.
 - The installed GStreamer RTMPS path avoids an FFmpeg build dependency but
   still needs reconnection and branch-isolation tests.
 - A Fedora GStreamer packet adapter now translates fixed `h264parse` AVC and
@@ -47,7 +49,17 @@ VA processing, GNOME credential storage, and Fedora UI integration native.
   Eight adapter tests cover video/audio caps, packet metadata, timestamp
   offset, keyframe flags, malformed framing and missing timestamps; a short
   synthetic VA H.264 plus FFmpeg AAC probe passed through the adapter. The
-  adapter is not yet connected to the recorder or network sink.
+  adapter is connected to an asynchronous publisher. The publisher has an
+  independent bounded packet queue and worker, but no live RTMPS endpoint has
+  been tested.
+- The screen recorder now offers an optional session-only RTMPS URL field.
+  Supplying a URL adds bounded encoded tee branches for H.264 and AAC while
+  preserving the local MP4 branch. The URL is cleared from the UI on Record
+  and is not persisted. This is a manual-key prototype; OAuth, broadcast
+  creation, cloud-only mode, and validated reconnect behavior remain open.
+- The app and new publisher module build, and all 83 registered Fedora tests
+  pass on this checkout. No portal capture, local RTMP listener, or YouTube
+  broadcast was run as part of this integration.
 
 ## Target data flow
 
