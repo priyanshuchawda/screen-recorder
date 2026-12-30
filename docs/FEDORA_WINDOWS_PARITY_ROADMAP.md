@@ -347,6 +347,27 @@ microphone quality, DSP listening comparisons, multi-hour continuity, and
 raw-track retention remain unvalidated; synthetic graph tests verify the
 configured properties only.
 
+**Per-fragment session commits (2026-12-30):** the app now handles
+`splitmuxsink-fragment-closed` messages, validates a closed fragment as a
+non-empty regular file, and renames that fragment independently. It writes a
+0600 session manifest through an exclusive temporary file, `fsync`, atomic
+rename, and directory `fsync`; the manifest records already-closed fragments
+while the current segment keeps its `.partial` name. Segment discovery rejects
+symlinks and final-name collisions, and startup checks both partial and
+finalized names. Synthetic tests verify closed-fragment messages, individual
+commit and manifest updates. Hard-kill/power-loss recovery and file-system
+durability still need hardware validation.
+
+**RTMPS packet integrity audit (2026-12-30):** the publisher now parses each
+sample's live caps and terminates cloud output explicitly if H.264/AAC format
+changes after configuration. It tracks per-track decode-timestamp gaps and
+GStreamer `DISCONT` flags across leaky cloud queue/appsink boundaries, records
+discontinuity and estimated missing-duration counters, drops video until a
+keyframe, and schedules an upstream force-key-unit request when the active
+encoder can handle it. New unit tests cover format-change abort and timestamp
+gap recovery. No real RTMPS receiver or live hardware encoder interruption
+test has been run for this change.
+
 **DMA-BUF import fix and validation (2026-12-30):** the caps request now
 includes the DRM FourCC/modifier required by PipeWire's GStreamer format
 filter. Because `videorate` cannot consume the imported `DMA_DRM` source on
@@ -426,10 +447,11 @@ no unbounded queues and clearly reported source errors.
 
 1. **Segmented output is implemented:** screen recordings split at a 10-minute
    target and voice archives at 15 minutes using `splitmuxsink` asynchronous
-   finalization. A clean stop promotes each completed `.partial` segment to a
-   normal MP4/MKV name; interrupted runs keep the partial suffix and are never
-   auto-promoted. Synthetic video and audio segment tests pass. A real portal
-   multi-hour run and process-crash test remain open.
+   finalization. Closed fragments are promoted independently and recorded in
+   an atomic session manifest. The active or interrupted fragment keeps its
+   `.partial` suffix and is never auto-promoted. Synthetic video/audio segment
+   and manifest tests pass. A real portal multi-hour run and process-crash
+   test remain open.
 2. Add process-crash probes at startup, first encoded frame, active recording,
    stop and finalization. Retain `.partial.mp4` on interrupted runs.
 3. Check playback/index integrity with `ffprobe` and a full decode. Keep

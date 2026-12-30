@@ -47,17 +47,28 @@ GstRtmpPublisher::~GstRtmpPublisher() {
     worker_.request_stop();
     changed_.notify_all();
     if (worker_.joinable()) worker_.join();
+    if (video_caps_) gst_caps_unref(video_caps_);
+    if (audio_caps_) gst_caps_unref(audio_caps_);
 }
 
-bool GstRtmpPublisher::submit_sample(GstSample* sample, EncodedTrackKind kind) {
+bool GstRtmpPublisher::submit_sample(GstSample* sample, EncodedTrackKind kind,
+                                    bool* request_keyframe) {
+    if (request_keyframe) *request_keyframe = false;
     if (!sample || max_pending_bytes_ == 0 || max_pending_packets_ == 0) return false;
+    GstCaps* sample_caps = gst_sample_get_caps(sample);
     std::optional<EncodedTrackFormat> parsed_format;
     {
         std::lock_guard lock{mutex_};
-        const auto& cached = kind == EncodedTrackKind::Video ? video_format_ : audio_format_;
-        if (cached) parsed_format = *cached;
+        const auto* cached_caps = kind == EncodedTrackKind::Video ? video_caps_ : audio_caps_;
+        const auto& cached_format = kind == EncodedTrackKind::Video ? video_format_ : audio_format_;
+        if (sample_caps && cached_caps && cached_format && gst_caps_is_equal(sample_caps, cached_caps))
+            parsed_format = *cached_format;
     }
-    if (!parsed_format) parsed_format = encoded_track_format_from_caps(gst_sample_get_caps(sample), kind);
+    // Compare the current sample caps with the negotiated caps before using
+    // the cached track description. A caps change gets parsed and checked;
+    // unchanged samples avoid reallocating codec_data on every frame.
+    if (!parsed_format) parsed_format = encoded_track_format_from_caps(
+        sample_caps, kind);
     if (!parsed_format) {
         std::lock_guard lock{mutex_};
         ++dropped_packets_;
@@ -75,9 +86,24 @@ bool GstRtmpPublisher::submit_sample(GstSample* sample, EncodedTrackKind kind) {
         auto& cached = kind == EncodedTrackKind::Video ? video_format_ : audio_format_;
         if (cached && !same_format(*cached, *parsed_format)) {
             ++dropped_packets_;
+            if (last_error_.empty()) {
+                last_error_ = kind == EncodedTrackKind::Video
+                    ? "RTMPS H.264 track format changed after stream configuration"
+                    : "RTMPS AAC track format changed after stream configuration";
+            }
+            failed_ = true;
+            dropped_packets_ += pending_.size();
+            pending_.clear();
+            pending_bytes_ = 0;
+            changed_.notify_all();
             return false;
         }
         if (!cached) cached = *parsed_format;
+        auto*& cached_caps = kind == EncodedTrackKind::Video ? video_caps_ : audio_caps_;
+        if (sample_caps && (!cached_caps || !gst_caps_is_equal(sample_caps, cached_caps))) {
+            if (cached_caps) gst_caps_unref(cached_caps);
+            cached_caps = gst_caps_ref(sample_caps);
+        }
         format = *cached;
         sequence = kind == EncodedTrackKind::Video ? next_video_sequence_++ : next_audio_sequence_++;
     }
@@ -91,14 +117,51 @@ bool GstRtmpPublisher::submit_sample(GstSample* sample, EncodedTrackKind kind) {
     const auto packet_bytes = static_cast<std::size_t>(packet->allocated_payload_bytes());
     {
         std::lock_guard lock{mutex_};
+        auto& next_dts = packet->kind == EncodedTrackKind::Video
+            ? next_video_dts_100ns_ : next_audio_dts_100ns_;
+        const auto tolerance = (std::max)(std::int64_t{10'000}, packet->duration_100ns / 4);
+        const bool timestamp_gap = next_dts &&
+            (packet->dts_100ns < *next_dts - tolerance ||
+             packet->dts_100ns > *next_dts + tolerance);
+        const auto* buffer = gst_sample_get_buffer(sample);
+        const bool marked_discontinuity = next_dts && buffer &&
+            GST_BUFFER_FLAG_IS_SET(buffer, GST_BUFFER_FLAG_DISCONT);
+        const bool discontinuity = timestamp_gap || marked_discontinuity;
+        if (discontinuity) {
+            if (packet->kind == EncodedTrackKind::Video) {
+                ++video_discontinuities_;
+                if (next_dts && packet->dts_100ns > *next_dts + tolerance)
+                    video_missing_duration_100ns_ += static_cast<std::uint64_t>(
+                        packet->dts_100ns - *next_dts);
+                if (!waiting_for_video_keyframe_) keyframe_request_pending_ = !packet->keyframe;
+                waiting_for_video_keyframe_ = !packet->keyframe;
+                resume_after_video_sequence_ = packet->sequence;
+            } else {
+                ++audio_discontinuities_;
+                if (next_dts && packet->dts_100ns > *next_dts + tolerance)
+                    audio_missing_duration_100ns_ += static_cast<std::uint64_t>(
+                        packet->dts_100ns - *next_dts);
+            }
+        }
+        next_dts = packet->dts_100ns + packet->duration_100ns;
+        if (packet->kind == EncodedTrackKind::Video && waiting_for_video_keyframe_ &&
+            !packet->keyframe && packet->sequence >= resume_after_video_sequence_) {
+            if (request_keyframe && keyframe_request_pending_) *request_keyframe = true;
+            keyframe_request_pending_ = false;
+            ++dropped_packets_;
+            return false;
+        }
         if (aborted_ || finishing_ || failed_ || packet_bytes > max_pending_bytes_ ||
             pending_.size() >= max_pending_packets_ ||
             pending_bytes_ > max_pending_bytes_ - packet_bytes) {
             ++dropped_packets_;
             if (packet->kind == EncodedTrackKind::Video) {
+                if (!waiting_for_video_keyframe_) keyframe_request_pending_ = true;
                 waiting_for_video_keyframe_ = true;
                 if (packet->sequence > resume_after_video_sequence_)
                     resume_after_video_sequence_ = packet->sequence;
+                if (request_keyframe && keyframe_request_pending_) *request_keyframe = true;
+                keyframe_request_pending_ = false;
             }
             return false;
         }
@@ -144,8 +207,19 @@ std::string GstRtmpPublisher::last_error() const {
 
 GstRtmpPublisherSnapshot GstRtmpPublisher::snapshot() const {
     std::lock_guard lock{mutex_};
-    return {accepted_packets_, submitted_packets_, dropped_packets_, pending_.size(), pending_bytes_,
-            configured_, finishing_, finished_, failed_};
+    GstRtmpPublisherSnapshot result{
+        accepted_packets_, submitted_packets_, dropped_packets_, pending_.size(), pending_bytes_,
+        configured_, finishing_, finished_, failed_, video_discontinuities_, audio_discontinuities_,
+        video_missing_duration_100ns_, audio_missing_duration_100ns_};
+    if (ffmpeg_sink_) {
+        const auto sink = ffmpeg_sink_->snapshot();
+        result.sink_pending_bytes = sink.pending_bytes;
+        result.sink_pending_bytes_high_watermark = sink.pending_bytes_high_watermark;
+        result.sink_pending_packets_high_watermark = sink.pending_packets_high_watermark;
+        result.sink_reconnect_attempts = sink.reconnect_attempts;
+        result.sink_reconnect_successes = sink.reconnect_successes;
+    }
+    return result;
 }
 
 void GstRtmpPublisher::set_failure(std::string message) {
@@ -177,7 +251,7 @@ void GstRtmpPublisher::worker_main(std::stop_token stop_token) {
             if (stop_token.stop_requested() || aborted_) {
                 should_abort = true;
             } else if (failed_) {
-                return;
+                should_abort = true;
             } else if (!configured_ && video_format_ && audio_format_) {
                 video = video_format_;
                 audio = audio_format_;
@@ -220,7 +294,7 @@ void GstRtmpPublisher::worker_main(std::stop_token stop_token) {
                 std::unique_lock lock{mutex_};
                 skip_until_keyframe = waiting_for_video_keyframe_ &&
                     packet->kind == EncodedTrackKind::Video &&
-                    packet->sequence > resume_after_video_sequence_ && !packet->keyframe;
+                    packet->sequence >= resume_after_video_sequence_ && !packet->keyframe;
                 if (skip_until_keyframe) ++dropped_packets_;
             }
             if (skip_until_keyframe) continue;
@@ -231,11 +305,14 @@ void GstRtmpPublisher::worker_main(std::stop_token stop_token) {
                 if (result == EncodedSinkResult::Accepted) {
                     ++submitted_packets_;
                     if (packet->kind == EncodedTrackKind::Video && packet->keyframe &&
-                        packet->sequence > resume_after_video_sequence_)
+                        packet->sequence >= resume_after_video_sequence_) {
                         waiting_for_video_keyframe_ = false;
+                        keyframe_request_pending_ = false;
+                    }
                 } else if (result == EncodedSinkResult::Backpressure) {
                     ++dropped_packets_;
                     if (packet->kind == EncodedTrackKind::Video) {
+                        if (!waiting_for_video_keyframe_) keyframe_request_pending_ = true;
                         waiting_for_video_keyframe_ = true;
                         if (packet->sequence > resume_after_video_sequence_)
                             resume_after_video_sequence_ = packet->sequence;

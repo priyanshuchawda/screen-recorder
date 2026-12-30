@@ -95,14 +95,17 @@ protected:
         return result;
     }
 
-    static GstSample* sample(GstCaps* sample_caps, bool keyframe = true) {
+    static GstSample* sample(GstCaps* sample_caps, bool keyframe = true,
+                             GstClockTime timestamp = 1'250'000'000,
+                             bool discontinuity = false) {
         GstBuffer* buffer = gst_buffer_new_allocate(nullptr, 5, nullptr);
         constexpr std::array<std::uint8_t, 5> payload{0, 0, 0, 1, 0x65};
         gst_buffer_fill(buffer, 0, payload.data(), payload.size());
-        GST_BUFFER_PTS(buffer) = 1'250'000'000;
-        GST_BUFFER_DTS(buffer) = 1'200'000'000;
+        GST_BUFFER_PTS(buffer) = timestamp;
+        GST_BUFFER_DTS(buffer) = timestamp - 50'000'000;
         GST_BUFFER_DURATION(buffer) = 33'333'333;
         if (!keyframe) GST_BUFFER_FLAG_SET(buffer, GST_BUFFER_FLAG_DELTA_UNIT);
+        if (discontinuity) GST_BUFFER_FLAG_SET(buffer, GST_BUFFER_FLAG_DISCONT);
         GstSegment segment;
         gst_segment_init(&segment, GST_FORMAT_TIME);
         GstSample* result = gst_sample_new(buffer, sample_caps, &segment, nullptr);
@@ -163,6 +166,32 @@ TEST_F(GstRtmpPublisherTest, EnforcesItsOwnPendingByteBudget) {
     gst_caps_unref(video_caps);
 }
 
+TEST_F(GstRtmpPublisherTest, RejectsAndAbortsOnVideoCapsChangeAfterConfiguration) {
+    auto state = std::make_shared<FakeSinkState>();
+    sr::fedora::GstRtmpPublisher publisher(std::make_unique<FakePacketSink>(state));
+    GstCaps* video_caps = caps(sr::EncodedTrackKind::Video);
+    GstCaps* audio_caps = caps(sr::EncodedTrackKind::Audio);
+    GstCaps* changed_video_caps = caps(sr::EncodedTrackKind::Video, 1920);
+    GstSample* video = sample(video_caps);
+    GstSample* audio = sample(audio_caps);
+    GstSample* changed_video = sample(changed_video_caps);
+
+    ASSERT_TRUE(publisher.submit_sample(video, sr::EncodedTrackKind::Video));
+    ASSERT_TRUE(publisher.submit_sample(audio, sr::EncodedTrackKind::Audio));
+    ASSERT_TRUE(wait_for(*state, [&] { return state->configured; }));
+    EXPECT_FALSE(publisher.submit_sample(changed_video, sr::EncodedTrackKind::Video));
+    ASSERT_TRUE(wait_for(*state, [&] { return state->aborted; }));
+    EXPECT_TRUE(publisher.snapshot().failed);
+    EXPECT_NE(publisher.last_error().find("format changed"), std::string::npos);
+
+    gst_sample_unref(video);
+    gst_sample_unref(audio);
+    gst_sample_unref(changed_video);
+    gst_caps_unref(video_caps);
+    gst_caps_unref(audio_caps);
+    gst_caps_unref(changed_video_caps);
+}
+
 TEST_F(GstRtmpPublisherTest, ResumesVideoSubmissionAtNextKeyframeAfterSinkBackpressure) {
     auto state = std::make_shared<FakeSinkState>();
     state->reject_video_submissions = 1;
@@ -171,8 +200,8 @@ TEST_F(GstRtmpPublisherTest, ResumesVideoSubmissionAtNextKeyframeAfterSinkBackpr
     GstCaps* audio_caps = caps(sr::EncodedTrackKind::Audio);
     GstSample* video_keyframe = sample(video_caps, true);
     GstSample* audio = sample(audio_caps);
-    GstSample* video_delta = sample(video_caps, false);
-    GstSample* next_keyframe = sample(video_caps, true);
+    GstSample* video_delta = sample(video_caps, false, 1'283'333'333);
+    GstSample* next_keyframe = sample(video_caps, true, 1'316'666'666);
 
     ASSERT_TRUE(publisher.submit_sample(video_keyframe, sr::EncodedTrackKind::Video));
     ASSERT_TRUE(publisher.submit_sample(audio, sr::EncodedTrackKind::Audio));
@@ -195,6 +224,51 @@ TEST_F(GstRtmpPublisherTest, ResumesVideoSubmissionAtNextKeyframeAfterSinkBackpr
     gst_sample_unref(audio);
     gst_sample_unref(video_delta);
     gst_sample_unref(next_keyframe);
+    gst_caps_unref(video_caps);
+    gst_caps_unref(audio_caps);
+}
+
+TEST_F(GstRtmpPublisherTest, TimestampGapDropsVideoUntilNextKeyframe) {
+    auto state = std::make_shared<FakeSinkState>();
+    sr::fedora::GstRtmpPublisher publisher(std::make_unique<FakePacketSink>(state));
+    GstCaps* video_caps = caps(sr::EncodedTrackKind::Video);
+    GstCaps* audio_caps = caps(sr::EncodedTrackKind::Audio);
+    GstSample* first_keyframe = sample(video_caps, true, 1'250'000'000);
+    GstSample* audio = sample(audio_caps, true, 1'250'000'000);
+    GstSample* after_gap = sample(video_caps, false, 2'250'000'000);
+    GstSample* delta = sample(video_caps, false, 2'283'333'333);
+    GstSample* recovery_keyframe = sample(video_caps, true, 2'316'666'666);
+    GstSample* audio_after_gap = sample(audio_caps, true, 3'000'000'000);
+
+    ASSERT_TRUE(publisher.submit_sample(first_keyframe, sr::EncodedTrackKind::Video));
+    ASSERT_TRUE(publisher.submit_sample(audio, sr::EncodedTrackKind::Audio));
+    bool request_keyframe = false;
+    EXPECT_FALSE(publisher.submit_sample(after_gap, sr::EncodedTrackKind::Video, &request_keyframe));
+    EXPECT_TRUE(request_keyframe);
+    request_keyframe = false;
+    EXPECT_FALSE(publisher.submit_sample(delta, sr::EncodedTrackKind::Video, &request_keyframe));
+    EXPECT_FALSE(request_keyframe);
+    ASSERT_TRUE(publisher.submit_sample(recovery_keyframe, sr::EncodedTrackKind::Video));
+    ASSERT_TRUE(publisher.submit_sample(audio_after_gap, sr::EncodedTrackKind::Audio));
+    publisher.finalize_async();
+    ASSERT_TRUE(wait_for(*state, [&] { return state->finalized; }));
+
+    const auto snapshot = publisher.snapshot();
+    EXPECT_EQ(snapshot.video_discontinuities, 1U);
+    EXPECT_EQ(snapshot.audio_discontinuities, 1U);
+    EXPECT_GT(snapshot.video_missing_duration_100ns, 0U);
+    EXPECT_GT(snapshot.audio_missing_duration_100ns, 0U);
+    EXPECT_EQ(snapshot.dropped_packets, 2U);
+    {
+        std::lock_guard lock{state->mutex};
+        ASSERT_EQ(state->packets.size(), 4U);
+        EXPECT_EQ(state->packets[0], sr::EncodedTrackKind::Video);
+        EXPECT_EQ(state->packets[1], sr::EncodedTrackKind::Audio);
+        EXPECT_EQ(state->packets[2], sr::EncodedTrackKind::Video);
+        EXPECT_EQ(state->packets[3], sr::EncodedTrackKind::Audio);
+    }
+    for (GstSample* item : {first_keyframe, audio, after_gap, delta, recovery_keyframe, audio_after_gap})
+        gst_sample_unref(item);
     gst_caps_unref(video_caps);
     gst_caps_unref(audio_caps);
 }

@@ -68,15 +68,14 @@ inline bool is_segmented_partial(const std::filesystem::path& partial) {
         [](unsigned char ch) { return std::isdigit(ch) != 0; });
 }
 
+inline std::vector<std::filesystem::path> related_partial_segments(
+    const std::filesystem::path& partial, std::error_code& error);
+
 inline bool is_first_partial_segment(const std::filesystem::path& partial) {
     if (!is_segmented_partial(partial)) return false;
-    const auto value = partial.filename().string();
-    const auto suffix_start = value.ends_with(".partial.mp4")
-        ? value.size() - std::string_view{".partial.mp4"}.size()
-        : value.size() - std::string_view{".partial.mka"}.size();
-    const auto dash = value.rfind('-', suffix_start);
-    const std::string_view digits{value.data() + dash + 1, suffix_start - dash - 1};
-    return std::all_of(digits.begin(), digits.end(), [](char ch) { return ch == '0'; });
+    std::error_code error;
+    const auto matches = related_partial_segments(partial, error);
+    return !error && !matches.empty() && matches.front() == partial;
 }
 
 inline std::vector<std::filesystem::path> related_partial_segments(
@@ -105,7 +104,9 @@ inline std::vector<std::filesystem::path> related_partial_segments(
     std::vector<std::filesystem::path> matches;
     for (std::filesystem::directory_iterator entry(parent, error), end;
          !error && entry != end; entry.increment(error)) {
-        if (!entry->is_regular_file(error)) { if (error) break; continue; }
+        const auto status = entry->symlink_status(error);
+        if (error) break;
+        if (!std::filesystem::is_regular_file(status)) continue;
         const auto candidate = entry->path().filename().string();
         if (!candidate.starts_with(prefix) || !candidate.ends_with(suffix) ||
             candidate.size() < prefix.size() + suffix.size()) continue;

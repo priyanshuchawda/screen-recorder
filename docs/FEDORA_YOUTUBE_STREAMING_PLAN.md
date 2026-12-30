@@ -2,8 +2,11 @@
 
 Updated: 2026-12-30
 Status: experimental Fedora app wiring now fans encoded H.264/AAC into the
-portable FFmpeg RTMPS worker. OAuth and an authorized YouTube broadcast are
-still absent; end-to-end capture/network operation has not been validated.
+portable FFmpeg RTMPS worker. Packet timestamp discontinuities and caps changes
+now trigger explicit cloud recovery/failure behavior, and closed local segments
+are committed independently with an atomic session manifest. OAuth and an
+authorized YouTube broadcast are still absent; end-to-end capture/network
+operation has not been validated.
 
 ## Goal
 
@@ -57,13 +60,21 @@ VA processing, GNOME credential storage, and Fedora UI integration native.
   preserving the local MP4 branch. The URL is cleared from the UI on Record
   and is not persisted. This is a manual-key prototype; OAuth, broadcast
   creation, cloud-only mode, and validated reconnect behavior remain open.
-- The app and new publisher module build, and all 89 registered Fedora tests
-  pass on this checkout. No portal capture, local RTMP listener, or YouTube
-  broadcast was run as part of this integration.
+- The app and publisher build, and all 93 registered Fedora tests pass with
+  both GCC and Clang. Regression coverage includes caps-change abort,
+  timestamp-gap/keyframe recovery, local RTMP startup deadlines, and
+  individually finalized MP4/Matroska fragments with atomic manifest updates.
+  This does not validate the real portal-to-network graph, remote reconnect,
+  local branch isolation under a live network failure, or a YouTube broadcast.
 - Local video now uses ten-minute MP4 segments and voice archives use
   fifteen-minute Matroska segments through `splitmuxsink` asynchronous
-  finalization. Clean stop promotes all segments; an interrupted run leaves
-  `.partial` names for explicit review. Synthetic MP4 and Matroska tests pass.
+  finalization. The app handles each `splitmuxsink-fragment-closed` message,
+  verifies and fsyncs that regular non-empty fragment, atomically promotes it
+  without overwriting an existing name, and updates a 0600 session manifest.
+  Clean stop promotes any remaining partial segments; interrupted or failed
+  finalization keeps them marked `.partial` for review. Synthetic MP4 and
+  Matroska lifecycle tests pass; hard-kill and power-loss recovery are not
+  validated.
 
 ## Target data flow
 
