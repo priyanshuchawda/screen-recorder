@@ -225,29 +225,36 @@ caps, plane offsets/strides when `GstVideoMeta` is attached, and PTS/duration.
 It never maps raw pixels. PipeWire SPA timeline-sync negotiation is not
 inspected by this GStreamer-pad trace.
 
-An additional **experimental** capture negotiation probe can request
-`video/x-raw(memory:DMABuf),format=DMA_DRM` from PipeWire on the no-camera
-hardware path. It is disabled by default and does not prove that DMA-BUF was
-negotiated or imported by VA-API. Pair it with the memory trace and inspect the
-source and VPP input observations:
+For no-camera hardware recordings, capture requests the modifier-aware
+`video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format=AR24:0x0100000000000002`
+path from PipeWire. If parsing, startup, or capture/VPP setup fails before the
+first encoded frame, the app retries with ordinary PipeWire caps and the same
+encoder. Set `SCREEN_RECORDER_DISABLE_PIPEWIRE_DMABUF=1` to force ordinary
+negotiation for troubleshooting or comparison. Pair a run with the memory trace
+and inspect source, VPP input, VPP output, and encoder input:
 
 ```bash
-SCREEN_RECORDER_EXPERIMENTAL_PIPEWIRE_DMABUF=1 \
 SCREEN_RECORDER_TRACE_MEMORY=1 ./build/fedora-screen-recorder
 ```
 
-If pipeline parsing, startup, or capture/VPP fails before the first encoded
-frame, the app retries once with ordinary PipeWire caps and the same encoder.
-An encoder error does not trigger this retry. The diagnostics sidecar records
-`attempted`, `baseline-retry`, or `not-applicable`; `attempted` describes the
-request only. The retry restores ordinary caps negotiation; PipeWire may still
-choose DMA-BUF on its own. Treat the probe as successful only when the trace confirms
-`GstDmaBuf` memory at the source and the expected imported memory at the VA
-processing input. A live experimental DMA-BUF request was attempted; the
-PipeWire source failed during startup, so the app safely retried with ordinary
-negotiation. The resulting trace contains `fd` memory, not DMA-BUF, and does
-not validate an imported DMA-BUF path. The sidecar records
-`pipewire_dmabuf_probe_fallback_reason` for the retry.
+An encoder error does not trigger the capture-caps retry. The diagnostics
+sidecar records whether DMA-BUF was attempted, whether normal negotiation was
+used as fallback, and any sanitized fallback detail. On this Intel Iris Xe,
+the live trace showed `GstDmaBuf` memory at both PipeWire source and VA VPP
+input, followed by NV12 `VAMemory` at VPP output and encoder input. That
+confirms DMA-BUF reaches VA processing and VA-backed surfaces reach the encoder;
+it does not prove the driver performs no internal copy or that explicit
+synchronization is active.
+
+A five-minute moving 1920×1080/60 H.264 capture produced 17,745 frames at 60
+FPS and decoded fully. Across 300 one-second process samples, CPU averaged
+4.81% (maximum 23%); RSS grew by about 1.25 MiB. Across 1,200 quarter-second
+Intel GPU samples, Video averaged 8.77% (maximum 42.8%) and VideoEnhance
+averaged 1.01% (maximum 5.43%). These are observations from one laptop/run,
+including setup/idle samples, not a Windows comparison or a general guarantee.
+Raw and encoded queue saturation counters were nonzero; the raw queue is
+intentionally leaky to preserve freshness, while the encoded queue applies
+blocking backpressure. The complete output decode showed no encoded corruption.
 
 The no-camera hardware pipeline uses `videorate` with its default
 `drop-only=false`: it drops excess capture frames and repeats the latest frame

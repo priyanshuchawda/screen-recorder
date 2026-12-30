@@ -64,18 +64,32 @@ must not compromise local recording when the network stalls or disconnects.
   selected encoder was Intel VA low-power H.264. This proves VA-backed memory
   from VPP output to encoder input; it does not prove zero-copy import from
   PipeWire or tell whether the portal `fd` buffer was mapped/copied.
-- The experimental `SCREEN_RECORDER_EXPERIMENTAL_PIPEWIRE_DMABUF=1` portal run
-  failed during `screen_capture_source` startup and safely retried ordinary
-  negotiation. The finalized sidecar records the retry and source name; the
-  fallback delivered `fd` memory with zero DMA-BUF buffers. This does not test
-  a working DMA-BUF import path.
+- **Modifier-aware DMA-BUF portal capture (2026-12-30):** requesting
+  `DMA_DRM,drm-format=AR24:0x0100000000000002` fixed the earlier
+  “no formats in common” failure. On this Intel Iris Xe, the live trace showed
+  `GstDmaBuf` at both PipeWire source and VA VPP input, then NV12 `VAMemory` at
+  VPP output and encoder input. `videorate` cannot link directly to imported
+  `DMA_DRM` on this installed stack, so this route imports/converts through VA
+  first and repeats the latest VA-backed NV12 frame afterward. Setup failures
+  before the first encoded frame retry ordinary PipeWire negotiation. This
+  verifies DMA-BUF delivery to VA processing, but not the absence of internal
+  copies or active explicit synchronization.
+- **Sustained DMA-BUF capture (2026-12-30):** a five-minute moving
+  1920×1080/60 capture finalized as H.264 with 17,745 frames, 60 FPS, and a
+  complete FFmpeg decode. Across 300 one-second process samples, CPU averaged
+  4.81% (maximum 23%) and RSS rose about 1.25 MiB. Across 1,200 quarter-second
+  Intel GPU samples, Video averaged 8.77% (maximum 42.8%) and VideoEnhance
+  averaged 1.01% (maximum 5.43%). Samples include setup/idle periods. The raw
+  freshness queue and encoded backpressure queue both reported saturation
+  events; no encoded corruption appeared in the full decode. This is one
+  machine/run, not a Windows comparison or multi-hour result.
 - The installed `pipewiresrc` is PipeWire 1.6.12. Its `always-copy` property
   is deprecated and already defaults to false; the video buffer pool is also
-  enabled by default. Neither setting proves DMA-BUF negotiation. PipeWire's
-  current guide requires compatible producer/consumer format and modifier
-  negotiation, with shared-memory fallback. Keep the existing fallback and
-  validate a modifier-aware path with a real portal session before changing
-  production capture caps.
+  enabled by default. Neither setting alone proves DMA-BUF negotiation. The
+  app now requests a tested modifier-aware path for eligible no-camera hardware
+  recordings and retries ordinary caps when setup fails. PipeWire's guide
+  requires compatible producer/consumer format and modifier negotiation; keep
+  tracing actual buffers and retain fallback behavior.
 - The installed GStreamer VA low-power and regular H.264 encoders expose CBR
   on this iHD device; `qsvh264enc` exposes CBR but defaults to VBR. Current
   upstream `vah264lpenc` documentation lists CQP as the generic default. Fedora
@@ -210,11 +224,13 @@ stop/finalization timing still needs manual validation.
 6. Compare VA scaling methods using `scripts/fedora-vapostproc-benchmark.py`;
    keep wall time, CPU time, VideoEnhance, Render/3D and output quality
    separate. Do not select the fast method from throughput alone.
-7. The disabled-by-default `SCREEN_RECORDER_EXPERIMENTAL_PIPEWIRE_DMABUF=1`
-   probe requests modifier-negotiated DMA-BUF caps on the no-camera hardware
-   route and falls back to ordinary PipeWire caps for pre-encode capture/VPP
-   setup failures. Pair it with `SCREEN_RECORDER_TRACE_MEMORY=1`; the request
-   itself is not evidence of DMA-BUF negotiation or zero-copy.
+7. The no-camera hardware route now requests modifier-negotiated DMA-BUF caps
+   by default; set `SCREEN_RECORDER_DISABLE_PIPEWIRE_DMABUF=1` to force normal
+   negotiation. A successful Intel Iris Xe portal trace and five-minute
+   1080p60 capture are documented above. Continue with paired repeated runs,
+   long-duration capture, camera/PiP, other device modifiers, explicit
+   synchronization evidence, and memory-copy instrumentation. The current
+   trace proves DMA-BUF at VA VPP input, not zero-copy within the driver.
 8. Use the native C++23 `fedora-compositor-benchmark` target to compare the
    software compositor plus NV12 conversion with VA VPP plus `vacompositor`.
    Keep this synthetic benchmark separate from the live camera path.
@@ -296,13 +312,17 @@ the same cadence. This does not validate live camera import, zero-copy, visual
 quality or sustained performance; the manual portal/V4L2 comparison remains
 required.
 
-**Probe implementation (2026-12-30):** a local, opt-in PipeWire DMA-BUF caps
-request and pre-encode fallback policy are implemented and unit tested. The
-test suite also parses the generated GStreamer caps filter. A local template
-audit shows both installed `vapostproc` and `vah264lpenc` advertise DMA-BUF
-input; this establishes compatibility candidates only. The manual portal run
-remains outstanding. No new claim is made about DMA-BUF negotiation, VA import,
-zero-copy, or performance until its source/VPP trace is captured and reviewed.
+**DMA-BUF import fix and validation (2026-12-30):** the caps request now
+includes the DRM FourCC/modifier required by PipeWire's GStreamer format
+filter. Because `videorate` cannot consume the imported `DMA_DRM` source on
+this stack, the no-camera hardware path converts to VA NV12 before cadence
+repetition. Startup/pre-first-encoded-frame fallback remains covered by unit
+tests. Live tracing confirmed DMA-BUF at PipeWire and VPP input, VA memory from
+VPP through encoder input, and the sustained run above fully decoded. The path
+is now the default for eligible recordings on this checkout, with an
+environment opt-out and automatic ordinary-caps fallback. Internal driver
+copies, explicit sync, other modifiers/devices, camera PiP, and multi-hour
+reliability remain unverified.
 
 **Trace extraction tests (2026-12-30):** DMA-BUF memory counting, DRM format
 decoding, `GstVideoMeta` plane offsets/strides, buffer size, timestamps, and

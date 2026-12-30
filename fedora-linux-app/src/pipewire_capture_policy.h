@@ -5,11 +5,17 @@
 
 namespace sr::fedora {
 
+inline constexpr bool pipewire_dmabuf_enabled_by_default(std::string_view disable_value) {
+    return disable_value != "1";
+}
+
 inline constexpr std::string_view pipewire_dmabuf_caps_fragment(bool requested) {
     return requested
-        // Leave drm-format unconstrained so PipeWire and the downstream VA
-        // importer can intersect their supported modifiers.
-        ? "capsfilter name=pipewire_dmabuf_caps caps=\"video/x-raw(memory:DMABuf),format=DMA_DRM\" ! "
+        // GNOME's live screen node advertises BGRA with Intel Y tiling, and
+        // this device's vapostproc sink accepts its AR24 DRM representation.
+        // PipeWire's GStreamer format filter rejects DMA_DRM without this
+        // explicit fourcc/modifier pair.
+        ? "capsfilter name=pipewire_dmabuf_caps caps=\"video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format=AR24:0x0100000000000002\" ! "
         : "";
 }
 
