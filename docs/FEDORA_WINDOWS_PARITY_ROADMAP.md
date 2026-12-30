@@ -368,6 +368,16 @@ encoder can handle it. New unit tests cover format-change abort and timestamp
 gap recovery. No real RTMPS receiver or live hardware encoder interruption
 test has been run for this change.
 
+**Loopback RTMP sink roundtrip (2026-12-30):**
+`tests/integration/run_local_rtmp_roundtrip.sh` starts a loopback-only MediaMTX
+receiver, generates paced synthetic H.264/AAC, feeds demuxed packets through
+the production portable `FfmpegFlvSink`, and verifies the receiver's recorded
+fMP4 with `ffprobe` and a full FFmpeg decode. GCC and Clang runs each muxed 90
+video frames and 142 audio packets; receiver files contained 89 H.264 frames
+and 140-141 AAC packets over 2.967-2.987 seconds, with no decode errors. This
+validates local RTMP packet delivery and clean finalization, not app capture,
+RTMPS/TLS, reconnection, local-branch isolation, or YouTube.
+
 **Audio queue continuity telemetry (2026-12-30):** microphone, system-audio,
 and Opus packet queues now collect lightweight overrun-event counters even
 when verbose pipeline queue logging is off. The counters are written with the

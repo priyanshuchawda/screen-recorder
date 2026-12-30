@@ -5,8 +5,10 @@ Status: experimental Fedora app wiring now fans encoded H.264/AAC into the
 portable FFmpeg RTMPS worker. Packet timestamp discontinuities and caps changes
 now trigger explicit cloud recovery/failure behavior, and closed local segments
 are committed independently with an atomic session manifest. OAuth and an
-authorized YouTube broadcast are still absent; end-to-end capture/network
-operation has not been validated.
+authorized YouTube broadcast are still absent. The portable FFmpeg sink has
+now completed a paced H.264/AAC roundtrip through a loopback MediaMTX RTMP
+receiver; the GTK/portal capture-to-network graph and remote RTMPS remain
+unvalidated.
 
 ## Goal
 
@@ -53,8 +55,14 @@ VA processing, GNOME credential storage, and Fedora UI integration native.
   offset, keyframe flags, malformed framing and missing timestamps; a short
   synthetic VA H.264 plus FFmpeg AAC probe passed through the adapter. The
   adapter is connected to an asynchronous publisher. The publisher has an
-  independent bounded packet queue and worker, but no live RTMPS endpoint has
-  been tested.
+  independent bounded packet queue and worker. A separately repeatable
+  `tests/integration/run_local_rtmp_roundtrip.sh` test now publishes paced
+  synthetic H.264/AAC through the portable sink to a loopback MediaMTX RTMP
+  receiver. GCC and Clang runs each muxed 90 H.264 frames and 142 AAC packets;
+  receiver files contained 89 H.264 frames and 140-141 AAC packets over
+  2.967-2.987 seconds. Both outputs passed a full FFmpeg decode. This covers
+  initial RTMP connect, packet delivery and clean finalization, not RTMPS/TLS
+  or the GTK/portal app graph.
 - The screen recorder now offers an optional session-only RTMPS URL field.
   Supplying a URL adds bounded encoded tee branches for H.264 and AAC while
   preserving the local MP4 branch. The URL is cleared from the UI on Record
@@ -143,8 +151,9 @@ URL/key must never appear in logs, diagnostics, shell history, or crash text.
 1. **Portability check complete:** the existing Windows `EncodedPacket` and
    `FfmpegFlvSink` source and nine tests build/pass on Fedora against FFmpeg
    9.0.3 with GCC and Clang. Do not change the Windows implementation merely
-   to make the first Fedora port fit. Sink selection and RTMPS validation
-   remain open.
+   to make the first Fedora port fit. The portable sink now passes a paced
+   loopback MediaMTX roundtrip and receiver-side FFmpeg decode. Remote RTMPS
+   validation remains open.
 2. **First adapter pass complete:** GStreamer AVC and AAC raw caps, codec
    configuration, access-unit payload, PTS/DTS/duration and keyframe metadata
    are converted to the shared packet contract; synthetic installed-encoder
@@ -155,6 +164,8 @@ URL/key must never appear in logs, diagnostics, shell history, or crash text.
    - GStreamer appsink packet adapter feeding the existing bounded FFmpeg sink.
 4. Test TLS verification/SNI, startup timeout, bounded queue behavior,
    disconnect, reconnect-at-keyframe, cancellation and local-file continuity.
+   The loopback runner covers initial RTMP connection, delivery and receiver
+   decode only.
 5. Choose the smallest path that provides correct RTMPS security and the
    required recovery behavior. Record packet copies, CPU time, memory bounds,
    queue high-water marks and reconnect results.
