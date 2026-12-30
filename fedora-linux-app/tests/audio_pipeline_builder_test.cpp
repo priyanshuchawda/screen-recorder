@@ -31,6 +31,10 @@ TEST(AudioPipelineBuilder, BuildsOpusVoiceArchiveWithoutVideoOrPortalElements) {
     EXPECT_NE(graph.find("rate=48000,channels=1"), std::string::npos);
     EXPECT_NE(graph.find("opusenc name=voice_encoder bitrate=64000 audio-type=voice"), std::string::npos);
     EXPECT_NE(graph.find("microphone_input_queue"), std::string::npos);
+    EXPECT_NE(graph.find("format=S16LE,rate=48000,layout=interleaved"), std::string::npos);
+    EXPECT_NE(graph.find("webrtcdsp name=microphone_dsp echo-cancel=false"), std::string::npos);
+    EXPECT_NE(graph.find("noise-suppression-level=low gain-control=true"), std::string::npos);
+    EXPECT_NE(graph.find("limiter=true target-level-dbfs=6"), std::string::npos);
     EXPECT_EQ(graph.find("pipewiresrc"), std::string::npos);
     EXPECT_EQ(graph.find("vah264"), std::string::npos);
 }
@@ -45,4 +49,6 @@ TEST(AudioPipelineBuilder, IncludesOnlyRequestedSources) {
     EXPECT_NE(mixed.find("rate=48000,channels=2"), std::string::npos);
     EXPECT_NE(mixed.find("@DEFAULT_MONITOR@"), std::string::npos);
     EXPECT_NE(mixed.find("microphone_input_queue"), std::string::npos);
+    EXPECT_NE(mixed.find("webrtcdsp name=microphone_dsp echo-cancel=false"), std::string::npos);
+    EXPECT_EQ(system.find("microphone_dsp"), std::string::npos);
 }

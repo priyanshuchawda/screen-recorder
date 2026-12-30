@@ -333,14 +333,19 @@ recording-loss counter yet.
 that bypasses GNOME ScreenCast portal creation, camera startup, video capture,
 and video encoding. It captures the selected microphone and/or PipeWire
 desktop monitor through the existing PulseAudio compatibility source, mixes
-at 48 kHz float, applies the existing light microphone expander and a
-soft-knee compressor, converts to the Opus encoder's S16LE input, and writes
+at 48 kHz float, applies per-microphone WebRTC noise suppression, adaptive
+digital gain and its peak limiter (with echo cancellation explicitly disabled
+because there is no playback-reference branch), converts to the Opus encoder's S16LE input, and writes
 64 kbps voice Opus in Matroska (mono for microphone-only, stereo when desktop
 audio is included). Input and encoded-packet queues are bounded;
 pause, mute, stop, disk checks, diagnostics, and recovery review share the
 existing app lifecycle. Synthetic Opus/Matroska output decoded successfully.
-Live microphone quality, multi-hour continuity, raw-track retention, and
-noise-suppression comparisons remain unvalidated.
+The Windows microphone path is the parity reference: smoothed level targeting,
+bounded gain and soft peak limiting. Fedora uses installed GStreamer's WebRTC
+DSP, with low noise suppression and its adaptive digital gain/limiter. Live
+microphone quality, DSP listening comparisons, multi-hour continuity, and
+raw-track retention remain unvalidated; synthetic graph tests verify the
+configured properties only.
 
 **DMA-BUF import fix and validation (2026-12-30):** the caps request now
 includes the DRM FourCC/modifier required by PipeWire's GStreamer format
@@ -419,14 +424,20 @@ no unbounded queues and clearly reported source errors.
 
 ### F5 — Crash durability and diagnostics
 
-1. Add process-crash probes at startup, first encoded frame, active recording,
+1. **Segmented output is implemented:** screen recordings split at a 10-minute
+   target and voice archives at 15 minutes using `splitmuxsink` asynchronous
+   finalization. A clean stop promotes each completed `.partial` segment to a
+   normal MP4/MKV name; interrupted runs keep the partial suffix and are never
+   auto-promoted. Synthetic video and audio segment tests pass. A real portal
+   multi-hour run and process-crash test remain open.
+2. Add process-crash probes at startup, first encoded frame, active recording,
    stop and finalization. Retain `.partial.mp4` on interrupted runs.
-2. Check playback/index integrity with `ffprobe` and a full decode. Keep
+3. Check playback/index integrity with `ffprobe` and a full decode. Keep
    file-system state separate from media validity.
-3. Extend diagnostics with stage-specific start/stop times, actual source and
+4. Extend diagnostics with stage-specific start/stop times, actual source and
    encoder memory, queue levels, encoder output stalls, audio buffers, QoS,
    disk stop reason and finalization result.
-4. Add a portal-authorized global stop shortcut only after the normal Stop
+5. Add a portal-authorized global stop shortcut only after the normal Stop
    lifecycle is idempotent. Let GNOME bind the shortcut; do not grab keyboard
    devices directly.
 

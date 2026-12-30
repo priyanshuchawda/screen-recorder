@@ -88,6 +88,11 @@ if(BUILD_TESTING)
     target_link_libraries(fedora-stream-output-policy-tests PRIVATE
         GTest::gtest_main PkgConfig::GSTREAMER PkgConfig::GSTREAMER_APP)
     gtest_discover_tests(fedora-stream-output-policy-tests DISCOVERY_TIMEOUT 30)
+    add_executable(fedora-recording-segments-tests tests/recording_segments_test.cpp)
+    target_include_directories(fedora-recording-segments-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(fedora-recording-segments-tests PRIVATE
+        GTest::gtest_main PkgConfig::GSTREAMER PkgConfig::GSTREAMER_APP)
+    gtest_discover_tests(fedora-recording-segments-tests DISCOVERY_TIMEOUT 30)
     add_executable(fedora-gst-packet-bridge-tests
         tests/gst_encoded_packet_adapter_test.cpp)
     target_link_libraries(fedora-gst-packet-bridge-tests PRIVATE
