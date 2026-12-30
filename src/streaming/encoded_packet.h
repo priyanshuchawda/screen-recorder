@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
+#include <string>
 #include <vector>
 
 namespace sr {
@@ -93,7 +95,15 @@ public:
     virtual bool configure(const EncodedTrackFormat& video,
                            const EncodedTrackFormat& audio) = 0;
     virtual EncodedSinkResult submit(const EncodedPacket& packet) = 0;
+    // Non-blocking transport-health check called by the publisher worker.
+    // Sinks without asynchronous transport errors can keep the default.
+    virtual std::optional<std::string> poll_transport_error() {
+        return std::nullopt;
+    }
     virtual bool finalize() = 0;
+    // Must interrupt an in-flight finalize/connection attempt without joining
+    // the sink's worker. The publisher's worker performs abort() afterwards.
+    virtual void request_cancel() noexcept { abort(); }
     virtual void abort() noexcept = 0;
 };
 

@@ -1,6 +1,6 @@
 Name:           fedora-screen-recorder
 Version:        0.1.5
-Release:        2%{?dist}
+Release:        3%{?dist}
 Summary:        Power-aware GNOME screen recorder for Fedora
 License:        MIT
 URL:            https://github.com/priyanshuchawda/screen-recorder
@@ -59,6 +59,9 @@ cd fedora-linux-app
 %{_metainfodir}/io.github.screenrecorder.Fedora.metainfo.xml
 
 %changelog
+* Wed Dec 30 2026 ScreenRecorder contributors <contributors@screenrecorder.invalid> - 0.1.5-3
+- Preserve the repository layout and shared streaming sources in RPM builds.
+
 * Wed Dec 30 2026 ScreenRecorder contributors <contributors@screenrecorder.invalid> - 0.1.5-2
 - Require FFmpeg development libraries so RPM builds include the RTMPS worker.
 - Declare the GStreamer Appsink development dependency explicitly.

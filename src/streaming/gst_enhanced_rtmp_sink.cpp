@@ -32,9 +32,11 @@ bool to_clock_time(int64_t value_100ns, GstClockTime &value_ns) {
 
 GstEnhancedRtmpSink::GstEnhancedRtmpSink(std::string output_url,
                                          std::size_t max_queued_bytes,
-                                         std::size_t max_queued_buffers)
+                                         std::size_t max_queued_buffers,
+                                         std::uint64_t max_queued_time_ns)
     : output_url_(std::move(output_url)), max_queued_bytes_(max_queued_bytes),
-      max_queued_buffers_(max_queued_buffers) {}
+      max_queued_buffers_(max_queued_buffers),
+      max_queued_time_ns_(max_queued_time_ns) {}
 
 GstEnhancedRtmpSink::~GstEnhancedRtmpSink() { abort(); }
 
@@ -88,6 +90,7 @@ bool GstEnhancedRtmpSink::configure(const EncodedTrackFormat &video,
   finalizing_ = false;
   if (!supports(video, audio) || output_url_.empty() ||
       max_queued_bytes_ == 0 || max_queued_buffers_ == 0 ||
+      max_queued_time_ns_ == 0 ||
       (output_url_.rfind("rtmp://", 0) != 0 &&
        output_url_.rfind("rtmps://", 0) != 0)) {
     error_ = "Enhanced RTMP requires H.265/HVC1 video, AAC audio, and an "
@@ -127,7 +130,7 @@ bool GstEnhancedRtmpSink::configure(const EncodedTrackFormat &video,
     g_object_set(element, "is-live", TRUE, "format", GST_FORMAT_TIME, "block",
                  FALSE, "max-bytes", static_cast<guint64>(max_queued_bytes_),
                  "max-buffers", static_cast<guint64>(max_queued_buffers_),
-                 "max-time", static_cast<guint64>(0), nullptr);
+                 "max-time", static_cast<guint64>(max_queued_time_ns_), nullptr);
   };
   configure_appsrc(video_element);
   configure_appsrc(audio_element);
@@ -214,12 +217,15 @@ EncodedSinkResult GstEnhancedRtmpSink::submit(const EncodedPacket &packet) {
   else
     return EncodedSinkResult::Failed;
 
-  const auto queued_bytes = gst_app_src_get_current_level_bytes(source);
-  const auto queued_buffers = gst_app_src_get_current_level_buffers(source);
+  const auto usage = queue_usage_locked();
   const auto payload_bytes = packet.allocated_payload_bytes();
-  if (queued_buffers >= max_queued_buffers_ ||
-      payload_bytes > max_queued_bytes_ ||
-      queued_bytes > max_queued_bytes_ - payload_bytes)
+  const auto duration_100ns = static_cast<std::uint64_t>(packet.duration_100ns);
+  if (duration_100ns > (std::numeric_limits<std::uint64_t>::max)() / 100U)
+    return EncodedSinkResult::Failed;
+  const auto payload_time_ns = duration_100ns * 100U;
+  if (!rtmp_queue_budget_allows(usage, payload_bytes, payload_time_ns,
+                                max_queued_bytes_, max_queued_buffers_,
+                                max_queued_time_ns_))
     return EncodedSinkResult::Backpressure;
 
   GstClockTime pts = GST_CLOCK_TIME_NONE;
@@ -274,9 +280,16 @@ bool GstEnhancedRtmpSink::finalize() {
 }
 
 void GstEnhancedRtmpSink::abort() noexcept {
+  request_cancel();
+  std::lock_guard lock{mutex_};
+  cleanup_locked();
+}
+
+void GstEnhancedRtmpSink::request_cancel() noexcept {
   std::lock_guard lock{mutex_};
   aborted_ = true;
-  cleanup_locked();
+  if (bus_)
+    gst_bus_set_flushing(bus_, TRUE);
 }
 
 std::string GstEnhancedRtmpSink::last_error() const {
@@ -324,6 +337,28 @@ GstRtmpTransportStats GstEnhancedRtmpSink::transport_stats() const {
   result.available = total || acked;
   gst_structure_free(stats);
   return result;
+}
+
+GstRtmpQueueUsage GstEnhancedRtmpSink::queue_usage_locked() const {
+  GstRtmpQueueUsage result;
+  if (!video_source_ || !audio_source_)
+    return result;
+  const auto add_saturated = [](std::uint64_t left, std::uint64_t right) {
+    const auto max = (std::numeric_limits<std::uint64_t>::max)();
+    return right > max - left ? max : left + right;
+  };
+  result.bytes = add_saturated(gst_app_src_get_current_level_bytes(video_source_),
+                               gst_app_src_get_current_level_bytes(audio_source_));
+  result.buffers = add_saturated(gst_app_src_get_current_level_buffers(video_source_),
+                                 gst_app_src_get_current_level_buffers(audio_source_));
+  result.time_ns = add_saturated(gst_app_src_get_current_level_time(video_source_),
+                                 gst_app_src_get_current_level_time(audio_source_));
+  return result;
+}
+
+GstRtmpQueueUsage GstEnhancedRtmpSink::queue_usage() const {
+  std::lock_guard lock{mutex_};
+  return queue_usage_locked();
 }
 
 void GstEnhancedRtmpSink::cleanup_locked() noexcept {

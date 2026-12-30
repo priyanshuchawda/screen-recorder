@@ -5,6 +5,48 @@ Baseline: Fedora `main` at `8bd0aad`
 Scope: Fedora GNOME Wayland recording app in `fedora-linux-app/` compared with
 the Windows app and its checked-in implementation/docs.
 
+## V6 integration update (2026-12-30)
+
+This section supersedes older status statements below when they conflict.
+Implementation/test evidence is from the current working tree; it is not yet
+committed at the time this update was written.
+
+- **Publisher dequeue/poll race fixed:** transport health is polled before the
+  pending packet is removed. A delayed fake sink forces multiple health polls
+  while 31 packets are queued and verifies 31 accepted, 31 submitted, zero
+  dropped, zero pending, and ordered video sequence numbers.
+- **Cancellation contract shared by publisher sinks:** `EncodedPacketSink`
+  now has nonblocking transport polling and cancellation hooks. Enhanced RTMP
+  flushing wakes an in-progress finalization wait; publisher cancellation is
+  counted as a normal stop. Regression coverage checks that cancellation does
+  not wait for finalization or report a transport failure.
+- **Enhanced RTMP appsrc queues:** byte, buffer, and media-time budgets are
+  enforced over both audio and video queues in aggregate. Per-track appsrc
+  time limits are configured as well. Snapshot diagnostics now expose current
+  Enhanced RTMP queued bytes, buffers, and time. Publisher-owned packets and
+  transport/muxer internal memory remain separately bounded/accounted; a
+  single cross-layer global budget is still open.
+- **Production camera graph now uses the proven GPU routes:** the efficient
+  route requests the verified 640x480 YUY2 V4L2 DMA-BUF mode; the high-quality
+  route uses 1280x720 MJPEG plus `jpegparse ! vajpegdec`. Both feed VA VPP and
+  VA composition. The preview branch sends VA-produced DMA-BUF NV12 directly
+  to `gtk4paintablesink`, without a BGRA conversion. Existing compatibility
+  fallback remains. Standalone live probes for both capture modes, VA output,
+  composition/HEVC decode and GTK preview passed; production camera runtime
+  has not yet been manually exercised end-to-end.
+- **Verification:** GCC and Clang full builds succeeded; both full CTest suites
+  passed 111/111.
+- **Packaging:** the full local quality gate initially caught a source-archive
+  layout mismatch in `build-rpm.sh`. The staging layout now matches the spec
+  and CMake's sibling-source references; the complete local gate and RPM build
+  pass, with the FFmpeg streaming worker enabled. The resulting RPM was not
+  installed.
+- **Still open:** actual device microphone continuity/recovery, original
+  microphone track, HEVC reconnect and real RTMPS/TLS, app-level camera
+  recording, aggregate cross-layer queue budget, quality-based local HEVC,
+  storage fault injection, and long-duration sessions. No real YouTube
+  broadcast was started.
+
 ## Goal
 
 Bring Fedora to the Windows app's dependable local-recording experience, then

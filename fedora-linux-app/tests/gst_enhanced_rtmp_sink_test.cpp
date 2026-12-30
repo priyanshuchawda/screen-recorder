@@ -45,6 +45,17 @@ TEST(GstEnhancedRtmpSink, AcceptsHvc1HevcAndRawAacOnly) {
       audio_format()));
 }
 
+TEST(GstEnhancedRtmpSink, AggregateQueuePolicyBoundsBytesPacketsAndMediaTime) {
+  EXPECT_TRUE(sr::fedora::rtmp_queue_budget_allows(
+      {.bytes = 400, .buffers = 3, .time_ns = 400}, 100, 100, 500, 4, 500));
+  EXPECT_FALSE(sr::fedora::rtmp_queue_budget_allows(
+      {.bytes = 450, .buffers = 1, .time_ns = 1}, 100, 1, 500, 4, 500));
+  EXPECT_FALSE(sr::fedora::rtmp_queue_budget_allows(
+      {.bytes = 1, .buffers = 4, .time_ns = 1}, 1, 1, 500, 4, 500));
+  EXPECT_FALSE(sr::fedora::rtmp_queue_budget_allows(
+      {.bytes = 1, .buffers = 1, .time_ns = 450}, 1, 100, 500, 4, 500));
+}
+
 TEST(GstEnhancedRtmpSink, RejectsLegacyH264BeforeOpeningTransport) {
   gst_init(nullptr, nullptr);
   sr::fedora::GstEnhancedRtmpSink sink("rtmp://127.0.0.1:1935/live/test");
@@ -72,6 +83,10 @@ TEST(GstEnhancedRtmpSink, ExposesRtmp2SinkAcknowledgementCounters) {
   const auto stats = sink.transport_stats();
   EXPECT_TRUE(stats.available);
   EXPECT_EQ(stats.bytes_acked, 0U);
+  const auto queue = sink.queue_usage();
+  EXPECT_EQ(queue.bytes, 0U);
+  EXPECT_EQ(queue.buffers, 0U);
+  EXPECT_EQ(queue.time_ns, 0U);
   EXPECT_FALSE(sink.poll_transport_error().has_value());
   sink.abort();
 }

@@ -81,7 +81,7 @@ public:
     bool finalize() override;
     // Requests interruption without joining the worker; useful for responsive
     // UI cancellation while configure() is waiting for a network handshake.
-    void request_cancel() noexcept;
+    void request_cancel() noexcept override;
     void abort() noexcept override;
 
     std::string last_error() const;

@@ -196,7 +196,7 @@ void GstRtmpPublisher::abort() noexcept {
         pending_.clear();
         pending_bytes_ = 0;
     }
-    if (ffmpeg_sink_) ffmpeg_sink_->request_cancel();
+    sink_->request_cancel();
     changed_.notify_all();
 }
 
@@ -229,6 +229,10 @@ GstRtmpPublisherSnapshot GstRtmpPublisher::snapshot() const {
         result.transport_stats_available = sink.available;
         result.transport_bytes_total = sink.bytes_total;
         result.transport_bytes_acked = sink.bytes_acked;
+        const auto queue = enhanced_rtmp_sink_->queue_usage();
+        result.sink_pending_bytes = queue.bytes;
+        result.sink_pending_buffers = queue.buffers;
+        result.sink_pending_time_ns = queue.time_ns;
     }
     return result;
 }
@@ -263,14 +267,16 @@ void GstRtmpPublisher::worker_main(std::stop_token stop_token) {
                        (configured_ && (!pending_.empty() || finishing_));
             });
             const auto now = std::chrono::steady_clock::now();
-            should_poll_transport = configured_ && enhanced_rtmp_sink_ &&
-                                    now >= next_transport_poll;
+            should_poll_transport = configured_ && now >= next_transport_poll;
             if (should_poll_transport)
                 next_transport_poll = now + std::chrono::milliseconds{100};
             if (stop_token.stop_requested() || aborted_) {
                 should_abort = true;
             } else if (failed_) {
                 should_abort = true;
+            } else if (should_poll_transport) {
+                // Poll before dequeuing: a health check must never consume a
+                // packet from pending_ and then skip its submit operation.
             } else if (!configured_ && video_format_ && audio_format_) {
                 video = video_format_;
                 audio = audio_format_;
@@ -295,7 +301,7 @@ void GstRtmpPublisher::worker_main(std::stop_token stop_token) {
             return;
         }
         if (should_poll_transport) {
-            if (const auto transport_error = enhanced_rtmp_sink_->poll_transport_error()) {
+            if (const auto transport_error = sink_->poll_transport_error()) {
                 set_failure(*transport_error);
                 sink_->abort();
                 return;
@@ -367,6 +373,19 @@ void GstRtmpPublisher::worker_main(std::stop_token stop_token) {
         if (should_finalize) {
             const bool finalized = sink_->finalize();
             if (!finalized) {
+                bool cancelled = false;
+                {
+                    std::lock_guard lock{mutex_};
+                    cancelled = aborted_;
+                }
+                if (cancelled) {
+                    // Cancellation is a normal terminal transition, not a
+                    // transport failure. request_cancel() woke finalize.
+                    sink_->abort();
+                    std::lock_guard lock{mutex_};
+                    finished_ = true;
+                    return;
+                }
                 const auto error = ffmpeg_sink_ ? ffmpeg_sink_->last_error() :
                     enhanced_rtmp_sink_ ? enhanced_rtmp_sink_->last_error() : std::string{};
                 set_failure(error.empty() ? "RTMP(S) output did not finalize cleanly" : error);

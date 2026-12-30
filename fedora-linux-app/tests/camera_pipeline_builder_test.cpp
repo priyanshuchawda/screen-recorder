@@ -62,6 +62,26 @@ TEST(CameraPipelineBuilder, KeepsThirtyFpsScreenAndTenFpsCameraInVaMemory) {
     EXPECT_LT(import_position, cadence_position);
     EXPECT_LT(cadence_position, compositor_position);
     EXPECT_NE(dmabuf_graph.find("video/x-raw(memory:VAMemory),format=NV12"), std::string::npos);
+    const auto camera_branch = graph.find("camera_tee.");
+    ASSERT_NE(camera_branch, std::string::npos);
+    EXPECT_EQ(graph.find("videoscale", camera_branch), std::string::npos);
+    EXPECT_EQ(graph.find("format=BGRA", camera_branch), std::string::npos);
+
+    const auto efficient_source = sr::fedora::build_camera_capture_source(
+        "/dev/video0", false);
+    EXPECT_NE(efficient_source.find("io-mode=dmabuf"), std::string::npos);
+    EXPECT_NE(efficient_source.find("format=YUY2,width=640,height=480"), std::string::npos);
+    const auto high_quality_source = sr::fedora::build_camera_capture_source(
+        "/dev/video0", true);
+    EXPECT_NE(high_quality_source.find("io-mode=mmap"), std::string::npos);
+    EXPECT_NE(high_quality_source.find("jpegparse ! vajpegdec"), std::string::npos);
+    const auto preview = sr::fedora::build_va_camera_preview_branch(
+        true, 640, 360, 30, true, 3);
+    EXPECT_NE(preview.find("vapostproc name=camera_preview_vpp video-direction=horiz"),
+              std::string::npos);
+    EXPECT_NE(preview.find("memory:DMABuf"), std::string::npos);
+    EXPECT_NE(preview.find("gtk4paintablesink"), std::string::npos);
+    EXPECT_EQ(preview.find("videoconvert"), std::string::npos);
 
     GError* error = nullptr;
     GstElement* parsed = gst_parse_launch(graph.c_str(), &error);

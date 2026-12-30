@@ -1828,19 +1828,12 @@ private:
             const int camera_height = active_profile.high_quality ? 720 : active_profile.battery_saver ? 90 : 180;
             const int camera_fps = active_profile.high_quality ? 30 : active_profile.battery_saver ? 5 : 10;
             const auto live_preview = sr::fedora::camera_preview_for(active_profile);
-            const auto preview_flip = sr::fedora::camera_software_flip_fragment(
-                settings_.camera_horizontal_flip);
-            const std::string preview_branch = with_live_camera_preview ? std::format(
-                "camera_tee. ! queue name=camera_preview_queue max-size-buffers={} max-size-bytes=0 max-size-time=0 leaky=downstream "
-                "! videoconvert name=recording_camera_preview_convert ! videoscale ! videorate name=camera_preview_rate drop-only=true "
-                "{}! video/x-raw,format=BGRA,width={},height={},framerate={}/1 "
-                "! gtk4paintablesink name=recording_camera_preview_sink sync=false ",
-                sr::fedora::kCameraPreviewQueueBuffers, preview_flip,
-                live_preview.width, live_preview.height, live_preview.fps) : "";
-            const auto camera_source = std::format(
-                "v4l2src device=\"{}\" do-timestamp=true ! queue name=camera_source_queue "
-                "max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream "
-                "! videoconvert ! tee name=camera_tee ", camera_device);
+            const std::string preview_branch = sr::fedora::build_va_camera_preview_branch(
+                with_live_camera_preview, live_preview.width, live_preview.height,
+                live_preview.fps, settings_.camera_horizontal_flip,
+                sr::fedora::kCameraPreviewQueueBuffers);
+            const auto camera_source = sr::fedora::build_camera_capture_source(
+                camera_device, active_profile.high_quality);
             const auto encoded_output = std::format(
                 "! {} ! identity name=encoded_counter signal-handoffs=true "
                 "! {} "
@@ -2228,6 +2221,8 @@ private:
                  << "rtmps_audio_missing_duration_100ns="
                  << stream.audio_missing_duration_100ns << '\n'
                  << "rtmps_sink_pending_bytes=" << stream.sink_pending_bytes << '\n'
+                 << "rtmps_sink_pending_buffers=" << stream.sink_pending_buffers << '\n'
+                 << "rtmps_sink_pending_time_ns=" << stream.sink_pending_time_ns << '\n'
                  << "rtmps_sink_pending_bytes_high_watermark="
                  << stream.sink_pending_bytes_high_watermark << '\n'
                  << "rtmps_sink_pending_packets_high_watermark="

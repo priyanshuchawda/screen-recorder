@@ -209,3 +209,80 @@ Upstream references: [GStreamer 1.28 Enhanced RTMP notes](https://gstreamer.free
 [`eflvmux`](https://gstreamer.freedesktop.org/documentation/flv/eflvmux.html),
 [`rtmp2sink`](https://gstreamer.freedesktop.org/documentation/rtmp2/rtmp2sink.html),
 and [MediaMTX RTMP publishing](https://mediamtx.org/docs/publish/rtmp-clients).
+
+## V6 integration update (2026-12-30)
+
+These results supersede older statements in this file where they describe the
+same current code differently. The code and tests were built from the working
+tree after the V5 review.
+
+### Publisher packet accounting and cancellation
+
+- Fixed the worker ordering so the 100 ms transport health poll runs before
+  taking a packet from the publisher queue.
+- Added a delayed fake-sink regression that keeps 31 encoded packets queued
+  across multiple health polls. It verifies 31 accepted, 31 submitted, zero
+  dropped, zero pending, and monotonic video sequence order.
+- Added a sink interface cancellation hook. Enhanced RTMP cancellation flushes
+  its bus to wake an in-progress finalization wait; the publisher treats this
+  as a normal stop. The fake-sink test verifies cancellation returns promptly
+  and does not set failure.
+
+### Enhanced RTMP queue budget
+
+- Audio and video appsrc current bytes, buffer counts and media time are summed
+  before accepting a packet. The aggregate queue rejects a packet that would
+  exceed any configured bound. Both appsrc elements also have a time bound.
+- Publisher diagnostics expose current Enhanced RTMP appsrc queue bytes,
+  buffers and time. This is not yet one budget spanning publisher pending
+  packets, appsrc, muxer and transport internals.
+
+### Camera integration
+
+- Production camera graph builder now has a 640x480 YUY2 V4L2 DMA-BUF route
+  and a 1280x720 MJPEG plus VA JPEG decode route. Both feed VA processing and
+  composition. Preview uses VA-produced DMA-BUF NV12 directly with
+  `gtk4paintablesink`; the software-compatible route remains available.
+- Builder tests verify the selected elements and that the preferred preview
+  route has no BGRA conversion. Sequential live hardware probes for both
+  camera routes, VA output, composition/HEVC decode and GTK preview had already
+  passed in the V5 experiment record. The integrated application camera path
+  still needs a manual end-to-end recording check.
+
+### Build and unit-test results
+
+| Compiler | Full app/build | Full CTest |
+| --- | --- | --- |
+| GCC | Passed | 111/111 passed |
+| Clang | Passed | 111/111 passed |
+
+No real YouTube broadcast was started. Real RTMPS/TLS, HEVC reconnection,
+actual microphone continuity and device recovery, original microphone track,
+local quality-based HEVC, and long-duration recording remain unverified.
+
+The camera hardware script was rerun sequentially on the current machine after
+production graph changes:
+
+```sh
+tools/experimental/verify_camera_va_routes.sh
+```
+
+All four stages passed: YUY2 DMA-BUF to VA VPP; 720p30 MJPEG through VA JPEG
+decode and VPP; live camera plus synthetic screen through VA compositor and
+HEVC with FFmpeg decode; and a GTK preview using VA-produced DMA-BUF. The
+script removed its temporary HEVC output. This validates the standalone routes,
+not the full GTK application's camera session lifecycle.
+
+### Local quality gate and RPM packaging
+
+`fedora-linux-app/verify-local.sh` initially exposed that `build-rpm.sh` flattened
+the source archive while the spec and CMakeLists expected the repository layout
+(`fedora-linux-app/`, root `src/streaming/`, and two referenced experimental
+probe sources). The packaging script now stages that required layout and only
+the two probe sources needed by CMake.
+
+After the fix, the complete local quality gate passed: Debug build, compositor
+benchmark target, 111/111 CTest cases, UI startup smoke, GTK sink presence,
+desktop/AppStream validation, shell syntax checks, and RPM build. The RPM build
+compiled with `SR_HAVE_FFMPEG_STREAMING=1`. RPM artifacts were produced under
+`fedora-linux-app/packaging/rpmbuild/RPMS/x86_64/`; the RPM was not installed.

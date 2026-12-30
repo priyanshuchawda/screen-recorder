@@ -34,6 +34,8 @@ struct GstRtmpPublisherSnapshot {
     std::uint64_t video_missing_duration_100ns{};
     std::uint64_t audio_missing_duration_100ns{};
     std::uint64_t sink_pending_bytes{};
+    std::uint64_t sink_pending_buffers{};
+    std::uint64_t sink_pending_time_ns{};
     std::uint64_t sink_pending_bytes_high_watermark{};
     std::uint64_t sink_pending_packets_high_watermark{};
     std::uint64_t sink_reconnect_attempts{};
