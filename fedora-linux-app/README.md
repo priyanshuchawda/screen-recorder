@@ -1,6 +1,6 @@
 # Fedora Screen Recorder
 
-A native C++23 Fedora GNOME/Wayland application. It uses the desktop portal to let the user select a screen or a window, receives the permitted video through PipeWire, and writes H.264/AAC MP4s with GStreamer. There is no scripting runtime in the recording path.
+A native C++23 Fedora GNOME/Wayland application. It uses the desktop portal to let the user select a screen or a window, receives the permitted video through PipeWire, and writes H.265/AAC MP4s by default with GStreamer. H.264 remains the startup compatibility fallback. There is no scripting runtime in the recording path.
 
 ## Native stack
 
@@ -8,14 +8,15 @@ A native C++23 Fedora GNOME/Wayland application. It uses the desktop portal to l
 - GTK4/libadwaita UI and `xdg-desktop-portal`/libportal source selection
 - Portal-authorized PipeWire capture and GStreamer muxing, with negotiated
   memory-path tracing (the current portal source is not proven zero-copy)
-- Intel Iris Xe `vah264lpenc` low-power H.264 first; Quick Sync/VA-API/OpenH264 fallbacks in that order
+- Intel Iris Xe `vah265lpenc` low-power H.265 first; VA low-power H.264, Quick Sync H.264, VA H.264, then OpenH264 compatibility fallbacks
+- H.265 cloud output uses GStreamer `eflvmux` Enhanced RTMP V2 with `rtmp2sink`; H.264 uses the portable FFmpeg FLV sink
 - V4L2 camera and PipeWire Pulse monitor audio, both opt-in
 
 ## Power and quality policy
 
 The Fedora version intentionally mirrors the Windows project’s laptop policy.
 
-| Mode | Resolution | FPS | H.264 bitrate | Power behavior |
+| Mode | Resolution | FPS | H.265 target bitrate | Power behavior |
 |---|---:|---:|---:|---|
 | Efficiency on AC | 848×480 | 30 / 60 | 4 / 6 Mbps | Default; hardware-first |
 | Efficiency on battery | 848×480 | 15 | 1.5 Mbps | Automatically clamped |

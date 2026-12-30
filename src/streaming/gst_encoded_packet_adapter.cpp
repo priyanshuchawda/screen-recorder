@@ -60,17 +60,20 @@ std::optional<EncodedTrackFormat> encoded_track_format_from_caps(
         int denominator = 0;
         int width = 0;
         int height = 0;
-        if (!gst_structure_has_name(structure, "video/x-h264") ||
-            g_strcmp0(stream_format, "avc") != 0 ||
+        const bool is_h264 = gst_structure_has_name(structure, "video/x-h264") &&
+            g_strcmp0(stream_format, "avc") == 0;
+        const bool is_h265 = gst_structure_has_name(structure, "video/x-h265") &&
+            g_strcmp0(stream_format, "hvc1") == 0;
+        if ((!is_h264 && !is_h265) ||
             !gst_structure_get_int(structure, "width", &width) || width <= 0 ||
             !gst_structure_get_int(structure, "height", &height) || height <= 0 ||
             !gst_structure_get_fraction(structure, "framerate", &numerator, &denominator) ||
             numerator <= 0 || denominator <= 0 || !format.codec_data) {
-            set_error(error, "H.264 caps must be AVC with dimensions, framerate, and codec_data");
+            set_error(error, "H.264/H.265 caps need AVC/HVC1 framing, dimensions, framerate, and codec_data");
             return std::nullopt;
         }
-        format.codec = EncodedCodec::H264;
-        format.framing = EncodedFraming::H264Avcc;
+        format.codec = is_h265 ? EncodedCodec::H265 : EncodedCodec::H264;
+        format.framing = is_h265 ? EncodedFraming::H265Hvc1 : EncodedFraming::H264Avcc;
         format.width = static_cast<uint32_t>(width);
         format.height = static_cast<uint32_t>(height);
         format.frame_rate_num = static_cast<uint32_t>(numerator);

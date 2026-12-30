@@ -9,7 +9,8 @@
 namespace sr::fedora {
 
 constexpr bool stream_output_enabled(bool requested, bool hevc) {
-    return requested && !hevc;
+    (void)hevc;
+    return requested;
 }
 
 inline std::string video_output_fragment(bool stream_enabled,

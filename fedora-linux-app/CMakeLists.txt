@@ -42,11 +42,13 @@ if(FFMPEG_FOUND)
     target_link_libraries(fedora-ffmpeg-streaming PUBLIC PkgConfig::FFMPEG)
 
     add_library(fedora-gst-rtmp-publisher STATIC
-        ../src/streaming/gst_rtmp_publisher.cpp)
+        ../src/streaming/gst_rtmp_publisher.cpp
+        ../src/streaming/gst_enhanced_rtmp_sink.cpp)
     target_include_directories(fedora-gst-rtmp-publisher PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/../src)
     target_link_libraries(fedora-gst-rtmp-publisher PUBLIC
-        fedora-gst-packet-bridge fedora-ffmpeg-streaming PkgConfig::GSTREAMER)
+        fedora-gst-packet-bridge fedora-ffmpeg-streaming
+        PkgConfig::GSTREAMER PkgConfig::GSTREAMER_APP)
     target_link_libraries(fedora-screen-recorder PRIVATE fedora-gst-rtmp-publisher)
     target_compile_definitions(fedora-screen-recorder PRIVATE SR_HAVE_FFMPEG_STREAMING=1)
 endif()
@@ -107,7 +109,8 @@ if(BUILD_TESTING)
             fedora-ffmpeg-streaming GTest::gtest_main)
         gtest_discover_tests(fedora-ffmpeg-sink-tests DISCOVERY_TIMEOUT 30)
         add_executable(fedora-gst-rtmp-publisher-tests
-            tests/gst_rtmp_publisher_test.cpp)
+            tests/gst_rtmp_publisher_test.cpp
+            tests/gst_enhanced_rtmp_sink_test.cpp)
         target_link_libraries(fedora-gst-rtmp-publisher-tests PRIVATE
             fedora-gst-rtmp-publisher GTest::gtest_main)
         gtest_discover_tests(fedora-gst-rtmp-publisher-tests DISCOVERY_TIMEOUT 30)
