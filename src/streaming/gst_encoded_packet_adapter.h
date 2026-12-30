@@ -20,4 +20,8 @@ std::optional<EncodedPacket> encoded_packet_from_sample(
     GstSample* sample, EncodedTrackKind kind, uint64_t sequence,
     std::string* error = nullptr);
 
+std::optional<EncodedPacket> encoded_packet_from_sample(
+    GstSample* sample, const EncodedTrackFormat& format, uint64_t sequence,
+    std::string* error = nullptr);
+
 } // namespace sr::fedora

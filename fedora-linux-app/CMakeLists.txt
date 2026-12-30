@@ -11,6 +11,7 @@ pkg_check_modules(ADWAITA REQUIRED IMPORTED_TARGET libadwaita-1)
 pkg_check_modules(GSTREAMER REQUIRED IMPORTED_TARGET gstreamer-1.0)
 pkg_check_modules(GSTREAMER_VIDEO REQUIRED IMPORTED_TARGET
     gstreamer-video-1.0 gstreamer-allocators-1.0)
+pkg_check_modules(GSTREAMER_APP REQUIRED IMPORTED_TARGET gstreamer-app-1.0)
 pkg_check_modules(PORTAL REQUIRED IMPORTED_TARGET libportal libportal-gtk4)
 # Optional in Fedora builds. When FFmpeg development files are installed,
 # compile and exercise the portable Windows FLV/RTMPS worker on Linux too.
@@ -22,9 +23,33 @@ target_link_libraries(fedora-screen-recorder PRIVATE
     PkgConfig::ADWAITA
     PkgConfig::GSTREAMER
     PkgConfig::GSTREAMER_VIDEO
+    PkgConfig::GSTREAMER_APP
     PkgConfig::PORTAL
 )
 target_compile_options(fedora-screen-recorder PRIVATE -Wall -Wextra -Wpedantic)
+
+add_library(fedora-gst-packet-bridge STATIC
+    ../src/streaming/gst_encoded_packet_adapter.cpp)
+target_include_directories(fedora-gst-packet-bridge PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+target_link_libraries(fedora-gst-packet-bridge PUBLIC PkgConfig::GSTREAMER)
+
+if(FFMPEG_FOUND)
+    add_library(fedora-ffmpeg-streaming STATIC
+        ../src/streaming/ffmpeg_flv_sink.cpp)
+    target_include_directories(fedora-ffmpeg-streaming PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+    target_link_libraries(fedora-ffmpeg-streaming PUBLIC PkgConfig::FFMPEG)
+
+    add_library(fedora-gst-rtmp-publisher STATIC
+        ../src/streaming/gst_rtmp_publisher.cpp)
+    target_include_directories(fedora-gst-rtmp-publisher PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+    target_link_libraries(fedora-gst-rtmp-publisher PUBLIC
+        fedora-gst-packet-bridge fedora-ffmpeg-streaming PkgConfig::GSTREAMER)
+    target_link_libraries(fedora-screen-recorder PRIVATE fedora-gst-rtmp-publisher)
+    target_compile_definitions(fedora-screen-recorder PRIVATE SR_HAVE_FFMPEG_STREAMING=1)
+endif()
 
 add_executable(fedora-compositor-benchmark EXCLUDE_FROM_ALL
     tools/compositor_benchmark.cpp)
@@ -58,22 +83,17 @@ if(BUILD_TESTING)
         tests/gstreamer_queue_backpressure_test.cpp)
     add_executable(fedora-portal-restore-token-tests
         tests/portal_restore_token_test.cpp src/portal_restore_token.cpp)
-    add_library(fedora-gst-packet-bridge STATIC
-        ../src/streaming/gst_encoded_packet_adapter.cpp)
-    target_include_directories(fedora-gst-packet-bridge PUBLIC
-        ${CMAKE_CURRENT_SOURCE_DIR}/../src)
-    target_link_libraries(fedora-gst-packet-bridge PUBLIC PkgConfig::GSTREAMER)
+    add_executable(fedora-stream-output-policy-tests tests/stream_output_policy_test.cpp)
+    target_include_directories(fedora-stream-output-policy-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(fedora-stream-output-policy-tests PRIVATE
+        GTest::gtest_main PkgConfig::GSTREAMER PkgConfig::GSTREAMER_APP)
+    gtest_discover_tests(fedora-stream-output-policy-tests DISCOVERY_TIMEOUT 30)
     add_executable(fedora-gst-packet-bridge-tests
         tests/gst_encoded_packet_adapter_test.cpp)
     target_link_libraries(fedora-gst-packet-bridge-tests PRIVATE
         fedora-gst-packet-bridge GTest::gtest_main)
     gtest_discover_tests(fedora-gst-packet-bridge-tests DISCOVERY_TIMEOUT 30)
     if(FFMPEG_FOUND)
-        add_library(fedora-ffmpeg-streaming STATIC
-            ../src/streaming/ffmpeg_flv_sink.cpp)
-        target_include_directories(fedora-ffmpeg-streaming PUBLIC
-            ${CMAKE_CURRENT_SOURCE_DIR}/../src)
-        target_link_libraries(fedora-ffmpeg-streaming PUBLIC PkgConfig::FFMPEG)
         add_executable(fedora-ffmpeg-sink-tests
             ../tests/unit/test_ffmpeg_flv_sink.cpp)
         target_include_directories(fedora-ffmpeg-sink-tests PRIVATE
@@ -81,6 +101,11 @@ if(BUILD_TESTING)
         target_link_libraries(fedora-ffmpeg-sink-tests PRIVATE
             fedora-ffmpeg-streaming GTest::gtest_main)
         gtest_discover_tests(fedora-ffmpeg-sink-tests DISCOVERY_TIMEOUT 30)
+        add_executable(fedora-gst-rtmp-publisher-tests
+            tests/gst_rtmp_publisher_test.cpp)
+        target_link_libraries(fedora-gst-rtmp-publisher-tests PRIVATE
+            fedora-gst-rtmp-publisher GTest::gtest_main)
+        gtest_discover_tests(fedora-gst-rtmp-publisher-tests DISCOVERY_TIMEOUT 30)
     endif()
     target_include_directories(fedora-profile-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_include_directories(fedora-camera-device-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

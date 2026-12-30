@@ -4,6 +4,7 @@
 #include <adwaita.h>
 #include <gst/allocators/gstdmabuf.h>
 #include <gst/gst.h>
+#include <gst/app/gstappsink.h>
 #include <gst/video/gstvideometa.h>
 #include <gst/video/video-info-dma.h>
 #include <libportal/portal.h>
@@ -26,6 +27,10 @@
 #include "encoded_queue_policy.h"
 #include "portal_restore_token.h"
 #include "disk_space_policy.h"
+#include "stream_output_policy.h"
+#ifdef SR_HAVE_FFMPEG_STREAMING
+#include "streaming/gst_rtmp_publisher.h"
+#endif
 
 #include <chrono>
 #include <algorithm>
@@ -450,6 +455,14 @@ public:
     ~RecorderWindow() {
         stop_camera_preview();
         cleanup_pipeline();
+#ifdef SR_HAVE_FFMPEG_STREAMING
+        if (stream_reaper_timer_) {
+            g_source_remove(stream_reaper_timer_);
+            stream_reaper_timer_ = 0;
+        }
+        for (auto& publisher : retiring_publishers_) publisher->abort();
+        retiring_publishers_.clear();
+#endif
         if (session_) {
             xdp_session_close(session_);
             g_object_unref(session_);
@@ -479,8 +492,16 @@ private:
     guint disk_check_{};
     guint power_check_{};
     guint finalization_timeout_{};
+#ifdef SR_HAVE_FFMPEG_STREAMING
+    guint stream_reaper_timer_{};
+#endif
     int remote_fd_{-1};
     std::string partial_path_;
+    std::string pending_rtmp_url_;
+#ifdef SR_HAVE_FFMPEG_STREAMING
+    std::unique_ptr<sr::fedora::GstRtmpPublisher> stream_publisher_;
+    std::vector<std::unique_ptr<sr::fedora::GstRtmpPublisher>> retiring_publishers_;
+#endif
     sr::fedora::RecordingClock recording_clock_;
     bool recording_{};
     bool stopping_{};
@@ -508,6 +529,9 @@ private:
     bool active_microphone_{};
     bool active_camera_{};
     bool audio_only_recording_{};
+#ifdef SR_HAVE_FFMPEG_STREAMING
+    bool stream_failure_reported_{};
+#endif
     std::atomic_uint64_t captured_frames_{};
     std::atomic_uint64_t encoded_frames_{};
     std::atomic_uint64_t audio_buffers_{};
@@ -521,6 +545,7 @@ private:
     GtkLabel* time_label_{};
     GtkSwitch* audio_switch_{};
     GtkSwitch* microphone_switch_{};
+    GtkEntry* rtmp_url_entry_{};
     GtkSwitch* high_quality_switch_{};
     GtkSwitch* battery_saver_switch_{};
     GtkSwitch* camera_switch_{};
@@ -731,6 +756,15 @@ private:
         adw_preferences_group_add(audio_group, GTK_WIDGET(mode_row));
         audio_switch_ = add_switch_row(audio_group, "System audio", "Include current desktop output.", settings_.system_audio);
         microphone_switch_ = add_switch_row(audio_group, "Microphone", "Include the default microphone input.", settings_.microphone);
+        auto* stream_row = make_action_row(
+            "YouTube RTMPS URL", "Optional experimental cloud output. Paste the complete RTMPS URL and stream key; it stays in memory only.");
+        rtmp_url_entry_ = GTK_ENTRY(gtk_entry_new());
+        gtk_entry_set_placeholder_text(rtmp_url_entry_, "rtmps://… (leave blank for local recording)");
+        gtk_entry_set_visibility(rtmp_url_entry_, FALSE);
+        gtk_entry_set_input_purpose(rtmp_url_entry_, GTK_INPUT_PURPOSE_PASSWORD);
+        gtk_widget_set_hexpand(GTK_WIDGET(rtmp_url_entry_), TRUE);
+        adw_action_row_add_suffix(stream_row, GTK_WIDGET(rtmp_url_entry_));
+        adw_preferences_group_add(audio_group, GTK_WIDGET(stream_row));
         adw_preferences_page_add(recording_page, audio_group);
         adw_preferences_dialog_add(settings_dialog_, recording_page);
 
@@ -1312,6 +1346,28 @@ private:
     static void on_record(GtkButton*, gpointer data) {
         auto* self = static_cast<RecorderWindow*>(data);
         self->sync_settings();
+        self->pending_rtmp_url_ = gtk_editable_get_text(GTK_EDITABLE(self->rtmp_url_entry_));
+        gtk_editable_set_text(GTK_EDITABLE(self->rtmp_url_entry_), "");
+#ifndef SR_HAVE_FFMPEG_STREAMING
+        if (!self->pending_rtmp_url_.empty()) {
+            self->pending_rtmp_url_.clear();
+            self->set_status("This build has no FFmpeg development support; local recording remains available.");
+            return;
+        }
+#endif
+        if (!self->pending_rtmp_url_.empty()) {
+            if (!self->pending_rtmp_url_.starts_with("rtmps://")) {
+                self->pending_rtmp_url_.clear();
+                self->set_status("Cloud output needs a complete rtmps:// URL. Local recording was not started.");
+                return;
+            }
+            if (self->settings_.audio_only_mode ||
+                (!self->settings_.system_audio && !self->settings_.microphone)) {
+                self->pending_rtmp_url_.clear();
+                self->set_status("RTMPS needs screen video and an audio source. Enable the microphone or system audio.");
+                return;
+            }
+        }
         if (self->settings_.audio_only_mode) {
             if (!self->settings_.system_audio && !self->settings_.microphone) {
                 self->set_status("Enable the microphone or system audio before starting a voice archive.");
@@ -1371,6 +1427,7 @@ private:
                 gtk_widget_set_sensitive(GTK_WIDGET(self->forget_capture_source_button_), FALSE);
             }
             self->restore_token_attempted_ = false;
+            self->pending_rtmp_url_.clear();
             self->set_status(std::format("Screen sharing was cancelled: {}", error ? error->message : "unknown error"));
             g_clear_error(&error);
             self->set_controls(false);
@@ -1390,6 +1447,7 @@ private:
                 gtk_widget_set_sensitive(GTK_WIDGET(self->forget_capture_source_button_), FALSE);
             }
             self->restore_token_attempted_ = false;
+            self->pending_rtmp_url_.clear();
             self->set_status(std::format("Screen sharing was cancelled: {}", error ? error->message : "unknown error"));
             g_clear_error(&error);
             self->close_session();
@@ -1446,7 +1504,6 @@ private:
             g_warning("voice archive pipeline parser warning: %s", error->message);
             g_clear_error(&error);
         }
-
         captured_frames_.store(0, std::memory_order_relaxed);
         encoded_frames_.store(0, std::memory_order_relaxed);
         audio_buffers_.store(0, std::memory_order_relaxed);
@@ -1465,7 +1522,6 @@ private:
             set_status("The microphone or system audio source could not start.");
             return false;
         }
-
         recording_clock_.start(std::chrono::steady_clock::now());
         recording_ = true;
         stopping_ = false;
@@ -1533,6 +1589,7 @@ private:
         const bool with_system_audio = gtk_switch_get_active(audio_switch_);
         const bool with_microphone = gtk_switch_get_active(microphone_switch_);
         const bool with_camera = gtk_switch_get_active(camera_switch_);
+        const bool stream_enabled = !pending_rtmp_url_.empty();
         active_va_camera_compositor_ = sr::fedora::should_use_va_camera_compositor(
             va_camera_compositor_enabled_ && !va_camera_compositor_fell_back_,
             with_camera, encoder.kind);
@@ -1570,17 +1627,17 @@ private:
                     "video/x-raw(memory:VAMemory),format=NV12,width={},height={} "
                     "! videorate name=video_rate ! "
                     "video/x-raw(memory:VAMemory),format=NV12,width={},height={},framerate={}/1 "
-                    "! {} ! identity name=encoded_counter signal-handoffs=true ! h264parse config-interval=-1 ! {} ! mux. ",
+                    "! {} ! identity name=encoded_counter signal-handoffs=true ! h264parse config-interval=-1 {}",
                     source, active_profile.width, active_profile.height,
                     active_profile.width, active_profile.height, active_profile.fps,
-                    encoder_element, sr::fedora::kEncodedVideoQueueFragment);
+                    encoder_element, sr::fedora::video_output_fragment(stream_enabled));
             } else {
                 video = std::format(
                     "{}! videorate name=video_rate ! video/x-raw,framerate={}/1 "
                     "! vapostproc name=video_vpp ! video/x-raw(memory:VAMemory),format=NV12,width={},height={},framerate={}/1 "
-                    "! {} ! identity name=encoded_counter signal-handoffs=true ! h264parse config-interval=-1 ! {} ! mux. ",
+                    "! {} ! identity name=encoded_counter signal-handoffs=true ! h264parse config-interval=-1 {}",
                     source, active_profile.fps, active_profile.width, active_profile.height,
-                    active_profile.fps, encoder_element, sr::fedora::kEncodedVideoQueueFragment);
+                    active_profile.fps, encoder_element, sr::fedora::video_output_fragment(stream_enabled));
             }
         } else if (with_camera && active_va_camera_compositor_) {
             const int camera_width = active_profile.high_quality ? 1280 : active_profile.battery_saver ? 160 : 320;
@@ -1603,8 +1660,7 @@ private:
             const auto encoded_output = std::format(
                 "! {} ! identity name=encoded_counter signal-handoffs=true "
                 "! h264parse config-interval=-1 "
-                "! {} ! mux.", encoder_element,
-                sr::fedora::kEncodedVideoQueueFragment);
+                "{}", encoder_element, sr::fedora::video_output_fragment(stream_enabled));
             video = sr::fedora::build_va_camera_composition_graph({
                 source, camera_source, preview_branch, encoded_output,
                 active_profile.width, active_profile.height, active_profile.fps,
@@ -1628,28 +1684,29 @@ private:
             video = std::format(
                 "{}! videoconvert ! videoscale ! videorate name=video_rate ! video/x-raw,format=I420,width={},height={},framerate={}/1 "
                 "! queue name=camera_record_queue max-size-buffers=3 leaky=downstream ! compositor name=mix sink_1::xpos=24 sink_1::ypos=24 "
-                "! videoconvert ! {} ! identity name=encoded_counter signal-handoffs=true ! h264parse config-interval=-1 ! {} ! mux. "
+                "! videoconvert ! {} ! identity name=encoded_counter signal-handoffs=true ! h264parse config-interval=-1 {}"
                 "v4l2src device=\"{}\" do-timestamp=true ! queue name=camera_source_queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream "
                 "! videoconvert ! tee name=camera_tee "
                 "camera_tee. ! queue name=camera_record_input_queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream "
                 "! videoscale {}! videorate name=camera_record_rate ! video/x-raw,format=I420,width={},height={},framerate={}/1 "
                 "! mix. {}",
                 source, active_profile.width, active_profile.height, active_profile.fps, encoder_element,
-                sr::fedora::kEncodedVideoQueueFragment,
+                sr::fedora::video_output_fragment(stream_enabled),
                 camera_device, recording_flip, camera_width, camera_height, camera_fps, preview_branch);
         } else {
             // Software fallback retains the same bounded, scaled pipeline.
             video = std::format(
                 "{}! videoconvert ! videoscale ! videorate name=video_rate ! video/x-raw,format=I420,width={},height={},framerate={}/1 "
-                "! {} ! identity name=encoded_counter signal-handoffs=true ! h264parse config-interval=-1 ! {} ! mux. ",
+                "! {} ! identity name=encoded_counter signal-handoffs=true ! h264parse config-interval=-1 {}",
                 source, active_profile.width, active_profile.height, active_profile.fps,
-                encoder_element, sr::fedora::kEncodedVideoQueueFragment);
+                encoder_element, sr::fedora::video_output_fragment(stream_enabled));
         }
         std::string audio;
         if (with_system_audio || with_microphone) {
-            audio = "audiomixer name=audio_mix ! audioconvert ! audioresample ! "
+            audio = std::format("audiomixer name=audio_mix ! audioconvert ! audioresample ! "
                     "audio/x-raw,format=F32LE,rate=48000,channels=2 ! volume name=audio_volume ! "
-                    "avenc_aac bitrate=128000 ! aacparse ! identity name=audio_counter signal-handoffs=true ! queue name=aac_packet_queue ! mux. ";
+                    "avenc_aac bitrate=128000 ! aacparse ! identity name=audio_counter signal-handoffs=true {}",
+                    sr::fedora::audio_output_fragment(stream_enabled));
             if (with_system_audio) {
                 // The Pulse compatibility monitor is the PipeWire desktop-output
                 // loopback; the ordinary default source would be the microphone.
@@ -1698,6 +1755,25 @@ private:
             set_status(std::format("Could not create recording pipeline: {}", detail));
             return false;
         }
+#ifdef SR_HAVE_FFMPEG_STREAMING
+        if (stream_enabled) {
+            try {
+                stream_publisher_ = std::make_unique<sr::fedora::GstRtmpPublisher>(pending_rtmp_url_);
+            } catch (const std::exception& exception) {
+                g_warning("Could not initialize RTMPS publisher: %s", exception.what());
+                pending_rtmp_url_.clear();
+                set_status("Cloud output could not start; local recording will continue.");
+            }
+            if (stream_publisher_) {
+                for (const char* sink_name : {"rtmp_video_sink", "rtmp_audio_sink"}) {
+                    if (GstElement* sink = gst_bin_get_by_name(GST_BIN(pipeline_), sink_name)) {
+                        g_signal_connect(sink, "new-sample", G_CALLBACK(on_rtmp_sample), this);
+                        gst_object_unref(sink);
+                    }
+                }
+            }
+        }
+#endif
         if (pipeline_memory_trace_enabled()) {
             g_message("pipeline-memory tracing enabled; bounded caps/allocation/buffer observations per available video pad; "
                       "PipeWire SPA sync-timeline negotiation is not inspected by this GStreamer pad trace");
@@ -1800,6 +1876,10 @@ private:
             set_status("GStreamer could not start the recording pipeline.");
             return false;
         }
+        pending_rtmp_url_.clear();
+#ifdef SR_HAVE_FFMPEG_STREAMING
+        stream_failure_reported_ = false;
+#endif
         recording_clock_.start(std::chrono::steady_clock::now());
         recording_ = true;
         muted_ = false;
@@ -1815,9 +1895,14 @@ private:
         const std::string camera_composition_status = active_va_camera_compositor_
             ? " · GPU camera composition"
             : va_camera_compositor_fell_back_ ? " · software camera composition fallback" : "";
-        set_status(std::format("Recording to {} ({}){}",
+#ifdef SR_HAVE_FFMPEG_STREAMING
+        const std::string cloud_output_status = stream_publisher_ ? " · RTMPS cloud output" : "";
+#else
+        const std::string cloud_output_status;
+#endif
+        set_status(std::format("Recording to {} ({}){}{}",
             std::filesystem::path(final_path_for(partial_path_)).filename().string(),
-            encoder.name, camera_composition_status));
+            encoder.name, camera_composition_status, cloud_output_status));
         timer_ = g_timeout_add(250, update_timer, this);
         disk_check_ = g_timeout_add_seconds(10, check_disk_space, this);
         power_check_ = g_timeout_add_seconds(10, check_power_state, this);
@@ -2117,6 +2202,16 @@ private:
             self->recording_clock_.elapsed(std::chrono::steady_clock::now()));
         gtk_label_set_text(self->time_label_, std::format("{:02}:{:02}:{:02}", seconds.count() / 3600, (seconds.count() / 60) % 60, seconds.count() % 60).c_str());
         gtk_label_set_text(self->telemetry_label_, sr::fedora::format_telemetry(self->telemetry_snapshot()).c_str());
+#ifdef SR_HAVE_FFMPEG_STREAMING
+        if (self->stream_publisher_ && !self->stream_failure_reported_ &&
+            self->stream_publisher_->snapshot().failed) {
+            self->stream_failure_reported_ = true;
+            const auto detail = self->stream_publisher_->last_error();
+            self->set_status(detail.empty()
+                ? "YouTube RTMPS failed; local recording continues."
+                : std::format("YouTube RTMPS failed; local recording continues: {}", detail));
+        }
+#endif
         return G_SOURCE_CONTINUE;
     }
 
@@ -2137,6 +2232,54 @@ private:
 
     static void on_audio_handoff(GstElement*, GstBuffer*, gpointer data) {
         static_cast<RecorderWindow*>(data)->audio_buffers_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    static GstFlowReturn on_rtmp_sample(GstAppSink* sink, gpointer data) {
+#ifdef SR_HAVE_FFMPEG_STREAMING
+        auto* self = static_cast<RecorderWindow*>(data);
+        GstSample* sample = gst_app_sink_pull_sample(sink);
+        if (!sample) return GST_FLOW_EOS;
+        if (self->stream_publisher_) {
+            const auto* name = GST_OBJECT_NAME(sink);
+            const auto kind = g_strcmp0(name, "rtmp_video_sink") == 0
+                ? sr::EncodedTrackKind::Video : sr::EncodedTrackKind::Audio;
+            self->stream_publisher_->submit_sample(sample, kind);
+        }
+        gst_sample_unref(sample);
+        return GST_FLOW_OK;
+#else
+        (void)data;
+        if (GstSample* sample = gst_app_sink_pull_sample(sink)) gst_sample_unref(sample);
+        return GST_FLOW_OK;
+#endif
+    }
+
+    static gboolean reap_stream_publishers(gpointer data) {
+#ifdef SR_HAVE_FFMPEG_STREAMING
+        auto* self = static_cast<RecorderWindow*>(data);
+        for (auto publisher = self->retiring_publishers_.begin();
+             publisher != self->retiring_publishers_.end();) {
+            if (!(*publisher)->finished()) {
+                ++publisher;
+                continue;
+            }
+            if (!self->recording_) {
+                const auto error = (*publisher)->last_error();
+                self->set_status(error.empty()
+                    ? "Local recording saved; RTMPS output finalized."
+                    : std::format("Local recording saved; RTMPS ended with an error: {}", error));
+            }
+            publisher = self->retiring_publishers_.erase(publisher);
+        }
+        if (self->retiring_publishers_.empty()) {
+            self->stream_reaper_timer_ = 0;
+            return G_SOURCE_REMOVE;
+        }
+        return G_SOURCE_CONTINUE;
+#else
+        (void)data;
+        return G_SOURCE_REMOVE;
+#endif
     }
 
     static void on_pause(GtkButton*, gpointer data) {
@@ -2199,7 +2342,22 @@ private:
     void finish_recording(bool completed, std::string_view failure_message = {}) {
         const auto partial = partial_path_;
         write_stop_diagnostics(completed);
-        cleanup_pipeline();
+        // Set the GStreamer pipeline to NULL before touching the publisher so
+        // all appsink callbacks have returned and cannot race its ownership.
+        cleanup_pipeline(true, true);
+#ifdef SR_HAVE_FFMPEG_STREAMING
+        if (stream_publisher_) {
+            if (completed) {
+                stream_publisher_->finalize_async();
+                retiring_publishers_.push_back(std::move(stream_publisher_));
+                if (!stream_reaper_timer_)
+                    stream_reaper_timer_ = g_timeout_add(250, reap_stream_publishers, this);
+            } else {
+                stream_publisher_->abort();
+                stream_publisher_.reset();
+            }
+        }
+#endif
         close_session();
         recording_ = false;
         stopping_ = false;
@@ -2223,7 +2381,7 @@ private:
         audio_only_recording_ = false;
     }
 
-    void cleanup_pipeline(bool close_remote_fd = true) {
+    void cleanup_pipeline(bool close_remote_fd = true, bool preserve_publisher = false) {
         if (timer_) {
             g_source_remove(timer_);
             timer_ = 0;
@@ -2252,6 +2410,14 @@ private:
             gst_object_unref(pipeline_);
             pipeline_ = nullptr;
         }
+#ifdef SR_HAVE_FFMPEG_STREAMING
+        if (!preserve_publisher && stream_publisher_) {
+            stream_publisher_->abort();
+            stream_publisher_.reset();
+        }
+#else
+        (void)preserve_publisher;
+#endif
         if (close_remote_fd && remote_fd_ >= 0) {
             close(remote_fd_);
             remote_fd_ = -1;
