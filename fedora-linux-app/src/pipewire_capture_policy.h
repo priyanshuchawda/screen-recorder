@@ -23,7 +23,8 @@ inline constexpr bool should_retry_without_pipewire_dmabuf(
     bool probe_active, std::uint64_t encoded_frames, std::string_view source_name) {
     const bool capture_path_error = source_name == "screen_capture_source" ||
         source_name == "pipewire_dmabuf_caps" || source_name == "raw_video_queue" ||
-        source_name == "video_rate" || source_name == "video_vpp";
+        source_name == "video_rate" || source_name == "video_vpp" ||
+        source_name == "screen_vpp";
     return probe_active && encoded_frames == 0 && capture_path_error;
 }
 

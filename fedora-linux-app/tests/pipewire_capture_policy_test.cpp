@@ -37,6 +37,7 @@ TEST(PipeWireCapturePolicy, RetriesBaselineCapsForPreEncodeCaptureOrVppErrors) {
     EXPECT_TRUE(sr::fedora::should_retry_without_pipewire_dmabuf(true, 0, "screen_capture_source"));
     EXPECT_TRUE(sr::fedora::should_retry_without_pipewire_dmabuf(true, 0, "pipewire_dmabuf_caps"));
     EXPECT_TRUE(sr::fedora::should_retry_without_pipewire_dmabuf(true, 0, "video_vpp"));
+    EXPECT_TRUE(sr::fedora::should_retry_without_pipewire_dmabuf(true, 0, "screen_vpp"));
     EXPECT_FALSE(sr::fedora::should_retry_without_pipewire_dmabuf(false, 0, "video_vpp"));
     EXPECT_FALSE(sr::fedora::should_retry_without_pipewire_dmabuf(true, 1, "video_vpp"));
     EXPECT_FALSE(sr::fedora::should_retry_without_pipewire_dmabuf(true, 0, "video_encoder"));

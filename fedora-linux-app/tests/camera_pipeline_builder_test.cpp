@@ -48,6 +48,21 @@ TEST(CameraPipelineBuilder, KeepsThirtyFpsScreenAndTenFpsCameraInVaMemory) {
         "", "! fakesink", 848, 480, 30, 320, 180, 10, false});
     EXPECT_NE(natural_graph.find("vapostproc name=camera_vpp video-direction=identity"), std::string::npos);
 
+    const auto dmabuf_graph = sr::fedora::build_va_camera_composition_graph({
+        "pipewiresrc ! capsfilter name=pipewire_dmabuf_caps caps=video/x-raw(memory:DMABuf),format=DMA_DRM ! "
+        "queue name=raw_video_queue ",
+        "v4l2src ! video/x-raw,format=YUY2 ! tee name=camera_tee ",
+        "", "! fakesink", 848, 480, 30, 320, 180, 10, false, true});
+    const auto import_position = dmabuf_graph.find("vapostproc name=screen_vpp");
+    const auto cadence_position = dmabuf_graph.find("videorate name=video_rate");
+    const auto compositor_position = dmabuf_graph.find("vacompositor name=camera_compositor");
+    ASSERT_NE(import_position, std::string::npos);
+    ASSERT_NE(cadence_position, std::string::npos);
+    ASSERT_NE(compositor_position, std::string::npos);
+    EXPECT_LT(import_position, cadence_position);
+    EXPECT_LT(cadence_position, compositor_position);
+    EXPECT_NE(dmabuf_graph.find("video/x-raw(memory:VAMemory),format=NV12"), std::string::npos);
+
     GError* error = nullptr;
     GstElement* parsed = gst_parse_launch(graph.c_str(), &error);
     if (error) {
