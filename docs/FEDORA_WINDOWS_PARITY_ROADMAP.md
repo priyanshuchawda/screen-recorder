@@ -23,9 +23,10 @@ committed at the time this update was written.
 - **Enhanced RTMP appsrc queues:** byte, buffer, and media-time budgets are
   enforced over both audio and video queues in aggregate. Per-track appsrc
   time limits are configured as well. Snapshot diagnostics now expose current
-  Enhanced RTMP queued bytes, buffers, and time. Publisher-owned packets and
-  transport/muxer internal memory remain separately bounded/accounted; a
-  single cross-layer global budget is still open.
+  Enhanced RTMP queued bytes, buffers, and time. Publisher admission now also
+  counts publisher pending/in-flight packets and sink-reported queue usage
+  against shared byte, packet, and media-time limits. Opaque FLV muxer, TLS,
+  kernel socket, and receiver buffers remain outside the observable budget.
 - **Production camera graph now uses the proven GPU routes:** the efficient
   route requests the verified 640x480 YUY2 V4L2 DMA-BUF mode; the high-quality
   route uses 1280x720 MJPEG plus `jpegparse ! vajpegdec`. Both feed VA VPP and
@@ -35,7 +36,9 @@ committed at the time this update was written.
   composition/HEVC decode and GTK preview passed; production camera runtime
   has not yet been manually exercised end-to-end.
 - **Verification:** GCC and Clang full builds succeeded; both full CTest suites
-  passed 114/114 after adding audio continuity and original-track coverage.
+  passed 117/117 after adding separate aggregate byte, packet, and duration
+  queue-budget coverage. The Fedora local quality gate also passed, including
+  UI startup smoke, metadata validation, and an RPM build.
 - **Packaging:** the full local quality gate initially caught a source-archive
   layout mismatch in `build-rpm.sh`. The staging layout now matches the spec
   and CMake's sibling-source references; the complete local gate and RPM build
@@ -45,8 +48,7 @@ committed at the time this update was written.
   a separate 48 kHz mono Opus track. A synthetic Matroska test found both
   expected audio streams; actual microphone quality/continuity remains untested.
 - **Still open:** actual microphone continuity/recovery, HEVC reconnect and
-  real RTMPS/TLS, app-level camera
-  recording, aggregate cross-layer queue budget, quality-based local HEVC,
+  real RTMPS/TLS, manual app-level camera recording, quality-based local HEVC,
   storage fault injection, and long-duration sessions. No real YouTube
   broadcast was started.
 

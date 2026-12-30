@@ -25,6 +25,14 @@ struct GstRtmpPublisherSnapshot {
     std::uint64_t dropped_packets{};
     std::size_t pending_packets{};
     std::size_t pending_bytes{};
+    std::size_t in_flight_packets{};
+    std::size_t in_flight_bytes{};
+    std::uint64_t aggregate_queued_packets{};
+    std::uint64_t aggregate_queued_bytes{};
+    std::uint64_t aggregate_queued_time_ns{};
+    std::uint64_t aggregate_bytes_high_watermark{};
+    std::uint64_t aggregate_packets_high_watermark{};
+    std::uint64_t aggregate_time_high_watermark_ns{};
     bool configured{};
     bool finishing{};
     bool finished{};
@@ -54,10 +62,12 @@ class GstRtmpPublisher final {
 public:
     explicit GstRtmpPublisher(std::string stream_url,
                               std::size_t max_pending_bytes = 8U * 1024U * 1024U,
-                              std::size_t max_pending_packets = 512);
+                              std::size_t max_pending_packets = 512,
+                              std::uint64_t max_pending_time_ns = 8'000'000'000ULL);
     explicit GstRtmpPublisher(std::unique_ptr<EncodedPacketSink> sink,
                               std::size_t max_pending_bytes = 8U * 1024U * 1024U,
-                              std::size_t max_pending_packets = 512);
+                              std::size_t max_pending_packets = 512,
+                              std::uint64_t max_pending_time_ns = 8'000'000'000ULL);
     ~GstRtmpPublisher();
 
     GstRtmpPublisher(const GstRtmpPublisher&) = delete;
@@ -78,6 +88,7 @@ private:
 
     const std::size_t max_pending_bytes_;
     const std::size_t max_pending_packets_;
+    const std::uint64_t max_pending_time_ns_;
     mutable std::mutex mutex_;
     std::condition_variable_any changed_;
     std::deque<EncodedPacket> pending_;
@@ -87,6 +98,13 @@ private:
     GstCaps* audio_caps_{};
     std::string last_error_;
     std::size_t pending_bytes_{};
+    std::uint64_t pending_time_ns_{};
+    std::size_t in_flight_bytes_{};
+    std::uint64_t in_flight_time_ns_{};
+    bool in_flight_{};
+    std::uint64_t aggregate_bytes_high_watermark_{};
+    std::uint64_t aggregate_packets_high_watermark_{};
+    std::uint64_t aggregate_time_high_watermark_ns_{};
     std::uint64_t next_video_sequence_{};
     std::uint64_t next_audio_sequence_{};
     std::uint64_t resume_after_video_sequence_{};

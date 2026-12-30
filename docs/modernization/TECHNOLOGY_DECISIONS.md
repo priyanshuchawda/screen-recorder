@@ -5,7 +5,7 @@
 ## Production baseline
 
 - Keep the application in **C++23**. Both GCC 16.2.1 and Clang 23.1.8 build
-  the current Fedora source and pass all 105 registered CTest cases.
+  the current Fedora source and pass all 117 registered CTest cases.
 - Keep GTK4/libadwaita, portal + PipeWire capture, GstVA and the existing
   hardware HEVC/H.264 paths. Do not replace a working subsystem solely because
   another API or library has a higher version number.
@@ -38,6 +38,11 @@
    no system library replacement yet.
 7. GCC/Clang LTO, ThinLTO, and PGO: use representative capture and voice
    workloads and compare against the currently passing Release builds.
+
+8. Streaming queue accounting now shares one publisher-level admission budget
+   across local pending/in-flight packets and sink-reported queues. Keep the
+   limitation explicit: opaque muxer and transport memory cannot be measured
+   through the current sink APIs.
 
 ## Explicitly not chosen
 

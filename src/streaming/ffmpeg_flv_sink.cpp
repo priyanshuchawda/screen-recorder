@@ -83,6 +83,7 @@ struct FfmpegFlvSink::Impl {
     EncodedSinkTrackSnapshot video_packets;
     EncodedSinkTrackSnapshot audio_packets;
     bool has_in_flight = false;
+    std::uint64_t in_flight_time_ns = 0;
     EncodedTrackFormat video_format;
     EncodedTrackFormat audio_format;
     std::thread worker;
@@ -506,6 +507,12 @@ struct FfmpegFlvSink::Impl {
                         if (stats.queued > 0) --stats.queued;
                         ++stats.in_flight;
                         has_in_flight = true;
+                        const auto duration = packet.duration_100ns > 0
+                            ? static_cast<std::uint64_t>(packet.duration_100ns) : 0;
+                        in_flight_time_ns = duration >
+                            (std::numeric_limits<std::uint64_t>::max)() / 100U
+                            ? (std::numeric_limits<std::uint64_t>::max)()
+                            : duration * 100U;
                         have_packet = true;
                     } else if (finalizing) {
                         finish = true;
@@ -522,6 +529,7 @@ struct FfmpegFlvSink::Impl {
                     auto& stats = stats_for(packet.kind);
                     if (stats.in_flight > 0) --stats.in_flight;
                     has_in_flight = false;
+                    in_flight_time_ns = 0;
                     if (packet_written) {
                         const auto packet_bytes = static_cast<std::size_t>(
                             packet.allocated_payload_bytes());
@@ -791,6 +799,27 @@ EncodedSinkSnapshot FfmpegFlvSink::snapshot() const {
     result.reconnect_attempts = impl_->reconnect_attempts;
     result.reconnect_successes = impl_->reconnect_successes;
     return result;
+}
+
+EncodedSinkQueueUsage FfmpegFlvSink::queue_usage() const {
+    std::lock_guard lock(impl_->mutex);
+    const auto add_saturated = [](uint64_t left, uint64_t right) {
+        const auto max = (std::numeric_limits<uint64_t>::max)();
+        return right > max - left ? max : left + right;
+    };
+    uint64_t time_ns = 0;
+    for (const auto& packet : impl_->queue) {
+        if (packet.duration_100ns > 0) {
+            const auto duration = static_cast<uint64_t>(packet.duration_100ns);
+            time_ns = add_saturated(time_ns,
+                duration > (std::numeric_limits<uint64_t>::max)() / 100U
+                    ? (std::numeric_limits<uint64_t>::max)() : duration * 100U);
+        }
+    }
+    time_ns = add_saturated(time_ns, impl_->in_flight_time_ns);
+    return {static_cast<uint64_t>(impl_->pending_bytes),
+            static_cast<uint64_t>(impl_->queue.size() + (impl_->has_in_flight ? 1U : 0U)),
+            time_ns};
 }
 
 } // namespace sr

@@ -325,3 +325,23 @@ These sequential runs are not matched source frames and have no visual/OCR
 quality comparison; the large size difference makes file size alone
 misleading. Production local and streaming policy remains CBR until a
 matched-content quality/legibility comparison is available.
+
+### Publisher aggregate queue budget
+
+The publisher now applies its byte, buffer-count, and media-duration limits
+across publisher-owned pending packets, its currently in-flight packet, and
+the observable queue reported by its sink. FFmpeg reports its queued plus
+in-flight packet count and allocated payload bytes; its duration report sums
+queued packet durations and the in-flight packet duration. Enhanced RTMP
+reports the combined GStreamer appsrc queue levels. The publisher snapshot
+exposes current aggregate levels and byte/packet high-water marks.
+
+An injected-sink regression test verifies that existing sink occupancy is
+included in all three admission limits. This budget does not include opaque
+FLV muxer, TLS, kernel socket, or remote receiver buffers, so it is an
+observable application queue budget rather than a total end-to-end memory
+ceiling. GCC and Clang Release builds completed and each CTest suite passed
+117/117 after byte, packet-count, and media-duration regressions were split
+into independent checks. The local Fedora quality gate also passed, including
+UI runtime smoke and RPM packaging. RPM release 0.1.5-4 was built after the
+package spec revision.

@@ -26,6 +26,7 @@ struct FakeSinkState {
     bool cancel_requested{};
     std::uint32_t reject_video_submissions{};
     std::chrono::milliseconds submit_delay{};
+    sr::EncodedSinkQueueUsage queued_usage{};
     std::uint64_t transport_polls{};
     std::vector<sr::EncodedTrackKind> packets;
     std::vector<std::uint64_t> sequences;
@@ -67,6 +68,11 @@ public:
         ++state_->transport_polls;
         state_->changed.notify_all();
         return std::nullopt;
+    }
+
+    sr::EncodedSinkQueueUsage queue_usage() const override {
+        std::lock_guard lock{state_->mutex};
+        return state_->queued_usage;
     }
 
     bool finalize() override {
@@ -194,6 +200,58 @@ TEST_F(GstRtmpPublisherTest, EnforcesItsOwnPendingByteBudget) {
     GstSample* video = sample(video_caps);
     EXPECT_FALSE(publisher.submit_sample(video, sr::EncodedTrackKind::Video));
     EXPECT_EQ(publisher.snapshot().dropped_packets, 1U);
+    publisher.abort();
+    gst_sample_unref(video);
+    gst_caps_unref(video_caps);
+}
+
+TEST_F(GstRtmpPublisherTest, AggregateByteBudgetIncludesSinkQueue) {
+    auto state = std::make_shared<FakeSinkState>();
+    state->queued_usage = {4, 0, 0};
+    sr::fedora::GstRtmpPublisher publisher(
+        std::make_unique<FakePacketSink>(state), 8, 2, 8'000'000'000ULL);
+    GstCaps* video_caps = caps(sr::EncodedTrackKind::Video);
+    GstSample* video = sample(video_caps);
+
+    EXPECT_FALSE(publisher.submit_sample(video, sr::EncodedTrackKind::Video));
+    const auto snapshot = publisher.snapshot();
+    EXPECT_EQ(snapshot.dropped_packets, 1U);
+    EXPECT_EQ(snapshot.accepted_packets, 0U);
+    EXPECT_EQ(snapshot.aggregate_queued_bytes, 4U);
+    publisher.abort();
+    gst_sample_unref(video);
+    gst_caps_unref(video_caps);
+}
+
+TEST_F(GstRtmpPublisherTest, AggregatePacketBudgetIncludesSinkQueue) {
+    auto state = std::make_shared<FakeSinkState>();
+    state->queued_usage = {0, 1, 0};
+    sr::fedora::GstRtmpPublisher publisher(
+        std::make_unique<FakePacketSink>(state), 1024, 1, 8'000'000'000ULL);
+    GstCaps* video_caps = caps(sr::EncodedTrackKind::Video);
+    GstSample* video = sample(video_caps);
+
+    EXPECT_FALSE(publisher.submit_sample(video, sr::EncodedTrackKind::Video));
+    const auto snapshot = publisher.snapshot();
+    EXPECT_EQ(snapshot.accepted_packets, 0U);
+    EXPECT_EQ(snapshot.aggregate_queued_packets, 1U);
+    publisher.abort();
+    gst_sample_unref(video);
+    gst_caps_unref(video_caps);
+}
+
+TEST_F(GstRtmpPublisherTest, AggregateDurationBudgetIncludesSinkQueue) {
+    auto state = std::make_shared<FakeSinkState>();
+    state->queued_usage = {0, 0, 7'990'000'000ULL};
+    sr::fedora::GstRtmpPublisher publisher(
+        std::make_unique<FakePacketSink>(state), 1024, 512, 8'000'000'000ULL);
+    GstCaps* video_caps = caps(sr::EncodedTrackKind::Video);
+    GstSample* video = sample(video_caps);
+
+    EXPECT_FALSE(publisher.submit_sample(video, sr::EncodedTrackKind::Video));
+    const auto snapshot = publisher.snapshot();
+    EXPECT_EQ(snapshot.accepted_packets, 0U);
+    EXPECT_EQ(snapshot.aggregate_queued_time_ns, 7'990'000'000ULL);
     publisher.abort();
     gst_sample_unref(video);
     gst_caps_unref(video_caps);

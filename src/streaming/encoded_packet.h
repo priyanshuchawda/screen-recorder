@@ -86,6 +86,12 @@ inline bool EncodedTrackFormat::accepts(const EncodedPacket& packet) const noexc
 
 enum class EncodedSinkResult : uint8_t { Accepted, Backpressure, Failed };
 
+struct EncodedSinkQueueUsage {
+    uint64_t bytes{};
+    uint64_t buffers{};
+    uint64_t time_ns{};
+};
+
 // Implementations must return promptly. A network sink owns a bounded queue
 // and performs blocking mux/network I/O on its own worker, never on capture,
 // audio-mix or encoder-output threads.
@@ -100,6 +106,9 @@ public:
     virtual std::optional<std::string> poll_transport_error() {
         return std::nullopt;
     }
+    // Queued and currently in-flight media owned by the sink. This excludes
+    // opaque muxer/transport buffers and is used with publisher-side budgets.
+    virtual EncodedSinkQueueUsage queue_usage() const { return {}; }
     virtual bool finalize() = 0;
     // Must interrupt an in-flight finalize/connection attempt without joining
     // the sink's worker. The publisher's worker performs abort() afterwards.

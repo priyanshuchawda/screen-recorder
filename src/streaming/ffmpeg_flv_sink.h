@@ -78,6 +78,7 @@ public:
     bool configure(const EncodedTrackFormat& video,
                    const EncodedTrackFormat& audio) override;
     EncodedSinkResult submit(const EncodedPacket& packet) override;
+    EncodedSinkQueueUsage queue_usage() const override;
     bool finalize() override;
     // Requests interruption without joining the worker; useful for responsive
     // UI cancellation while configure() is waiting for a network handshake.

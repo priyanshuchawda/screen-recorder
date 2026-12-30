@@ -1,6 +1,8 @@
 #include "streaming/gst_rtmp_publisher.h"
 
+#include <algorithm>
 #include <chrono>
+#include <limits>
 #include <utility>
 #include <stdexcept>
 
@@ -24,20 +26,35 @@ std::unique_ptr<EncodedPacketSink> make_ffmpeg_sink(std::string stream_url) {
     return std::make_unique<FfmpegFlvSink>(std::move(stream_url));
 }
 
+std::uint64_t saturated_add(std::uint64_t left, std::uint64_t right) {
+    const auto max = (std::numeric_limits<std::uint64_t>::max)();
+    return right > max - left ? max : left + right;
+}
+
+std::uint64_t packet_time_ns(const EncodedPacket& packet) {
+    const auto duration = packet.duration_100ns > 0
+        ? static_cast<std::uint64_t>(packet.duration_100ns) : 0;
+    const auto max = (std::numeric_limits<std::uint64_t>::max)();
+    return duration > max / 100U ? max : duration * 100U;
+}
+
 }  // namespace
 
 GstRtmpPublisher::GstRtmpPublisher(std::string stream_url,
                                    std::size_t max_pending_bytes,
-                                   std::size_t max_pending_packets)
+                                   std::size_t max_pending_packets,
+                                   std::uint64_t max_pending_time_ns)
     : GstRtmpPublisher(make_ffmpeg_sink(std::move(stream_url)),
-                       max_pending_bytes, max_pending_packets) {}
+                       max_pending_bytes, max_pending_packets, max_pending_time_ns) {}
 
 GstRtmpPublisher::GstRtmpPublisher(std::unique_ptr<EncodedPacketSink> sink,
                                    std::size_t max_pending_bytes,
-                                   std::size_t max_pending_packets)
+                                   std::size_t max_pending_packets,
+                                   std::uint64_t max_pending_time_ns)
     :
       max_pending_bytes_(max_pending_bytes),
       max_pending_packets_(max_pending_packets),
+      max_pending_time_ns_(max_pending_time_ns),
       sink_(std::move(sink)),
       ffmpeg_sink_(dynamic_cast<FfmpegFlvSink*>(sink_.get())),
       enhanced_rtmp_sink_(dynamic_cast<GstEnhancedRtmpSink*>(sink_.get())) {
@@ -99,6 +116,7 @@ bool GstRtmpPublisher::submit_sample(GstSample* sample, EncodedTrackKind kind,
             dropped_packets_ += pending_.size();
             pending_.clear();
             pending_bytes_ = 0;
+            pending_time_ns_ = 0;
             changed_.notify_all();
             return false;
         }
@@ -156,9 +174,21 @@ bool GstRtmpPublisher::submit_sample(GstSample* sample, EncodedTrackKind kind,
             ++dropped_packets_;
             return false;
         }
-        if (aborted_ || finishing_ || failed_ || packet_bytes > max_pending_bytes_ ||
-            pending_.size() >= max_pending_packets_ ||
-            pending_bytes_ > max_pending_bytes_ - packet_bytes) {
+        const auto sink_usage = sink_->queue_usage();
+        std::uint64_t aggregate_bytes = saturated_add(pending_bytes_, in_flight_bytes_);
+        aggregate_bytes = saturated_add(aggregate_bytes, sink_usage.bytes);
+        std::uint64_t aggregate_packets = saturated_add(
+            static_cast<std::uint64_t>(pending_.size()), in_flight_ ? 1U : 0U);
+        aggregate_packets = saturated_add(aggregate_packets, sink_usage.buffers);
+        std::uint64_t aggregate_time_ns = saturated_add(pending_time_ns_, in_flight_time_ns_);
+        aggregate_time_ns = saturated_add(aggregate_time_ns, sink_usage.time_ns);
+        const auto incoming_time_ns = packet_time_ns(*packet);
+        const bool over_budget = packet_bytes > max_pending_bytes_ ||
+            aggregate_bytes > max_pending_bytes_ - packet_bytes ||
+            aggregate_packets >= max_pending_packets_ ||
+            aggregate_time_ns > max_pending_time_ns_ ||
+            incoming_time_ns > max_pending_time_ns_ - aggregate_time_ns;
+        if (aborted_ || finishing_ || failed_ || over_budget) {
             ++dropped_packets_;
             if (packet->kind == EncodedTrackKind::Video) {
                 if (!waiting_for_video_keyframe_) keyframe_request_pending_ = true;
@@ -171,8 +201,15 @@ bool GstRtmpPublisher::submit_sample(GstSample* sample, EncodedTrackKind kind,
             return false;
         }
         pending_bytes_ += packet_bytes;
+        pending_time_ns_ = saturated_add(pending_time_ns_, incoming_time_ns);
         pending_.push_back(std::move(*packet));
         ++accepted_packets_;
+        aggregate_bytes_high_watermark_ = (std::max)(aggregate_bytes_high_watermark_,
+            saturated_add(aggregate_bytes, packet_bytes));
+        aggregate_packets_high_watermark_ = (std::max)(aggregate_packets_high_watermark_,
+            saturated_add(aggregate_packets, 1));
+        aggregate_time_high_watermark_ns_ = (std::max)(aggregate_time_high_watermark_ns_,
+            saturated_add(aggregate_time_ns, incoming_time_ns));
     }
     changed_.notify_one();
     return true;
@@ -195,6 +232,7 @@ void GstRtmpPublisher::abort() noexcept {
         dropped_packets_ += pending_.size();
         pending_.clear();
         pending_bytes_ = 0;
+        pending_time_ns_ = 0;
     }
     sink_->request_cancel();
     changed_.notify_all();
@@ -212,13 +250,38 @@ std::string GstRtmpPublisher::last_error() const {
 
 GstRtmpPublisherSnapshot GstRtmpPublisher::snapshot() const {
     std::lock_guard lock{mutex_};
-    GstRtmpPublisherSnapshot result{
-        accepted_packets_, submitted_packets_, dropped_packets_, pending_.size(), pending_bytes_,
-        configured_, finishing_, finished_, failed_, video_discontinuities_, audio_discontinuities_,
-        video_missing_duration_100ns_, audio_missing_duration_100ns_};
+    GstRtmpPublisherSnapshot result;
+    result.accepted_packets = accepted_packets_;
+    result.submitted_packets = submitted_packets_;
+    result.dropped_packets = dropped_packets_;
+    result.pending_packets = pending_.size();
+    result.pending_bytes = pending_bytes_;
+    result.configured = configured_;
+    result.finishing = finishing_;
+    result.finished = finished_;
+    result.failed = failed_;
+    result.video_discontinuities = video_discontinuities_;
+    result.audio_discontinuities = audio_discontinuities_;
+    result.video_missing_duration_100ns = video_missing_duration_100ns_;
+    result.audio_missing_duration_100ns = audio_missing_duration_100ns_;
+    const auto queue = sink_->queue_usage();
+    result.in_flight_packets = in_flight_ ? 1U : 0U;
+    result.in_flight_bytes = in_flight_bytes_;
+    result.aggregate_queued_packets = saturated_add(
+        saturated_add(static_cast<std::uint64_t>(pending_.size()), result.in_flight_packets),
+        queue.buffers);
+    result.aggregate_queued_bytes = saturated_add(
+        saturated_add(pending_bytes_, in_flight_bytes_), queue.bytes);
+    result.aggregate_queued_time_ns = saturated_add(
+        saturated_add(pending_time_ns_, in_flight_time_ns_), queue.time_ns);
+    result.aggregate_bytes_high_watermark = aggregate_bytes_high_watermark_;
+    result.aggregate_packets_high_watermark = aggregate_packets_high_watermark_;
+    result.aggregate_time_high_watermark_ns = aggregate_time_high_watermark_ns_;
     if (ffmpeg_sink_) {
         const auto sink = ffmpeg_sink_->snapshot();
         result.sink_pending_bytes = sink.pending_bytes;
+        result.sink_pending_buffers = queue.buffers;
+        result.sink_pending_time_ns = queue.time_ns;
         result.sink_pending_bytes_high_watermark = sink.pending_bytes_high_watermark;
         result.sink_pending_packets_high_watermark = sink.pending_packets_high_watermark;
         result.sink_reconnect_attempts = sink.reconnect_attempts;
@@ -244,6 +307,7 @@ void GstRtmpPublisher::set_failure(std::string message) {
     dropped_packets_ += pending_.size();
     pending_.clear();
     pending_bytes_ = 0;
+    pending_time_ns_ = 0;
     finished_ = true;
     changed_.notify_all();
 }
@@ -285,6 +349,10 @@ void GstRtmpPublisher::worker_main(std::stop_token stop_token) {
                 packet = std::move(pending_.front());
                 pending_.pop_front();
                 pending_bytes_ -= static_cast<std::size_t>(packet->allocated_payload_bytes());
+                pending_time_ns_ -= packet_time_ns(*packet);
+                in_flight_ = true;
+                in_flight_bytes_ = static_cast<std::size_t>(packet->allocated_payload_bytes());
+                in_flight_time_ns_ = packet_time_ns(*packet);
             } else if (finishing_ && configured_) {
                 should_finalize = true;
             } else if (finishing_ && !configured_) {
@@ -330,12 +398,20 @@ void GstRtmpPublisher::worker_main(std::stop_token stop_token) {
                     packet->kind == EncodedTrackKind::Video &&
                     packet->sequence >= resume_after_video_sequence_ && !packet->keyframe;
                 if (skip_until_keyframe) ++dropped_packets_;
+                if (skip_until_keyframe) {
+                    in_flight_ = false;
+                    in_flight_bytes_ = 0;
+                    in_flight_time_ns_ = 0;
+                }
             }
             if (skip_until_keyframe) continue;
 
             const auto result = sink_->submit(*packet);
             {
                 std::lock_guard lock{mutex_};
+                in_flight_ = false;
+                in_flight_bytes_ = 0;
+                in_flight_time_ns_ = 0;
                 if (result == EncodedSinkResult::Accepted) {
                     ++submitted_packets_;
                     if (packet->kind == EncodedTrackKind::Video && packet->keyframe &&
@@ -359,6 +435,7 @@ void GstRtmpPublisher::worker_main(std::stop_token stop_token) {
                     dropped_packets_ += pending_.size();
                     pending_.clear();
                     pending_bytes_ = 0;
+                    pending_time_ns_ = 0;
                     abort_sink = true;
                 }
             }

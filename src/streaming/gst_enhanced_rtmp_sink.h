@@ -13,11 +13,7 @@
 
 namespace sr::fedora {
 
-struct GstRtmpQueueUsage {
-  std::uint64_t bytes{};
-  std::uint64_t buffers{};
-  std::uint64_t time_ns{};
-};
+using GstRtmpQueueUsage = EncodedSinkQueueUsage;
 
 constexpr bool rtmp_queue_budget_allows(const GstRtmpQueueUsage &usage,
                                          std::uint64_t packet_bytes,
@@ -54,13 +50,13 @@ public:
   bool configure(const EncodedTrackFormat &video,
                  const EncodedTrackFormat &audio) override;
   EncodedSinkResult submit(const EncodedPacket &packet) override;
+  EncodedSinkQueueUsage queue_usage() const override;
   bool finalize() override;
   void abort() noexcept override;
 
   std::string last_error() const;
   std::optional<std::string> poll_transport_error() override;
   GstRtmpTransportStats transport_stats() const;
-  GstRtmpQueueUsage queue_usage() const;
   void request_cancel() noexcept override;
   static bool supports(const EncodedTrackFormat &video,
                        const EncodedTrackFormat &audio) noexcept;

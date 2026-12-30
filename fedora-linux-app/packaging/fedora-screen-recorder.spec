@@ -1,6 +1,6 @@
 Name:           fedora-screen-recorder
 Version:        0.1.5
-Release:        3%{?dist}
+Release:        4%{?dist}
 Summary:        Power-aware GNOME screen recorder for Fedora
 License:        MIT
 URL:            https://github.com/priyanshuchawda/screen-recorder
