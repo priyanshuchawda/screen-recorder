@@ -17,6 +17,7 @@ struct VaCameraCompositionConfig {
     int camera_width{};
     int camera_height{};
     int camera_fps{};
+    bool horizontal_flip{};
 };
 
 inline std::string build_va_camera_composition_graph(
@@ -31,13 +32,14 @@ inline std::string build_va_camera_composition_graph(
         "camera_tee. ! queue name=camera_record_input_queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream "
         "! videoscale ! videorate name=camera_record_rate "
         "! video/x-raw,format=BGRA,width={},height={},framerate={}/1 "
-        "! vapostproc name=camera_vpp ! video/x-raw(memory:VAMemory),format=NV12,width={},height={},framerate={}/1 "
+        "! vapostproc name=camera_vpp video-direction={} ! video/x-raw(memory:VAMemory),format=NV12,width={},height={},framerate={}/1 "
         "! queue name=camera_record_gpu_queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream "
         "! camera_compositor.sink_1 {}",
         config.screen_source, config.fps, config.width, config.height, config.fps,
         config.camera_width, config.camera_height, config.width, config.height,
         config.fps, config.encoded_output, config.camera_source,
         config.camera_width, config.camera_height, config.camera_fps,
+        config.horizontal_flip ? "horiz" : "identity",
         config.camera_width, config.camera_height, config.camera_fps,
         config.preview_branch);
 }

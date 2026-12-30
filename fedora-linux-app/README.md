@@ -22,16 +22,17 @@ The Fedora version intentionally mirrors the Windows project’s laptop policy.
 | Battery Saver | 640×360 | 15 | 1 Mbps | Explicit low-cost mode; HQ takes precedence |
 | High quality | 1920×1080 | 30 / 60 | 8 / 10 Mbps | Explicit opt-in; unchanged on battery |
 
-The camera PiP is off by default. The app discovers V4L2 camera paths and persists the selected device. When enabled it uses a bounded two-frame path at 320×180/10 FPS in efficiency mode, 160×90/5 FPS in Battery Saver, or a 1280×720/30 FPS HQ profile. The normal camera path keeps the software compositor. **Live camera preview** is separate from PiP and is enabled by default when a camera is available: it opens a movable GTK window at launch and stays visible while recording. When PiP is enabled, the recording pipeline tees one camera capture to the MP4 compositor and the preview, so it never competes for the camera device. The preview always targets 1280×720 at 30 FPS, independent of the active power profile; Battery Saver still applies to recording, encoding, and the recorded camera PiP. Its one-buffer leaky queues always favor the newest frame. Closing the window turns the preview off persistently.
+The camera PiP is off by default. The app discovers V4L2 camera paths and persists the selected device. When enabled it uses a bounded two-frame path at 320×180/10 FPS in efficiency mode, 160×90/5 FPS in Battery Saver, or a 1280×720/30 FPS HQ profile. Supported VA encoders use GPU-side camera composition by default with a software fallback. The Camera settings include **Show right hand on right**, which horizontally flips the camera image in both preview and recorded PiP; VA recording uses `vapostproc`'s GPU video-direction transform. **Live camera preview** is separate from PiP and is enabled by default when a camera is available: it opens a movable GTK window at launch and stays visible while recording. When PiP is enabled, the recording pipeline tees one camera capture to the MP4 compositor and the preview, so it never competes for the camera device. The preview always targets 1280×720 at 30 FPS, independent of the active power profile; Battery Saver still applies to recording, encoding, and the recorded camera PiP. Its one-buffer leaky queues always favor the newest frame. Closing the window turns the preview off persistently. QoS from the independent preview branch is not counted as recording frame loss because it is best-effort UI work.
 
-An experimental VA camera-compositor route is available only when the camera
-PiP is enabled and the app is launched with
-`SCREEN_RECORDER_EXPERIMENTAL_VA_CAMERA_COMPOSITOR=1`. It uses VA post-processing
-and `vacompositor`, and is limited to the VA low-power and standard VA encoders.
-If setup or an early VA-composition error occurs before the first encoded
-frame, the app retries once with the software compositor. The default remains
-the software path; live camera import, zero-copy behavior, and performance
-still require a manual camera recording.
+When camera PiP is enabled with a VA low-power or standard VA encoder, the app
+uses VA post-processing and `vacompositor` for GPU-side scaling, color
+conversion, and composition. If setup or an early VA-composition error occurs
+before the first encoded frame, it retries with the software compositor. Set
+`SCREEN_RECORDER_DISABLE_VA_CAMERA_COMPOSITOR=1` to force software composition
+for comparison or troubleshooting. A live camera recording on this laptop
+confirmed VA memory at the camera post-process output, compositor output, and
+encoder input; the MP4 decoded fully and visibly contained the webcam inset.
+The camera source boundary itself is not proven zero-copy.
 
 The preview is an independent movable and resizable window with a compact 304×192 default and explicit minimize, maximize/restore, and close controls. It fills its user-selected shape rather than showing letterbox bands. It also watches its own GStreamer errors: if a V4L2 device is disconnected or the preview ends, the app closes the preview cleanly and tells you how to reopen it after reconnecting the device.
 

@@ -295,22 +295,39 @@ Separate three-run 1800-frame probes measured the VA process at 1.071 s median
 wall and 1.361 s process CPU; per-client `intel_gpu_top` samples showed median
 VideoEnhance 35.35% and Render/3D 19.62%. The CPU compositor produced no
 per-client GPU samples in that monitor run. These are unsynchronized synthetic
-fixtures, not camera or screen capture measurements; they justify an opt-in
-live experiment, not a production path change. Reproduce the 600-frame run
+fixtures, not camera or screen capture measurements; they motivated the live
+camera route, whose initial validation is recorded below. Reproduce the 600-frame run
 with `cmake --build build --target fedora-compositor-benchmark` followed by
 `./build/fedora-compositor-benchmark --runs 5 --frames 600`; use `--backend va`
 or `--backend cpu` for separate GPU-monitor samples.
 
-**Experimental app camera route (2026-12-30):** setting
-`SCREEN_RECORDER_EXPERIMENTAL_VA_CAMERA_COMPOSITOR=1` opts into VA VPP and
-`vacompositor` only when PiP is enabled and a VA encoder is selected. Setup or
-pre-first-frame VA composition failures retry with the existing software
-compositor. The default path is unchanged. A C++23 GStreamer builder test
-passes synthetic 30 FPS screen and 10 FPS camera sources through NV12
-`VAMemory`; `verify-intel-va.sh` encoded and fully decoded 63 output frames for
-the same cadence. This does not validate live camera import, zero-copy, visual
-quality or sustained performance; the manual portal/V4L2 comparison remains
-required.
+**GPU camera compositor validation (2026-12-30):** with the VA camera route
+enabled by default, a live portal recording used the Intel VA low-power H.264
+encoder and rendered the webcam inset through `vapostproc` and `vacompositor`.
+The trace showed VA memory at camera VPP output, compositor output, and encoder
+input. The nine-second 640×360 Battery Saver clip finalized and decoded fully;
+the extracted frame visibly contains the webcam. The separate movable live
+preview also opened with the saved preview preference enabled. The selected
+left/right behavior is explicit: the camera image is horizontally flipped so
+the user's right hand appears on the right side; VA PiP uses `video-direction=horiz`.
+Setup and
+pre-first-encoded-frame VA failures retry through the software compositor;
+`SCREEN_RECORDER_DISABLE_VA_CAMERA_COMPOSITOR=1` forces that baseline. This
+confirms a working live GPU composition path on this laptop, not zero-copy at
+the camera source or long-duration performance superiority. Compare CPU/GPU
+use and visual quality at matched 1080p settings before making broader
+performance claims.
+
+**Camera preview QoS accounting (2026-12-30):** live sidecars from the
+horizontal-flip camera path reported different QoS counts (0 and 99) while
+both completed clips decoded and their encoded-frame counters matched the
+requested 15 FPS cadence. A later instrumented run traced bus QoS messages to
+`videoconvert0`, a shared camera-source conversion element before the tee, so
+the current source-name filter cannot reliably classify those messages as
+preview-only or recording loss. The temporary debug logging was removed. QoS
+accounting remains an open measurement issue; use encoded-frame counts and
+decode checks for these short runs, and do not treat `qos_drops` as a verified
+recording-loss counter yet.
 
 **DMA-BUF import fix and validation (2026-12-30):** the caps request now
 includes the DRM FourCC/modifier required by PipeWire's GStreamer format
@@ -377,11 +394,12 @@ unless the recorded clip actually sustains it on this workload.
 4. Test camera disabled/enabled, preview enabled/closed and PiP in the same
    controlled desktop fixture. Keep camera work bounded and separate from the
    no-camera video path.
-5. Compare the opt-in VA camera-compositor route with the default software
-   route using camera-enabled portal recordings. Inspect negotiated memory,
-   queue/QoS counters, CPU and GPU engines, output decode and visible PiP
-   quality. Keep the experiment disabled by default until live V4L2 behavior
-   and sustained recordings are measured.
+5. Compare the default VA camera-compositor route with
+   `SCREEN_RECORDER_DISABLE_VA_CAMERA_COMPOSITOR=1` using matched
+   camera-enabled portal recordings. Inspect negotiated memory, queue/QoS
+   counters, CPU and GPU engines, output decode and visible PiP quality. The
+   first live V4L2 validation passed; matched performance and sustained runs
+   remain open.
 
 **Gate:** each source combination produces the expected streams, stable timing,
 no unbounded queues and clearly reported source errors.

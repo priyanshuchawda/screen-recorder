@@ -53,6 +53,7 @@ struct AppSettings {
     bool battery_saver{};
     bool camera{};
     bool camera_preview{true};
+    bool camera_horizontal_flip{true};
     bool remember_capture_source{};
     std::string camera_device;
     int fps{30};
@@ -88,6 +89,11 @@ AppSettings load_settings() {
         const bool camera_preview = g_key_file_get_boolean(key_file, "Camera", "preview", &preview_error);
         if (!preview_error) settings.camera_preview = camera_preview;
         g_clear_error(&preview_error);
+        GError* flip_error = nullptr;
+        const bool camera_horizontal_flip = g_key_file_get_boolean(
+            key_file, "Camera", "horizontal_flip", &flip_error);
+        if (!flip_error) settings.camera_horizontal_flip = camera_horizontal_flip;
+        g_clear_error(&flip_error);
         gchar* camera_device = g_key_file_get_string(key_file, "Camera", "device", nullptr);
         if (camera_device) settings.camera_device = camera_device;
         g_free(camera_device);
@@ -113,6 +119,7 @@ void save_settings(const AppSettings& settings) {
     g_key_file_set_boolean(key_file, "Camera", "enabled", settings.camera);
     g_key_file_set_boolean(key_file, "ScreenCapture", "remember_source", settings.remember_capture_source);
     g_key_file_set_boolean(key_file, "Camera", "preview", settings.camera_preview);
+    g_key_file_set_boolean(key_file, "Camera", "horizontal_flip", settings.camera_horizontal_flip);
     g_key_file_set_string(key_file, "Camera", "device", settings.camera_device.c_str());
     g_key_file_set_integer(key_file, "Video", "fps", settings.fps);
     g_key_file_set_string(key_file, "Storage", "output_dir", settings.output_dir.c_str());
@@ -475,7 +482,7 @@ private:
     bool pipewire_dmabuf_probe_fell_back_{};
     std::string pipewire_dmabuf_probe_fallback_reason_;
     std::string pipewire_dmabuf_probe_fallback_detail_;
-    bool va_camera_compositor_requested_{};
+    bool va_camera_compositor_enabled_{};
     bool active_va_camera_compositor_{};
     bool va_camera_compositor_fell_back_{};
     AppSettings settings_;
@@ -502,6 +509,7 @@ private:
     GtkSwitch* battery_saver_switch_{};
     GtkSwitch* camera_switch_{};
     GtkSwitch* camera_preview_switch_{};
+    GtkSwitch* camera_horizontal_flip_switch_{};
     GtkSwitch* remember_capture_source_switch_{};
     GtkDropDown* camera_device_dropdown_{};
     GtkDropDown* fps_dropdown_{};
@@ -737,6 +745,9 @@ private:
         adw_action_row_set_activatable_widget(camera_device_row, GTK_WIDGET(camera_device_dropdown_));
         adw_preferences_group_add(camera_group, GTK_WIDGET(camera_device_row));
         camera_preview_switch_ = add_switch_row(camera_group, "Live camera preview", "Opens by default and stays visible while recording.", settings_.camera_preview);
+        camera_horizontal_flip_switch_ = add_switch_row(
+            camera_group, "Show right hand on right", "Flip the camera left-to-right in preview and recorded PiP.",
+            settings_.camera_horizontal_flip);
         auto* preview_row = make_action_row("Open live preview", "Show the selected camera now.");
         preview_camera_button_ = GTK_BUTTON(gtk_button_new_with_label("Open"));
         adw_action_row_add_suffix(preview_row, GTK_WIDGET(preview_camera_button_));
@@ -746,6 +757,7 @@ private:
             gtk_widget_set_sensitive(GTK_WIDGET(camera_switch_), FALSE);
             gtk_widget_set_sensitive(GTK_WIDGET(camera_device_dropdown_), FALSE);
             gtk_widget_set_sensitive(GTK_WIDGET(camera_preview_switch_), FALSE);
+            gtk_widget_set_sensitive(GTK_WIDGET(camera_horizontal_flip_switch_), FALSE);
             gtk_widget_set_sensitive(GTK_WIDGET(preview_camera_button_), FALSE);
         }
         adw_preferences_page_add(camera_page, camera_group);
@@ -771,6 +783,7 @@ private:
         g_signal_connect(camera_switch_, "notify::active", G_CALLBACK(on_settings_changed), this);
         g_signal_connect(remember_capture_source_switch_, "notify::active", G_CALLBACK(on_settings_changed), this);
         g_signal_connect(camera_preview_switch_, "notify::active", G_CALLBACK(on_camera_preview_changed), this);
+        g_signal_connect(camera_horizontal_flip_switch_, "notify::active", G_CALLBACK(on_camera_flip_changed), this);
         g_signal_connect(camera_device_dropdown_, "notify::selected", G_CALLBACK(on_camera_device_changed), this);
         g_signal_connect(fps_dropdown_, "notify::selected", G_CALLBACK(on_fps_changed), this);
         g_signal_connect(preview_camera_button_, "clicked", G_CALLBACK(on_preview_camera), this);
@@ -910,6 +923,7 @@ private:
         gtk_widget_set_sensitive(GTK_WIDGET(camera_switch_), !is_recording);
         gtk_widget_set_sensitive(GTK_WIDGET(camera_device_dropdown_), !is_recording && !camera_devices_.empty());
         gtk_widget_set_sensitive(GTK_WIDGET(camera_preview_switch_), !is_recording && !camera_devices_.empty());
+        gtk_widget_set_sensitive(GTK_WIDGET(camera_horizontal_flip_switch_), !is_recording && !camera_devices_.empty());
         gtk_widget_set_sensitive(GTK_WIDGET(preview_camera_button_), !is_recording && !camera_devices_.empty());
         gtk_widget_set_sensitive(GTK_WIDGET(choose_folder_button_), !is_recording);
         gtk_widget_set_sensitive(GTK_WIDGET(recovery_button_),
@@ -948,6 +962,7 @@ private:
         settings_.battery_saver = gtk_switch_get_active(battery_saver_switch_);
         settings_.camera = gtk_switch_get_active(camera_switch_);
         settings_.camera_preview = gtk_switch_get_active(camera_preview_switch_);
+        settings_.camera_horizontal_flip = gtk_switch_get_active(camera_horizontal_flip_switch_);
         settings_.remember_capture_source = gtk_switch_get_active(remember_capture_source_switch_);
         settings_.camera_device = selected_camera_device();
         settings_.fps = gtk_drop_down_get_selected(fps_dropdown_) == 1 ? 60 : 30;
@@ -985,6 +1000,13 @@ private:
         else self->stop_camera_preview();
     }
 
+    static void on_camera_flip_changed(GtkSwitch*, GParamSpec*, gpointer data) {
+        auto* self = static_cast<RecorderWindow*>(data);
+        self->sync_settings();
+        self->stop_camera_preview();
+        self->open_configured_camera_preview();
+    }
+
     static void on_preview_camera(GtkButton*, gpointer data) {
         auto* self = static_cast<RecorderWindow*>(data);
         gtk_switch_set_active(self->camera_preview_switch_, TRUE);
@@ -1016,9 +1038,10 @@ private:
         gchar* escaped_device = g_strescape(device.c_str(), nullptr);
         const auto description = std::format(
             "v4l2src device=\"{}\" do-timestamp=true ! queue max-size-buffers={} max-size-bytes=0 max-size-time=0 leaky=downstream "
-            "! videoconvert ! videoscale ! videorate drop-only=true ! video/x-raw,format=BGRA,width={},height={},framerate={}/1 "
+            "! videoconvert name=camera_preview_convert ! videoscale ! videorate drop-only=true ! video/x-raw,format=BGRA,width={},height={},framerate={}/1 {}"
             "! gtk4paintablesink name=camera_preview_sink sync=false", escaped_device, sr::fedora::kCameraPreviewQueueBuffers,
-            preview.width, preview.height, preview.fps);
+            preview.width, preview.height, preview.fps,
+            settings_.camera_horizontal_flip ? "! videoflip method=horizontal-flip " : "");
         g_free(escaped_device);
         GError* error = nullptr;
         camera_preview_pipeline_ = gst_parse_launch(description.c_str(), &error);
@@ -1346,8 +1369,10 @@ private:
             pipewire_dmabuf_probe_fell_back_ = false;
             pipewire_dmabuf_probe_fallback_reason_.clear();
             pipewire_dmabuf_probe_fallback_detail_.clear();
-            va_camera_compositor_requested_ =
-                g_strcmp0(g_getenv("SCREEN_RECORDER_EXPERIMENTAL_VA_CAMERA_COMPOSITOR"), "1") == 0;
+            const char* disable_va_compositor = g_getenv("SCREEN_RECORDER_DISABLE_VA_CAMERA_COMPOSITOR");
+            va_camera_compositor_enabled_ =
+                sr::fedora::va_camera_compositor_enabled_by_default(
+                    disable_va_compositor ? disable_va_compositor : "");
             va_camera_compositor_fell_back_ = false;
         }
         GVariant* streams = xdp_session_get_streams(session_);
@@ -1379,8 +1404,8 @@ private:
         const bool with_system_audio = gtk_switch_get_active(audio_switch_);
         const bool with_microphone = gtk_switch_get_active(microphone_switch_);
         const bool with_camera = gtk_switch_get_active(camera_switch_);
-        active_va_camera_compositor_ = sr::fedora::should_use_experimental_va_camera_compositor(
-            va_camera_compositor_requested_ && !va_camera_compositor_fell_back_,
+        active_va_camera_compositor_ = sr::fedora::should_use_va_camera_compositor(
+            va_camera_compositor_enabled_ && !va_camera_compositor_fell_back_,
             with_camera, encoder.kind);
         active_pipewire_dmabuf_probe_ =
             pipewire_dmabuf_probe_enabled_ && !with_camera && encoder.hardware;
@@ -1433,12 +1458,14 @@ private:
             const int camera_height = active_profile.high_quality ? 720 : active_profile.battery_saver ? 90 : 180;
             const int camera_fps = active_profile.high_quality ? 30 : active_profile.battery_saver ? 5 : 10;
             const auto live_preview = sr::fedora::camera_preview_for(active_profile);
+            const auto preview_flip = sr::fedora::camera_software_flip_fragment(
+                settings_.camera_horizontal_flip);
             const std::string preview_branch = with_live_camera_preview ? std::format(
                 "camera_tee. ! queue name=camera_preview_queue max-size-buffers={} max-size-bytes=0 max-size-time=0 leaky=downstream "
-                "! videoconvert ! videoscale ! videorate name=camera_preview_rate drop-only=true "
-                "! video/x-raw,format=BGRA,width={},height={},framerate={}/1 "
+                "! videoconvert name=recording_camera_preview_convert ! videoscale ! videorate name=camera_preview_rate drop-only=true "
+                "{}! video/x-raw,format=BGRA,width={},height={},framerate={}/1 "
                 "! gtk4paintablesink name=recording_camera_preview_sink sync=false ",
-                sr::fedora::kCameraPreviewQueueBuffers,
+                sr::fedora::kCameraPreviewQueueBuffers, preview_flip,
                 live_preview.width, live_preview.height, live_preview.fps) : "";
             const auto camera_source = std::format(
                 "v4l2src device=\"{}\" do-timestamp=true ! queue name=camera_source_queue "
@@ -1452,19 +1479,23 @@ private:
             video = sr::fedora::build_va_camera_composition_graph({
                 source, camera_source, preview_branch, encoded_output,
                 active_profile.width, active_profile.height, active_profile.fps,
-                camera_width, camera_height, camera_fps});
+                camera_width, camera_height, camera_fps, settings_.camera_horizontal_flip});
         } else if (with_camera) {
             const int camera_width = active_profile.high_quality ? 1280 : active_profile.battery_saver ? 160 : 320;
             const int camera_height = active_profile.high_quality ? 720 : active_profile.battery_saver ? 90 : 180;
             const int camera_fps = active_profile.high_quality ? 30 : active_profile.battery_saver ? 5 : 10;
             const auto live_preview = sr::fedora::camera_preview_for(active_profile);
+            const auto preview_flip = sr::fedora::camera_software_flip_fragment(
+                settings_.camera_horizontal_flip);
             const std::string preview_branch = with_live_camera_preview ? std::format(
                 "camera_tee. ! queue name=camera_preview_queue max-size-buffers={} max-size-bytes=0 max-size-time=0 leaky=downstream "
-                "! videoconvert ! videoscale ! videorate name=camera_preview_rate drop-only=true "
-                "! video/x-raw,format=BGRA,width={},height={},framerate={}/1 "
+                "! videoconvert name=recording_camera_preview_convert ! videoscale ! videorate name=camera_preview_rate drop-only=true "
+                "{}! video/x-raw,format=BGRA,width={},height={},framerate={}/1 "
                 "! gtk4paintablesink name=recording_camera_preview_sink sync=false ",
-                sr::fedora::kCameraPreviewQueueBuffers,
+                sr::fedora::kCameraPreviewQueueBuffers, preview_flip,
                 live_preview.width, live_preview.height, live_preview.fps) : "";
+            const auto recording_flip = sr::fedora::camera_software_flip_fragment(
+                settings_.camera_horizontal_flip);
             video = std::format(
                 "{}! videoconvert ! videoscale ! videorate name=video_rate ! video/x-raw,format=I420,width={},height={},framerate={}/1 "
                 "! queue name=camera_record_queue max-size-buffers=3 leaky=downstream ! compositor name=mix sink_1::xpos=24 sink_1::ypos=24 "
@@ -1472,11 +1503,11 @@ private:
                 "v4l2src device=\"{}\" do-timestamp=true ! queue name=camera_source_queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream "
                 "! videoconvert ! tee name=camera_tee "
                 "camera_tee. ! queue name=camera_record_input_queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream "
-                "! videoscale ! videorate name=camera_record_rate ! video/x-raw,format=I420,width={},height={},framerate={}/1 "
+                "! videoscale {}! videorate name=camera_record_rate ! video/x-raw,format=I420,width={},height={},framerate={}/1 "
                 "! mix. {}",
                 source, active_profile.width, active_profile.height, active_profile.fps, encoder_element,
                 sr::fedora::kEncodedVideoQueueFragment,
-                camera_device, camera_width, camera_height, camera_fps, preview_branch);
+                camera_device, recording_flip, camera_width, camera_height, camera_fps, preview_branch);
         } else {
             // Software fallback retains the same bounded, scaled pipeline.
             video = std::format(
@@ -1511,7 +1542,7 @@ private:
             const auto detail = std::string{error ? error->message : "unknown error"};
             g_clear_error(&error);
             if (active_va_camera_compositor_) {
-                g_warning("experimental VA camera compositor could not parse; retrying software composition error=%s",
+                g_warning("VA camera compositor could not parse; retrying software composition error=%s",
                           detail.c_str());
                 active_va_camera_compositor_ = false;
                 va_camera_compositor_fell_back_ = true;
@@ -1610,7 +1641,7 @@ private:
                     encoded_frames_.load(std::memory_order_relaxed),
                     failed_source_name);
             if (retry_software_camera_composition) {
-                g_warning("experimental VA camera compositor failed during startup; retrying software composition source=%s",
+                g_warning("VA camera compositor failed during startup; retrying software composition source=%s",
                           failed_source_name.c_str());
                 cleanup_pipeline(false);
                 active_va_camera_compositor_ = false;
@@ -1651,7 +1682,7 @@ private:
         active_camera_ = with_camera;
         write_diagnostics("START", active_profile, encoder, with_system_audio || with_microphone, with_camera);
         const std::string camera_composition_status = active_va_camera_compositor_
-            ? " · experimental VA camera composition"
+            ? " · GPU camera composition"
             : va_camera_compositor_fell_back_ ? " · software camera composition fallback" : "";
         set_status(std::format("Recording to {} ({}){}",
             std::filesystem::path(final_path_for(partial_path_)).filename().string(),
@@ -1691,9 +1722,11 @@ private:
              << '\n';
         file << "camera_compositor="
              << (!with_camera ? "not-applicable" : active_va_camera_compositor_
-                     ? "va-experimental" : "software") << '\n'
+                     ? "va" : "software") << '\n'
              << "camera_compositor_fell_back="
              << (va_camera_compositor_fell_back_ ? "true" : "false") << '\n';
+        file << "camera_horizontal_flip="
+             << (settings_.camera_horizontal_flip ? "true" : "false") << '\n';
         if (pipeline_) {
             for (const char* queue_name : {
                      "raw_video_queue", "encoded_video_queue", "camera_source_queue",
@@ -1841,7 +1874,7 @@ private:
                         source_name);
                 if (retry_software_camera_composition) {
                     self->write_fault_diagnostics(fault, source_name, detail);
-                    g_warning("experimental VA camera composition failed before encoded output; retrying software composition error=%s debug=%s",
+                    g_warning("VA camera composition failed before encoded output; retrying software composition error=%s debug=%s",
                               detail.c_str(), debug ? debug : "unavailable");
                     g_clear_error(&error);
                     g_free(debug);
@@ -1916,9 +1949,13 @@ private:
                 return G_SOURCE_REMOVE;
             }
             case GST_MESSAGE_QOS: {
+                const auto* qos_source = GST_OBJECT_NAME(GST_MESSAGE_SRC(message));
                 guint64 processed = 0;
                 guint64 dropped = 0;
                 gst_message_parse_qos_stats(message, nullptr, &processed, &dropped);
+                if (!sr::fedora::should_count_recording_qos(qos_source ? qos_source : "unknown")) {
+                    return G_SOURCE_CONTINUE;
+                }
                 self->qos_drops_.store(dropped, std::memory_order_relaxed);
                 return G_SOURCE_CONTINUE;
             }
