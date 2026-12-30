@@ -60,7 +60,7 @@ VA processing, GNOME credential storage, and Fedora UI integration native.
   preserving the local MP4 branch. The URL is cleared from the UI on Record
   and is not persisted. This is a manual-key prototype; OAuth, broadcast
   creation, cloud-only mode, and validated reconnect behavior remain open.
-- The app and publisher build, and all 94 registered Fedora tests pass with
+- The app and publisher build, and all 97 registered Fedora tests pass with
   both GCC and Clang. Regression coverage includes caps-change abort,
   timestamp-gap/keyframe recovery, local RTMP startup deadlines, and
   individually finalized MP4/Matroska fragments with atomic manifest updates.
@@ -71,6 +71,11 @@ VA processing, GNOME credential storage, and Fedora UI integration native.
   tracing is disabled. This reports saturation events, not an exact dropped
   sample count or missing audio duration; actual microphone continuity and
   device recovery still require live-device testing.
+- An experimental hardware-only HEVC local MP4 preference has been added.
+  H.264 remains the default and cloud output is explicitly omitted in HEVC
+  mode. The installed VA HEVC encoder produced and fully decoded a synthetic
+  300-frame 1080p30 MP4, but matched-quality screen-text comparison and an
+  app-driven recording have not yet been performed.
 - Local video now uses ten-minute MP4 segments and voice archives use
   fifteen-minute Matroska segments through `splitmuxsink` asynchronous
   finalization. The app handles each `splitmuxsink-fragment-closed` message,
@@ -207,6 +212,7 @@ been created or used for this plan.
 ## References
 
 - [GStreamer `vah264lpenc`](https://gstreamer.freedesktop.org/documentation/va/vah264lpenc.html)
+- [GStreamer `vah265lpenc`](https://gstreamer.freedesktop.org/documentation/va/vah265lpenc.html)
 - [GStreamer `flvmux`](https://gstreamer.freedesktop.org/documentation/flv/flvmux.html)
 - [GStreamer `rtmp2sink`](https://gstreamer.freedesktop.org/documentation/rtmp2/rtmp2sink.html)
 - [YouTube live encoder settings](https://support.google.com/youtube/answer/2853702)

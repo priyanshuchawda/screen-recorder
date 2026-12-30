@@ -38,4 +38,10 @@ TEST_F(StreamOutputPolicyTest, AudioLocalAndCloudBranchesParseAndRun) {
     EXPECT_TRUE(parses_and_runs(sr::fedora::audio_output_fragment(true)));
 }
 
+TEST(StreamOutputPolicy, KeepsExperimentalHevcLocalOnly) {
+    EXPECT_FALSE(sr::fedora::stream_output_enabled(true, true));
+    EXPECT_TRUE(sr::fedora::stream_output_enabled(true, false));
+    EXPECT_FALSE(sr::fedora::stream_output_enabled(false, false));
+}
+
 }  // namespace
