@@ -388,6 +388,21 @@ verify graph ordering and fallback classification. The combined hardware path
 has not yet been exercised with the portal, camera device, or a real DMA-BUF
 screen buffer; the camera's own V4L2 DMA-BUF import is also still unverified.
 
+**Opt-in local HEVC (2026-12-30):** the preferences now include an
+experimental, hardware-only HEVC local MP4 option. H.264 remains the default;
+HEVC uses `vah265lpenc` plus `h265parse`, an initial target of 80% of the
+selected H.264 profile bitrate, and no cloud branch. If a user supplies an
+RTMPS URL while HEVC is selected, local recording proceeds and the UI reports
+that cloud output was skipped. A separate 300-frame synthetic 1920x1080@30
+test on `/dev/dri/renderD128` produced a 10,286,385-byte MP4 at measured
+8.23 Mbps with CBR configured for 8 Mbps; `ffprobe` saw 300 frames and FFmpeg
+decoded the complete file. This validates the installed VA encoder and MP4
+mux path, not screen/camera quality, compression savings at equal perceptual
+quality, or an app-driven HEVC recording.
+The production `splitmuxsink` route was also exercised with 300 synthetic
+1080p30 HEVC frames at 6.4 Mbps: it produced five independently decodable
+MP4 segments of 60 frames each, and FFmpeg fully decoded every segment.
+
 **DMA-BUF import fix and validation (2026-12-30):** the caps request now
 includes the DRM FourCC/modifier required by PipeWire's GStreamer format
 filter. Because `videorate` cannot consume the imported `DMA_DRM` source on

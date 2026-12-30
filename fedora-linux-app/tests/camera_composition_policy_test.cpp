@@ -16,6 +16,8 @@ TEST(CameraCompositionPolicy, RequiresCameraAndVaEncoder) {
         true, true, EncoderKind::VaLowPower));
     EXPECT_TRUE(sr::fedora::should_use_va_camera_compositor(
         true, true, EncoderKind::VaApi));
+    EXPECT_TRUE(sr::fedora::should_use_va_camera_compositor(
+        true, true, EncoderKind::VaH265LowPower));
 }
 
 TEST(CameraCompositionPolicy, ExcludesQuickSyncAndSoftwareEncoders) {

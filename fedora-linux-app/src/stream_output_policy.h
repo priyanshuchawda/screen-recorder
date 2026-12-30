@@ -8,6 +8,10 @@
 
 namespace sr::fedora {
 
+constexpr bool stream_output_enabled(bool requested, bool hevc) {
+    return requested && !hevc;
+}
+
 inline std::string video_output_fragment(bool stream_enabled,
                                          std::string_view mux_pad = "mux.") {
     if (!stream_enabled) {

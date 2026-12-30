@@ -8,7 +8,8 @@
 namespace sr::fedora {
 
 constexpr bool encoder_accepts_va_surfaces(EncoderKind encoder) {
-    return encoder == EncoderKind::VaLowPower || encoder == EncoderKind::VaApi;
+    return encoder == EncoderKind::VaLowPower || encoder == EncoderKind::VaApi ||
+           encoder == EncoderKind::VaH265LowPower;
 }
 
 constexpr bool va_camera_compositor_enabled_by_default(std::string_view disable_value) {

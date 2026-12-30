@@ -59,6 +59,7 @@ struct AppSettings {
     bool microphone{};
     bool high_quality{};
     bool battery_saver{};
+    bool hevc_local{};
     bool camera{};
     bool camera_preview{true};
     bool camera_horizontal_flip{true};
@@ -88,6 +89,10 @@ AppSettings load_settings() {
         settings.microphone = g_key_file_get_boolean(key_file, "Recording", "microphone", nullptr);
         settings.high_quality = g_key_file_get_boolean(key_file, "Video", "high_quality", nullptr);
         settings.battery_saver = g_key_file_get_boolean(key_file, "Video", "battery_saver", nullptr);
+        GError* hevc_error = nullptr;
+        const bool hevc_local = g_key_file_get_boolean(key_file, "Video", "hevc_local", &hevc_error);
+        if (!hevc_error) settings.hevc_local = hevc_local;
+        g_clear_error(&hevc_error);
         settings.camera = g_key_file_get_boolean(key_file, "Camera", "enabled", nullptr);
         GError* restore_error = nullptr;
         const bool remember_capture_source = g_key_file_get_boolean(
@@ -131,6 +136,7 @@ void save_settings(const AppSettings& settings) {
     g_key_file_set_boolean(key_file, "Recording", "audio_only_mode", settings.audio_only_mode);
     g_key_file_set_boolean(key_file, "Video", "high_quality", settings.high_quality);
     g_key_file_set_boolean(key_file, "Video", "battery_saver", settings.battery_saver);
+    g_key_file_set_boolean(key_file, "Video", "hevc_local", settings.hevc_local);
     g_key_file_set_boolean(key_file, "Camera", "enabled", settings.camera);
     g_key_file_set_boolean(key_file, "ScreenCapture", "remember_source", settings.remember_capture_source);
     g_key_file_set_boolean(key_file, "Camera", "preview", settings.camera_preview);
@@ -204,6 +210,7 @@ struct EncoderChoice {
     std::string element;
     std::string name;
     bool hardware;
+    bool hevc{};
 };
 
 bool is_on_ac_power() {
@@ -239,7 +246,18 @@ RecordingProfile selected_profile(bool high_quality, bool battery_saver, int fps
     return sr::fedora::profile_for(high_quality, battery_saver, is_on_ac_power(), fps);
 }
 
-std::vector<EncoderChoice> choose_encoders(const RecordingProfile& profile) {
+std::vector<EncoderChoice> choose_encoders(const RecordingProfile& profile,
+                                           bool hevc_local = false) {
+    if (hevc_local) {
+        const auto available = sr::fedora::hevc_encoder_candidates(has_element("vah265lpenc"));
+        std::vector<EncoderChoice> candidates;
+        for (const auto kind : available) {
+            candidates.push_back({kind,
+                sr::fedora::encoder_pipeline_fragment(kind, profile.bitrate_kbps, profile.fps),
+                "Intel VA-API low-power HEVC", true, true});
+        }
+        return candidates;
+    }
     // Prefer Intel VA low-power H.264. The no-camera hardware branch uses VA
     // post-processing and requests VA-backed NV12 encoder input. The portal's
     // source-FD import/copy behavior is measured separately by the opt-in trace.
@@ -250,26 +268,22 @@ std::vector<EncoderChoice> choose_encoders(const RecordingProfile& profile) {
     for (const auto kind : available) {
         switch (kind) {
             case sr::fedora::EncoderKind::VaLowPower:
-                candidates.push_back({kind, sr::fedora::encoder_pipeline_fragment(kind, profile.bitrate_kbps, profile.fps), "Intel VA-API low-power H.264", true});
+                candidates.push_back({kind, sr::fedora::encoder_pipeline_fragment(kind, profile.bitrate_kbps, profile.fps), "Intel VA-API low-power H.264", true, false});
                 break;
             case sr::fedora::EncoderKind::QuickSync:
-                candidates.push_back({kind, sr::fedora::encoder_pipeline_fragment(kind, profile.bitrate_kbps, profile.fps), "Intel Quick Sync H.264", true});
+                candidates.push_back({kind, sr::fedora::encoder_pipeline_fragment(kind, profile.bitrate_kbps, profile.fps), "Intel Quick Sync H.264", true, false});
                 break;
             case sr::fedora::EncoderKind::VaApi:
-                candidates.push_back({kind, sr::fedora::encoder_pipeline_fragment(kind, profile.bitrate_kbps, profile.fps), "VA-API H.264", true});
+                candidates.push_back({kind, sr::fedora::encoder_pipeline_fragment(kind, profile.bitrate_kbps, profile.fps), "VA-API H.264", true, false});
                 break;
             case sr::fedora::EncoderKind::OpenH264:
-                candidates.push_back({kind, sr::fedora::encoder_pipeline_fragment(kind, profile.bitrate_kbps, profile.fps), "OpenH264 software fallback", false});
+                candidates.push_back({kind, sr::fedora::encoder_pipeline_fragment(kind, profile.bitrate_kbps, profile.fps), "OpenH264 software fallback", false, false});
+                break;
+            case sr::fedora::EncoderKind::VaH265LowPower:
                 break;
         }
     }
     return candidates;
-}
-
-std::string named_encoder_element(const EncoderChoice& encoder) {
-    const auto separator = encoder.element.find(' ');
-    if (separator == std::string::npos) return encoder.element + " name=video_encoder";
-    return encoder.element.substr(0, separator) + " name=video_encoder" + encoder.element.substr(separator);
 }
 
 bool pipeline_memory_trace_enabled() {
@@ -572,6 +586,7 @@ private:
     GtkEntry* rtmp_url_entry_{};
     GtkSwitch* high_quality_switch_{};
     GtkSwitch* battery_saver_switch_{};
+    GtkSwitch* hevc_local_switch_{};
     GtkSwitch* camera_switch_{};
     GtkSwitch* camera_preview_switch_{};
     GtkSwitch* camera_horizontal_flip_switch_{};
@@ -798,6 +813,9 @@ private:
         auto* profile_group = make_preferences_group("Recording profile", "Hardware-first profiles preserve battery life by default.");
         high_quality_switch_ = add_switch_row(profile_group, "High quality mode", "1080p profile; remains opt-in on battery.", settings_.high_quality);
         battery_saver_switch_ = add_switch_row(profile_group, "Battery Saver", "640×360, 15 FPS, 1 Mbps. High Quality takes precedence.", settings_.battery_saver);
+        hevc_local_switch_ = add_switch_row(profile_group, "HEVC local archive (experimental)",
+            "Intel hardware HEVC for local MP4. Cloud streaming currently uses H.264.", settings_.hevc_local);
+        gtk_widget_set_sensitive(GTK_WIDGET(hevc_local_switch_), has_element("vah265lpenc"));
         auto* fps_row = make_action_row("Frame rate", "30 FPS is recommended for battery life; 60 FPS prioritizes motion.");
         const char* fps_options[] = {"30 FPS", "60 FPS", nullptr};
         fps_dropdown_ = GTK_DROP_DOWN(gtk_drop_down_new_from_strings(fps_options));
@@ -863,6 +881,7 @@ private:
         g_signal_connect(recording_mode_dropdown_, "notify::selected", G_CALLBACK(on_recording_mode_changed), this);
         g_signal_connect(high_quality_switch_, "notify::active", G_CALLBACK(on_settings_changed), this);
         g_signal_connect(battery_saver_switch_, "notify::active", G_CALLBACK(on_settings_changed), this);
+        g_signal_connect(hevc_local_switch_, "notify::active", G_CALLBACK(on_settings_changed), this);
         g_signal_connect(camera_switch_, "notify::active", G_CALLBACK(on_settings_changed), this);
         g_signal_connect(remember_capture_source_switch_, "notify::active", G_CALLBACK(on_settings_changed), this);
         g_signal_connect(camera_preview_switch_, "notify::active", G_CALLBACK(on_camera_preview_changed), this);
@@ -1006,6 +1025,7 @@ private:
         gtk_widget_set_sensitive(GTK_WIDGET(recording_mode_dropdown_), !is_recording);
         gtk_widget_set_sensitive(GTK_WIDGET(high_quality_switch_), !is_recording);
         gtk_widget_set_sensitive(GTK_WIDGET(battery_saver_switch_), !is_recording);
+        gtk_widget_set_sensitive(GTK_WIDGET(hevc_local_switch_), !is_recording && has_element("vah265lpenc"));
         gtk_widget_set_sensitive(GTK_WIDGET(camera_switch_), !is_recording);
         gtk_widget_set_sensitive(GTK_WIDGET(camera_device_dropdown_), !is_recording && !camera_devices_.empty());
         gtk_widget_set_sensitive(GTK_WIDGET(camera_preview_switch_), !is_recording && !camera_devices_.empty());
@@ -1038,11 +1058,14 @@ private:
             return;
         }
         const auto active = profile();
+        const int displayed_bitrate_kbps = settings_.hevc_local
+            ? active.bitrate_kbps * 4 / 5 : active.bitrate_kbps;
         gtk_label_set_text(profile_label_, std::format(
-            "{} · {}×{} · {} FPS · {} Mbps · {}",
+            "{} · {}×{} · {} FPS · {} Mbps · {} · {}",
             active.high_quality ? "High quality" : active.battery_saver ? "Battery Saver" : "Efficiency",
-            active.width, active.height, active.fps, active.bitrate_kbps / 1000,
-            active.on_ac ? "AC power" : "Battery saver").c_str());
+            active.width, active.height, active.fps, displayed_bitrate_kbps / 1000,
+            active.on_ac ? "AC power" : "Battery saver",
+            settings_.hevc_local ? "HEVC local" : "H.264").c_str());
     }
 
     void sync_settings() {
@@ -1051,6 +1074,7 @@ private:
         settings_.audio_only_mode = gtk_drop_down_get_selected(recording_mode_dropdown_) == 1;
         settings_.high_quality = gtk_switch_get_active(high_quality_switch_);
         settings_.battery_saver = gtk_switch_get_active(battery_saver_switch_);
+        settings_.hevc_local = gtk_switch_get_active(hevc_local_switch_);
         settings_.camera = gtk_switch_get_active(camera_switch_);
         settings_.camera_preview = gtk_switch_get_active(camera_preview_switch_);
         settings_.camera_horizontal_flip = gtk_switch_get_active(camera_horizontal_flip_switch_);
@@ -1413,8 +1437,10 @@ private:
             self->set_status("The xdg-desktop-portal service is unavailable.");
             return;
         }
-        if (choose_encoders(self->profile()).empty()) {
-            self->set_status("No H.264 encoder found. Install gstreamer1-plugin-openh264.");
+        if (choose_encoders(self->profile(), self->settings_.hevc_local).empty()) {
+            self->set_status(self->settings_.hevc_local
+                ? "No hardware HEVC encoder found. Turn off HEVC local archive to use H.264."
+                : "No H.264 encoder found. Install gstreamer1-plugin-openh264.");
             return;
         }
         // If the recording includes a camera PiP, replace the standalone
@@ -1609,16 +1635,20 @@ private:
             return false;
         }
         const auto active_profile = profile();
-        const auto candidates = choose_encoders(active_profile);
+        const auto candidates = choose_encoders(active_profile, settings_.hevc_local);
         if (candidate_index >= candidates.size()) {
-            set_status("No supported H.264 encoder is available.");
+            set_status(settings_.hevc_local
+                ? "No hardware HEVC encoder is available."
+                : "No supported H.264 encoder is available.");
             return false;
         }
         const auto& encoder = candidates[candidate_index];
         const bool with_system_audio = gtk_switch_get_active(audio_switch_);
         const bool with_microphone = gtk_switch_get_active(microphone_switch_);
         const bool with_camera = gtk_switch_get_active(camera_switch_);
-        const bool stream_enabled = !pending_rtmp_url_.empty();
+        const bool cloud_requested = !pending_rtmp_url_.empty();
+        const bool cloud_skipped_for_hevc = cloud_requested && encoder.hevc;
+        const bool stream_enabled = sr::fedora::stream_output_enabled(cloud_requested, encoder.hevc);
         active_va_camera_compositor_ = sr::fedora::should_use_va_camera_compositor(
             va_camera_compositor_enabled_ && !va_camera_compositor_fell_back_,
             with_camera, encoder.kind);
@@ -1641,7 +1671,20 @@ private:
         if (active_pipewire_dmabuf_probe_) {
             g_message("modifier-aware PipeWire DMA-BUF caps requested; memory trace records the negotiated route");
         }
-        const auto encoder_element = named_encoder_element(encoder);
+        const auto parser_fragment = sr::fedora::encoder_parser_fragment(encoder.kind);
+        const int encoder_bitrate_kbps = encoder.hevc
+            ? active_profile.bitrate_kbps * 4 / 5 : active_profile.bitrate_kbps;
+        const auto selected_encoder_element = encoder.hevc
+            ? sr::fedora::encoder_pipeline_fragment(encoder.kind, encoder_bitrate_kbps,
+                                                     active_profile.fps)
+            : encoder.element;
+        const auto configured_encoder_element = [&] {
+            const auto separator = selected_encoder_element.find(' ');
+            if (separator == std::string::npos)
+                return selected_encoder_element + " name=video_encoder";
+            return selected_encoder_element.substr(0, separator) + " name=video_encoder" +
+                   selected_encoder_element.substr(separator);
+        }();
         std::string video;
         if (!with_camera && encoder.hardware) {
             // PipeWire can be idle for long periods on a static desktop. Keep
@@ -1657,17 +1700,18 @@ private:
                     "video/x-raw(memory:VAMemory),format=NV12,width={},height={} "
                     "! videorate name=video_rate ! "
                     "video/x-raw(memory:VAMemory),format=NV12,width={},height={},framerate={}/1 "
-                    "! {} ! identity name=encoded_counter signal-handoffs=true ! h264parse config-interval=-1 {}",
+                    "! {} ! identity name=encoded_counter signal-handoffs=true ! {} {}",
                     source, active_profile.width, active_profile.height,
                     active_profile.width, active_profile.height, active_profile.fps,
-                    encoder_element, sr::fedora::video_output_fragment(stream_enabled, "mux.video"));
+                    configured_encoder_element, parser_fragment,
+                    sr::fedora::video_output_fragment(stream_enabled, "mux.video"));
             } else {
                 video = std::format(
                     "{}! videorate name=video_rate ! video/x-raw,framerate={}/1 "
                     "! vapostproc name=video_vpp ! video/x-raw(memory:VAMemory),format=NV12,width={},height={},framerate={}/1 "
-                    "! {} ! identity name=encoded_counter signal-handoffs=true ! h264parse config-interval=-1 {}",
+                    "! {} ! identity name=encoded_counter signal-handoffs=true ! {} {}",
                     source, active_profile.fps, active_profile.width, active_profile.height,
-                    active_profile.fps, encoder_element,
+                    active_profile.fps, configured_encoder_element, parser_fragment,
                     sr::fedora::video_output_fragment(stream_enabled, "mux.video"));
             }
         } else if (with_camera && active_va_camera_compositor_) {
@@ -1690,9 +1734,9 @@ private:
                 "! videoconvert ! tee name=camera_tee ", camera_device);
             const auto encoded_output = std::format(
                 "! {} ! identity name=encoded_counter signal-handoffs=true "
-                "! h264parse config-interval=-1 "
-                "{}", encoder_element,
-                sr::fedora::video_output_fragment(stream_enabled, "mux.video"));
+                "! {} "
+                "{}", configured_encoder_element,
+                parser_fragment, sr::fedora::video_output_fragment(stream_enabled, "mux.video"));
             video = sr::fedora::build_va_camera_composition_graph({
                 source, camera_source, preview_branch, encoded_output,
                 active_profile.width, active_profile.height, active_profile.fps,
@@ -1717,22 +1761,24 @@ private:
             video = std::format(
                 "{}! videoconvert ! videoscale ! videorate name=video_rate ! video/x-raw,format=I420,width={},height={},framerate={}/1 "
                 "! queue name=camera_record_queue max-size-buffers=3 leaky=downstream ! compositor name=mix sink_1::xpos=24 sink_1::ypos=24 "
-                "! videoconvert ! {} ! identity name=encoded_counter signal-handoffs=true ! h264parse config-interval=-1 {}"
+                "! videoconvert ! {} ! identity name=encoded_counter signal-handoffs=true ! {} {}"
                 "v4l2src device=\"{}\" do-timestamp=true ! queue name=camera_source_queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream "
                 "! videoconvert ! tee name=camera_tee "
                 "camera_tee. ! queue name=camera_record_input_queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream "
                 "! videoscale {}! videorate name=camera_record_rate ! video/x-raw,format=I420,width={},height={},framerate={}/1 "
                 "! mix. {}",
-                source, active_profile.width, active_profile.height, active_profile.fps, encoder_element,
+                source, active_profile.width, active_profile.height, active_profile.fps,
+                configured_encoder_element, parser_fragment,
                 sr::fedora::video_output_fragment(stream_enabled, "mux.video"),
                 camera_device, recording_flip, camera_width, camera_height, camera_fps, preview_branch);
         } else {
             // Software fallback retains the same bounded, scaled pipeline.
             video = std::format(
                 "{}! videoconvert ! videoscale ! videorate name=video_rate ! video/x-raw,format=I420,width={},height={},framerate={}/1 "
-                "! {} ! identity name=encoded_counter signal-handoffs=true ! h264parse config-interval=-1 {}",
+                "! {} ! identity name=encoded_counter signal-handoffs=true ! {} {}",
                 source, active_profile.width, active_profile.height, active_profile.fps,
-                encoder_element, sr::fedora::video_output_fragment(stream_enabled, "mux.video"));
+                configured_encoder_element, parser_fragment,
+                sr::fedora::video_output_fragment(stream_enabled, "mux.video"));
         }
         std::string audio;
         if (with_system_audio || with_microphone) {
@@ -1938,9 +1984,11 @@ private:
             ? " · GPU camera composition"
             : va_camera_compositor_fell_back_ ? " · software camera composition fallback" : "";
 #ifdef SR_HAVE_FFMPEG_STREAMING
-        const std::string cloud_output_status = stream_publisher_ ? " · RTMPS cloud output" : "";
+        const std::string cloud_output_status = stream_publisher_ ? " · RTMPS cloud output"
+            : cloud_skipped_for_hevc ? " · cloud skipped (HEVC is local-only)" : "";
 #else
-        const std::string cloud_output_status;
+        const std::string cloud_output_status = cloud_skipped_for_hevc
+            ? " · cloud skipped (HEVC is local-only)" : "";
 #endif
         set_status(std::format("Recording to {} ({}){}{}",
             sr::fedora::recording_display_name(partial_path_),
@@ -1967,8 +2015,11 @@ private:
              << "video=";
         if (audio_only_recording_) file << "off\n";
         else file << active_profile.width << 'x' << active_profile.height << '@' << active_profile.fps
-                  << " bitrate_kbps=" << active_profile.bitrate_kbps << '\n';
+                  << " bitrate_kbps=" << (encoder.hevc
+                        ? active_profile.bitrate_kbps * 4 / 5 : active_profile.bitrate_kbps) << '\n';
         const bool with_audio = with_system_audio || with_microphone;
+        file << "video_codec=" << (audio_only_recording_ ? "off"
+            : sr::fedora::encoder_codec_name(encoder.kind)) << '\n';
         file << "audio_codec=" << (audio_only_recording_ ? "opus_64kbps_voice"
                                       : with_audio ? "aac_lc_128kbps" : "off") << '\n'
              << "system_audio=" << (with_system_audio ? "on" : "off")
@@ -2170,7 +2221,9 @@ private:
         // the full negotiated battery profile including 15 FPS.
         if (!updated.high_quality && self->pipeline_ && self->active_encoder_) {
             if (GstElement* encoder = gst_bin_get_by_name(GST_BIN(self->pipeline_), "video_encoder")) {
-                const int bitrate = self->active_encoder_->hardware ? updated.bitrate_kbps : updated.bitrate_kbps * 1000;
+                int bitrate = self->active_encoder_->hardware
+                    ? updated.bitrate_kbps : updated.bitrate_kbps * 1000;
+                if (self->active_encoder_->hevc) bitrate = bitrate * 4 / 5;
                 g_object_set(encoder, "bitrate", bitrate, nullptr);
                 gst_object_unref(encoder);
             }

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <format>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace sr::fedora {
@@ -13,6 +14,7 @@ enum class EncoderKind {
     QuickSync,
     VaApi,
     OpenH264,
+    VaH265LowPower,
 };
 
 struct EncoderAvailability {
@@ -46,8 +48,27 @@ inline std::string encoder_pipeline_fragment(EncoderKind kind, int bitrate_kbps,
     case EncoderKind::OpenH264:
         return std::format("openh264enc rate-control=bitrate bitrate={} gop-size={} complexity=low",
                            bitrate_kbps * 1000, keyframe_interval);
+    case EncoderKind::VaH265LowPower:
+        return std::format("vah265lpenc rate-control=cbr bitrate={} key-int-max={}",
+                           bitrate_kbps, keyframe_interval);
     }
     return {};
+}
+
+inline std::vector<EncoderKind> hevc_encoder_candidates(bool va_low_power_available) {
+    return va_low_power_available
+        ? std::vector<EncoderKind>{EncoderKind::VaH265LowPower}
+        : std::vector<EncoderKind>{};
+}
+
+inline constexpr std::string_view encoder_parser_fragment(EncoderKind kind) {
+    return kind == EncoderKind::VaH265LowPower
+        ? "h265parse config-interval=-1"
+        : "h264parse config-interval=-1";
+}
+
+inline constexpr std::string_view encoder_codec_name(EncoderKind kind) {
+    return kind == EncoderKind::VaH265LowPower ? "hevc" : "h264";
 }
 
 constexpr bool should_retry_encoder_startup(std::uint64_t encoded_frames,
