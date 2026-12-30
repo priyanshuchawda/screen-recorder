@@ -1623,7 +1623,8 @@ private:
             va_camera_compositor_enabled_ && !va_camera_compositor_fell_back_,
             with_camera, encoder.kind);
         active_pipewire_dmabuf_probe_ =
-            pipewire_dmabuf_probe_enabled_ && !with_camera && encoder.hardware;
+            pipewire_dmabuf_probe_enabled_ && encoder.hardware &&
+            (!with_camera || active_va_camera_compositor_);
         const bool with_live_camera_preview = with_camera && settings_.camera_preview && has_element("gtk4paintablesink");
         const auto camera_device = selected_camera_device();
         if (with_camera && (camera_device.empty() || !std::filesystem::exists(camera_device))) {
@@ -1695,7 +1696,8 @@ private:
             video = sr::fedora::build_va_camera_composition_graph({
                 source, camera_source, preview_branch, encoded_output,
                 active_profile.width, active_profile.height, active_profile.fps,
-                camera_width, camera_height, camera_fps, settings_.camera_horizontal_flip});
+                camera_width, camera_height, camera_fps, settings_.camera_horizontal_flip,
+                active_pipewire_dmabuf_probe_});
         } else if (with_camera) {
             const int camera_width = active_profile.high_quality ? 1280 : active_profile.battery_saver ? 160 : 320;
             const int camera_height = active_profile.high_quality ? 720 : active_profile.battery_saver ? 90 : 180;

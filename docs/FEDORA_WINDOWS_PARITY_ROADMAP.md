@@ -377,6 +377,17 @@ does not count exact dropped audio samples or prove the duration of any gap.
 Live microphone/system-audio continuity and device-reconnect behavior remain
 unvalidated.
 
+**Combined screen DMA-BUF and VA camera graph (2026-12-30):** when the camera
+uses the VA compositor and the selected encoder is hardware-backed, the app
+now requests the same tested modifier-aware PipeWire screen caps used by the
+screen-only path. The graph imports/converts the screen buffer through VA
+before frame pacing, then sends VA NV12 surfaces and the VA-processed camera
+to `vacompositor`. A pre-first-encoded-frame failure at the screen VA element
+is classified for automatic retry with baseline PipeWire caps. Unit tests
+verify graph ordering and fallback classification. The combined hardware path
+has not yet been exercised with the portal, camera device, or a real DMA-BUF
+screen buffer; the camera's own V4L2 DMA-BUF import is also still unverified.
+
 **DMA-BUF import fix and validation (2026-12-30):** the caps request now
 includes the DRM FourCC/modifier required by PipeWire's GStreamer format
 filter. Because `videorate` cannot consume the imported `DMA_DRM` source on
