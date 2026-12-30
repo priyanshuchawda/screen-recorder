@@ -59,7 +59,8 @@ public:
     GstRtmpPublisher& operator=(const GstRtmpPublisher&) = delete;
 
     bool submit_sample(GstSample* sample, EncodedTrackKind kind,
-                       bool* request_keyframe = nullptr);
+                       bool* request_keyframe = nullptr,
+                       bool upstream_discontinuity = false);
     void finalize_async();
     void abort() noexcept;
     bool finished() const;

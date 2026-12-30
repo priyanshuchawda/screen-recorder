@@ -273,4 +273,46 @@ TEST_F(GstRtmpPublisherTest, TimestampGapDropsVideoUntilNextKeyframe) {
     gst_caps_unref(audio_caps);
 }
 
+TEST_F(GstRtmpPublisherTest, ExplicitUpstreamDropStartsVideoKeyframeRecovery) {
+    auto state = std::make_shared<FakeSinkState>();
+    sr::fedora::GstRtmpPublisher publisher(std::make_unique<FakePacketSink>(state));
+    GstCaps* video_caps = caps(sr::EncodedTrackKind::Video);
+    GstCaps* audio_caps = caps(sr::EncodedTrackKind::Audio);
+    GstSample* first_keyframe = sample(video_caps, true, 1'250'000'000);
+    GstSample* audio = sample(audio_caps, true, 1'250'000'000);
+    GstSample* dropped_boundary_delta = sample(video_caps, false, 1'283'333'333);
+    GstSample* following_delta = sample(video_caps, false, 1'316'666'666);
+    GstSample* recovery_keyframe = sample(video_caps, true, 1'350'000'000);
+
+    ASSERT_TRUE(publisher.submit_sample(first_keyframe, sr::EncodedTrackKind::Video));
+    ASSERT_TRUE(publisher.submit_sample(audio, sr::EncodedTrackKind::Audio));
+    bool request_keyframe = false;
+    EXPECT_FALSE(publisher.submit_sample(dropped_boundary_delta,
+        sr::EncodedTrackKind::Video, &request_keyframe, true));
+    EXPECT_TRUE(request_keyframe);
+    request_keyframe = false;
+    EXPECT_FALSE(publisher.submit_sample(following_delta,
+        sr::EncodedTrackKind::Video, &request_keyframe));
+    EXPECT_FALSE(request_keyframe);
+    ASSERT_TRUE(publisher.submit_sample(recovery_keyframe, sr::EncodedTrackKind::Video));
+    publisher.finalize_async();
+    ASSERT_TRUE(wait_for(*state, [&] { return state->finalized; }));
+
+    const auto snapshot = publisher.snapshot();
+    EXPECT_EQ(snapshot.video_discontinuities, 1U);
+    EXPECT_EQ(snapshot.dropped_packets, 2U);
+    {
+        std::lock_guard lock{state->mutex};
+        ASSERT_EQ(state->packets.size(), 3U);
+        EXPECT_EQ(state->packets[0], sr::EncodedTrackKind::Video);
+        EXPECT_EQ(state->packets[1], sr::EncodedTrackKind::Audio);
+        EXPECT_EQ(state->packets[2], sr::EncodedTrackKind::Video);
+    }
+    for (GstSample* item : {first_keyframe, audio, dropped_boundary_delta,
+                            following_delta, recovery_keyframe})
+        gst_sample_unref(item);
+    gst_caps_unref(video_caps);
+    gst_caps_unref(audio_caps);
+}
+
 }  // namespace

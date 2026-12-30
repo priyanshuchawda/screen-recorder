@@ -488,6 +488,7 @@ public:
     }
 
     ~RecorderWindow() {
+        stop_device_monitor();
         stop_camera_preview();
         cleanup_pipeline();
 #ifdef SR_HAVE_FFMPEG_STREAMING
@@ -509,9 +510,101 @@ public:
     void present() {
         gtk_window_present(window_);
         open_configured_camera_preview();
+        start_device_monitor();
         if (g_strcmp0(g_getenv("SCREEN_RECORDER_UI_SMOKE"), "preferences") == 0) {
             adw_dialog_present(ADW_DIALOG(settings_dialog_), GTK_WIDGET(window_));
         }
+    }
+
+    void start_device_monitor() {
+        if (device_monitor_) return;
+        device_monitor_ = gst_device_monitor_new();
+        gst_device_monitor_add_filter(device_monitor_, "Video/Source", nullptr);
+        gst_device_monitor_add_filter(device_monitor_, "Audio/Source", nullptr);
+        GstBus* bus = gst_device_monitor_get_bus(device_monitor_);
+        device_monitor_bus_watch_ = gst_bus_add_watch(
+            bus, on_device_monitor_message, this);
+        gst_object_unref(bus);
+        if (!gst_device_monitor_start(device_monitor_)) {
+            g_warning("GStreamer device monitor could not start; camera path scanning remains active");
+            stop_device_monitor();
+        }
+    }
+
+    void stop_device_monitor() {
+        if (device_monitor_bus_watch_) {
+            g_source_remove(device_monitor_bus_watch_);
+            device_monitor_bus_watch_ = 0;
+        }
+        if (device_monitor_) {
+            gst_device_monitor_stop(device_monitor_);
+            g_clear_object(&device_monitor_);
+        }
+    }
+
+    void refresh_camera_devices() {
+        auto discovered = sr::fedora::discover_camera_device_paths();
+        if (discovered == camera_devices_) return;
+
+        const auto previous = selected_camera_device();
+        camera_devices_ = std::move(discovered);
+        auto* model = GTK_STRING_LIST(gtk_drop_down_get_model(camera_device_dropdown_));
+        const auto old_count = g_list_model_get_n_items(G_LIST_MODEL(model));
+        gtk_string_list_splice(model, 0, old_count, nullptr);
+        for (const auto& device : camera_devices_)
+            gtk_string_list_append(model, device.c_str());
+
+        auto selected = std::find(camera_devices_.begin(), camera_devices_.end(), previous);
+        if (selected == camera_devices_.end())
+            selected = std::find(camera_devices_.begin(), camera_devices_.end(), settings_.camera_device);
+        const bool have_camera = !camera_devices_.empty();
+        if (have_camera && selected == camera_devices_.end()) selected = camera_devices_.begin();
+        gtk_drop_down_set_selected(camera_device_dropdown_,
+            have_camera ? static_cast<guint>(selected - camera_devices_.begin())
+                        : GTK_INVALID_LIST_POSITION);
+
+        const bool available_for_settings = !recording_ && have_camera;
+        gtk_widget_set_sensitive(GTK_WIDGET(camera_switch_), available_for_settings);
+        gtk_widget_set_sensitive(GTK_WIDGET(camera_device_dropdown_), available_for_settings);
+        gtk_widget_set_sensitive(GTK_WIDGET(camera_preview_switch_), available_for_settings);
+        gtk_widget_set_sensitive(GTK_WIDGET(camera_horizontal_flip_switch_), available_for_settings);
+        gtk_widget_set_sensitive(GTK_WIDGET(preview_camera_button_), available_for_settings);
+
+        if (!have_camera || previous != selected_camera_device()) stop_camera_preview();
+        if (!recording_ && have_camera) open_configured_camera_preview();
+        if (!have_camera)
+            set_status("No camera is currently available. Screen and audio recording remain available.");
+    }
+
+    static gboolean on_device_monitor_message(GstBus*, GstMessage* message, gpointer data) {
+        auto* self = static_cast<RecorderWindow*>(data);
+        switch (GST_MESSAGE_TYPE(message)) {
+        case GST_MESSAGE_DEVICE_MONITOR_STARTED: {
+            gboolean success = FALSE;
+            gst_message_parse_device_monitor_started(message, &success);
+            if (!success) g_warning("GStreamer device providers did not all start");
+            break;
+        }
+        case GST_MESSAGE_DEVICE_ADDED:
+        case GST_MESSAGE_DEVICE_REMOVED: {
+            GstDevice* device = nullptr;
+            if (GST_MESSAGE_TYPE(message) == GST_MESSAGE_DEVICE_ADDED)
+                gst_message_parse_device_added(message, &device);
+            else
+                gst_message_parse_device_removed(message, &device);
+            gchar* device_class = device ? gst_device_get_device_class(device) : nullptr;
+            if (!device_class || g_str_has_prefix(device_class, "Video/Source"))
+                self->refresh_camera_devices();
+            else if (g_str_has_prefix(device_class, "Audio/Source"))
+                self->set_status("Audio devices changed. The current recording keeps its active PipeWire source; the next recording uses the current default.");
+            g_free(device_class);
+            if (device) gst_object_unref(device);
+            break;
+        }
+        default:
+            break;
+        }
+        return G_SOURCE_CONTINUE;
     }
 
 private:
@@ -520,9 +613,11 @@ private:
     XdpSession* session_{};
     GstElement* pipeline_{};
     GstElement* camera_preview_pipeline_{};
+    GstDeviceMonitor* device_monitor_{};
     GtkWindow* camera_preview_window_{};
     guint bus_watch_{};
     guint camera_preview_bus_watch_{};
+    guint device_monitor_bus_watch_{};
     guint timer_{};
     guint disk_check_{};
     guint power_check_{};
@@ -566,6 +661,8 @@ private:
     bool audio_only_recording_{};
 #ifdef SR_HAVE_FFMPEG_STREAMING
     bool stream_failure_reported_{};
+    std::atomic_uint64_t rtmp_video_sink_dropped_seen_{};
+    std::atomic_uint64_t rtmp_audio_sink_dropped_seen_{};
 #endif
     std::atomic_uint64_t captured_frames_{};
     std::atomic_uint64_t encoded_frames_{};
@@ -1852,7 +1949,10 @@ private:
             if (stream_publisher_) {
                 for (const char* sink_name : {"rtmp_video_sink", "rtmp_audio_sink"}) {
                     if (GstElement* sink = gst_bin_get_by_name(GST_BIN(pipeline_), sink_name)) {
-                        g_signal_connect(sink, "new-sample", G_CALLBACK(on_rtmp_sample), this);
+                        GstAppSinkCallbacks callbacks{};
+                        callbacks.new_sample = on_rtmp_sample;
+                        gst_app_sink_set_callbacks(GST_APP_SINK(sink), &callbacks,
+                                                   this, nullptr);
                         gst_object_unref(sink);
                     }
                 }
@@ -1875,6 +1975,10 @@ private:
         encoded_frames_.store(0, std::memory_order_relaxed);
         audio_buffers_.store(0, std::memory_order_relaxed);
         qos_drops_.store(0, std::memory_order_relaxed);
+#ifdef SR_HAVE_FFMPEG_STREAMING
+        rtmp_video_sink_dropped_seen_.store(0, std::memory_order_relaxed);
+        rtmp_audio_sink_dropped_seen_.store(0, std::memory_order_relaxed);
+#endif
         if (GstElement* counter = gst_bin_get_by_name(GST_BIN(pipeline_), "captured_counter")) {
             g_signal_connect(counter, "handoff", G_CALLBACK(on_captured_handoff), this);
             gst_object_unref(counter);
@@ -2085,6 +2189,17 @@ private:
              << (pipeline_queue_trace_enabled() ? "enabled" : "disabled") << '\n'
              << "audio_queue_overrun_counters=attached_when_queue_present\n";
 #ifdef SR_HAVE_FFMPEG_STREAMING
+        const auto write_appsink = [&](const char* name,
+                                       const sr::fedora::AppSinkTelemetry& stats) {
+            file << name << "_in=" << stats.in << '\n'
+                 << name << "_out=" << stats.out << '\n'
+                 << name << "_dropped=" << stats.dropped << '\n'
+                 << name << "_current_level_buffers=" << stats.current_buffers << '\n'
+                 << name << "_current_level_bytes=" << stats.current_bytes << '\n'
+                 << name << "_current_level_time_ns=" << stats.current_time_ns << '\n';
+        };
+        write_appsink("rtmp_video_sink", snapshot.cloud_video);
+        write_appsink("rtmp_audio_sink", snapshot.cloud_audio);
         if (stream_publisher_) {
             const auto stream = stream_publisher_->snapshot();
             file << "rtmps_accepted_packets=" << stream.accepted_packets << '\n'
@@ -2378,10 +2493,30 @@ private:
     }
 
     sr::fedora::TelemetrySnapshot telemetry_snapshot() const {
-        return {captured_frames_.load(std::memory_order_relaxed),
-                encoded_frames_.load(std::memory_order_relaxed),
-                audio_buffers_.load(std::memory_order_relaxed),
-                qos_drops_.load(std::memory_order_relaxed)};
+        sr::fedora::TelemetrySnapshot snapshot{
+            captured_frames_.load(std::memory_order_relaxed),
+            encoded_frames_.load(std::memory_order_relaxed),
+            audio_buffers_.load(std::memory_order_relaxed),
+            qos_drops_.load(std::memory_order_relaxed), {}, {}};
+#ifdef SR_HAVE_FFMPEG_STREAMING
+        const auto read_appsink = [&](const char* name, sr::fedora::AppSinkTelemetry& stats) {
+            GstElement* element = pipeline_
+                ? gst_bin_get_by_name(GST_BIN(pipeline_), name) : nullptr;
+            if (!element) return;
+            g_object_get(element,
+                         "in", &stats.in,
+                         "out", &stats.out,
+                         "dropped", &stats.dropped,
+                         "current-level-buffers", &stats.current_buffers,
+                         "current-level-bytes", &stats.current_bytes,
+                         "current-level-time", &stats.current_time_ns,
+                         nullptr);
+            gst_object_unref(element);
+        };
+        read_appsink("rtmp_video_sink", snapshot.cloud_video);
+        read_appsink("rtmp_audio_sink", snapshot.cloud_audio);
+#endif
+        return snapshot;
     }
 
     static void on_captured_handoff(GstElement*, GstBuffer*, gpointer data) {
@@ -2405,8 +2540,17 @@ private:
             const auto* name = GST_OBJECT_NAME(sink);
             const auto kind = g_strcmp0(name, "rtmp_video_sink") == 0
                 ? sr::EncodedTrackKind::Video : sr::EncodedTrackKind::Audio;
+            guint64 dropped_total = 0;
+            g_object_get(sink, "dropped", &dropped_total, nullptr);
+            auto& dropped_seen = kind == sr::EncodedTrackKind::Video
+                ? self->rtmp_video_sink_dropped_seen_
+                : self->rtmp_audio_sink_dropped_seen_;
+            const auto previous_dropped = dropped_seen.exchange(
+                dropped_total, std::memory_order_relaxed);
+            const bool appsink_dropped = dropped_total > previous_dropped;
             bool request_keyframe = false;
-            self->stream_publisher_->submit_sample(sample, kind, &request_keyframe);
+            self->stream_publisher_->submit_sample(
+                sample, kind, &request_keyframe, appsink_dropped);
             if (request_keyframe && kind == sr::EncodedTrackKind::Video)
                 self->request_cloud_keyframe();
         }

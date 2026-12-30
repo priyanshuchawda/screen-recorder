@@ -38,7 +38,10 @@ protected:
     static void attach_cloud_sinks(GstElement* pipeline) {
         for (const char* sink_name : {"rtmp_video_sink", "rtmp_audio_sink"}) {
             if (GstElement* sink = gst_bin_get_by_name(GST_BIN(pipeline), sink_name)) {
-                g_signal_connect(sink, "new-sample", G_CALLBACK(drain_app_sink), nullptr);
+                GstAppSinkCallbacks callbacks{};
+                callbacks.new_sample = drain_app_sink;
+                gst_app_sink_set_callbacks(GST_APP_SINK(sink), &callbacks,
+                                           nullptr, nullptr);
                 gst_object_unref(sink);
             }
         }

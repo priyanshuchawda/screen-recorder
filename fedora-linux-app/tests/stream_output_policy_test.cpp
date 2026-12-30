@@ -38,6 +38,22 @@ TEST_F(StreamOutputPolicyTest, AudioLocalAndCloudBranchesParseAndRun) {
     EXPECT_TRUE(parses_and_runs(sr::fedora::audio_output_fragment(true)));
 }
 
+TEST(StreamOutputPolicy, CloudAppsinksUseExplicitBoundedLeakyQueues) {
+    const auto video = sr::fedora::video_output_fragment(true);
+    const auto audio = sr::fedora::audio_output_fragment(true);
+    for (const auto* fragment : {&video, &audio}) {
+        EXPECT_NE(fragment->find("leaky-type=downstream"), std::string::npos);
+        EXPECT_NE(fragment->find("max-bytes="), std::string::npos);
+        EXPECT_NE(fragment->find("max-time="), std::string::npos);
+        EXPECT_EQ(fragment->find("drop=true"), std::string::npos);
+        EXPECT_EQ(fragment->find("emit-signals=true"), std::string::npos);
+    }
+    EXPECT_NE(video.find("max-size-time=0"), std::string::npos);
+    EXPECT_NE(video.find("max-time=0"), std::string::npos);
+    EXPECT_NE(audio.find("max-size-time=0"), std::string::npos);
+    EXPECT_NE(audio.find("max-time=1000000000"), std::string::npos);
+}
+
 TEST(StreamOutputPolicy, StreamsHevcAndH264WhenCloudOutputIsRequested) {
     EXPECT_TRUE(sr::fedora::stream_output_enabled(true, true));
     EXPECT_TRUE(sr::fedora::stream_output_enabled(true, false));

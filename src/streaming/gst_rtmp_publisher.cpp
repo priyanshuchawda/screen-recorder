@@ -54,7 +54,8 @@ GstRtmpPublisher::~GstRtmpPublisher() {
 }
 
 bool GstRtmpPublisher::submit_sample(GstSample* sample, EncodedTrackKind kind,
-                                    bool* request_keyframe) {
+                                    bool* request_keyframe,
+                                    bool upstream_discontinuity) {
     if (request_keyframe) *request_keyframe = false;
     if (!sample || max_pending_bytes_ == 0 || max_pending_packets_ == 0) return false;
     GstCaps* sample_caps = gst_sample_get_caps(sample);
@@ -128,7 +129,8 @@ bool GstRtmpPublisher::submit_sample(GstSample* sample, EncodedTrackKind kind,
         const auto* buffer = gst_sample_get_buffer(sample);
         const bool marked_discontinuity = next_dts && buffer &&
             GST_BUFFER_FLAG_IS_SET(buffer, GST_BUFFER_FLAG_DISCONT);
-        const bool discontinuity = timestamp_gap || marked_discontinuity;
+        const bool discontinuity = timestamp_gap || marked_discontinuity ||
+                                   upstream_discontinuity;
         if (discontinuity) {
             if (packet->kind == EncodedTrackKind::Video) {
                 ++video_discontinuities_;
