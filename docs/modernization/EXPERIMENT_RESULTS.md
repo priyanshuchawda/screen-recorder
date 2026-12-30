@@ -1,7 +1,7 @@
 # Modernization experiment results
 
 **Date:** 2026-12-30
-**Repo base:** `75c87fe` plus the current audit changes
+**Repo base:** `8d45037` plus this camera-route review
 **No real YouTube broadcast was started.**
 
 ## C++23 compiler builds
@@ -42,8 +42,7 @@ controlled or isolated for benchmarking.
 `v4l2src device=/dev/video0 io-mode=dmabuf`, YUY2 640x480@30, 12 buffers to
 Appsink. A local C++23 probe checked every `GstMemory`: **12 buffers, 12
 DMA-BUF buffers, 12 DMA-BUF memories**. It wrote no media file. This proves
-export for this selected webcam format and mode; direct GTK import remains
-untested. The probe is preserved as
+export for this selected webcam format and mode. The probe is preserved as
 [`tools/experimental/v4l2_dmabuf_probe.cpp`](../../tools/experimental/v4l2_dmabuf_probe.cpp)
 and is available as an `EXCLUDE_FROM_ALL` CMake target:
 
@@ -55,6 +54,27 @@ build/fedora-camera-dmabuf-probe /dev/video0
 
 It compiled with GCC 16.2.1 and Clang 23.1.8. GCC execution returned
 `buffers=12 dmabuf_buffers=12 dmabuf_memories=12`.
+
+The follow-up sequential route checks in
+[`tools/experimental/verify_camera_va_routes.sh`](../../tools/experimental/verify_camera_va_routes.sh)
+also passed:
+
+- 30 live YUY2 640x480@30 camera frames with `io-mode=dmabuf` entered
+  `vapostproc` and negotiated NV12 `VAMemory` output.
+- 30 live MJPEG 1280x720@30 frames with `io-mode=mmap` passed through
+  `jpegparse ! vajpegdec ! vapostproc` and negotiated NV12 `VAMemory` output.
+- 60 live YUY2 DMA-BUF camera frames were combined with a synthetic 848x480
+  screen in `vacompositor`, encoded by `vah265lpenc`, written to a temporary
+  HEVC elementary stream, decoded by FFmpeg, then removed. This was a bounded
+  functional check, not a quality or sustained-FPS benchmark.
+- A short visible Wayland preview accepted NV12 tiled DMA-BUF caps from
+  `vapostproc` directly in `gtk4paintablesink`. This confirms negotiation and
+  display on the standalone route; it does not measure hidden copies or frame
+  latency, and the production app preview still uses its BGRA conversion path.
+
+All route checks must run sequentially because concurrent probes contend for
+the single webcam. A prior parallel invocation produced a misleading V4L2
+`Device or resource busy` failure; the isolated rerun passed.
 
 ## Package/build audit
 
@@ -80,6 +100,57 @@ It compiled with GCC 16.2.1 and Clang 23.1.8. GCC execution returned
 
 No 1080p matched-quality comparison, OCR score, audio enhancement comparison,
 12-hour run, dynamic modifier negotiation, explicit PipeWire sync, direct GTK
-DMABUF preview, FFmpeg 9.1 build, PGO/LTO speed comparison, VPL vs GstVA
-performance comparison, or live streaming was run. Those remain explicit
-experiments rather than project capabilities.
+preview copy-count/latency or app integration, FFmpeg 9.1 build, PGO/LTO speed
+comparison, VPL vs GstVA performance comparison, or live streaming was run.
+Those remain explicit experiments rather than project capabilities.
+
+## Deep review source checks
+
+Several findings in the supplied architecture review are already addressed in
+the source and should not be reimplemented:
+
+- `splitmuxsink-fragment-closed` messages trigger per-fragment finalization and
+  a session-manifest update in `fedora-linux-app/src/main.cpp`.
+- `GstRtmpPublisher::submit_sample()` parses changed sample caps and rejects a
+  changed track format after configuration instead of blindly using cached
+  metadata.
+
+The following source-level gaps are confirmed:
+
+- Live microphone and system-audio input queues are downstream-leaky in both
+  `audio_pipeline_builder.h` and the screen-recording graph. Existing queue
+  overrun telemetry detects queue saturation; it does not establish that every
+  captured audio sample is preserved.
+- Segment `fsync`, rename and manifest work is called by the
+  `splitmuxsink-fragment-closed` handler on the GTK bus-watch main context.
+  Moving it to a bounded worker is a real follow-up, but must preserve ordering,
+  commit errors, stop completion, and crash recovery.
+- `GstEnhancedRtmpSink` does not continuously monitor its bus and does not read
+  the installed `rtmp2sink` `stats` property. Its `finalize()` waits for EOS or
+  ERROR only when finalization begins. The local sink supports transport byte
+  counters, a timeout property, and strict TLS validation flags; these are not
+  yet surfaced in app telemetry. No real RTMPS connection was tested.
+- The application still requests `faststart=true` for each segmented MP4.
+  GStreamer documents a temporary faststart data file. Whether removing it
+  reduces actual SSD writes for this segmented pipeline has not been measured;
+  do not change durability or the recording format on assumption alone.
+
+## Current YouTube constraints
+
+The current YouTube encoder guide lists H.265/HEVC for RTMP/RTMPS, CBR, up to
+60 fps, and a recommended two-second keyframe interval. Its current HEVC
+1080p60 recommended bitrate is 12 Mbps. YouTube says streams under 12 hours
+can be auto-archived and streams over 12 hours may not be captured at all; a
+local durable archive remains necessary. These documents do not establish that
+this app's Enhanced RTMP packets are accepted. The YouTube Live API health
+configuration issue documentation still describes `videoCodec` as requiring
+H.264, which conflicts with the encoder guide; API health feedback for HEVC
+must therefore be verified during an authorized test rather than assumed.
+
+References: [YouTube encoder settings](https://support.google.com/youtube/answer/2853702),
+[YouTube archive behavior](https://support.google.com/youtube/answer/6247592),
+[LiveStreams health fields](https://developers.google.com/youtube/data/reference/rest/v3/liveStreams),
+[health configuration issues](https://developers.google.com/youtube/data/reference/rest/v3/liveStreams/health_status_messages),
+[GStreamer rtmp2sink](https://gstreamer.freedesktop.org/documentation/rtmp2/rtmp2sink.html),
+[GStreamer MP4 muxer](https://gstreamer.freedesktop.org/documentation/isomp4/mp4mux.html),
+and [GTK paintable sink](https://gstreamer.freedesktop.org/documentation/gtk4/).

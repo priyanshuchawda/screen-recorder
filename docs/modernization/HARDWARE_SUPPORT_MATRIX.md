@@ -27,12 +27,20 @@ resolved or a driver/runtime update changes the result.
 | --- | --- | --- |
 | Camera V4L2 formats | `/dev/video0` advertises MJPEG up to 1280x720@30 and YUYV including 640x480@30 and 1280x720@10 | Enumerated |
 | V4L2 DMA-BUF export | Reproducible C++23 `fedora-camera-dmabuf-probe`, `v4l2src io-mode=dmabuf`, YUY2 640x480@30 into Appsink; 12 of 12 buffers held `GstDmaBuf` memory | Verified short capture, no file written |
+| YUY2 DMA-BUF to VA VPP | 30 YUY2 640x480@30 frames from V4L2 `io-mode=dmabuf` through `vapostproc` | Reached NV12 `VAMemory`; short pipeline passed |
+| MJPEG to VA JPEG decode | 30 MJPEG 1280x720@30 frames, V4L2 `io-mode=mmap`, `jpegparse ! vajpegdec ! vapostproc` | Reached NV12 `VAMemory`; short pipeline passed |
+| Camera plus screen VA composition and HEVC | Live V4L2 YUY2 DMA-BUF camera plus synthetic BGRA screen, `vacompositor`, `vah265lpenc`, temporary HEVC elementary stream | Pipeline completed; FFmpeg decoded output; no quality or sustained-rate claim |
 | GTK preview direct DMA-BUF | Local `gtk4paintablesink` advertises `video/x-raw(memory:DMABuf),format=DMA_DRM` | Sink supports it; app preview currently inserts `videoconvert` and `videoscale`, then forces BGRA system memory, so current application does not exercise the direct path |
-| Camera DMA-BUF to GTK preview | No direct camera-to-sink negotiation or visual latency test completed | Follow-up experiment |
+| Camera VA output to GTK DMA-BUF preview | 30 V4L2 YUY2 frames through `vapostproc`, negotiated NV12 tiled DMA-BUF caps into `gtk4paintablesink` on Wayland | Short visible preview passed; no copy-count, latency, or app integration measurement |
 
-The camera probe validates this webcam's exported YUYV route, not every
-resolution/format, encoded MJPEG path, compositor input, or GTK import. Keep the
-existing preview as fallback while a separate DMA-BUF branch is tested.
+The reproducible routes are in
+[`tools/experimental/verify_camera_va_routes.sh`](../../tools/experimental/verify_camera_va_routes.sh).
+It runs them sequentially because this webcam allows one active capture. These
+results show the necessary primitives work on this machine; they do not prove
+that the production app's camera source is DMA-BUF-backed, that all internal
+copies are eliminated, or that long-duration camera recording is reliable.
+The production app still uses `v4l2src ! ... ! videoconvert` and a BGRA preview
+branch, so the successful route has not yet replaced its fallback.
 
 ## Screen capture and synchronization
 
