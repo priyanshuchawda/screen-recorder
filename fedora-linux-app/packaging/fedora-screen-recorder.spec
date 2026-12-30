@@ -1,6 +1,6 @@
 Name:           fedora-screen-recorder
 Version:        0.1.5
-Release:        1%{?dist}
+Release:        2%{?dist}
 Summary:        Power-aware GNOME screen recorder for Fedora
 License:        MIT
 URL:            https://github.com/priyanshuchawda/screen-recorder
@@ -11,11 +11,18 @@ BuildRequires:  gcc-c++
 BuildRequires:  ninja-build
 BuildRequires:  pkgconfig(gtk4)
 BuildRequires:  pkgconfig(gstreamer-1.0)
+BuildRequires:  pkgconfig(gstreamer-app-1.0)
 BuildRequires:  pkgconfig(gstreamer-video-1.0)
 BuildRequires:  pkgconfig(gstreamer-allocators-1.0)
 BuildRequires:  pkgconfig(libadwaita-1)
 BuildRequires:  pkgconfig(libportal)
 BuildRequires:  pkgconfig(libportal-gtk4)
+# The Fedora application links the shared RTMPS worker when FFmpeg development
+# headers are available. Make that production feature deterministic in clean
+# RPM builds instead of silently compiling a streaming-disabled binary.
+BuildRequires:  pkgconfig(libavformat)
+BuildRequires:  pkgconfig(libavcodec)
+BuildRequires:  pkgconfig(libavutil)
 
 Requires:       gstreamer1-plugin-gtk4
 Requires:       gstreamer1-plugin-libav
@@ -28,17 +35,20 @@ Requires:       xdg-desktop-portal-gnome
 
 %description
 Fedora Screen Recorder is a native C++23 GNOME/Wayland screen recorder. It
-uses the desktop portal and PipeWire for consented capture and GStreamer for
-power-aware H.264/AAC MP4 recording.
+uses the desktop portal and PipeWire for consented capture, GStreamer and VA-API
+for local HEVC/H.264 plus AAC recording, and FFmpeg for the optional RTMPS
+streaming worker.
 
 %prep
 %autosetup
 
 %build
+cd fedora-linux-app
 %cmake -G Ninja -DBUILD_TESTING=OFF
 %cmake_build
 
 %install
+cd fedora-linux-app
 %cmake_install
 
 %files
@@ -49,6 +59,11 @@ power-aware H.264/AAC MP4 recording.
 %{_metainfodir}/io.github.screenrecorder.Fedora.metainfo.xml
 
 %changelog
+* Wed Dec 30 2026 ScreenRecorder contributors <contributors@screenrecorder.invalid> - 0.1.5-2
+- Require FFmpeg development libraries so RPM builds include the RTMPS worker.
+- Declare the GStreamer Appsink development dependency explicitly.
+- Build from a complete repository source archive to include shared streaming sources.
+
 * Tue Jul 21 2026 ScreenRecorder contributors <contributors@screenrecorder.invalid> - 0.1.5-1
 - Keep the live camera preview at 720p and 30 FPS on every power profile.
 

@@ -59,6 +59,12 @@ target_link_libraries(fedora-compositor-benchmark PRIVATE
     PkgConfig::GSTREAMER PkgConfig::GSTREAMER_VIDEO)
 target_compile_options(fedora-compositor-benchmark PRIVATE -Wall -Wextra -Wpedantic)
 
+add_executable(fedora-camera-dmabuf-probe EXCLUDE_FROM_ALL
+    ../tools/experimental/v4l2_dmabuf_probe.cpp)
+target_link_libraries(fedora-camera-dmabuf-probe PRIVATE
+    PkgConfig::GSTREAMER PkgConfig::GSTREAMER_VIDEO PkgConfig::GSTREAMER_APP)
+target_compile_options(fedora-camera-dmabuf-probe PRIVATE -Wall -Wextra -Wpedantic)
+
 include(CTest)
 if(BUILD_TESTING)
     find_package(GTest REQUIRED)

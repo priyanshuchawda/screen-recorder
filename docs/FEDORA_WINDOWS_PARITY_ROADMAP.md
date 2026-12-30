@@ -22,6 +22,11 @@ timing, buffer ownership, memory type, queue bounds, finalization and actual
 resource use before promoting a backend or performance claim. Streaming work
 must not compromise local recording when the network stalls or disconnects.
 
+The continuing dependency/API and hardware modernization record is in
+[`docs/modernization/`](modernization/DEPENDENCY_INVENTORY.md). The project
+remains **C++23**; C++26 preview features are not part of the production or
+experimental plan.
+
 ## Current evidence
 
 - The recorder runs on Fedora 45 GNOME Wayland with active PipeWire and

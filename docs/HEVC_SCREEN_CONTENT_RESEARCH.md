@@ -11,9 +11,10 @@ The GPU driver advertises HEVC Screen Content Coding (SCC) profiles, and the
 installed `vah265lpenc` pad template advertises matching `screen-extended-*`
 profiles. That advertisement is not enough to use SCC: short real encode
 attempts on this machine fail when the VA driver creates the SCC encoder
-configuration. **SCC is not a usable application mode on this installed stack
-yet.** Keep it as a driver/encoder investigation, not a default or production
-profile.
+configuration. The oneVPL runtime capability report also lists SCC, but its
+sample encoder fails before encoding the first frame. **SCC is not a usable
+application mode on this installed stack yet.** Keep it as a driver/encoder
+investigation, not a default or production profile.
 
 Ordinary HEVC 4:4:4 is a different result. A synthetic VUYA input encoded
 through `vah265lpenc` with `main-444` completed, FFprobe identified the output
@@ -30,7 +31,7 @@ compatibility.
 | HEVC Main10 | `EncSliceLP` | `main-10`, P010 | Advertised; no matched-quality benchmark here |
 | HEVC Main12 | `EncSlice`, not low-power | Non-LP `vah265enc` advertises `main-12`; LP path does not | Not exercised |
 | HEVC Main 4:4:4 / 4:4:4 10-bit | `EncSliceLP` | `main-444` / `main-444-10`; VUYA / Y410 accepted by LP sink caps | `main-444` VUYA encode and full decode passed; 10-bit not exercised |
-| HEVC SCC Main / Main10 / 4:4:4 / 4:4:4 10-bit | `EncSliceLP` for the listed profiles | `screen-extended-main`, `screen-extended-main-10`, `screen-extended-main-444`, `screen-extended-main-444-10` appear in `vah265lpenc` source caps | NV12, P010, VUYA, and Y410 SCC attempts all failed VA config creation (`vaCreateConfig: invalid/unsupported value`) |
+| HEVC SCC Main / Main10 / 4:4:4 / 4:4:4 10-bit | `EncSliceLP` for the listed profiles | `screen-extended-main`, `screen-extended-main-10`, `screen-extended-main-444`, `screen-extended-main-444-10` appear in `vah265lpenc` source caps | NV12, P010, VUYA, and Y410 SCC attempts failed VA config creation; VPL reports SCC but sample encode fails frame allocation/query |
 | HEVC 4:2:2 10/12-bit | `EncSlice` | Non-LP encoder advertises profiles | Not exercised |
 | VP9 hardware encode | `EncSliceLP` profiles in `vainfo` | `vavp9lpenc` exists; profiles 0–3 and NV12/VUYA/P010/Y410 sink formats | Caps checked only; no file encode/decode run in this check |
 | AV1 | `VAProfileAV1Profile0` has VLD only | Decoder capability may be present | No VA hardware encode entrypoint advertised |
@@ -70,10 +71,10 @@ diagnosis of the driver or all possible VA attributes.
 
 The installed FFmpeg VAAPI encoder help exposes `main`, `main10`, and `rext`
 profiles, but no SCC profile option. GStreamer `qsvh265enc` likewise exposes
-Main/Main10 only. Therefore neither is an immediate SCC workaround in this
-environment. A separate native VA/oneVPL probe may be justified if it can
-report and test the exact configuration attributes without changing the
-production pipeline.
+Main/Main10 only. Native VPL tools report SCC but do not produce a bitstream on
+this runtime. The installed dispatcher package is 2.18.0 while the Intel
+hardware implementation reports API 2.17. Keep native VPL separate from the
+production pipeline until a successful SCC encode and decode are demonstrated.
 
 ## Engineering decision
 
@@ -104,7 +105,7 @@ production pipeline.
 | --- | --- |
 | Driver SCC profile advertisement | Observed locally |
 | GStreamer SCC profile caps | Observed locally |
-| SCC hardware configuration and encode | Fails locally at VA config creation |
+| SCC hardware configuration and encode | Fails in GstVA at VA config creation and in oneVPL at frame allocation/query |
 | Ordinary HEVC Main 4:4:4 encode/decode | Short synthetic pass |
 | HEVC Main10, Main12, and 4:4:4 10-bit encode/decode | Not validated in this check |
 | VP9 low-power encoder caps | Observed locally; encode/decode not run |
