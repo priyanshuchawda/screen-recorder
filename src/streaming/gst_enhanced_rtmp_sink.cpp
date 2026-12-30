@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <optional>
 #include <utility>
 
 namespace sr::fedora {
@@ -120,6 +121,8 @@ bool GstEnhancedRtmpSink::configure(const EncodedTrackFormat &video,
                nullptr);
   g_object_set(sink, "location", output_url_.c_str(), "sync", FALSE, "async",
                FALSE, nullptr);
+  if (g_object_class_find_property(G_OBJECT_GET_CLASS(sink), "timeout"))
+    g_object_set(sink, "timeout", 5, nullptr);
   const auto configure_appsrc = [this](GstElement *element) {
     g_object_set(element, "is-live", TRUE, "format", GST_FORMAT_TIME, "block",
                  FALSE, "max-bytes", static_cast<guint64>(max_queued_bytes_),
@@ -142,6 +145,7 @@ bool GstEnhancedRtmpSink::configure(const EncodedTrackFormat &video,
 
   gst_bin_add_many(GST_BIN(pipeline_), video_element, audio_element, mux, sink,
                    nullptr);
+  transport_sink_ = sink;
   if (!gst_element_link(mux, sink)) {
     error_ = "could not link Enhanced FLV muxer to RTMP transport";
     cleanup_locked();
@@ -280,6 +284,48 @@ std::string GstEnhancedRtmpSink::last_error() const {
   return error_;
 }
 
+std::optional<std::string> GstEnhancedRtmpSink::poll_transport_error() {
+  std::lock_guard lock{mutex_};
+  if (!bus_ || aborted_ || !configured_)
+    return std::nullopt;
+  GstMessage *message = gst_bus_pop_filtered(bus_, GST_MESSAGE_ERROR);
+  if (!message)
+    return std::nullopt;
+  GError *error = nullptr;
+  gchar *debug = nullptr;
+  gst_message_parse_error(message, &error, &debug);
+  // GStreamer error/debug strings can contain a full RTMPS URL or only its
+  // stream-key path. Keep the diagnostics useful without copying either.
+  const auto domain = error ? g_quark_to_string(error->domain) : nullptr;
+  const auto code = error ? error->code : 0;
+  if (error)
+    g_error_free(error);
+  g_free(debug);
+  gst_message_unref(message);
+  error_ = std::string{"Enhanced RTMP transport error (message redacted; domain="} +
+            (domain ? domain : "unknown") + ", code=" + std::to_string(code) + ")";
+  return error_;
+}
+
+GstRtmpTransportStats GstEnhancedRtmpSink::transport_stats() const {
+  std::lock_guard lock{mutex_};
+  GstRtmpTransportStats result;
+  if (!transport_sink_ ||
+      !g_object_class_find_property(G_OBJECT_GET_CLASS(transport_sink_), "stats"))
+    return result;
+  GstStructure *stats = nullptr;
+  g_object_get(transport_sink_, "stats", &stats, nullptr);
+  if (!stats)
+    return result;
+  const bool total = gst_structure_get_uint64(stats, "out-bytes-total",
+                                               &result.bytes_total);
+  const bool acked = gst_structure_get_uint64(stats, "out-bytes-acked",
+                                               &result.bytes_acked);
+  result.available = total || acked;
+  gst_structure_free(stats);
+  return result;
+}
+
 void GstEnhancedRtmpSink::cleanup_locked() noexcept {
   if (pipeline_) {
     gst_element_set_state(pipeline_, GST_STATE_NULL);
@@ -288,6 +334,7 @@ void GstEnhancedRtmpSink::cleanup_locked() noexcept {
   pipeline_ = nullptr;
   video_source_ = nullptr;
   audio_source_ = nullptr;
+  transport_sink_ = nullptr;
   if (bus_)
     gst_object_unref(bus_);
   bus_ = nullptr;

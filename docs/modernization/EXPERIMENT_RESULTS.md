@@ -115,21 +115,21 @@ the source and should not be reimplemented:
   changed track format after configuration instead of blindly using cached
   metadata.
 
-The following source-level gaps are confirmed:
+Source-level follow-ups and their current disposition:
 
 - Live microphone and system-audio input queues are downstream-leaky in both
   `audio_pipeline_builder.h` and the screen-recording graph. Existing queue
   overrun telemetry detects queue saturation; it does not establish that every
   captured audio sample is preserved.
-- Segment `fsync`, rename and manifest work is called by the
-  `splitmuxsink-fragment-closed` handler on the GTK bus-watch main context.
-  Moving it to a bounded worker is a real follow-up, but must preserve ordering,
-  commit errors, stop completion, and crash recovery.
-- `GstEnhancedRtmpSink` does not continuously monitor its bus and does not read
-  the installed `rtmp2sink` `stats` property. Its `finalize()` waits for EOS or
-  ERROR only when finalization begins. The local sink supports transport byte
-  counters, a timeout property, and strict TLS validation flags; these are not
-  yet surfaced in app telemetry. No real RTMPS connection was tested.
+- Segment `fsync`, rename and manifest work now runs on a bounded serial worker,
+  with fragment ordering and session completion results. GCC and Clang tests
+  cover fragment commit and finish ordering. A crash during an individual
+  commit and multi-hour app-level recovery still need hardware validation.
+- `GstEnhancedRtmpSink` now polls its bus from the publisher worker and reads
+  `rtmp2sink` outgoing byte/acknowledgement counters for stop diagnostics. The
+  RTMP timeout is set explicitly where supported; GStreamer error text is
+  redacted to prevent credential-bearing URL leakage. This does not prove real
+  RTMPS or YouTube ingest.
 - The application still requests `faststart=true` for each segmented MP4.
   GStreamer documents a temporary faststart data file. Whether removing it
   reduces actual SSD writes for this segmented pipeline has not been measured;
@@ -154,3 +154,25 @@ References: [YouTube encoder settings](https://support.google.com/youtube/answer
 [GStreamer rtmp2sink](https://gstreamer.freedesktop.org/documentation/rtmp2/rtmp2sink.html),
 [GStreamer MP4 muxer](https://gstreamer.freedesktop.org/documentation/isomp4/mp4mux.html),
 and [GTK paintable sink](https://gstreamer.freedesktop.org/documentation/gtk4/).
+
+## 2026-12-30: asynchronous commits and Enhanced RTMP transport health
+
+Implemented in the current source:
+
+- Closed recording fragments and final session completion are serialized by
+  `RecordingCommitWorker`; durable fragment sync/rename and atomic manifest
+  updates no longer execute on GTK's bus-watch callback. Queue order keeps
+  fragment commits ahead of session completion, and controls remain disabled
+  until the finish result returns. A full commit queue leaves the partial
+  recording in place and reports that condition.
+- Enhanced RTMP now configures the `rtmp2sink` timeout when supported, polls
+  the GStreamer bus on the publisher worker at 100 ms intervals, reports
+  transport failures, and exposes `out-bytes-total` and `out-bytes-acked` in
+  stop diagnostics. URL text is redacted from parsed bus errors.
+- Added focused tests for ordered background segment commits and the installed
+  RTMP sink acknowledgement counters.
+
+Verification: GCC and Clang release builds completed, and all 108 CTest cases
+passed with each compiler (CTest `-j2`). These changes do not demonstrate a
+successful RTMPS connection or YouTube ingest, and do not change audio queue
+behavior. Live audio continuity and real network failure tests remain open.

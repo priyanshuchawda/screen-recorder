@@ -1,4 +1,5 @@
 #include "recording_segments.h"
+#include "recording_commit_worker.h"
 #include "stream_output_policy.h"
 
 #include <gst/app/gstappsink.h>
@@ -7,13 +8,20 @@
 
 #include <format>
 #include <fstream>
+#include <chrono>
+#include <thread>
+#include <atomic>
+#include <unistd.h>
 
 namespace {
 
 class RecordingSegmentsTest : public ::testing::Test {
 protected:
     std::filesystem::path root = std::filesystem::temp_directory_path() /
-        "fedora-screen-recorder-segments-test";
+        ("fedora-screen-recorder-segments-test-" + std::to_string(getpid()) + "-" +
+         std::to_string(test_sequence.fetch_add(1, std::memory_order_relaxed)));
+
+    static inline std::atomic_uint64_t test_sequence{};
 
     static void SetUpTestSuite() { gst_init(nullptr, nullptr); }
     void SetUp() override { std::filesystem::remove_all(root); std::filesystem::create_directories(root); }
@@ -47,6 +55,63 @@ protected:
         }
     }
 };
+
+std::vector<sr::fedora::RecordingCommitResult> wait_for_commit_results(
+    sr::fedora::RecordingCommitWorker& worker, std::size_t wanted) {
+    std::vector<sr::fedora::RecordingCommitResult> collected;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{3};
+    while (collected.size() < wanted && std::chrono::steady_clock::now() < deadline) {
+        auto results = worker.take_results();
+        for (auto& result : results) collected.push_back(std::move(result));
+        if (collected.size() < wanted) std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    }
+    return collected;
+}
+
+TEST_F(RecordingSegmentsTest, CommitWorkerFinalizesClosedFragmentAndManifestOffCaller) {
+    const auto location = pattern();
+    const auto first = concrete_segment(location, "00000");
+    std::ofstream(first) << "closed complete fragment";
+
+    sr::fedora::RecordingCommitWorker worker;
+    ASSERT_TRUE(worker.enqueue_fragment(42, location, first));
+    const auto results = wait_for_commit_results(worker, 1);
+    ASSERT_EQ(results.size(), 1U);
+    EXPECT_EQ(results.front().kind, sr::fedora::RecordingCommitResult::Kind::Fragment);
+    EXPECT_EQ(results.front().session_id, 42U);
+    ASSERT_TRUE(results.front().success) << results.front().error;
+    EXPECT_FALSE(std::filesystem::exists(first));
+    EXPECT_TRUE(std::filesystem::exists(root / "capture-00000.mp4"));
+    std::ifstream manifest(sr::fedora::recording_manifest_path(location));
+    const std::string contents{std::istreambuf_iterator<char>{manifest},
+                               std::istreambuf_iterator<char>{}};
+    EXPECT_NE(contents.find("state=recording"), std::string::npos);
+}
+
+TEST_F(RecordingSegmentsTest, CommitWorkerOrdersFragmentBeforeSessionFinalization) {
+    const auto location = pattern();
+    const auto first = concrete_segment(location, "00000");
+    const auto second = concrete_segment(location, "00001");
+    std::ofstream(first) << "closed fragment";
+    std::ofstream(second) << "last partial fragment";
+    std::ofstream(sr::fedora::recording_diagnostics_path(location)) << "diagnostics";
+
+    sr::fedora::RecordingCommitWorker worker;
+    ASSERT_TRUE(worker.enqueue_fragment(7, location, first));
+    ASSERT_TRUE(worker.enqueue_session_finish(7, location, true));
+    const auto results = wait_for_commit_results(worker, 2);
+    ASSERT_EQ(results.size(), 2U);
+    EXPECT_TRUE(results[0].success) << results[0].error;
+    ASSERT_TRUE(results[1].success) << results[1].error;
+    EXPECT_TRUE(std::filesystem::exists(root / "capture-00000.mp4"));
+    EXPECT_TRUE(std::filesystem::exists(root / "capture-00001.mp4"));
+    EXPECT_TRUE(std::filesystem::exists(sr::fedora::recording_diagnostics_path(
+        sr::fedora::finalized_location_pattern(location))));
+    std::ifstream manifest(sr::fedora::recording_manifest_path(location));
+    const std::string contents{std::istreambuf_iterator<char>{manifest},
+                               std::istreambuf_iterator<char>{}};
+    EXPECT_NE(contents.find("state=completed"), std::string::npos);
+}
 
 TEST_F(RecordingSegmentsTest, BuildsNamesAndDiagnosticsWithoutLeakingIndexPattern) {
     const auto location = pattern();

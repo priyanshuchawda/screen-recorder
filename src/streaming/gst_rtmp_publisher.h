@@ -38,6 +38,9 @@ struct GstRtmpPublisherSnapshot {
     std::uint64_t sink_pending_packets_high_watermark{};
     std::uint64_t sink_reconnect_attempts{};
     std::uint64_t sink_reconnect_successes{};
+    bool transport_stats_available{};
+    std::uint64_t transport_bytes_total{};
+    std::uint64_t transport_bytes_acked{};
 };
 
 class GstEnhancedRtmpSink;

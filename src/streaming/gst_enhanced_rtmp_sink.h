@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <optional>
 #include <string>
 
 #include <gst/app/gstappsrc.h>
@@ -11,6 +12,12 @@
 #include "streaming/encoded_packet.h"
 
 namespace sr::fedora {
+
+struct GstRtmpTransportStats {
+  bool available{};
+  std::uint64_t bytes_total{};
+  std::uint64_t bytes_acked{};
+};
 
 // H.265/AAC Enhanced RTMP output using GStreamer's eflvmux and rtmp2sink.
 // submit() only pushes into bounded appsrc queues; network I/O stays on the
@@ -33,6 +40,8 @@ public:
   void abort() noexcept override;
 
   std::string last_error() const;
+  std::optional<std::string> poll_transport_error();
+  GstRtmpTransportStats transport_stats() const;
   static bool supports(const EncodedTrackFormat &video,
                        const EncodedTrackFormat &audio) noexcept;
 
@@ -48,6 +57,7 @@ private:
   GstAppSrc *video_source_{}; // owned by pipeline_
   GstAppSrc *audio_source_{}; // owned by pipeline_
   GstBus *bus_{};
+  GstElement *transport_sink_{}; // owned by pipeline_
   std::string error_;
   bool configured_{};
   bool finalizing_{};

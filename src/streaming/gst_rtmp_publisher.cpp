@@ -1,5 +1,6 @@
 #include "streaming/gst_rtmp_publisher.h"
 
+#include <chrono>
 #include <utility>
 #include <stdexcept>
 
@@ -223,6 +224,12 @@ GstRtmpPublisherSnapshot GstRtmpPublisher::snapshot() const {
         result.sink_reconnect_attempts = sink.reconnect_attempts;
         result.sink_reconnect_successes = sink.reconnect_successes;
     }
+    if (enhanced_rtmp_sink_) {
+        const auto sink = enhanced_rtmp_sink_->transport_stats();
+        result.transport_stats_available = sink.available;
+        result.transport_bytes_total = sink.bytes_total;
+        result.transport_bytes_acked = sink.bytes_acked;
+    }
     return result;
 }
 
@@ -238,6 +245,8 @@ void GstRtmpPublisher::set_failure(std::string message) {
 }
 
 void GstRtmpPublisher::worker_main(std::stop_token stop_token) {
+    auto next_transport_poll = std::chrono::steady_clock::now() +
+                               std::chrono::milliseconds{100};
     for (;;) {
         std::optional<EncodedTrackFormat> video;
         std::optional<EncodedTrackFormat> audio;
@@ -245,13 +254,19 @@ void GstRtmpPublisher::worker_main(std::stop_token stop_token) {
         bool should_configure = false;
         bool should_finalize = false;
         bool should_abort = false;
+        bool should_poll_transport = false;
         {
             std::unique_lock lock{mutex_};
-            changed_.wait(lock, stop_token, [this] {
+            changed_.wait_for(lock, stop_token, std::chrono::milliseconds{100}, [this] {
                 return aborted_ || failed_ || finishing_ ||
                        (!configured_ && video_format_ && audio_format_) ||
                        (configured_ && (!pending_.empty() || finishing_));
             });
+            const auto now = std::chrono::steady_clock::now();
+            should_poll_transport = configured_ && enhanced_rtmp_sink_ &&
+                                    now >= next_transport_poll;
+            if (should_poll_transport)
+                next_transport_poll = now + std::chrono::milliseconds{100};
             if (stop_token.stop_requested() || aborted_) {
                 should_abort = true;
             } else if (failed_) {
@@ -278,6 +293,14 @@ void GstRtmpPublisher::worker_main(std::stop_token stop_token) {
             std::lock_guard lock{mutex_};
             finished_ = true;
             return;
+        }
+        if (should_poll_transport) {
+            if (const auto transport_error = enhanced_rtmp_sink_->poll_transport_error()) {
+                set_failure(*transport_error);
+                sink_->abort();
+                return;
+            }
+            continue;
         }
         if (should_configure) {
             const bool configured = sink_->configure(*video, *audio);

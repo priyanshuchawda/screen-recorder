@@ -30,6 +30,7 @@
 #include "disk_space_policy.h"
 #include "stream_output_policy.h"
 #include "recording_segments.h"
+#include "recording_commit_worker.h"
 #ifdef SR_HAVE_FFMPEG_STREAMING
 #include "streaming/gst_rtmp_publisher.h"
 #include "streaming/gst_enhanced_rtmp_sink.h"
@@ -488,6 +489,11 @@ public:
     }
 
     ~RecorderWindow() {
+        if (recording_commit_poll_timer_) {
+            g_source_remove(recording_commit_poll_timer_);
+            recording_commit_poll_timer_ = 0;
+        }
+        recording_commit_worker_.stop();
         stop_device_monitor();
         stop_camera_preview();
         cleanup_pipeline();
@@ -622,6 +628,7 @@ private:
     guint disk_check_{};
     guint power_check_{};
     guint finalization_timeout_{};
+    guint recording_commit_poll_timer_{};
 #ifdef SR_HAVE_FFMPEG_STREAMING
     guint stream_reaper_timer_{};
 #endif
@@ -633,6 +640,10 @@ private:
     std::vector<std::unique_ptr<sr::fedora::GstRtmpPublisher>> retiring_publishers_;
 #endif
     sr::fedora::RecordingClock recording_clock_;
+    sr::fedora::RecordingCommitWorker recording_commit_worker_;
+    std::uint64_t recording_commit_session_id_{};
+    bool storage_finalize_pending_{};
+    std::string pending_recording_failure_message_;
     bool recording_{};
     bool stopping_{};
     bool muted_{};
@@ -1110,28 +1121,29 @@ private:
     }
 
     void set_controls(bool is_recording) {
-        gtk_widget_set_sensitive(GTK_WIDGET(record_button_), !is_recording);
+        const bool available = !is_recording && !storage_finalize_pending_;
+        gtk_widget_set_sensitive(GTK_WIDGET(record_button_), available);
         gtk_widget_set_sensitive(GTK_WIDGET(pause_button_), is_recording);
         gtk_widget_set_sensitive(GTK_WIDGET(stop_button_), is_recording);
-        gtk_widget_set_sensitive(GTK_WIDGET(preferences_button_), !is_recording);
+        gtk_widget_set_sensitive(GTK_WIDGET(preferences_button_), available);
         gtk_widget_set_sensitive(GTK_WIDGET(mute_button_), is_recording &&
             (gtk_switch_get_active(audio_switch_) || gtk_switch_get_active(microphone_switch_)));
-        gtk_widget_set_sensitive(GTK_WIDGET(audio_switch_), !is_recording);
-        gtk_widget_set_sensitive(GTK_WIDGET(microphone_switch_), !is_recording);
-        gtk_widget_set_sensitive(GTK_WIDGET(recording_mode_dropdown_), !is_recording);
-        gtk_widget_set_sensitive(GTK_WIDGET(high_quality_switch_), !is_recording);
-        gtk_widget_set_sensitive(GTK_WIDGET(battery_saver_switch_), !is_recording);
-        gtk_widget_set_sensitive(GTK_WIDGET(hevc_local_switch_), !is_recording && has_element("vah265lpenc"));
-        gtk_widget_set_sensitive(GTK_WIDGET(camera_switch_), !is_recording);
-        gtk_widget_set_sensitive(GTK_WIDGET(camera_device_dropdown_), !is_recording && !camera_devices_.empty());
-        gtk_widget_set_sensitive(GTK_WIDGET(camera_preview_switch_), !is_recording && !camera_devices_.empty());
-        gtk_widget_set_sensitive(GTK_WIDGET(camera_horizontal_flip_switch_), !is_recording && !camera_devices_.empty());
-        gtk_widget_set_sensitive(GTK_WIDGET(preview_camera_button_), !is_recording && !camera_devices_.empty());
-        gtk_widget_set_sensitive(GTK_WIDGET(choose_folder_button_), !is_recording);
+        gtk_widget_set_sensitive(GTK_WIDGET(audio_switch_), available);
+        gtk_widget_set_sensitive(GTK_WIDGET(microphone_switch_), available);
+        gtk_widget_set_sensitive(GTK_WIDGET(recording_mode_dropdown_), available);
+        gtk_widget_set_sensitive(GTK_WIDGET(high_quality_switch_), available);
+        gtk_widget_set_sensitive(GTK_WIDGET(battery_saver_switch_), available);
+        gtk_widget_set_sensitive(GTK_WIDGET(hevc_local_switch_), available && has_element("vah265lpenc"));
+        gtk_widget_set_sensitive(GTK_WIDGET(camera_switch_), available);
+        gtk_widget_set_sensitive(GTK_WIDGET(camera_device_dropdown_), available && !camera_devices_.empty());
+        gtk_widget_set_sensitive(GTK_WIDGET(camera_preview_switch_), available && !camera_devices_.empty());
+        gtk_widget_set_sensitive(GTK_WIDGET(camera_horizontal_flip_switch_), available && !camera_devices_.empty());
+        gtk_widget_set_sensitive(GTK_WIDGET(preview_camera_button_), available && !camera_devices_.empty());
+        gtk_widget_set_sensitive(GTK_WIDGET(choose_folder_button_), available);
         gtk_widget_set_sensitive(GTK_WIDGET(recovery_button_),
-            !is_recording && !recovery_prompt_open_ && !orphaned_recordings_.empty());
-        gtk_widget_set_sensitive(GTK_WIDGET(fps_dropdown_), !is_recording);
-        if (!is_recording) open_configured_camera_preview();
+            available && !recovery_prompt_open_ && !orphaned_recordings_.empty());
+        gtk_widget_set_sensitive(GTK_WIDGET(fps_dropdown_), available);
+        if (available) open_configured_camera_preview();
     }
 
     std::string output_directory() const {
@@ -1622,6 +1634,7 @@ private:
     }
 
     bool start_audio_only_recording() {
+        ++recording_commit_session_id_;
         partial_path_ = output_path(output_directory(), true);
         if (partial_path_.empty()) {
             set_controls(false);
@@ -1681,7 +1694,7 @@ private:
         active_pipewire_dmabuf_probe_ = false;
         active_va_camera_compositor_ = false;
         active_encoder_.reset();
-        update_session_manifest("recording");
+        enqueue_session_manifest_start();
         write_diagnostics("START", profile(), EncoderChoice{}, active_system_audio_,
                           active_microphone_, false);
         set_status(std::format("Voice archive · Opus 64 kbps · {}",
@@ -1723,7 +1736,10 @@ private:
             set_status("Could not open the portal's PipeWire connection.");
             return false;
         }
-        if (!reuse_output_path) partial_path_ = output_path(output_directory());
+        if (!reuse_output_path) {
+            ++recording_commit_session_id_;
+            partial_path_ = output_path(output_directory());
+        }
         if (partial_path_.empty()) {
             set_status("Could not create the Videos/Screen Recordings folder.");
             return false;
@@ -2082,7 +2098,7 @@ private:
         active_system_audio_ = with_system_audio;
         active_microphone_ = with_microphone;
         active_camera_ = with_camera;
-        update_session_manifest("recording");
+        enqueue_session_manifest_start();
         write_diagnostics("START", active_profile, encoder, with_system_audio,
                           with_microphone, with_camera);
         const std::string camera_composition_status = active_va_camera_compositor_
@@ -2218,6 +2234,9 @@ private:
                  << stream.sink_pending_packets_high_watermark << '\n'
                  << "rtmps_reconnect_attempts=" << stream.sink_reconnect_attempts << '\n'
                  << "rtmps_reconnect_successes=" << stream.sink_reconnect_successes << '\n'
+                 << "rtmps_transport_stats_available=" << stream.transport_stats_available << '\n'
+                 << "rtmps_transport_bytes_total=" << stream.transport_bytes_total << '\n'
+                 << "rtmps_transport_bytes_acked=" << stream.transport_bytes_acked << '\n'
                  << "rtmps_keyframe_requests="
                  << keyframe_request_count_.load(std::memory_order_relaxed) << '\n'
                  << "rtmps_pending_packets=" << stream.pending_packets << '\n'
@@ -2271,20 +2290,61 @@ private:
              << "detail=" << detail << '\n';
     }
 
-    void update_session_manifest(std::string_view state) const {
-        std::error_code error;
-        const auto finalized_pattern = sr::fedora::finalized_location_pattern(partial_path_);
-        const auto segments = sr::fedora::find_recording_segments(finalized_pattern, error);
-        if (error) {
-            g_warning("Could not enumerate finalized recording segments for session manifest: %s",
-                      error.message().c_str());
+    void ensure_recording_commit_poll() {
+        if (!recording_commit_poll_timer_)
+            recording_commit_poll_timer_ = g_timeout_add(50, poll_recording_commit_results, this);
+    }
+
+    void enqueue_session_manifest_start() {
+        if (!recording_commit_worker_.enqueue_session_begin(
+                recording_commit_session_id_, partial_path_)) {
+            g_warning("Recording commit queue is full; initial session manifest was not queued");
             return;
         }
-        std::string detail;
-        if (!sr::fedora::write_recording_session_manifest(
-                partial_path_, state, segments, &detail)) {
-            g_warning("Could not atomically update recording session manifest: %s", detail.c_str());
+        ensure_recording_commit_poll();
+    }
+
+    static gboolean poll_recording_commit_results(gpointer data) {
+        auto* self = static_cast<RecorderWindow*>(data);
+        for (const auto& result : self->recording_commit_worker_.take_results()) {
+            if (result.kind != sr::fedora::RecordingCommitResult::Kind::Session) {
+                if (!result.success)
+                    g_warning("Recording commit worker could not update session data: %s",
+                              result.error.c_str());
+                continue;
+            }
+            if (result.session_id != self->recording_commit_session_id_) continue;
+            self->storage_finalize_pending_ = false;
+            self->set_controls(false);
+            const auto name = result.has_finalized_segments
+                ? sr::fedora::recording_display_name(result.location_pattern)
+                : sr::fedora::recording_partial_display_name(result.location_pattern);
+            if (result.completed_requested && result.success) {
+                self->set_status(result.has_finalized_segments
+                    ? std::format("Saved recording segments: {}", name)
+                    : "The recording stopped before any segment was written.");
+            } else if (result.success) {
+                const auto detail = self->pending_recording_failure_message_.empty()
+                    ? std::string{"Recording stopped."}
+                    : self->pending_recording_failure_message_;
+                self->set_status(result.has_finalized_segments
+                    ? std::format("{} Finalized segments preserved as {}.", detail, name)
+                    : detail);
+            } else {
+                const auto detail = result.error.empty()
+                    ? std::string{"Recording finalization did not complete."}
+                    : result.error;
+                self->set_status(result.has_finalized_segments
+                    ? std::format("{} Finalized segments remain available as {}.", detail, name)
+                    : detail);
+            }
+            self->pending_recording_failure_message_.clear();
         }
+        if (!self->recording_commit_worker_.has_pending_work()) {
+            self->recording_commit_poll_timer_ = 0;
+            return G_SOURCE_REMOVE;
+        }
+        return G_SOURCE_CONTINUE;
     }
 
     void handle_closed_segment_message(const GstStructure* structure) {
@@ -2296,13 +2356,12 @@ private:
             g_warning("Ignoring splitmuxsink closed-fragment message outside this recording session");
             return;
         }
-        std::string detail;
-        if (!sr::fedora::finalize_recording_segment(partial_segment, &detail)) {
-            g_warning("Closed recording fragment remains partial: %s", detail.c_str());
-            update_session_manifest("partial");
+        if (!recording_commit_worker_.enqueue_fragment(
+                recording_commit_session_id_, partial_path_, partial_segment)) {
+            g_warning("Recording commit queue is full; leaving closed fragment for session recovery");
             return;
         }
-        update_session_manifest("recording");
+        ensure_recording_commit_poll();
     }
 
     static gboolean check_disk_space(gpointer data) {
@@ -2677,6 +2736,7 @@ private:
 
     void finish_recording(bool completed, std::string_view failure_message = {}) {
         const auto partial = partial_path_;
+        const auto session_id = recording_commit_session_id_;
         write_stop_diagnostics(completed);
         // Set the GStreamer pipeline to NULL before touching the publisher so
         // all appsink callbacks have returned and cannot race its ownership.
@@ -2697,40 +2757,18 @@ private:
         close_session();
         recording_ = false;
         stopping_ = false;
-        set_controls(false);
         gtk_label_set_text(time_label_, "00:00:00");
-        const auto final_pattern = sr::fedora::finalized_location_pattern(partial);
-        std::error_code segment_error;
-        auto finalized_segments = sr::fedora::find_recording_segments(final_pattern, segment_error);
-        std::string finalization_error;
-        bool partials_finalized = true;
-        if (completed && sr::fedora::recording_segments_exist(partial)) {
-            partials_finalized = sr::fedora::finalize_recording_segments(partial, &finalization_error);
-            finalized_segments = sr::fedora::find_recording_segments(final_pattern, segment_error);
-        }
-        if (completed && !segment_error && !finalized_segments.empty() && partials_finalized) {
-            update_session_manifest("completed");
-            std::error_code diagnostics_error;
-            std::filesystem::rename(
-                sr::fedora::recording_diagnostics_path(partial),
-                sr::fedora::recording_diagnostics_path(final_pattern),
-                diagnostics_error);
-            set_status(std::format("Saved recording segments: {}",
-                sr::fedora::recording_display_name(partial)));
-        } else if (sr::fedora::recording_segments_exist(partial)) {
-            update_session_manifest("partial");
-            const auto kept_name = sr::fedora::recording_partial_display_name(partial);
-            const auto detail = finalization_error.empty() ? std::string{failure_message} : finalization_error;
-            set_status(detail.empty() ? std::format("Recording segments kept as {}", kept_name)
-                : std::format("{} Recording segments preserved as {}", detail, kept_name));
-        } else if (!finalized_segments.empty()) {
-            update_session_manifest(completed ? "completed" : "partial");
-            set_status(std::format("Saved finalized segments: {}",
-                sr::fedora::recording_display_name(partial)));
-        } else if (completed) {
-            set_status("The recording stopped before any segment was written.");
-        } else if (!failure_message.empty()) {
-            set_status(std::string{failure_message});
+        pending_recording_failure_message_ = std::string{failure_message};
+        storage_finalize_pending_ = true;
+        set_controls(false);
+        if (!recording_commit_worker_.enqueue_session_finish(
+                session_id, partial, completed)) {
+            storage_finalize_pending_ = false;
+            set_controls(false);
+            set_status("Storage finalization queue is full; partial recording files were preserved.");
+        } else {
+            set_status("Committing finalized recording segments…");
+            ensure_recording_commit_poll();
         }
         audio_only_recording_ = false;
     }

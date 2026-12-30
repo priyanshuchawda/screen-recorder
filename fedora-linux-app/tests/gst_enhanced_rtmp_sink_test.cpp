@@ -63,4 +63,17 @@ TEST(GstEnhancedRtmpSink, RejectsNonRtmpTransportBeforeOpening) {
   EXPECT_FALSE(sink.last_error().empty());
 }
 
+TEST(GstEnhancedRtmpSink, ExposesRtmp2SinkAcknowledgementCounters) {
+  gst_init(nullptr, nullptr);
+  sr::fedora::GstEnhancedRtmpSink sink("rtmp://127.0.0.1:1/live/test");
+  ASSERT_TRUE(sink.configure(
+      video_format(sr::EncodedCodec::H265, sr::EncodedFraming::H265Hvc1),
+      audio_format())) << sink.last_error();
+  const auto stats = sink.transport_stats();
+  EXPECT_TRUE(stats.available);
+  EXPECT_EQ(stats.bytes_acked, 0U);
+  EXPECT_FALSE(sink.poll_transport_error().has_value());
+  sink.abort();
+}
+
 } // namespace
