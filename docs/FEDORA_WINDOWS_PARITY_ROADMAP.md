@@ -329,6 +329,19 @@ accounting remains an open measurement issue; use encoded-frame counts and
 decode checks for these short runs, and do not treat `qos_drops` as a verified
 recording-loss counter yet.
 
+**Independent voice archive (2026-12-30):** added a saved audio-only mode
+that bypasses GNOME ScreenCast portal creation, camera startup, video capture,
+and video encoding. It captures the selected microphone and/or PipeWire
+desktop monitor through the existing PulseAudio compatibility source, mixes
+at 48 kHz float, applies the existing light microphone expander and a
+soft-knee compressor, converts to the Opus encoder's S16LE input, and writes
+64 kbps voice Opus in Matroska (mono for microphone-only, stereo when desktop
+audio is included). Input and encoded-packet queues are bounded;
+pause, mute, stop, disk checks, diagnostics, and recovery review share the
+existing app lifecycle. Synthetic Opus/Matroska output decoded successfully.
+Live microphone quality, multi-hour continuity, raw-track retention, and
+noise-suppression comparisons remain unvalidated.
+
 **DMA-BUF import fix and validation (2026-12-30):** the caps request now
 includes the DRM FourCC/modifier required by PipeWire's GStreamer format
 filter. Because `videorate` cannot consume the imported `DMA_DRM` source on

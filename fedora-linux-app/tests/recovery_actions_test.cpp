@@ -68,4 +68,10 @@ TEST_F(RecoveryActionsTest, ReportsMissingPartial) {
               sr::fedora::OrphanInspection::Missing);
 }
 
+TEST_F(RecoveryActionsTest, IdentifiesUnfinishedMatroskaVoiceArchive) {
+    const auto partial = root / "Voice Recording.partial.mka";
+    std::ofstream(partial) << "partial";
+    EXPECT_EQ(sr::fedora::inspect_orphan_partial(partial), sr::fedora::OrphanInspection::UnfinishedFile);
+}
+
 }  // namespace
