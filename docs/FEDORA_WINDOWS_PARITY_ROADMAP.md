@@ -74,6 +74,17 @@ must not compromise local recording when the network stalls or disconnects.
   before the first encoded frame retry ordinary PipeWire negotiation. This
   verifies DMA-BUF delivery to VA processing, but not the absence of internal
   copies or active explicit synchronization.
+- **HEVC screen-content / 4:4:4 capability check (2026-12-30):** local `vainfo`
+  advertises HEVC SCC low-power profiles, and GStreamer 1.28.10
+  `vah265lpenc` advertises matching `screen-extended-*` output profiles. All
+  tested SCC input/profile combinations failed when the VA driver created the
+  encoder configuration, so SCC is not usable through this installed path yet.
+  Ordinary HEVC Main 4:4:4 did encode a synthetic VUYA sample and fully decode
+  (`yuv444p`). The VP9 VA low-power element and 0–3 profiles are present in
+  GStreamer caps, but were not encode/decode tested here. See
+  [HEVC screen-content research](HEVC_SCREEN_CONTENT_RESEARCH.md) for exact
+  versions, commands, and limits. Keep SCC, 4:4:4, and VP9 experimental until
+  quality, compatibility, and sustained resource comparisons pass.
 - **Sustained DMA-BUF capture (2026-12-30):** a five-minute moving
   1920×1080/60 capture finalized as H.264 with 17,745 frames, 60 FPS, and a
   complete FFmpeg decode. Across 300 one-second process samples, CPU averaged

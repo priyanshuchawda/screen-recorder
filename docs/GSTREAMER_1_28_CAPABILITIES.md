@@ -72,6 +72,21 @@ VMAF belongs in offline encoded-quality benchmarks, not the live production pipe
 | Optional `rstracers` plugin | Not installed; current core tracing remains available |
 | VMAF in production | Not applicable; use offline quality comparison |
 
+## HEVC screen-content and high-chroma formats
+
+The separate [HEVC screen-content research note](HEVC_SCREEN_CONTENT_RESEARCH.md)
+records a dated local capability check. The Intel VA driver advertises HEVC SCC
+profiles and `vah265lpenc` exposes matching `screen-extended-*` caps, but all
+tested SCC profile/input combinations failed at VA encoder config creation.
+These caps therefore do not establish a working SCC encode path on this
+machine. Ordinary HEVC Main 4:4:4 did pass a short synthetic VUYA encode and
+full decode (`yuv444p`); quality, sustained performance, and playback
+compatibility remain unmeasured. Keep SCC and 4:4:4 experimental.
+
+The installed `vavp9lpenc` also exposes hardware VP9 encode caps for profiles
+0–3, with NV12, VUYA, P010, and Y410 inputs. That is a capability observation,
+not an encode/decode result or a reason to change the HEVC product direction.
+
 ## Upstream references
 
 - [Appsink element reference](https://gstreamer.freedesktop.org/documentation/app/appsink.html)
