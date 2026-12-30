@@ -51,7 +51,13 @@ TEST_F(RecordingSegmentsTest, BuildsNamesAndDiagnosticsWithoutLeakingIndexPatter
     EXPECT_EQ(sr::fedora::recording_display_name(location), "capture.mp4");
     EXPECT_EQ(sr::fedora::recording_partial_display_name(location), "capture.partial.mp4");
     EXPECT_EQ(sr::fedora::recording_diagnostics_path(location), root / "capture.partial.mp4.diagnostics.txt");
+    EXPECT_EQ(sr::fedora::recording_manifest_path(location), root / "capture.session.manifest");
+    EXPECT_EQ(sr::fedora::finalized_location_pattern(location), root / "capture-%05d.mp4");
     EXPECT_EQ(sr::fedora::finalized_segment_path(concrete_segment(location, "00000")), root / "capture-00000.mp4");
+    EXPECT_TRUE(sr::fedora::is_recording_segment_path(location,
+        root / "capture-12345.partial.mp4"));
+    EXPECT_FALSE(sr::fedora::is_recording_segment_path(location,
+        root / "elsewhere" / "capture-12345.partial.mp4"));
 }
 
 TEST_F(RecordingSegmentsTest, FindsAndFinalizesOnlyMatchingPartialSegments) {
@@ -89,6 +95,52 @@ TEST_F(RecordingSegmentsTest, RefusesToOverwriteFinalSegmentAndKeepsPartialInput
     EXPECT_TRUE(std::filesystem::exists(second));
 }
 
+TEST_F(RecordingSegmentsTest, CommitsClosedFragmentIndividuallyAndAtomicallyUpdatesManifest) {
+    const auto location = pattern();
+    const auto first = concrete_segment(location, "00000");
+    const auto second = concrete_segment(location, "00001");
+    std::ofstream(first) << "first complete fragment";
+    std::ofstream(second) << "active fragment";
+    std::string detail;
+    ASSERT_TRUE(sr::fedora::finalize_recording_segment(first, &detail)) << detail;
+    EXPECT_FALSE(std::filesystem::exists(first));
+    EXPECT_TRUE(std::filesystem::exists(root / "capture-00000.mp4"));
+    EXPECT_TRUE(std::filesystem::exists(second));
+
+    const auto final_pattern = sr::fedora::finalized_location_pattern(location);
+    std::error_code error;
+    const auto committed = sr::fedora::find_recording_segments(final_pattern, error);
+    ASSERT_FALSE(error);
+    ASSERT_EQ(committed.size(), 1U);
+    ASSERT_TRUE(sr::fedora::write_recording_session_manifest(location, "recording", committed, &detail))
+        << detail;
+    std::ifstream manifest(sr::fedora::recording_manifest_path(location));
+    const std::string contents{std::istreambuf_iterator<char>{manifest},
+                               std::istreambuf_iterator<char>{}};
+    EXPECT_NE(contents.find("state=recording"), std::string::npos);
+    EXPECT_NE(contents.find("segment=capture-00000.mp4"), std::string::npos);
+    EXPECT_FALSE(std::filesystem::exists(sr::fedora::recording_manifest_path(location).string() + ".tmp"));
+}
+
+TEST_F(RecordingSegmentsTest, SegmentDiscoveryRejectsSymlinkAndEmptyFiles) {
+    const auto location = pattern();
+    const auto link = concrete_segment(location, "00000");
+    const auto empty_path = concrete_segment(location, "00001");
+    const auto target = root / "outside.mp4";
+    std::ofstream(target) << "target";
+    std::filesystem::create_symlink(target, link);
+    { std::ofstream empty_file{empty_path}; }
+    std::string detail;
+    EXPECT_FALSE(sr::fedora::finalize_recording_segment(link, &detail));
+    EXPECT_FALSE(sr::fedora::finalize_recording_segment(empty_path, &detail));
+    std::error_code error;
+    const auto found = sr::fedora::find_recording_segments(location, error);
+    ASSERT_EQ(found.size(), 1U);
+    EXPECT_EQ(found.front(), empty_path);
+    EXPECT_FALSE(error);
+    EXPECT_TRUE(std::filesystem::exists(target));
+}
+
 TEST_F(RecordingSegmentsTest, SplitMuxSinkCreatesIndependentlyFinalizedMp4Segments) {
     const auto has_factory = [](const char* name) {
         GstElementFactory* factory = gst_element_factory_find(name);
@@ -114,19 +166,39 @@ TEST_F(RecordingSegmentsTest, SplitMuxSinkCreatesIndependentlyFinalizedMp4Segmen
     attach_cloud_sinks(pipeline);
     ASSERT_NE(gst_element_set_state(pipeline, GST_STATE_PLAYING), GST_STATE_CHANGE_FAILURE);
     GstBus* bus = gst_element_get_bus(pipeline);
-    GstMessage* message = gst_bus_timed_pop_filtered(
-        bus, 5 * GST_SECOND, static_cast<GstMessageType>(GST_MESSAGE_EOS | GST_MESSAGE_ERROR));
-    ASSERT_NE(message, nullptr) << "splitmuxsink did not finish the synthetic recording";
-    EXPECT_EQ(GST_MESSAGE_TYPE(message), GST_MESSAGE_EOS);
-    if (GST_MESSAGE_TYPE(message) == GST_MESSAGE_ERROR) {
-        GError* pipeline_error = nullptr;
-        gchar* debug = nullptr;
-        gst_message_parse_error(message, &pipeline_error, &debug);
-        ADD_FAILURE() << (pipeline_error ? pipeline_error->message : "GStreamer error");
-        g_clear_error(&pipeline_error);
-        g_free(debug);
+    std::size_t closed_fragments = 0;
+    bool saw_eos = false;
+    while (!saw_eos) {
+        GstMessage* message = gst_bus_timed_pop_filtered(
+            bus, 5 * GST_SECOND,
+            static_cast<GstMessageType>(GST_MESSAGE_ELEMENT | GST_MESSAGE_EOS | GST_MESSAGE_ERROR));
+        ASSERT_NE(message, nullptr) << "splitmuxsink did not finish the synthetic recording";
+        if (GST_MESSAGE_TYPE(message) == GST_MESSAGE_ELEMENT) {
+            const auto* structure = gst_message_get_structure(message);
+            if (structure && gst_structure_has_name(structure, "splitmuxsink-fragment-closed")) {
+                const gchar* closed_location = gst_structure_get_string(structure, "location");
+                EXPECT_NE(closed_location, nullptr);
+                if (closed_location)
+                    EXPECT_TRUE(sr::fedora::is_recording_segment_path(
+                        location, std::filesystem::path{closed_location}));
+                ++closed_fragments;
+            }
+        } else if (GST_MESSAGE_TYPE(message) == GST_MESSAGE_ERROR) {
+            GError* pipeline_error = nullptr;
+            gchar* debug = nullptr;
+            gst_message_parse_error(message, &pipeline_error, &debug);
+            ADD_FAILURE() << (pipeline_error ? pipeline_error->message : "GStreamer error");
+            g_clear_error(&pipeline_error);
+            g_free(debug);
+            gst_message_unref(message);
+            break;
+        } else if (GST_MESSAGE_TYPE(message) == GST_MESSAGE_EOS) {
+            saw_eos = true;
+        }
+        gst_message_unref(message);
     }
-    gst_message_unref(message);
+    EXPECT_TRUE(saw_eos);
+    EXPECT_GE(closed_fragments, 2U);
     gst_element_set_state(pipeline, GST_STATE_NULL);
     gst_object_unref(bus);
     gst_object_unref(pipeline);

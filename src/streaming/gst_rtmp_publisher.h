@@ -29,6 +29,15 @@ struct GstRtmpPublisherSnapshot {
     bool finishing{};
     bool finished{};
     bool failed{};
+    std::uint64_t video_discontinuities{};
+    std::uint64_t audio_discontinuities{};
+    std::uint64_t video_missing_duration_100ns{};
+    std::uint64_t audio_missing_duration_100ns{};
+    std::uint64_t sink_pending_bytes{};
+    std::uint64_t sink_pending_bytes_high_watermark{};
+    std::uint64_t sink_pending_packets_high_watermark{};
+    std::uint64_t sink_reconnect_attempts{};
+    std::uint64_t sink_reconnect_successes{};
 };
 
 // Converts compressed appsink samples and hands them to the portable RTMPS
@@ -47,7 +56,8 @@ public:
     GstRtmpPublisher(const GstRtmpPublisher&) = delete;
     GstRtmpPublisher& operator=(const GstRtmpPublisher&) = delete;
 
-    bool submit_sample(GstSample* sample, EncodedTrackKind kind);
+    bool submit_sample(GstSample* sample, EncodedTrackKind kind,
+                       bool* request_keyframe = nullptr);
     void finalize_async();
     void abort() noexcept;
     bool finished() const;
@@ -65,6 +75,8 @@ private:
     std::deque<EncodedPacket> pending_;
     std::optional<EncodedTrackFormat> video_format_;
     std::optional<EncodedTrackFormat> audio_format_;
+    GstCaps* video_caps_{};
+    GstCaps* audio_caps_{};
     std::string last_error_;
     std::size_t pending_bytes_{};
     std::uint64_t next_video_sequence_{};
@@ -73,12 +85,19 @@ private:
     std::uint64_t accepted_packets_{};
     std::uint64_t submitted_packets_{};
     std::uint64_t dropped_packets_{};
+    std::uint64_t video_discontinuities_{};
+    std::uint64_t audio_discontinuities_{};
+    std::uint64_t video_missing_duration_100ns_{};
+    std::uint64_t audio_missing_duration_100ns_{};
+    std::optional<std::int64_t> next_video_dts_100ns_;
+    std::optional<std::int64_t> next_audio_dts_100ns_;
     bool configured_{};
     bool finishing_{};
     bool aborted_{};
     bool failed_{};
     bool finished_{};
     bool waiting_for_video_keyframe_{};
+    bool keyframe_request_pending_{};
     std::unique_ptr<EncodedPacketSink> sink_;
     FfmpegFlvSink* ffmpeg_sink_{};
     std::jthread worker_;

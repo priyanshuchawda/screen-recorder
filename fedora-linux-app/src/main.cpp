@@ -6,6 +6,7 @@
 #include <gst/gst.h>
 #include <gst/app/gstappsink.h>
 #include <gst/video/gstvideometa.h>
+#include <gst/video/video-event.h>
 #include <gst/video/video-info-dma.h>
 #include <libportal/portal.h>
 #include <libportal-gtk4/portal-gtk4.h>
@@ -167,15 +168,26 @@ std::string output_path(const std::string& configured_output_dir, bool audio_onl
             marker != std::string::npos) value.replace(marker, sr::fedora::kSegmentIndexPattern.size(), "00000");
         return pattern.parent_path() / value;
     };
-    for (unsigned index = 2; std::filesystem::exists(first_segment_path(candidate)); ++index) {
+    auto segment_collision = [&]() -> std::optional<bool> {
+        const auto first_partial = first_segment_path(candidate);
+        std::error_code status_error;
+        const auto partial_status = std::filesystem::symlink_status(first_partial, status_error);
+        if (status_error && status_error != std::errc::no_such_file_or_directory) return std::nullopt;
+        if (!status_error && partial_status.type() != std::filesystem::file_type::not_found) return true;
+        status_error.clear();
+        const auto final_status = std::filesystem::symlink_status(
+            sr::fedora::finalized_segment_path(first_partial), status_error);
+        if (status_error && status_error != std::errc::no_such_file_or_directory) return std::nullopt;
+        return !status_error && final_status.type() != std::filesystem::file_type::not_found;
+    };
+    for (unsigned index = 2;; ++index) {
+        const auto collision = segment_collision();
+        if (!collision) return {};
+        if (!*collision) break;
         candidate = sr::fedora::segmented_location_pattern(
             directory / std::format("{} {} ({}){}", stem, stamp, index, suffix));
     }
     return candidate.string();
-}
-
-std::string final_path_for(const std::string& partial) {
-    return sr::fedora::finalized_segment_path(partial).string();
 }
 
 bool has_element(const char* name) {
@@ -289,6 +301,8 @@ void attach_pipeline_queue_traces(GstElement* pipeline) {
     attach_pipeline_queue_trace(pipeline, "aac_packet_queue", "aac-packets");
     attach_pipeline_queue_trace(pipeline, "system_audio_input_queue", "system-audio-input");
     attach_pipeline_queue_trace(pipeline, "microphone_input_queue", "microphone-input");
+    attach_pipeline_queue_trace(pipeline, "rtmp_video_queue", "rtmps-video-boundary");
+    attach_pipeline_queue_trace(pipeline, "rtmp_audio_queue", "rtmps-audio-boundary");
 }
 
 struct PipelineTraceProbe {
@@ -536,6 +550,7 @@ private:
     std::atomic_uint64_t captured_frames_{};
     std::atomic_uint64_t encoded_frames_{};
     std::atomic_uint64_t audio_buffers_{};
+    std::atomic_uint keyframe_request_count_{};
     std::atomic_uint64_t qos_drops_{};
 
     GtkButton* record_button_{};
@@ -1537,6 +1552,7 @@ private:
         active_pipewire_dmabuf_probe_ = false;
         active_va_camera_compositor_ = false;
         active_encoder_.reset();
+        update_session_manifest("recording");
         write_diagnostics("START", profile(), EncoderChoice{}, active_system_audio_,
                           active_microphone_, false);
         set_status(std::format("Voice archive · Opus 64 kbps · {}",
@@ -1768,6 +1784,7 @@ private:
 #ifdef SR_HAVE_FFMPEG_STREAMING
         if (stream_enabled) {
             try {
+                keyframe_request_count_.store(0, std::memory_order_relaxed);
                 stream_publisher_ = std::make_unique<sr::fedora::GstRtmpPublisher>(pending_rtmp_url_);
             } catch (const std::exception& exception) {
                 g_warning("Could not initialize RTMPS publisher: %s", exception.what());
@@ -1901,6 +1918,7 @@ private:
         active_system_audio_ = with_system_audio;
         active_microphone_ = with_microphone;
         active_camera_ = with_camera;
+        update_session_manifest("recording");
         write_diagnostics("START", active_profile, encoder, with_system_audio,
                           with_microphone, with_camera);
         const std::string camera_composition_status = active_va_camera_compositor_
@@ -1969,7 +1987,8 @@ private:
                      "raw_video_queue", "encoded_video_queue", "camera_source_queue",
                      "camera_record_queue", "camera_record_input_queue", "camera_preview_queue",
                      "screen_gpu_queue", "camera_record_gpu_queue",
-                     "aac_packet_queue", "voice_packet_queue", "system_audio_input_queue", "microphone_input_queue"}) {
+                     "aac_packet_queue", "voice_packet_queue", "system_audio_input_queue", "microphone_input_queue",
+                     "rtmp_video_queue", "rtmp_audio_queue"}) {
                 GstElement* queue = gst_bin_get_by_name(GST_BIN(pipeline_), queue_name);
                 if (!queue) continue;
                 guint max_buffers = 0;
@@ -2001,12 +2020,38 @@ private:
              << "qos_drops=" << snapshot.qos_drops << '\n'
              << "queue_overrun_trace="
              << (pipeline_queue_trace_enabled() ? "enabled" : "disabled") << '\n';
+#ifdef SR_HAVE_FFMPEG_STREAMING
+        if (stream_publisher_) {
+            const auto stream = stream_publisher_->snapshot();
+            file << "rtmps_accepted_packets=" << stream.accepted_packets << '\n'
+                 << "rtmps_submitted_packets=" << stream.submitted_packets << '\n'
+                 << "rtmps_dropped_packets=" << stream.dropped_packets << '\n'
+                 << "rtmps_video_discontinuities=" << stream.video_discontinuities << '\n'
+                 << "rtmps_audio_discontinuities=" << stream.audio_discontinuities << '\n'
+                 << "rtmps_video_missing_duration_100ns="
+                 << stream.video_missing_duration_100ns << '\n'
+                 << "rtmps_audio_missing_duration_100ns="
+                 << stream.audio_missing_duration_100ns << '\n'
+                 << "rtmps_sink_pending_bytes=" << stream.sink_pending_bytes << '\n'
+                 << "rtmps_sink_pending_bytes_high_watermark="
+                 << stream.sink_pending_bytes_high_watermark << '\n'
+                 << "rtmps_sink_pending_packets_high_watermark="
+                 << stream.sink_pending_packets_high_watermark << '\n'
+                 << "rtmps_reconnect_attempts=" << stream.sink_reconnect_attempts << '\n'
+                 << "rtmps_reconnect_successes=" << stream.sink_reconnect_successes << '\n'
+                 << "rtmps_keyframe_requests="
+                 << keyframe_request_count_.load(std::memory_order_relaxed) << '\n'
+                 << "rtmps_pending_packets=" << stream.pending_packets << '\n'
+                 << "rtmps_pending_bytes=" << stream.pending_bytes << '\n';
+        }
+#endif
         if (pipeline_) {
             for (const char* queue_name : {
                      "raw_video_queue", "encoded_video_queue", "camera_source_queue",
                      "camera_record_queue", "camera_record_input_queue", "camera_preview_queue",
                      "screen_gpu_queue", "camera_record_gpu_queue",
-                     "aac_packet_queue", "voice_packet_queue", "system_audio_input_queue", "microphone_input_queue"}) {
+                     "aac_packet_queue", "voice_packet_queue", "system_audio_input_queue", "microphone_input_queue",
+                     "rtmp_video_queue", "rtmp_audio_queue"}) {
                 GstElement* queue = gst_bin_get_by_name(GST_BIN(pipeline_), queue_name);
                 if (!queue) continue;
                 file << "queue_state " << sr::fedora::format_queue_snapshot(
@@ -2045,6 +2090,40 @@ private:
         file << "FAULT\nkind=" << fault.diagnostic_name << '\n'
              << "source=" << source_name << '\n'
              << "detail=" << detail << '\n';
+    }
+
+    void update_session_manifest(std::string_view state) const {
+        std::error_code error;
+        const auto finalized_pattern = sr::fedora::finalized_location_pattern(partial_path_);
+        const auto segments = sr::fedora::find_recording_segments(finalized_pattern, error);
+        if (error) {
+            g_warning("Could not enumerate finalized recording segments for session manifest: %s",
+                      error.message().c_str());
+            return;
+        }
+        std::string detail;
+        if (!sr::fedora::write_recording_session_manifest(
+                partial_path_, state, segments, &detail)) {
+            g_warning("Could not atomically update recording session manifest: %s", detail.c_str());
+        }
+    }
+
+    void handle_closed_segment_message(const GstStructure* structure) {
+        if (!structure || !recording_) return;
+        const gchar* location = gst_structure_get_string(structure, "location");
+        if (!location) return;
+        const std::filesystem::path partial_segment{location};
+        if (!sr::fedora::is_recording_segment_path(partial_path_, partial_segment)) {
+            g_warning("Ignoring splitmuxsink closed-fragment message outside this recording session");
+            return;
+        }
+        std::string detail;
+        if (!sr::fedora::finalize_recording_segment(partial_segment, &detail)) {
+            g_warning("Closed recording fragment remains partial: %s", detail.c_str());
+            update_session_manifest("partial");
+            return;
+        }
+        update_session_manifest("recording");
     }
 
     static gboolean check_disk_space(gpointer data) {
@@ -2096,6 +2175,12 @@ private:
 
     static gboolean on_bus_message(GstBus*, GstMessage* message, gpointer data) {
         auto* self = static_cast<RecorderWindow*>(data);
+        if (GST_MESSAGE_TYPE(message) == GST_MESSAGE_ELEMENT) {
+            const GstStructure* structure = gst_message_get_structure(message);
+            if (structure && gst_structure_has_name(structure, "splitmuxsink-fragment-closed"))
+                self->handle_closed_segment_message(structure);
+            return G_SOURCE_CONTINUE;
+        }
         switch (GST_MESSAGE_TYPE(message)) {
             case GST_MESSAGE_EOS:
                 self->bus_watch_ = 0;
@@ -2254,7 +2339,10 @@ private:
             const auto* name = GST_OBJECT_NAME(sink);
             const auto kind = g_strcmp0(name, "rtmp_video_sink") == 0
                 ? sr::EncodedTrackKind::Video : sr::EncodedTrackKind::Audio;
-            self->stream_publisher_->submit_sample(sample, kind);
+            bool request_keyframe = false;
+            self->stream_publisher_->submit_sample(sample, kind, &request_keyframe);
+            if (request_keyframe && kind == sr::EncodedTrackKind::Video)
+                self->request_cloud_keyframe();
         }
         gst_sample_unref(sample);
         return GST_FLOW_OK;
@@ -2264,6 +2352,33 @@ private:
         return GST_FLOW_OK;
 #endif
     }
+
+#ifdef SR_HAVE_FFMPEG_STREAMING
+    struct CloudKeyframeRequest {
+        GstElement* encoder{};
+        guint count{};
+    };
+
+    static gboolean send_cloud_keyframe_request(gpointer data) {
+        std::unique_ptr<CloudKeyframeRequest> request{
+            static_cast<CloudKeyframeRequest*>(data)};
+        const gboolean accepted = gst_element_send_event(request->encoder,
+            gst_video_event_new_upstream_force_key_unit(GST_CLOCK_TIME_NONE, TRUE, request->count));
+        if (!accepted)
+            g_message("RTMPS recovery keyframe request was not handled by the active encoder");
+        gst_object_unref(request->encoder);
+        return G_SOURCE_REMOVE;
+    }
+
+    void request_cloud_keyframe() {
+        if (!pipeline_) return;
+        GstElement* encoder = gst_bin_get_by_name(GST_BIN(pipeline_), "video_encoder");
+        if (!encoder) return;
+        auto* request = new CloudKeyframeRequest{
+            encoder, keyframe_request_count_.fetch_add(1, std::memory_order_relaxed) + 1};
+        g_main_context_invoke(nullptr, send_cloud_keyframe_request, request);
+    }
+#endif
 
     static gboolean reap_stream_publishers(gpointer data) {
 #ifdef SR_HAVE_FFMPEG_STREAMING
@@ -2374,24 +2489,34 @@ private:
         stopping_ = false;
         set_controls(false);
         gtk_label_set_text(time_label_, "00:00:00");
+        const auto final_pattern = sr::fedora::finalized_location_pattern(partial);
+        std::error_code segment_error;
+        auto finalized_segments = sr::fedora::find_recording_segments(final_pattern, segment_error);
+        std::string finalization_error;
+        bool partials_finalized = true;
         if (completed && sr::fedora::recording_segments_exist(partial)) {
-            std::string finalize_error;
-            const bool finalized = sr::fedora::finalize_recording_segments(partial, &finalize_error);
-            if (finalized) {
-                std::error_code diagnostics_error;
-                std::filesystem::rename(
-                    sr::fedora::recording_diagnostics_path(partial),
-                    sr::fedora::recording_diagnostics_path(final_path_for(partial)),
-                    diagnostics_error);
-                set_status(std::format("Saved recording segments: {}",
-                    sr::fedora::recording_display_name(partial)));
-            } else {
-                set_status(std::format("Recording segments remain marked partial: {}", finalize_error));
-            }
+            partials_finalized = sr::fedora::finalize_recording_segments(partial, &finalization_error);
+            finalized_segments = sr::fedora::find_recording_segments(final_pattern, segment_error);
+        }
+        if (completed && !segment_error && !finalized_segments.empty() && partials_finalized) {
+            update_session_manifest("completed");
+            std::error_code diagnostics_error;
+            std::filesystem::rename(
+                sr::fedora::recording_diagnostics_path(partial),
+                sr::fedora::recording_diagnostics_path(final_pattern),
+                diagnostics_error);
+            set_status(std::format("Saved recording segments: {}",
+                sr::fedora::recording_display_name(partial)));
         } else if (sr::fedora::recording_segments_exist(partial)) {
+            update_session_manifest("partial");
             const auto kept_name = sr::fedora::recording_partial_display_name(partial);
-            set_status(failure_message.empty() ? std::format("Recording segments kept as {}", kept_name)
-                                               : std::format("{} Recording segments preserved as {}", failure_message, kept_name));
+            const auto detail = finalization_error.empty() ? std::string{failure_message} : finalization_error;
+            set_status(detail.empty() ? std::format("Recording segments kept as {}", kept_name)
+                : std::format("{} Recording segments preserved as {}", detail, kept_name));
+        } else if (!finalized_segments.empty()) {
+            update_session_manifest(completed ? "completed" : "partial");
+            set_status(std::format("Saved finalized segments: {}",
+                sr::fedora::recording_display_name(partial)));
         } else if (completed) {
             set_status("The recording stopped before any segment was written.");
         } else if (!failure_message.empty()) {
