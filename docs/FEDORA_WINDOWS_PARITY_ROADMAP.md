@@ -39,6 +39,11 @@ committed at the time this update was written.
   passed 117/117 after adding separate aggregate byte, packet, and duration
   queue-budget coverage. The Fedora local quality gate also passed, including
   UI startup smoke, metadata validation, and an RPM build.
+- **Full publisher local RTMP path:** the paced HEVC/AAC probe now exercises
+  GStreamer samples through `GstRtmpPublisher` and the Enhanced RTMP sink into
+  MediaMTX 1.23.0. It accepted/submitted 231 packets, dropped zero, finalized,
+  and the 3.25-second received MP4 decoded fully. This remains local RTMP, not
+  RTMPS/TLS or YouTube.
 - **Packaging:** the full local quality gate initially caught a source-archive
   layout mismatch in `build-rpm.sh`. The staging layout now matches the spec
   and CMake's sibling-source references; the complete local gate and RPM build

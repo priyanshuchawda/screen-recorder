@@ -3,6 +3,7 @@ extern "C" {
 }
 
 #include "streaming/gst_enhanced_rtmp_sink.h"
+#include "streaming/gst_rtmp_publisher.h"
 
 #include <algorithm>
 #include <chrono>
@@ -10,6 +11,7 @@ extern "C" {
 #include <cstdint>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -59,6 +61,54 @@ std::int64_t to_100ns(std::int64_t value, AVRational time_base) {
   return av_rescale_q(value, time_base, AVRational{1, 10'000'000});
 }
 
+GstCaps *sample_caps(const sr::EncodedTrackFormat &format) {
+  GstBuffer *codec_data = nullptr;
+  if (format.codec_data && !format.codec_data->empty()) {
+    codec_data = gst_buffer_new_allocate(nullptr, format.codec_data->size(), nullptr);
+    if (!codec_data)
+      return nullptr;
+    gst_buffer_fill(codec_data, 0, format.codec_data->data(), format.codec_data->size());
+  }
+  GstCaps *caps = nullptr;
+  if (format.kind == sr::EncodedTrackKind::Video) {
+    caps = gst_caps_new_simple("video/x-h265", "stream-format", G_TYPE_STRING,
+        "hvc1", "alignment", G_TYPE_STRING, "au", "width", G_TYPE_INT,
+        static_cast<int>(format.width), "height", G_TYPE_INT,
+        static_cast<int>(format.height), "framerate", GST_TYPE_FRACTION,
+        static_cast<int>(format.frame_rate_num), static_cast<int>(format.frame_rate_den),
+        "codec_data", GST_TYPE_BUFFER, codec_data, nullptr);
+  } else {
+    caps = gst_caps_new_simple("audio/mpeg", "mpegversion", G_TYPE_INT, 4,
+        "stream-format", G_TYPE_STRING, "raw", "rate", G_TYPE_INT,
+        static_cast<int>(format.sample_rate), "channels", G_TYPE_INT,
+        static_cast<int>(format.channels), "codec_data", GST_TYPE_BUFFER,
+        codec_data, nullptr);
+  }
+  if (codec_data)
+    gst_buffer_unref(codec_data);
+  return caps;
+}
+
+GstSample *sample_from_packet(const AVPacket *packet, GstCaps *caps,
+                              std::int64_t pts_100ns, std::int64_t dts_100ns,
+                              std::int64_t duration_100ns) {
+  GstBuffer *buffer = gst_buffer_new_allocate(nullptr,
+      static_cast<gsize>(packet->size), nullptr);
+  if (!buffer)
+    return nullptr;
+  gst_buffer_fill(buffer, 0, packet->data, static_cast<gsize>(packet->size));
+  GST_BUFFER_PTS(buffer) = static_cast<GstClockTime>(pts_100ns) * 100U;
+  GST_BUFFER_DTS(buffer) = static_cast<GstClockTime>(dts_100ns) * 100U;
+  GST_BUFFER_DURATION(buffer) = static_cast<GstClockTime>(duration_100ns) * 100U;
+  if (packet->stream_index >= 0 && !(packet->flags & AV_PKT_FLAG_KEY))
+    GST_BUFFER_FLAG_SET(buffer, GST_BUFFER_FLAG_DELTA_UNIT);
+  GstSegment segment;
+  gst_segment_init(&segment, GST_FORMAT_TIME);
+  GstSample *sample = gst_sample_new(buffer, caps, &segment, nullptr);
+  gst_buffer_unref(buffer);
+  return sample;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -91,20 +141,26 @@ int main(int argc, char **argv) {
     return 4;
   }
 
-  sr::fedora::GstEnhancedRtmpSink sink(argv[2]);
   const auto video_format =
       track_format(input->streams[video_index], sr::EncodedTrackKind::Video);
   const auto audio_format =
       track_format(input->streams[audio_index], sr::EncodedTrackKind::Audio);
-  if (!sink.configure(video_format, audio_format)) {
-    std::cerr << sink.last_error() << '\n';
+  GstCaps *video_caps = sample_caps(video_format);
+  GstCaps *audio_caps = sample_caps(audio_format);
+  if (!video_caps || !audio_caps) {
+    if (video_caps) gst_caps_unref(video_caps);
+    if (audio_caps) gst_caps_unref(audio_caps);
     avformat_close_input(&input);
+    std::cerr << "could not create encoded GStreamer caps\n";
     return 5;
   }
+  auto sink = std::make_unique<sr::fedora::GstEnhancedRtmpSink>(argv[2]);
+  sr::fedora::GstRtmpPublisher publisher(std::move(sink));
 
-  std::uint64_t sequence[2]{};
   std::uint64_t submitted_video = 0;
   std::uint64_t submitted_audio = 0;
+  std::optional<std::int64_t> first_media_dts;
+  const auto wall_start = std::chrono::steady_clock::now();
   AVPacket *packet = av_packet_alloc();
   bool failed = false;
   int read_result = 0;
@@ -127,33 +183,28 @@ int main(int argc, char **argv) {
       }
       if (duration <= 0)
         duration = kind == sr::EncodedTrackKind::Video ? 333'333 : 232'200;
-      auto payload = std::make_shared<std::vector<std::byte>>(
-          static_cast<std::size_t>(packet->size));
-      std::copy_n(reinterpret_cast<const std::byte *>(packet->data),
-                  packet->size, payload->begin());
-      sr::EncodedPacket encoded;
-      encoded.kind = kind;
-      encoded.codec = kind == sr::EncodedTrackKind::Video
-                          ? sr::EncodedCodec::H265
-                          : sr::EncodedCodec::AacLc;
-      encoded.pts_100ns = pts;
-      encoded.dts_100ns = dts;
-      encoded.duration_100ns = duration;
-      encoded.keyframe = (packet->flags & AV_PKT_FLAG_KEY) != 0;
-      encoded.sequence =
-          sequence[kind == sr::EncodedTrackKind::Video ? 0 : 1]++;
-      encoded.payload = std::move(payload);
-
-      auto result = sink.submit(encoded);
-      const auto deadline =
-          std::chrono::steady_clock::now() + std::chrono::seconds{5};
-      while (result == sr::EncodedSinkResult::Backpressure &&
-             std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds{2});
-        result = sink.submit(encoded);
+      if (!first_media_dts)
+        first_media_dts = dts;
+      if (dts >= *first_media_dts) {
+        const auto offset = std::chrono::nanoseconds{(dts - *first_media_dts) * 100};
+        std::this_thread::sleep_until(wall_start + offset);
       }
-      if (result != sr::EncodedSinkResult::Accepted) {
-        std::cerr << "packet submission failed: " << sink.last_error() << '\n';
+      GstCaps *caps = kind == sr::EncodedTrackKind::Video ? video_caps : audio_caps;
+      GstSample *sample = sample_from_packet(packet, caps, pts, dts, duration);
+      bool request_keyframe = false;
+      const bool accepted = sample && publisher.submit_sample(
+          sample, kind, &request_keyframe);
+      if (sample)
+        gst_sample_unref(sample);
+      if (!accepted) {
+        const auto snapshot = publisher.snapshot();
+        std::cerr << "publisher rejected packet after video=" << submitted_video
+                  << " audio=" << submitted_audio << " keyframe_request="
+                  << request_keyframe << " aggregate_bytes="
+                  << snapshot.aggregate_queued_bytes << " aggregate_buffers="
+                  << snapshot.aggregate_queued_packets << " aggregate_time_ns="
+                  << snapshot.aggregate_queued_time_ns << " error="
+                  << publisher.last_error() << '\n';
         failed = true;
         av_packet_unref(packet);
         break;
@@ -172,22 +223,30 @@ int main(int argc, char **argv) {
   av_packet_free(&packet);
   avformat_close_input(&input);
   if (failed) {
-    sink.abort();
+    publisher.abort();
+    gst_caps_unref(video_caps);
+    gst_caps_unref(audio_caps);
     return 6;
   }
 
-  // Read transport statistics while the sink is still alive; finalize tears
-  // down rtmp2sink after the EOS handshake.
-  std::this_thread::sleep_for(std::chrono::milliseconds{100});
-  const auto stats = sink.transport_stats();
-  const bool finalized = sink.finalize();
+  publisher.finalize_async();
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{15};
+  while (!publisher.finished() && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::sleep_for(std::chrono::milliseconds{10});
+  const auto snapshot = publisher.snapshot();
+  const bool finalized = snapshot.finished && !snapshot.failed &&
+                         snapshot.submitted_packets == submitted_video + submitted_audio;
   std::cout << "submitted_video=" << submitted_video
             << " submitted_audio=" << submitted_audio
+            << " publisher_accepted=" << snapshot.accepted_packets
+            << " publisher_submitted=" << snapshot.submitted_packets
+            << " publisher_dropped=" << snapshot.dropped_packets
             << " finalized=" << finalized
-            << " transport_stats_available=" << stats.available
-            << " outgoing_bytes=" << stats.bytes_total
-            << " acknowledged_bytes=" << stats.bytes_acked << '\n';
+            << " aggregate_bytes_high_watermark="
+            << snapshot.aggregate_bytes_high_watermark << '\n';
   if (!finalized)
-    std::cerr << sink.last_error() << '\n';
+    std::cerr << publisher.last_error() << '\n';
+  gst_caps_unref(video_caps);
+  gst_caps_unref(audio_caps);
   return finalized ? 0 : 7;
 }
