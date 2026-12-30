@@ -34,6 +34,7 @@
 #include <fstream>
 #include <format>
 #include <optional>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -264,13 +265,25 @@ void attach_pipeline_queue_traces(GstElement* pipeline) {
 }
 
 struct PipelineTraceProbe {
-    explicit PipelineTraceProbe(std::string stage_name) : stage(std::move(stage_name)) {}
+    PipelineTraceProbe(std::string stage_name, std::string diagnostics)
+        : stage(std::move(stage_name)), diagnostics_path(std::move(diagnostics)) {}
 
     std::string stage;
+    std::string diagnostics_path;
     std::atomic_bool caps_reported{};
     std::atomic_bool allocation_reported{};
     std::atomic_bool buffer_reported{};
 };
+
+std::mutex pipeline_memory_diagnostics_mutex;
+
+void append_pipeline_memory_diagnostic(std::string_view diagnostics_path,
+                                       std::string_view kind,
+                                       std::string_view detail) {
+    const std::lock_guard lock{pipeline_memory_diagnostics_mutex};
+    std::ofstream file(std::string{diagnostics_path}, std::ios::app);
+    if (file) file << "pipeline_memory kind=" << kind << ' ' << detail << '\n';
+}
 
 std::string allocation_query_summary(GstQuery* query) {
     std::string result = std::format(
@@ -311,9 +324,13 @@ GstPadProbeReturn trace_pipeline_pad(GstPad* pad, GstPadProbeInfo* info, gpointe
             !context->caps_reported.exchange(true, std::memory_order_relaxed)) {
             GstCaps* caps = nullptr;
             gst_event_parse_caps(event, &caps);
+            const auto caps_summary = sr::fedora::pipeline_caps_to_string(caps);
             g_message("pipeline-memory caps stage=%s pad=%s caps=%s",
-                      context->stage.c_str(), GST_PAD_NAME(pad),
-                      sr::fedora::pipeline_caps_to_string(caps).c_str());
+                      context->stage.c_str(), GST_PAD_NAME(pad), caps_summary.c_str());
+            append_pipeline_memory_diagnostic(
+                context->diagnostics_path, "caps",
+                std::format("stage={} pad={} caps={}", context->stage,
+                            GST_PAD_NAME(pad), caps_summary));
         }
     }
 
@@ -321,9 +338,13 @@ GstPadProbeReturn trace_pipeline_pad(GstPad* pad, GstPadProbeInfo* info, gpointe
         GstQuery* query = GST_PAD_PROBE_INFO_QUERY(info);
         if (query && GST_QUERY_TYPE(query) == GST_QUERY_ALLOCATION &&
             !context->allocation_reported.exchange(true, std::memory_order_relaxed)) {
+            const auto summary = allocation_query_summary(query);
             g_message("pipeline-memory allocation stage=%s pad=%s %s",
-                      context->stage.c_str(), GST_PAD_NAME(pad),
-                      allocation_query_summary(query).c_str());
+                      context->stage.c_str(), GST_PAD_NAME(pad), summary.c_str());
+            append_pipeline_memory_diagnostic(
+                context->diagnostics_path, "allocation",
+                std::format("stage={} pad={} {}", context->stage,
+                            GST_PAD_NAME(pad), summary));
         }
     }
 
@@ -335,6 +356,9 @@ GstPadProbeReturn trace_pipeline_pad(GstPad* pad, GstPadProbeInfo* info, gpointe
             context->stage, caps, buffer);
         const auto summary = sr::fedora::format_pipeline_memory_observation(observation);
         g_message("pipeline-memory buffer pad=%s %s", GST_PAD_NAME(pad), summary.c_str());
+        append_pipeline_memory_diagnostic(
+            context->diagnostics_path, "buffer",
+            std::format("pad={} {}", GST_PAD_NAME(pad), summary));
         if (caps) gst_caps_unref(caps);
     }
     return GST_PAD_PROBE_OK;
@@ -345,7 +369,8 @@ void destroy_pipeline_trace_probe(gpointer data) {
 }
 
 void attach_pipeline_trace_probe(GstElement* pipeline, const char* element_name,
-                                 const char* pad_name, std::string stage) {
+                                 const char* pad_name, std::string stage,
+                                 const std::string& diagnostics_path) {
     GstElement* element = gst_bin_get_by_name(GST_BIN(pipeline), element_name);
     if (!element) return;
     GstPad* pad = gst_element_get_static_pad(element, pad_name);
@@ -355,7 +380,7 @@ void attach_pipeline_trace_probe(GstElement* pipeline, const char* element_name,
     const auto probe_types = static_cast<GstPadProbeType>(
         GST_PAD_PROBE_TYPE_BUFFER | GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM |
         GST_PAD_PROBE_TYPE_QUERY_DOWNSTREAM | GST_PAD_PROBE_TYPE_QUERY_UPSTREAM);
-    auto* context = new PipelineTraceProbe(std::move(stage));
+    auto* context = new PipelineTraceProbe(std::move(stage), diagnostics_path);
     if (gst_pad_add_probe(pad, probe_types, trace_pipeline_pad,
                           context, destroy_pipeline_trace_probe) == 0) {
         delete context;
@@ -363,17 +388,17 @@ void attach_pipeline_trace_probe(GstElement* pipeline, const char* element_name,
     gst_object_unref(pad);
 }
 
-void attach_pipeline_memory_trace(GstElement* pipeline) {
-    attach_pipeline_trace_probe(pipeline, "screen_capture_source", "src", "pipewire-source");
-    attach_pipeline_trace_probe(pipeline, "video_vpp", "sink", "vpp-input");
-    attach_pipeline_trace_probe(pipeline, "video_vpp", "src", "vpp-output");
-    attach_pipeline_trace_probe(pipeline, "screen_vpp", "sink", "camera-screen-vpp-input");
-    attach_pipeline_trace_probe(pipeline, "screen_vpp", "src", "camera-screen-vpp-output");
-    attach_pipeline_trace_probe(pipeline, "camera_vpp", "sink", "camera-vpp-input");
-    attach_pipeline_trace_probe(pipeline, "camera_vpp", "src", "camera-vpp-output");
-    attach_pipeline_trace_probe(pipeline, "camera_compositor", "src", "camera-compositor-output");
-    attach_pipeline_trace_probe(pipeline, "video_encoder", "sink", "encoder-input");
-    attach_pipeline_trace_probe(pipeline, "video_encoder", "src", "encoder-output");
+void attach_pipeline_memory_trace(GstElement* pipeline, const std::string& diagnostics_path) {
+    attach_pipeline_trace_probe(pipeline, "screen_capture_source", "src", "pipewire-source", diagnostics_path);
+    attach_pipeline_trace_probe(pipeline, "video_vpp", "sink", "vpp-input", diagnostics_path);
+    attach_pipeline_trace_probe(pipeline, "video_vpp", "src", "vpp-output", diagnostics_path);
+    attach_pipeline_trace_probe(pipeline, "screen_vpp", "sink", "camera-screen-vpp-input", diagnostics_path);
+    attach_pipeline_trace_probe(pipeline, "screen_vpp", "src", "camera-screen-vpp-output", diagnostics_path);
+    attach_pipeline_trace_probe(pipeline, "camera_vpp", "sink", "camera-vpp-input", diagnostics_path);
+    attach_pipeline_trace_probe(pipeline, "camera_vpp", "src", "camera-vpp-output", diagnostics_path);
+    attach_pipeline_trace_probe(pipeline, "camera_compositor", "src", "camera-compositor-output", diagnostics_path);
+    attach_pipeline_trace_probe(pipeline, "video_encoder", "sink", "encoder-input", diagnostics_path);
+    attach_pipeline_trace_probe(pipeline, "video_encoder", "src", "encoder-output", diagnostics_path);
 }
 
 class RecorderWindow {
@@ -437,6 +462,7 @@ private:
     bool pipewire_dmabuf_probe_enabled_{};
     bool active_pipewire_dmabuf_probe_{};
     bool pipewire_dmabuf_probe_fell_back_{};
+    std::string pipewire_dmabuf_probe_fallback_reason_;
     bool va_camera_compositor_requested_{};
     bool active_va_camera_compositor_{};
     bool va_camera_compositor_fell_back_{};
@@ -1302,6 +1328,7 @@ private:
             pipewire_dmabuf_probe_enabled_ =
                 g_strcmp0(g_getenv("SCREEN_RECORDER_EXPERIMENTAL_PIPEWIRE_DMABUF"), "1") == 0;
             pipewire_dmabuf_probe_fell_back_ = false;
+            pipewire_dmabuf_probe_fallback_reason_.clear();
             va_camera_compositor_requested_ =
                 g_strcmp0(g_getenv("SCREEN_RECORDER_EXPERIMENTAL_VA_CAMERA_COMPOSITOR"), "1") == 0;
             va_camera_compositor_fell_back_ = false;
@@ -1359,11 +1386,12 @@ private:
         const auto encoder_element = named_encoder_element(encoder);
         std::string video;
         if (!with_camera && encoder.hardware) {
-            // Let PipeWire negotiate its variable capture cadence, then use
-            // metadata-only frame dropping to match the recording profile.
+            // PipeWire can be idle for long periods on a static desktop. Keep
+            // the recording cadence fixed by repeating the latest frame when
+            // needed, matching the Windows fixed-frame-pacer behavior.
             // VA post-processing feeds Intel's low-power encoder on the GPU.
             video = std::format(
-                "{}! videorate name=video_rate drop-only=true ! video/x-raw,framerate={}/1 "
+                "{}! videorate name=video_rate ! video/x-raw,framerate={}/1 "
                 "! vapostproc name=video_vpp ! video/x-raw(memory:VAMemory),format=NV12,width={},height={},framerate={}/1 "
                 "! {} ! identity name=encoded_counter signal-handoffs=true ! h264parse config-interval=-1 ! {} ! mux. ",
                 source, active_profile.fps, active_profile.width, active_profile.height,
@@ -1462,6 +1490,7 @@ private:
                 active_pipewire_dmabuf_probe_ = false;
                 pipewire_dmabuf_probe_enabled_ = false;
                 pipewire_dmabuf_probe_fell_back_ = true;
+                pipewire_dmabuf_probe_fallback_reason_ = "pipeline-parse-error";
                 set_status("DMA-BUF pipeline setup failed; retrying normal PipeWire negotiation.");
                 return start_pipeline(candidate_index, true);
             }
@@ -1479,7 +1508,7 @@ private:
         if (pipeline_memory_trace_enabled()) {
             g_message("pipeline-memory tracing enabled; bounded caps/allocation/buffer observations per available video pad; "
                       "PipeWire SPA sync-timeline negotiation is not inspected by this GStreamer pad trace");
-            attach_pipeline_memory_trace(pipeline_);
+            attach_pipeline_memory_trace(pipeline_, partial_path_ + ".diagnostics.txt");
         }
         if (pipeline_queue_trace_enabled()) {
             g_message("pipeline-queue tracing enabled; logs queue saturation and sampled levels at most once per second");
@@ -1561,6 +1590,8 @@ private:
                 active_pipewire_dmabuf_probe_ = false;
                 pipewire_dmabuf_probe_enabled_ = false;
                 pipewire_dmabuf_probe_fell_back_ = true;
+                pipewire_dmabuf_probe_fallback_reason_ =
+                    std::format("startup-fault-source-{}", failed_source_name);
                 set_status("DMA-BUF capture setup failed; retrying normal PipeWire memory negotiation.");
                 return start_pipeline(candidate_index, true);
             }
@@ -1596,6 +1627,7 @@ private:
 
     void write_diagnostics(const char* phase, const RecordingProfile& active_profile,
                            const EncoderChoice& encoder, bool with_audio, bool with_camera) const {
+        const std::lock_guard lock{pipeline_memory_diagnostics_mutex};
         std::ofstream file(partial_path_ + ".diagnostics.txt", std::ios::app);
         if (!file) return;
         file << phase << '\n'
@@ -1611,6 +1643,10 @@ private:
              << sr::fedora::pipewire_dmabuf_probe_status(
                     active_pipewire_dmabuf_probe_, pipewire_dmabuf_probe_fell_back_,
                     pipewire_dmabuf_probe_enabled_)
+             << '\n';
+        file << "pipewire_dmabuf_probe_fallback_reason="
+             << (pipewire_dmabuf_probe_fallback_reason_.empty()
+                     ? "none" : pipewire_dmabuf_probe_fallback_reason_)
              << '\n';
         file << "camera_compositor="
              << (!with_camera ? "not-applicable" : active_va_camera_compositor_
@@ -1642,6 +1678,7 @@ private:
     }
 
     void write_stop_diagnostics(bool completed) const {
+        const std::lock_guard lock{pipeline_memory_diagnostics_mutex};
         std::ofstream file(partial_path_ + ".diagnostics.txt", std::ios::app);
         if (!file) return;
         const auto snapshot = telemetry_snapshot();
@@ -1690,6 +1727,7 @@ private:
 
     void write_fault_diagnostics(const sr::fedora::RecordingFault& fault, std::string_view source_name,
                                  std::string_view detail) const {
+        const std::lock_guard lock{pipeline_memory_diagnostics_mutex};
         std::ofstream file(partial_path_ + ".diagnostics.txt", std::ios::app);
         if (!file) return;
         file << "FAULT\nkind=" << fault.diagnostic_name << '\n'
@@ -1795,6 +1833,8 @@ private:
                     self->active_pipewire_dmabuf_probe_ = false;
                     self->pipewire_dmabuf_probe_enabled_ = false;
                     self->pipewire_dmabuf_probe_fell_back_ = true;
+                    self->pipewire_dmabuf_probe_fallback_reason_ =
+                        std::format("runtime-fault-source-{}", source_name);
                     self->set_status("DMA-BUF capture failed before encoding; retrying normal PipeWire memory negotiation.");
                     if (!self->start_pipeline(self->active_candidate_index_, true)) {
                         self->close_session();

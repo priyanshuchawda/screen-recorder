@@ -32,12 +32,43 @@ must not compromise local recording when the network stalls or disconnects.
   drops. That short clip does not establish sustained performance.
 - The latest capture had camera PiP and system audio enabled. It is not a clean
   no-camera baseline and does not prove the exact CPU/GPU memory route.
+- **Screen-only 1080p30 portal baseline (2026-12-30):** with camera, system
+  audio, and microphone disabled, a 10.39-second pre-cadence-fix run finalized
+  as H.264 at 1920×1080/30 with 312 frames. Its trace confirmed the Intel VA
+  low-power encoder and zero QoS drops; this run exposed the static-frame issue
+  described below.
+- **Fixed-cadence portal validation (2026-12-30):** after removing
+  `drop-only=true` from the no-camera hardware path, static-display runs
+  produced 220 frames at 30 FPS over 7.33 seconds and 438 frames at 60 FPS over
+  7.30 seconds. PipeWire delivered 30 changed frames in each run; `videorate`
+  repeated the latest image 189 and 407 times respectively. Both MP4s decoded
+  completely to raw video, used Intel VA low-power H.264, and reported zero
+  QoS drops. This matches the Windows `FixedFramePacer` behavior. These are
+  short static-content checks, not motion or sustained-throughput benchmarks.
+- Ten one-second `pidstat` samples of the recorder process during comparable
+  static 1080p runs averaged 13.6% CPU at 30 FPS (10–17%) and 20.6% at 60 FPS
+  (18–24%). In separate concurrent 48-sample `intel_gpu_top` runs, Video
+  averaged 4.1%/6.8% and VideoEnhance 3.1%/4.8% at 30/60 FPS; those averages
+  include setup and idle intervals. Treat these as short run observations,
+  not general performance claims.
+- The same baseline's memory trace reports BGRA `fd` memory at both the
+  PipeWire source and VPP input, with zero DMA-BUF memories. VPP output and
+  encoder input both use NV12 `VAMemory` at 1920×1080, with matching plane
+  layout and timestamps. This confirms VA-backed processing output reaches the
+  hardware encoder; it does not establish how the source `fd` is imported or
+  whether a copy occurs before/inside VPP. No DRM modifier was exposed in the
+  observed caps.
 - An opt-in trace run on an 848×480/30 AC profile with camera and audio off
   observed portal source BGRA in `fd` memory with no `GstDmaBuf` memories,
   then NV12 `VAMemory` at both VPP output and hardware encoder input. The
   selected encoder was Intel VA low-power H.264. This proves VA-backed memory
   from VPP output to encoder input; it does not prove zero-copy import from
   PipeWire or tell whether the portal `fd` buffer was mapped/copied.
+- The experimental `SCREEN_RECORDER_EXPERIMENTAL_PIPEWIRE_DMABUF=1` portal run
+  failed during `screen_capture_source` startup and safely retried ordinary
+  negotiation. The finalized sidecar records the retry and source name; the
+  fallback delivered `fd` memory with zero DMA-BUF buffers. This does not test
+  a working DMA-BUF import path.
 - The installed `pipewiresrc` is PipeWire 1.6.12. Its `always-copy` property
   is deprecated and already defaults to false; the video buffer pool is also
   enabled by default. Neither setting proves DMA-BUF negotiation. PipeWire's
@@ -154,13 +185,20 @@ stop/finalization timing still needs manual validation.
 
 ### F2 — Prove and optimize the capture-to-encoder path: in progress
 
-1. Run a no-camera, no-microphone full-display baseline with
-   `SCREEN_RECORDER_TRACE_MEMORY=1`; repeat with camera PiP enabled.
-2. Record actual caps, allocation query, `GstMemory` types, DMA-BUF counts,
-   DRM FourCC/modifier, plane layout and timestamps at PipeWire source, VPP
-   input/output and encoder input.
-3. Confirm the chosen encoder and video-engine activity with sidecar output and
-   `intel_gpu_top`; inspect PipeWire scheduling/errors with `pw-top`.
+1. **Short live portal baseline done:** clean screen-only runs at 1080p30 and
+   1080p60 now verify fixed output cadence, alongside a separate camera-PiP/
+   audio run. Repeat with controlled motion and for sustained duration before
+   claiming performance limits.
+2. Source, VPP, and encoder caps, allocation summaries, first-buffer memory
+   types, DMA-BUF counts, plane layout, and timestamps are now written to the
+   sidecar when memory tracing is enabled. The baseline observed `fd` at the
+   source/VPP input and `VAMemory` at VPP output/encoder input. DRM format and
+   modifier remain unavailable on this path.
+3. **Short-run encoder, CPU, and engine check done:** the sidecar selected
+   Intel VA low-power H.264, `pidstat` sampled the recorder process at both
+   target rates, and concurrent `intel_gpu_top` captures showed Video and
+   VideoEnhance activity. `pw-top` scheduling/error inspection remains
+   outstanding.
 4. If the source delivers SHM/system memory, measure conversion/copy costs and
    test explicit GstVA import only where supported. Do not infer zero-copy from
    VAMemory pad templates or a hardware encoder name.
@@ -190,6 +228,11 @@ synthetic buffers through a two-buffer `leaky=downstream` queue with a delayed
 consumer. It observes the configured level ceiling, overrun events, drops, and
 delivery of the newest buffer; 20 repeated runs passed. This validates queue
 semantics only, not the recorder's muxed MP4 path or a live writer stall.
+
+**Headless cadence regression (2026-12-30):** a C++23 GStreamer test feeds two
+1-FPS synthetic frames through `videorate` negotiated at 30 FPS. It verifies
+that the default `drop-only=false` policy emits duplicated frames and reaches
+the output cadence, alongside the separate live portal checks above.
 
 **Queue sidecar snapshots (2026-12-30):** each active queue's configured
 limits, final buffer/byte/time level and traced overrun count are now recorded
@@ -411,6 +454,7 @@ measured word/segment alignment, not synthetic evenly spaced timestamps.
 - [XDG GlobalShortcuts portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.GlobalShortcuts.html)
 - [PipeWire DMA-BUF sharing and modifier negotiation](https://docs.pipewire.org/devel/page_dma_buf.html)
 - [GStreamer DMA-BUF memory and DRM modifier negotiation](https://gstreamer.freedesktop.org/documentation/additional/design/dmabuf.html)
+- [GStreamer `videorate` drop and duplicate behavior](https://gstreamer.freedesktop.org/documentation/videorate/index.html)
 - [PipeWire GStreamer source implementation](https://github.com/PipeWire/pipewire/blob/master/src/gst/gstpipewiresrc.c)
 - [GStreamer VA library and memory behavior](https://gstreamer.freedesktop.org/documentation/valib/index.html)
 - [GStreamer `vah264lpenc`](https://gstreamer.freedesktop.org/documentation/va/vah264lpenc.html)
