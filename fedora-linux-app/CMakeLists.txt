@@ -51,6 +51,13 @@ if(FFMPEG_FOUND)
         PkgConfig::GSTREAMER PkgConfig::GSTREAMER_APP)
     target_link_libraries(fedora-screen-recorder PRIVATE fedora-gst-rtmp-publisher)
     target_compile_definitions(fedora-screen-recorder PRIVATE SR_HAVE_FFMPEG_STREAMING=1)
+
+    add_executable(fedora-enhanced-rtmp-publish-probe EXCLUDE_FROM_ALL
+        ../tools/experimental/verify_enhanced_rtmp_publish.cpp)
+    target_link_libraries(fedora-enhanced-rtmp-publish-probe PRIVATE
+        fedora-gst-rtmp-publisher PkgConfig::FFMPEG)
+    target_compile_options(fedora-enhanced-rtmp-publish-probe PRIVATE
+        -Wall -Wextra -Wpedantic)
 endif()
 
 add_executable(fedora-compositor-benchmark EXCLUDE_FROM_ALL

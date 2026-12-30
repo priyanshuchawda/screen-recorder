@@ -176,3 +176,36 @@ Verification: GCC and Clang release builds completed, and all 108 CTest cases
 passed with each compiler (CTest `-j2`). These changes do not demonstrate a
 successful RTMPS connection or YouTube ingest, and do not change audio queue
 behavior. Live audio continuity and real network failure tests remain open.
+
+## 2026-12-30: local Enhanced RTMP HEVC/AAC publish
+
+Added the optional `fedora-enhanced-rtmp-publish-probe` target, excluded from
+normal builds. It reads an existing H.265/AAC input file, sends the encoded
+packets through the production `GstEnhancedRtmpSink`, and reports sink
+finalization and `rtmp2sink` byte statistics. With MediaMTX 1.23.0 on
+`127.0.0.1:1935`, the probe submitted 90 HEVC video packets and 141 AAC packets,
+reported clean finalization, and observed 455,137 outgoing bytes. MediaMTX
+logged the stream online with H.265 and MPEG-4 Audio tracks. The ACK count was
+zero at the short test's snapshot time; this probe does not yet use ACK count
+as an acceptance criterion. MediaMTX recorded the stream as MP4; `ffprobe`
+identified HEVC 640x360 video and AAC stereo audio, and FFmpeg decoded the
+recorded output without errors. The same result was reproduced with GCC and
+Clang builds of the probe.
+
+Reproduction after starting a local MediaMTX RTMP listener:
+
+```sh
+cmake --build build --target fedora-enhanced-rtmp-publish-probe
+build/fedora-enhanced-rtmp-publish-probe input-with-hevc-aac.flv \
+  rtmp://127.0.0.1:1935/live/recorder-probe
+```
+
+This verifies the application sink against a local Enhanced RTMP server. It
+does not verify RTMPS/TLS, reconnect after network loss, real-time paced capture,
+YouTube ingestion, OAuth, or long-duration operation. The probe requires the
+optional FFmpeg development libraries already used by the Fedora build.
+
+Upstream references: [GStreamer 1.28 Enhanced RTMP notes](https://gstreamer.freedesktop.org/releases/1.28/),
+[`eflvmux`](https://gstreamer.freedesktop.org/documentation/flv/eflvmux.html),
+[`rtmp2sink`](https://gstreamer.freedesktop.org/documentation/rtmp2/rtmp2sink.html),
+and [MediaMTX RTMP publishing](https://mediamtx.org/docs/publish/rtmp-clients).
