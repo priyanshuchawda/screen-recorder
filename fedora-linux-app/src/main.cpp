@@ -28,6 +28,7 @@
 #include "portal_restore_token.h"
 #include "disk_space_policy.h"
 #include "stream_output_policy.h"
+#include "recording_segments.h"
 #ifdef SR_HAVE_FFMPEG_STREAMING
 #include "streaming/gst_rtmp_publisher.h"
 #endif
@@ -158,23 +159,23 @@ std::string output_path(const std::string& configured_output_dir, bool audio_onl
     const auto stamp = std::format("{:%Y-%m-%d_%H-%M-%S}", now);
     const std::string stem = audio_only ? "Voice Recording" : "Screen Recording";
     const std::string suffix = audio_only ? ".partial.mka" : ".partial.mp4";
-    auto candidate = directory / std::format("{} {}{}", stem, stamp, suffix);
-    for (unsigned index = 2; std::filesystem::exists(candidate); ++index) {
-        candidate = directory / std::format("{} {} ({}){}", stem, stamp, index, suffix);
+    auto candidate = sr::fedora::segmented_location_pattern(
+        directory / std::format("{} {}{}", stem, stamp, suffix));
+    const auto first_segment_path = [](const std::filesystem::path& pattern) {
+        auto value = pattern.filename().string();
+        if (const auto marker = value.find(sr::fedora::kSegmentIndexPattern);
+            marker != std::string::npos) value.replace(marker, sr::fedora::kSegmentIndexPattern.size(), "00000");
+        return pattern.parent_path() / value;
+    };
+    for (unsigned index = 2; std::filesystem::exists(first_segment_path(candidate)); ++index) {
+        candidate = sr::fedora::segmented_location_pattern(
+            directory / std::format("{} {} ({}){}", stem, stamp, index, suffix));
     }
     return candidate.string();
 }
 
 std::string final_path_for(const std::string& partial) {
-    constexpr std::string_view video_suffix = ".partial.mp4";
-    constexpr std::string_view audio_suffix = ".partial.mka";
-    if (partial.ends_with(video_suffix)) {
-        return partial.substr(0, partial.size() - video_suffix.size()) + ".mp4";
-    }
-    if (partial.ends_with(audio_suffix)) {
-        return partial.substr(0, partial.size() - audio_suffix.size()) + ".mka";
-    }
-    return partial + ".mp4";
+    return sr::fedora::finalized_segment_path(partial).string();
 }
 
 bool has_element(const char* name) {
@@ -864,7 +865,9 @@ private:
         orphaned_recordings_.clear();
         for (const auto& entry : std::filesystem::directory_iterator(output_directory(), error)) {
             if (sr::fedora::inspect_orphan_partial(entry.path()) ==
-                sr::fedora::OrphanInspection::UnfinishedFile) {
+                    sr::fedora::OrphanInspection::UnfinishedFile &&
+                (!sr::fedora::is_segmented_partial(entry.path()) ||
+                 sr::fedora::is_first_partial_segment(entry.path()))) {
                 orphaned_recordings_.push_back(entry.path());
             }
         }
@@ -1487,7 +1490,8 @@ private:
             settings_.system_audio, settings_.microphone);
         gchar* escaped_path = g_strescape(partial_path_.c_str(), nullptr);
         const auto description = std::format(
-            "matroskamux name=mux ! filesink location=\"{}\" sync=false {}",
+            "splitmuxsink name=mux location=\"{}\" max-size-time=900000000000 "
+            "async-finalize=true muxer-factory=matroskamux {}",
             escaped_path, audio_graph);
         g_free(escaped_path);
 
@@ -1536,7 +1540,7 @@ private:
         write_diagnostics("START", profile(), EncoderChoice{}, active_system_audio_,
                           active_microphone_, false);
         set_status(std::format("Voice archive · Opus 64 kbps · {}",
-            std::filesystem::path(final_path_for(partial_path_)).filename().string()));
+            sr::fedora::recording_display_name(partial_path_)));
         timer_ = g_timeout_add(250, update_timer, this);
         disk_check_ = g_timeout_add_seconds(10, check_disk_space, this);
         return true;
@@ -1630,14 +1634,15 @@ private:
                     "! {} ! identity name=encoded_counter signal-handoffs=true ! h264parse config-interval=-1 {}",
                     source, active_profile.width, active_profile.height,
                     active_profile.width, active_profile.height, active_profile.fps,
-                    encoder_element, sr::fedora::video_output_fragment(stream_enabled));
+                    encoder_element, sr::fedora::video_output_fragment(stream_enabled, "mux.video"));
             } else {
                 video = std::format(
                     "{}! videorate name=video_rate ! video/x-raw,framerate={}/1 "
                     "! vapostproc name=video_vpp ! video/x-raw(memory:VAMemory),format=NV12,width={},height={},framerate={}/1 "
                     "! {} ! identity name=encoded_counter signal-handoffs=true ! h264parse config-interval=-1 {}",
                     source, active_profile.fps, active_profile.width, active_profile.height,
-                    active_profile.fps, encoder_element, sr::fedora::video_output_fragment(stream_enabled));
+                    active_profile.fps, encoder_element,
+                    sr::fedora::video_output_fragment(stream_enabled, "mux.video"));
             }
         } else if (with_camera && active_va_camera_compositor_) {
             const int camera_width = active_profile.high_quality ? 1280 : active_profile.battery_saver ? 160 : 320;
@@ -1660,7 +1665,8 @@ private:
             const auto encoded_output = std::format(
                 "! {} ! identity name=encoded_counter signal-handoffs=true "
                 "! h264parse config-interval=-1 "
-                "{}", encoder_element, sr::fedora::video_output_fragment(stream_enabled));
+                "{}", encoder_element,
+                sr::fedora::video_output_fragment(stream_enabled, "mux.video"));
             video = sr::fedora::build_va_camera_composition_graph({
                 source, camera_source, preview_branch, encoded_output,
                 active_profile.width, active_profile.height, active_profile.fps,
@@ -1691,7 +1697,7 @@ private:
                 "! videoscale {}! videorate name=camera_record_rate ! video/x-raw,format=I420,width={},height={},framerate={}/1 "
                 "! mix. {}",
                 source, active_profile.width, active_profile.height, active_profile.fps, encoder_element,
-                sr::fedora::video_output_fragment(stream_enabled),
+                sr::fedora::video_output_fragment(stream_enabled, "mux.video"),
                 camera_device, recording_flip, camera_width, camera_height, camera_fps, preview_branch);
         } else {
             // Software fallback retains the same bounded, scaled pipeline.
@@ -1699,14 +1705,14 @@ private:
                 "{}! videoconvert ! videoscale ! videorate name=video_rate ! video/x-raw,format=I420,width={},height={},framerate={}/1 "
                 "! {} ! identity name=encoded_counter signal-handoffs=true ! h264parse config-interval=-1 {}",
                 source, active_profile.width, active_profile.height, active_profile.fps,
-                encoder_element, sr::fedora::video_output_fragment(stream_enabled));
+                encoder_element, sr::fedora::video_output_fragment(stream_enabled, "mux.video"));
         }
         std::string audio;
         if (with_system_audio || with_microphone) {
             audio = std::format("audiomixer name=audio_mix ! audioconvert ! audioresample ! "
                     "audio/x-raw,format=F32LE,rate=48000,channels=2 ! volume name=audio_volume ! "
                     "avenc_aac bitrate=128000 ! aacparse ! identity name=audio_counter signal-handoffs=true {}",
-                    sr::fedora::audio_output_fragment(stream_enabled));
+                    sr::fedora::audio_output_fragment(stream_enabled, "mux.audio_0"));
             if (with_system_audio) {
                 // The Pulse compatibility monitor is the PipeWire desktop-output
                 // loopback; the ordinary default source would be the microphone.
@@ -1715,12 +1721,16 @@ private:
             }
             if (with_microphone) {
                 audio += "pulsesrc do-timestamp=true ! queue name=microphone_input_queue max-size-buffers=12 max-size-time=2000000000 leaky=downstream "
-                         "! audioconvert ! audioresample ! audiodynamic mode=expander threshold=0.02 ratio=4 "
-                         "characteristics=soft-knee ! audio_mix. ";
+                         "! audioconvert ! audioresample ! audio/x-raw,format=S16LE,rate=48000,layout=interleaved "
+                         "! webrtcdsp name=microphone_dsp echo-cancel=false noise-suppression=true "
+                         "noise-suppression-level=low gain-control=true gain-control-mode=adaptive-digital "
+                         "limiter=true target-level-dbfs=6 compression-gain-db=6 ! audio_mix. ";
             }
         }
         const std::string description = std::format(
-            "mp4mux name=mux faststart=true ! filesink location=\"{}\" {}{}", escaped_path, video, audio);
+            "splitmuxsink name=mux location=\"{}\" max-size-time=600000000000 "
+            "send-keyframe-requests=true async-finalize=true muxer-factory=mp4mux "
+            "muxer-properties=properties,faststart=true {}{}", escaped_path, video, audio);
         g_free(escaped_path);
         GError* error = nullptr;
         pipeline_ = gst_parse_launch(description.c_str(), &error);
@@ -1777,7 +1787,8 @@ private:
         if (pipeline_memory_trace_enabled()) {
             g_message("pipeline-memory tracing enabled; bounded caps/allocation/buffer observations per available video pad; "
                       "PipeWire SPA sync-timeline negotiation is not inspected by this GStreamer pad trace");
-            attach_pipeline_memory_trace(pipeline_, partial_path_ + ".diagnostics.txt");
+            attach_pipeline_memory_trace(
+                pipeline_, sr::fedora::recording_diagnostics_path(partial_path_).string());
         }
         if (pipeline_queue_trace_enabled()) {
             g_message("pipeline-queue tracing enabled; logs queue saturation and sampled levels at most once per second");
@@ -1901,7 +1912,7 @@ private:
         const std::string cloud_output_status;
 #endif
         set_status(std::format("Recording to {} ({}){}{}",
-            std::filesystem::path(final_path_for(partial_path_)).filename().string(),
+            sr::fedora::recording_display_name(partial_path_),
             encoder.name, camera_composition_status, cloud_output_status));
         timer_ = g_timeout_add(250, update_timer, this);
         disk_check_ = g_timeout_add_seconds(10, check_disk_space, this);
@@ -1913,7 +1924,7 @@ private:
                            const EncoderChoice& encoder, bool with_system_audio,
                            bool with_microphone, bool with_camera) const {
         const std::lock_guard lock{pipeline_memory_diagnostics_mutex};
-        std::ofstream file(partial_path_ + ".diagnostics.txt", std::ios::app);
+        std::ofstream file(sr::fedora::recording_diagnostics_path(partial_path_), std::ios::app);
         if (!file) return;
         file << phase << '\n'
              << "mode=" << (audio_only_recording_ ? "audio_only" : "screen") << '\n'
@@ -1979,7 +1990,7 @@ private:
 
     void write_stop_diagnostics(bool completed) const {
         const std::lock_guard lock{pipeline_memory_diagnostics_mutex};
-        std::ofstream file(partial_path_ + ".diagnostics.txt", std::ios::app);
+        std::ofstream file(sr::fedora::recording_diagnostics_path(partial_path_), std::ios::app);
         if (!file) return;
         const auto snapshot = telemetry_snapshot();
         file << "STOP\nmode=" << (audio_only_recording_ ? "audio_only" : "screen")
@@ -2029,7 +2040,7 @@ private:
     void write_fault_diagnostics(const sr::fedora::RecordingFault& fault, std::string_view source_name,
                                  std::string_view detail) const {
         const std::lock_guard lock{pipeline_memory_diagnostics_mutex};
-        std::ofstream file(partial_path_ + ".diagnostics.txt", std::ios::app);
+        std::ofstream file(sr::fedora::recording_diagnostics_path(partial_path_), std::ios::app);
         if (!file) return;
         file << "FAULT\nkind=" << fault.diagnostic_name << '\n'
              << "source=" << source_name << '\n'
@@ -2363,18 +2374,26 @@ private:
         stopping_ = false;
         set_controls(false);
         gtk_label_set_text(time_label_, "00:00:00");
-        if (completed && std::filesystem::exists(partial)) {
-            const auto final = final_path_for(partial);
-            std::error_code error;
-            std::filesystem::rename(partial, final, error);
-            if (!error) {
+        if (completed && sr::fedora::recording_segments_exist(partial)) {
+            std::string finalize_error;
+            const bool finalized = sr::fedora::finalize_recording_segments(partial, &finalize_error);
+            if (finalized) {
                 std::error_code diagnostics_error;
-                std::filesystem::rename(partial + ".diagnostics.txt", final + ".diagnostics.txt", diagnostics_error);
+                std::filesystem::rename(
+                    sr::fedora::recording_diagnostics_path(partial),
+                    sr::fedora::recording_diagnostics_path(final_path_for(partial)),
+                    diagnostics_error);
+                set_status(std::format("Saved recording segments: {}",
+                    sr::fedora::recording_display_name(partial)));
+            } else {
+                set_status(std::format("Recording segments remain marked partial: {}", finalize_error));
             }
-            set_status(error ? std::format("Recording kept as {}", partial) : std::format("Saved {}", final));
-        } else if (std::filesystem::exists(partial)) {
-            set_status(failure_message.empty() ? std::format("Recording kept as {}", partial)
-                                               : std::format("{} Recording preserved as {}", failure_message, partial));
+        } else if (sr::fedora::recording_segments_exist(partial)) {
+            const auto kept_name = sr::fedora::recording_partial_display_name(partial);
+            set_status(failure_message.empty() ? std::format("Recording segments kept as {}", kept_name)
+                                               : std::format("{} Recording segments preserved as {}", failure_message, kept_name));
+        } else if (completed) {
+            set_status("The recording stopped before any segment was written.");
         } else if (!failure_message.empty()) {
             set_status(std::string{failure_message});
         }

@@ -57,9 +57,13 @@ VA processing, GNOME credential storage, and Fedora UI integration native.
   preserving the local MP4 branch. The URL is cleared from the UI on Record
   and is not persisted. This is a manual-key prototype; OAuth, broadcast
   creation, cloud-only mode, and validated reconnect behavior remain open.
-- The app and new publisher module build, and all 83 registered Fedora tests
+- The app and new publisher module build, and all 89 registered Fedora tests
   pass on this checkout. No portal capture, local RTMP listener, or YouTube
   broadcast was run as part of this integration.
+- Local video now uses ten-minute MP4 segments and voice archives use
+  fifteen-minute Matroska segments through `splitmuxsink` asynchronous
+  finalization. Clean stop promotes all segments; an interrupted run leaves
+  `.partial` names for explicit review. Synthetic MP4 and Matroska tests pass.
 
 ## Target data flow
 
