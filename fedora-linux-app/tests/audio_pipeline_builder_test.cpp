@@ -1,8 +1,10 @@
 #include "audio_pipeline_builder.h"
+#include "audio_continuity.h"
 
 #include <gtest/gtest.h>
 #include <gst/gst.h>
 
+#include <limits>
 #include <utility>
 
 TEST(AudioPipelineBuilder, GStreamerParsesBothVoiceSourceCombinations) {
@@ -31,6 +33,9 @@ TEST(AudioPipelineBuilder, BuildsOpusVoiceArchiveWithoutVideoOrPortalElements) {
     EXPECT_NE(graph.find("rate=48000,channels=1"), std::string::npos);
     EXPECT_NE(graph.find("opusenc name=voice_encoder bitrate=64000 audio-type=voice"), std::string::npos);
     EXPECT_NE(graph.find("microphone_input_queue"), std::string::npos);
+    EXPECT_NE(graph.find("original_microphone_queue"), std::string::npos);
+    EXPECT_NE(graph.find("mux.audio_1"), std::string::npos);
+    EXPECT_NE(graph.find("opusenc name=original_microphone_encoder bitrate=64000"), std::string::npos);
     EXPECT_NE(graph.find("format=S16LE,rate=48000,layout=interleaved"), std::string::npos);
     EXPECT_NE(graph.find("webrtcdsp name=microphone_dsp echo-cancel=false"), std::string::npos);
     EXPECT_NE(graph.find("noise-suppression-level=low gain-control=true"), std::string::npos);
@@ -50,5 +55,40 @@ TEST(AudioPipelineBuilder, IncludesOnlyRequestedSources) {
     EXPECT_NE(mixed.find("@DEFAULT_MONITOR@"), std::string::npos);
     EXPECT_NE(mixed.find("microphone_input_queue"), std::string::npos);
     EXPECT_NE(mixed.find("webrtcdsp name=microphone_dsp echo-cancel=false"), std::string::npos);
+    EXPECT_NE(mixed.find("mux.audio_1"), std::string::npos);
     EXPECT_EQ(system.find("microphone_dsp"), std::string::npos);
+}
+
+TEST(AudioPipelineBuilder, CanDisableOriginalMicrophoneTrack) {
+    const auto graph = sr::fedora::build_voice_archive_audio_graph(false, true, false);
+    EXPECT_NE(graph.find("microphone_input_queue"), std::string::npos);
+    EXPECT_EQ(graph.find("original_microphone_queue"), std::string::npos);
+    EXPECT_EQ(graph.find("mux.audio_1"), std::string::npos);
+}
+
+TEST(AudioContinuityTracker, CountsTimestampGapsAndDiscontinuitiesSeparately) {
+    sr::fedora::AudioContinuityTracker tracker;
+    tracker.observe(0, 10'000'000, false);
+    tracker.observe(10'000'000, 10'000'000, false);
+    tracker.observe(25'000'000, 10'000'000, true);
+    const auto snapshot = tracker.snapshot();
+    EXPECT_EQ(snapshot.buffers_seen, 3U);
+    EXPECT_EQ(snapshot.timestamped_buffers, 3U);
+    EXPECT_EQ(snapshot.discontinuity_markers, 1U);
+    EXPECT_EQ(snapshot.timestamp_gaps, 1U);
+    EXPECT_EQ(snapshot.missing_duration_ns, 5'000'000U);
+    EXPECT_EQ(snapshot.timestamp_overlaps, 0U);
+}
+
+TEST(AudioContinuityTracker, IgnoresUnknownTimestampsAndReportsOverlaps) {
+    sr::fedora::AudioContinuityTracker tracker;
+    tracker.observe(0, 10'000'000, false);
+    tracker.observe((std::numeric_limits<std::uint64_t>::max)(), 10'000'000, false);
+    tracker.observe(30'000'000, 10'000'000, false);
+    tracker.observe(35'000'000, 10'000'000, false);
+    const auto snapshot = tracker.snapshot();
+    EXPECT_EQ(snapshot.buffers_seen, 4U);
+    EXPECT_EQ(snapshot.timestamped_buffers, 3U);
+    EXPECT_EQ(snapshot.timestamp_gaps, 0U);
+    EXPECT_EQ(snapshot.timestamp_overlaps, 1U);
 }

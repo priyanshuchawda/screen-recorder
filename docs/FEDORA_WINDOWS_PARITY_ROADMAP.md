@@ -35,14 +35,17 @@ committed at the time this update was written.
   composition/HEVC decode and GTK preview passed; production camera runtime
   has not yet been manually exercised end-to-end.
 - **Verification:** GCC and Clang full builds succeeded; both full CTest suites
-  passed 111/111.
+  passed 114/114 after adding audio continuity and original-track coverage.
 - **Packaging:** the full local quality gate initially caught a source-archive
   layout mismatch in `build-rpm.sh`. The staging layout now matches the spec
   and CMake's sibling-source references; the complete local gate and RPM build
   pass, with the FFmpeg streaming worker enabled. The resulting RPM was not
   installed.
-- **Still open:** actual device microphone continuity/recovery, original
-  microphone track, HEVC reconnect and real RTMPS/TLS, app-level camera
+- **Audio:** Voice Archive now optionally stores the unprocessed microphone as
+  a separate 48 kHz mono Opus track. A synthetic Matroska test found both
+  expected audio streams; actual microphone quality/continuity remains untested.
+- **Still open:** actual microphone continuity/recovery, HEVC reconnect and
+  real RTMPS/TLS, app-level camera
   recording, aggregate cross-layer queue budget, quality-based local HEVC,
   storage fault injection, and long-duration sessions. No real YouTube
   broadcast was started.
@@ -654,3 +657,21 @@ measured word/segment alignment, not synthetic evenly spaced timestamps.
 - The actual Windows source modules (`src/capture`, `src/encoder`, `src/audio`,
   `src/controller`, `src/storage`) and project root `README.md` are the product
   baseline. Windows platform APIs remain Windows-only.
+
+### Audio continuity follow-up (2026-12-30)
+
+The recorder now samples PTS/duration continuity at the microphone, system
+monitor, voice packet, AAC packet, and enabled original-microphone branch queue
+outputs. It records gap duration, `DISCONT` markers, overlaps, and buffers
+with valid timestamps in the stop sidecar. Unknown timestamps reset comparison.
+This improves diagnosis of queue losses but is not exact sample-loss accounting.
+Voice Archive can also preserve a separate original microphone track; live
+device recovery remains open.
+
+### Local HEVC rate-control smoke check (2026-12-30)
+
+The installed VA low-power HEVC encoder accepted QVBR and produced a decodable
+120-frame synthetic clip at default and explicit `qpi=20` settings. The output
+was much smaller than a separate CBR run, but these were not matched frames and
+no legibility or quality metric was collected. This is capability smoke
+coverage only; no production rate-control change is justified by it.

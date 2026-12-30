@@ -5,7 +5,8 @@
 
 namespace sr::fedora {
 
-inline std::string build_voice_archive_audio_graph(bool system_audio, bool microphone) {
+inline std::string build_voice_archive_audio_graph(
+    bool system_audio, bool microphone, bool preserve_original_microphone = true) {
     if (!system_audio && !microphone) return {};
 
     const int channels = system_audio ? 2 : 1;
@@ -29,13 +30,25 @@ inline std::string build_voice_archive_audio_graph(bool system_audio, bool micro
     }
     if (microphone) {
         graph +=
-            "pulsesrc do-timestamp=true "
-            "! queue name=microphone_input_queue max-size-buffers=12 max-size-time=2000000000 leaky=downstream "
+            "pulsesrc do-timestamp=true ! tee name=microphone_tee "
+            "microphone_tee. ! "
+            "queue name=microphone_input_queue max-size-buffers=12 max-size-time=2000000000 leaky=downstream "
             "! audioconvert ! audioresample ! audio/x-raw,format=S16LE,rate=48000,layout=interleaved "
             "! webrtcdsp name=microphone_dsp echo-cancel=false noise-suppression=true "
             "noise-suppression-level=low gain-control=true gain-control-mode=adaptive-digital "
             "limiter=true target-level-dbfs=6 compression-gain-db=6 "
             "! audio_mix. ";
+        if (preserve_original_microphone) {
+            graph +=
+                "microphone_tee. ! queue name=original_microphone_queue "
+                "max-size-buffers=0 max-size-bytes=0 max-size-time=2000000000 "
+                "! audioconvert ! audioresample "
+                "! audio/x-raw,format=S16LE,rate=48000,channels=1,layout=interleaved "
+                "! opusenc name=original_microphone_encoder bitrate=64000 "
+                "audio-type=voice frame-size=20 bitrate-type=constrained-vbr complexity=5 "
+                "! opusparse ! queue name=original_microphone_packet_queue "
+                "max-size-buffers=128 max-size-bytes=0 max-size-time=0 ! mux.audio_1 ";
+        }
     }
     return graph;
 }

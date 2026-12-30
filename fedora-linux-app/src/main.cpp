@@ -13,6 +13,7 @@
 
 #include "profile_policy.h"
 #include "audio_pipeline_builder.h"
+#include "audio_continuity.h"
 #include "camera_devices.h"
 #include "telemetry.h"
 #include "recovery_actions.h"
@@ -38,13 +39,16 @@
 
 #include <chrono>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <filesystem>
 #include <fstream>
 #include <format>
+#include <limits>
 #include <optional>
 #include <mutex>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -59,6 +63,7 @@ constexpr guint kFinalizationTimeoutSeconds = 30;
 struct AppSettings {
     bool system_audio{true};
     bool microphone{};
+    bool preserve_original_microphone{true};
     bool high_quality{};
     bool battery_saver{};
     bool hevc_local{true};
@@ -89,6 +94,11 @@ AppSettings load_settings() {
     if (g_key_file_load_from_file(key_file, path.c_str(), G_KEY_FILE_NONE, &error)) {
         settings.system_audio = g_key_file_get_boolean(key_file, "Recording", "system_audio", nullptr);
         settings.microphone = g_key_file_get_boolean(key_file, "Recording", "microphone", nullptr);
+        GError* original_mic_error = nullptr;
+        const bool preserve_original_microphone = g_key_file_get_boolean(
+            key_file, "Recording", "preserve_original_microphone", &original_mic_error);
+        if (!original_mic_error) settings.preserve_original_microphone = preserve_original_microphone;
+        g_clear_error(&original_mic_error);
         settings.high_quality = g_key_file_get_boolean(key_file, "Video", "high_quality", nullptr);
         settings.battery_saver = g_key_file_get_boolean(key_file, "Video", "battery_saver", nullptr);
         GError* hevc_error = nullptr;
@@ -135,6 +145,8 @@ void save_settings(const AppSettings& settings) {
     GKeyFile* key_file = g_key_file_new();
     g_key_file_set_boolean(key_file, "Recording", "system_audio", settings.system_audio);
     g_key_file_set_boolean(key_file, "Recording", "microphone", settings.microphone);
+    g_key_file_set_boolean(key_file, "Recording", "preserve_original_microphone",
+                           settings.preserve_original_microphone);
     g_key_file_set_boolean(key_file, "Recording", "audio_only_mode", settings.audio_only_mode);
     g_key_file_set_boolean(key_file, "Video", "high_quality", settings.high_quality);
     g_key_file_set_boolean(key_file, "Video", "battery_saver", settings.battery_saver);
@@ -316,6 +328,8 @@ void attach_pipeline_queue_traces(GstElement* pipeline) {
     attach_pipeline_queue_trace(pipeline, "voice_packet_queue", "voice-packets");
     attach_pipeline_queue_trace(pipeline, "system_audio_input_queue", "system-audio-input");
     attach_pipeline_queue_trace(pipeline, "microphone_input_queue", "microphone-input");
+    attach_pipeline_queue_trace(pipeline, "original_microphone_queue", "microphone-original");
+    attach_pipeline_queue_trace(pipeline, "original_microphone_packet_queue", "microphone-original-packets");
     attach_pipeline_queue_trace(pipeline, "rtmp_video_queue", "rtmps-video-boundary");
     attach_pipeline_queue_trace(pipeline, "rtmp_audio_queue", "rtmps-audio-boundary");
 }
@@ -324,6 +338,55 @@ void attach_audio_queue_overrun_counters(GstElement* pipeline) {
     attach_pipeline_queue_trace(pipeline, "voice_packet_queue", "voice-packets", false);
     attach_pipeline_queue_trace(pipeline, "system_audio_input_queue", "system-audio-input", false);
     attach_pipeline_queue_trace(pipeline, "microphone_input_queue", "microphone-input", false);
+    attach_pipeline_queue_trace(pipeline, "original_microphone_queue", "microphone-original", false);
+    attach_pipeline_queue_trace(pipeline, "original_microphone_packet_queue", "microphone-original-packets", false);
+}
+
+struct AudioContinuityProbeContext {
+    std::shared_ptr<sr::fedora::AudioContinuityTracker> tracker;
+};
+
+GstPadProbeReturn trace_audio_continuity(GstPad*, GstPadProbeInfo* info,
+                                         gpointer user_data) {
+    auto* context = static_cast<AudioContinuityProbeContext*>(user_data);
+    GstBuffer* buffer = GST_PAD_PROBE_INFO_BUFFER(info);
+    if (!context || !context->tracker || !buffer) return GST_PAD_PROBE_OK;
+    constexpr auto unknown = (std::numeric_limits<std::uint64_t>::max)();
+    const auto pts = GST_BUFFER_PTS(buffer);
+    const auto duration = GST_BUFFER_DURATION(buffer);
+    context->tracker->observe(
+        GST_CLOCK_TIME_IS_VALID(pts) ? pts : unknown,
+        GST_CLOCK_TIME_IS_VALID(duration) ? duration : 0,
+        GST_BUFFER_FLAG_IS_SET(buffer, GST_BUFFER_FLAG_DISCONT));
+    return GST_PAD_PROBE_OK;
+}
+
+std::array<std::shared_ptr<sr::fedora::AudioContinuityTracker>, 6>
+attach_audio_continuity_probes(GstElement* pipeline) {
+    constexpr std::array<const char*, 6> names{
+        "microphone_input_queue", "system_audio_input_queue",
+        "voice_packet_queue", "aac_packet_queue", "original_microphone_queue",
+        "original_microphone_packet_queue"};
+    std::array<std::shared_ptr<sr::fedora::AudioContinuityTracker>, 6> result{};
+    for (std::size_t index = 0; index < names.size(); ++index) {
+        GstElement* queue = gst_bin_get_by_name(GST_BIN(pipeline), names[index]);
+        if (!queue) continue;
+        GstPad* source = gst_element_get_static_pad(queue, "src");
+        gst_object_unref(queue);
+        if (!source) continue;
+        auto tracker = std::make_shared<sr::fedora::AudioContinuityTracker>();
+        auto* context = new AudioContinuityProbeContext{tracker};
+        const auto probe = gst_pad_add_probe(
+            source, GST_PAD_PROBE_TYPE_BUFFER, trace_audio_continuity, context,
+            [](gpointer data) { delete static_cast<AudioContinuityProbeContext*>(data); });
+        gst_object_unref(source);
+        if (probe == 0) {
+            delete context;
+            continue;
+        }
+        result[index] = std::move(tracker);
+    }
+    return result;
 }
 
 struct PipelineTraceProbe {
@@ -641,6 +704,8 @@ private:
 #endif
     sr::fedora::RecordingClock recording_clock_;
     sr::fedora::RecordingCommitWorker recording_commit_worker_;
+    std::array<std::shared_ptr<sr::fedora::AudioContinuityTracker>, 6>
+        audio_continuity_trackers_{};
     std::uint64_t recording_commit_session_id_{};
     bool storage_finalize_pending_{};
     std::string pending_recording_failure_message_;
@@ -689,6 +754,7 @@ private:
     GtkLabel* time_label_{};
     GtkSwitch* audio_switch_{};
     GtkSwitch* microphone_switch_{};
+    GtkSwitch* original_microphone_switch_{};
     GtkEntry* rtmp_url_entry_{};
     GtkSwitch* high_quality_switch_{};
     GtkSwitch* battery_saver_switch_{};
@@ -901,6 +967,12 @@ private:
         adw_preferences_group_add(audio_group, GTK_WIDGET(mode_row));
         audio_switch_ = add_switch_row(audio_group, "System audio", "Include current desktop output.", settings_.system_audio);
         microphone_switch_ = add_switch_row(audio_group, "Microphone", "Include the default microphone input.", settings_.microphone);
+        original_microphone_switch_ = add_switch_row(
+            audio_group, "Keep original microphone track",
+            "In Voice Archive mode, save unprocessed microphone audio as a separate Opus track.",
+            settings_.preserve_original_microphone);
+        gtk_widget_set_sensitive(GTK_WIDGET(original_microphone_switch_),
+                                 settings_.audio_only_mode && settings_.microphone);
         auto* stream_row = make_action_row(
             "YouTube RTMPS URL", "Optional experimental cloud output. Paste the complete RTMPS URL and stream key; it stays in memory only.");
         rtmp_url_entry_ = GTK_ENTRY(gtk_entry_new());
@@ -985,6 +1057,7 @@ private:
 
         g_signal_connect(audio_switch_, "notify::active", G_CALLBACK(on_settings_changed), this);
         g_signal_connect(microphone_switch_, "notify::active", G_CALLBACK(on_settings_changed), this);
+        g_signal_connect(original_microphone_switch_, "notify::active", G_CALLBACK(on_settings_changed), this);
         g_signal_connect(recording_mode_dropdown_, "notify::selected", G_CALLBACK(on_recording_mode_changed), this);
         g_signal_connect(high_quality_switch_, "notify::active", G_CALLBACK(on_settings_changed), this);
         g_signal_connect(battery_saver_switch_, "notify::active", G_CALLBACK(on_settings_changed), this);
@@ -1162,7 +1235,8 @@ private:
 
     void refresh_profile_label() {
         if (settings_.audio_only_mode) {
-            gtk_label_set_text(profile_label_, "Voice archive · Opus 64 kbps · 48 kHz · no video/GPU pipeline");
+            gtk_label_set_text(profile_label_,
+                "Voice archive · Opus 64 kbps · optional original mic track · 48 kHz · no video/GPU pipeline");
             return;
         }
         const auto active = profile();
@@ -1179,7 +1253,11 @@ private:
     void sync_settings() {
         settings_.system_audio = gtk_switch_get_active(audio_switch_);
         settings_.microphone = gtk_switch_get_active(microphone_switch_);
+        settings_.preserve_original_microphone =
+            gtk_switch_get_active(original_microphone_switch_);
         settings_.audio_only_mode = gtk_drop_down_get_selected(recording_mode_dropdown_) == 1;
+        gtk_widget_set_sensitive(GTK_WIDGET(original_microphone_switch_),
+                                 settings_.audio_only_mode && settings_.microphone);
         settings_.high_quality = gtk_switch_get_active(high_quality_switch_);
         settings_.battery_saver = gtk_switch_get_active(battery_saver_switch_);
         settings_.hevc_local = gtk_switch_get_active(hevc_local_switch_);
@@ -1643,7 +1721,8 @@ private:
         }
 
         const auto audio_graph = sr::fedora::build_voice_archive_audio_graph(
-            settings_.system_audio, settings_.microphone);
+            settings_.system_audio, settings_.microphone,
+            settings_.preserve_original_microphone);
         gchar* escaped_path = g_strescape(partial_path_.c_str(), nullptr);
         const auto description = std::format(
             "splitmuxsink name=mux location=\"{}\" max-size-time=900000000000 "
@@ -1665,6 +1744,7 @@ private:
             g_clear_error(&error);
         }
         attach_audio_queue_overrun_counters(pipeline_);
+        audio_continuity_trackers_ = attach_audio_continuity_probes(pipeline_);
         captured_frames_.store(0, std::memory_order_relaxed);
         encoded_frames_.store(0, std::memory_order_relaxed);
         audio_buffers_.store(0, std::memory_order_relaxed);
@@ -1980,6 +2060,7 @@ private:
         } else {
             attach_audio_queue_overrun_counters(pipeline_);
         }
+        audio_continuity_trackers_ = attach_audio_continuity_probes(pipeline_);
         captured_frames_.store(0, std::memory_order_relaxed);
         encoded_frames_.store(0, std::memory_order_relaxed);
         audio_buffers_.store(0, std::memory_order_relaxed);
@@ -2164,6 +2245,7 @@ private:
                      "camera_record_queue", "camera_record_input_queue", "camera_preview_queue",
                      "screen_gpu_queue", "camera_record_gpu_queue",
                      "aac_packet_queue", "voice_packet_queue", "system_audio_input_queue", "microphone_input_queue",
+                     "original_microphone_queue", "original_microphone_packet_queue",
                      "rtmp_video_queue", "rtmp_audio_queue"}) {
                 GstElement* queue = gst_bin_get_by_name(GST_BIN(pipeline_), queue_name);
                 if (!queue) continue;
@@ -2197,6 +2279,25 @@ private:
              << "queue_overrun_trace="
              << (pipeline_queue_trace_enabled() ? "enabled" : "disabled") << '\n'
              << "audio_queue_overrun_counters=attached_when_queue_present\n";
+        constexpr std::array<const char*, 6> audio_stages{
+            "microphone_input", "system_audio_input", "voice_packets", "aac_packets",
+            "microphone_original", "microphone_original_packets"};
+        for (std::size_t index = 0; index < audio_stages.size(); ++index) {
+            if (!audio_continuity_trackers_[index]) continue;
+            const auto continuity = audio_continuity_trackers_[index]->snapshot();
+            file << "audio_continuity_" << audio_stages[index] << "_buffers_seen="
+                 << continuity.buffers_seen << '\n'
+                 << "audio_continuity_" << audio_stages[index] << "_timestamped_buffers="
+                 << continuity.timestamped_buffers << '\n'
+                 << "audio_continuity_" << audio_stages[index] << "_discontinuity_markers="
+                 << continuity.discontinuity_markers << '\n'
+                 << "audio_continuity_" << audio_stages[index] << "_timestamp_gaps="
+                 << continuity.timestamp_gaps << '\n'
+                 << "audio_continuity_" << audio_stages[index] << "_missing_duration_ns="
+                 << continuity.missing_duration_ns << '\n'
+                 << "audio_continuity_" << audio_stages[index] << "_timestamp_overlaps="
+                 << continuity.timestamp_overlaps << '\n';
+        }
 #ifdef SR_HAVE_FFMPEG_STREAMING
         const auto write_appsink = [&](const char* name,
                                        const sr::fedora::AppSinkTelemetry& stats) {
@@ -2244,6 +2345,7 @@ private:
                      "camera_record_queue", "camera_record_input_queue", "camera_preview_queue",
                      "screen_gpu_queue", "camera_record_gpu_queue",
                      "aac_packet_queue", "voice_packet_queue", "system_audio_input_queue", "microphone_input_queue",
+                     "original_microphone_queue", "original_microphone_packet_queue",
                      "rtmp_video_queue", "rtmp_audio_queue"}) {
                 GstElement* queue = gst_bin_get_by_name(GST_BIN(pipeline_), queue_name);
                 if (!queue) continue;

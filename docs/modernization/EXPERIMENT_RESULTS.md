@@ -253,12 +253,12 @@ tree after the V5 review.
 
 | Compiler | Full app/build | Full CTest |
 | --- | --- | --- |
-| GCC | Passed | 111/111 passed |
-| Clang | Passed | 111/111 passed |
+| GCC | Passed | 114/114 passed |
+| Clang | Passed | 114/114 passed |
 
 No real YouTube broadcast was started. Real RTMPS/TLS, HEVC reconnection,
-actual microphone continuity and device recovery, original microphone track,
-local quality-based HEVC, and long-duration recording remain unverified.
+actual microphone continuity, device recovery and track quality, local
+quality-based HEVC, and long-duration recording remain unverified.
 
 The camera hardware script was rerun sequentially on the current machine after
 production graph changes:
@@ -282,7 +282,46 @@ probe sources). The packaging script now stages that required layout and only
 the two probe sources needed by CMake.
 
 After the fix, the complete local quality gate passed: Debug build, compositor
-benchmark target, 111/111 CTest cases, UI startup smoke, GTK sink presence,
+benchmark target, 114/114 CTest cases, UI startup smoke, GTK sink presence,
 desktop/AppStream validation, shell syntax checks, and RPM build. The RPM build
 compiled with `SR_HAVE_FFMPEG_STREAMING=1`. RPM artifacts were produced under
 `fedora-linux-app/packaging/rpmbuild/RPMS/x86_64/`; the RPM was not installed.
+
+### Audio continuity sidecar telemetry
+
+The current source now installs bounded, allocation-light pad probes at the
+microphone input, system-audio input, local voice Opus queue, and AAC queue
+when those boundaries exist. Stop diagnostics record observed/timestamped
+buffer counts, `DISCONT` markers, PTS gaps, total missing timeline duration,
+and overlaps. Unknown PTS or duration resets gap comparison so telemetry does
+not infer a gap across an unobservable interval. Unit tests cover gap,
+discontinuity, unknown timestamp, and overlap handling.
+
+These counters are timestamp evidence at the selected queue boundaries. They
+do not prove exact lost PCM sample counts. Device-level continuity, runtime
+quality and sample-rate-aware conversion remain open.
+
+### Original microphone archive track
+
+Voice Archive mode now has a persisted **Keep original microphone track**
+setting. With it enabled, the microphone is teed before WebRTC processing:
+the processed/mixed voice remains the primary Opus track and the unprocessed
+microphone is stored in a second mono Opus track at 48 kHz. The original branch
+has its own bounded, non-leaky raw queue and its own encoded queue. Disabling
+the setting omits that second track. GStreamer graph tests cover both forms.
+
+A synthetic `audiotestsrc` run through the same dual-track structure produced a
+Matroska file that `ffprobe` identified as two mono 48 kHz Opus audio streams.
+No live microphone recording was made. This validates mux structure, not audio
+quality or long-duration capture continuity.
+
+### Local HEVC QVBR encoder smoke check
+
+The installed `vah265lpenc` advertises CBR, VBR, CQP, and QVBR. Short 720p30
+VA-backed `videotestsrc pattern=ball` runs encoded and fully decoded 120 frames
+for CBR 4000 kbps, QVBR 4000 kbps (default `qpi=26`), and QVBR 4000 kbps with
+`qpi=20`. Output sizes were 1,500,869, 12,131, and 19,403 bytes respectively.
+These sequential runs are not matched source frames and have no visual/OCR
+quality comparison; the large size difference makes file size alone
+misleading. Production local and streaming policy remains CBR until a
+matched-content quality/legibility comparison is available.
