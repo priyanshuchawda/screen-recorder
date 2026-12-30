@@ -9,9 +9,11 @@ enum class OrphanInspection { UnfinishedFile, Missing, Invalid, Failed };
 enum class DeleteOrphanResult { ConfirmationRequired, Deleted, Missing, Invalid, Failed };
 
 inline bool is_partial_recording_path(const std::filesystem::path& path) {
-    constexpr std::string_view suffix = ".partial.mp4";
     const auto value = path.filename().string();
-    return value.size() > suffix.size() && value.ends_with(suffix);
+    constexpr std::string_view video_suffix = ".partial.mp4";
+    constexpr std::string_view audio_suffix = ".partial.mka";
+    return (value.size() > video_suffix.size() && value.ends_with(video_suffix)) ||
+           (value.size() > audio_suffix.size() && value.ends_with(audio_suffix));
 }
 
 inline OrphanInspection inspect_orphan_partial(const std::filesystem::path& partial) {

@@ -10,6 +10,7 @@
 #include <libportal-gtk4/portal-gtk4.h>
 
 #include "profile_policy.h"
+#include "audio_pipeline_builder.h"
 #include "camera_devices.h"
 #include "telemetry.h"
 #include "recovery_actions.h"
@@ -54,6 +55,7 @@ struct AppSettings {
     bool camera{};
     bool camera_preview{true};
     bool camera_horizontal_flip{true};
+    bool audio_only_mode{};
     bool remember_capture_source{};
     std::string camera_device;
     int fps{30};
@@ -94,6 +96,11 @@ AppSettings load_settings() {
             key_file, "Camera", "horizontal_flip", &flip_error);
         if (!flip_error) settings.camera_horizontal_flip = camera_horizontal_flip;
         g_clear_error(&flip_error);
+        GError* audio_mode_error = nullptr;
+        const bool audio_only_mode = g_key_file_get_boolean(
+            key_file, "Recording", "audio_only_mode", &audio_mode_error);
+        if (!audio_mode_error) settings.audio_only_mode = audio_only_mode;
+        g_clear_error(&audio_mode_error);
         gchar* camera_device = g_key_file_get_string(key_file, "Camera", "device", nullptr);
         if (camera_device) settings.camera_device = camera_device;
         g_free(camera_device);
@@ -114,6 +121,7 @@ void save_settings(const AppSettings& settings) {
     GKeyFile* key_file = g_key_file_new();
     g_key_file_set_boolean(key_file, "Recording", "system_audio", settings.system_audio);
     g_key_file_set_boolean(key_file, "Recording", "microphone", settings.microphone);
+    g_key_file_set_boolean(key_file, "Recording", "audio_only_mode", settings.audio_only_mode);
     g_key_file_set_boolean(key_file, "Video", "high_quality", settings.high_quality);
     g_key_file_set_boolean(key_file, "Video", "battery_saver", settings.battery_saver);
     g_key_file_set_boolean(key_file, "Camera", "enabled", settings.camera);
@@ -136,24 +144,30 @@ std::string default_output_directory() {
     return (std::filesystem::path(videos ? videos : g_get_home_dir()) / "Screen Recordings").string();
 }
 
-std::string output_path(const std::string& configured_output_dir) {
+std::string output_path(const std::string& configured_output_dir, bool audio_only = false) {
     const auto directory = std::filesystem::path(configured_output_dir.empty() ? default_output_directory() : configured_output_dir);
     std::error_code error;
     std::filesystem::create_directories(directory, error);
     if (error) return {};
     const auto now = std::chrono::system_clock::now();
     const auto stamp = std::format("{:%Y-%m-%d_%H-%M-%S}", now);
-    auto candidate = directory / std::format("Screen Recording {}.partial.mp4", stamp);
+    const std::string stem = audio_only ? "Voice Recording" : "Screen Recording";
+    const std::string suffix = audio_only ? ".partial.mka" : ".partial.mp4";
+    auto candidate = directory / std::format("{} {}{}", stem, stamp, suffix);
     for (unsigned index = 2; std::filesystem::exists(candidate); ++index) {
-        candidate = directory / std::format("Screen Recording {} ({}).partial.mp4", stamp, index);
+        candidate = directory / std::format("{} {} ({}){}", stem, stamp, index, suffix);
     }
     return candidate.string();
 }
 
 std::string final_path_for(const std::string& partial) {
-    constexpr std::string_view suffix = ".partial.mp4";
-    if (partial.ends_with(suffix)) {
-        return partial.substr(0, partial.size() - suffix.size()) + ".mp4";
+    constexpr std::string_view video_suffix = ".partial.mp4";
+    constexpr std::string_view audio_suffix = ".partial.mka";
+    if (partial.ends_with(video_suffix)) {
+        return partial.substr(0, partial.size() - video_suffix.size()) + ".mp4";
+    }
+    if (partial.ends_with(audio_suffix)) {
+        return partial.substr(0, partial.size() - audio_suffix.size()) + ".mka";
     }
     return partial + ".mp4";
 }
@@ -490,8 +504,10 @@ private:
     std::optional<EncoderChoice> active_encoder_;
     std::size_t active_candidate_index_{};
     std::size_t active_candidate_count_{};
-    bool active_audio_{};
+    bool active_system_audio_{};
+    bool active_microphone_{};
     bool active_camera_{};
+    bool audio_only_recording_{};
     std::atomic_uint64_t captured_frames_{};
     std::atomic_uint64_t encoded_frames_{};
     std::atomic_uint64_t audio_buffers_{};
@@ -513,6 +529,7 @@ private:
     GtkSwitch* remember_capture_source_switch_{};
     GtkDropDown* camera_device_dropdown_{};
     GtkDropDown* fps_dropdown_{};
+    GtkDropDown* recording_mode_dropdown_{};
     GtkLabel* profile_label_{};
     GtkLabel* output_label_{};
     GtkLabel* telemetry_label_{};
@@ -704,9 +721,16 @@ private:
         auto* recording_page = ADW_PREFERENCES_PAGE(adw_preferences_page_new());
         adw_preferences_page_set_title(recording_page, "Recording");
         adw_preferences_page_set_icon_name(recording_page, "media-record-symbolic");
-        auto* audio_group = make_preferences_group("Audio", "Choose which audio tracks are written to the MP4.");
+        auto* audio_group = make_preferences_group("Audio", "Audio-only mode records voice to a compact Opus/Matroska archive without starting screen capture or video processing.");
+        auto* mode_row = make_action_row("Recording mode", "Voice archive bypasses the screen portal, camera, and video encoder.");
+        const char* mode_options[] = {"Screen recording", "Voice archive (audio only)", nullptr};
+        recording_mode_dropdown_ = GTK_DROP_DOWN(gtk_drop_down_new_from_strings(mode_options));
+        gtk_drop_down_set_selected(recording_mode_dropdown_, settings_.audio_only_mode ? 1U : 0U);
+        adw_action_row_add_suffix(mode_row, GTK_WIDGET(recording_mode_dropdown_));
+        adw_action_row_set_activatable_widget(mode_row, GTK_WIDGET(recording_mode_dropdown_));
+        adw_preferences_group_add(audio_group, GTK_WIDGET(mode_row));
         audio_switch_ = add_switch_row(audio_group, "System audio", "Include current desktop output.", settings_.system_audio);
-        microphone_switch_ = add_switch_row(audio_group, "Microphone", "Optional voice track with a light noise gate.", settings_.microphone);
+        microphone_switch_ = add_switch_row(audio_group, "Microphone", "Include the default microphone input.", settings_.microphone);
         adw_preferences_page_add(recording_page, audio_group);
         adw_preferences_dialog_add(settings_dialog_, recording_page);
 
@@ -778,6 +802,7 @@ private:
 
         g_signal_connect(audio_switch_, "notify::active", G_CALLBACK(on_settings_changed), this);
         g_signal_connect(microphone_switch_, "notify::active", G_CALLBACK(on_settings_changed), this);
+        g_signal_connect(recording_mode_dropdown_, "notify::selected", G_CALLBACK(on_recording_mode_changed), this);
         g_signal_connect(high_quality_switch_, "notify::active", G_CALLBACK(on_settings_changed), this);
         g_signal_connect(battery_saver_switch_, "notify::active", G_CALLBACK(on_settings_changed), this);
         g_signal_connect(camera_switch_, "notify::active", G_CALLBACK(on_settings_changed), this);
@@ -813,7 +838,7 @@ private:
         if (!orphaned_recordings_.empty()) {
             const auto count = orphaned_recordings_.size();
             set_status(std::format(
-                "Found {} unfinished recording{}; an interrupted MP4 may be unplayable. Review before deleting.",
+                "Found {} unfinished recording{}; an interrupted file may be unplayable. Review before deleting.",
                 count, count == 1 ? "" : "s"));
         }
     }
@@ -852,7 +877,7 @@ private:
             self, "Unfinished recordings",
             std::format(
                 "{} interrupted recording{} will be kept unchanged unless you confirm deletion. "
-                "Renaming a partial MP4 does not repair missing file metadata, so it may not play.",
+                "An interrupted file may be unplayable; renaming it does not repair missing metadata.",
                 count, count == 1 ? "" : "s"), false);
     }
 
@@ -866,7 +891,7 @@ private:
                 self, "Delete unfinished recordings?",
                 std::format(
                     "Delete {} unfinished recording{} and the associated diagnostics files? "
-                    "This cannot be undone. Finalized MP4 recordings will not be touched.",
+                    "This cannot be undone. Finalized recordings will not be touched.",
                     count, count == 1 ? "" : "s"), true);
         } else {
             self->recovery_prompt_open_ = false;
@@ -918,6 +943,7 @@ private:
             (gtk_switch_get_active(audio_switch_) || gtk_switch_get_active(microphone_switch_)));
         gtk_widget_set_sensitive(GTK_WIDGET(audio_switch_), !is_recording);
         gtk_widget_set_sensitive(GTK_WIDGET(microphone_switch_), !is_recording);
+        gtk_widget_set_sensitive(GTK_WIDGET(recording_mode_dropdown_), !is_recording);
         gtk_widget_set_sensitive(GTK_WIDGET(high_quality_switch_), !is_recording);
         gtk_widget_set_sensitive(GTK_WIDGET(battery_saver_switch_), !is_recording);
         gtk_widget_set_sensitive(GTK_WIDGET(camera_switch_), !is_recording);
@@ -947,6 +973,10 @@ private:
     }
 
     void refresh_profile_label() {
+        if (settings_.audio_only_mode) {
+            gtk_label_set_text(profile_label_, "Voice archive · Opus 64 kbps · 48 kHz · no video/GPU pipeline");
+            return;
+        }
         const auto active = profile();
         gtk_label_set_text(profile_label_, std::format(
             "{} · {}×{} · {} FPS · {} Mbps · {}",
@@ -958,6 +988,7 @@ private:
     void sync_settings() {
         settings_.system_audio = gtk_switch_get_active(audio_switch_);
         settings_.microphone = gtk_switch_get_active(microphone_switch_);
+        settings_.audio_only_mode = gtk_drop_down_get_selected(recording_mode_dropdown_) == 1;
         settings_.high_quality = gtk_switch_get_active(high_quality_switch_);
         settings_.battery_saver = gtk_switch_get_active(battery_saver_switch_);
         settings_.camera = gtk_switch_get_active(camera_switch_);
@@ -983,6 +1014,14 @@ private:
     static void on_fps_changed(GtkDropDown*, GParamSpec*, gpointer data) {
         auto* self = static_cast<RecorderWindow*>(data);
         self->sync_settings();
+        self->refresh_profile_label();
+    }
+
+    static void on_recording_mode_changed(GtkDropDown*, GParamSpec*, gpointer data) {
+        auto* self = static_cast<RecorderWindow*>(data);
+        self->sync_settings();
+        if (self->settings_.audio_only_mode) self->stop_camera_preview();
+        else self->open_configured_camera_preview();
         self->refresh_profile_label();
     }
 
@@ -1019,6 +1058,10 @@ private:
     }
 
     void open_configured_camera_preview() {
+        if (settings_.audio_only_mode) {
+            stop_camera_preview();
+            return;
+        }
         if (!sr::fedora::should_run_camera_preview(settings_.camera_preview, recording_, !camera_devices_.empty())) return;
         if (!camera_preview_pipeline_) start_camera_preview();
     }
@@ -1268,6 +1311,22 @@ private:
 
     static void on_record(GtkButton*, gpointer data) {
         auto* self = static_cast<RecorderWindow*>(data);
+        self->sync_settings();
+        if (self->settings_.audio_only_mode) {
+            if (!self->settings_.system_audio && !self->settings_.microphone) {
+                self->set_status("Enable the microphone or system audio before starting a voice archive.");
+                return;
+            }
+            if (!has_element("opusenc") || !has_element("matroskamux")) {
+                self->set_status("Opus/Matroska support is unavailable; install the GStreamer Opus and Matroska plugins.");
+                return;
+            }
+            self->stop_camera_preview();
+            adw_dialog_close(ADW_DIALOG(self->settings_dialog_));
+            self->set_controls(true);
+            self->start_audio_only_recording();
+            return;
+        }
         if (!self->portal_) {
             self->set_status("The xdg-desktop-portal service is unavailable.");
             return;
@@ -1358,7 +1417,77 @@ private:
         }
     }
 
+    bool start_audio_only_recording() {
+        partial_path_ = output_path(output_directory(), true);
+        if (partial_path_.empty()) {
+            set_controls(false);
+            set_status("Could not create the voice archive folder.");
+            return false;
+        }
+
+        const auto audio_graph = sr::fedora::build_voice_archive_audio_graph(
+            settings_.system_audio, settings_.microphone);
+        gchar* escaped_path = g_strescape(partial_path_.c_str(), nullptr);
+        const auto description = std::format(
+            "matroskamux name=mux ! filesink location=\"{}\" sync=false {}",
+            escaped_path, audio_graph);
+        g_free(escaped_path);
+
+        GError* error = nullptr;
+        pipeline_ = gst_parse_launch(description.c_str(), &error);
+        if (!pipeline_) {
+            const std::string detail = error ? error->message : "unknown GStreamer error";
+            g_clear_error(&error);
+            set_controls(false);
+            set_status(std::format("Could not build the voice archive pipeline: {}", detail));
+            return false;
+        }
+        if (error) {
+            g_warning("voice archive pipeline parser warning: %s", error->message);
+            g_clear_error(&error);
+        }
+
+        captured_frames_.store(0, std::memory_order_relaxed);
+        encoded_frames_.store(0, std::memory_order_relaxed);
+        audio_buffers_.store(0, std::memory_order_relaxed);
+        qos_drops_.store(0, std::memory_order_relaxed);
+        if (GstElement* counter = gst_bin_get_by_name(GST_BIN(pipeline_), "audio_counter")) {
+            g_signal_connect(counter, "handoff", G_CALLBACK(on_audio_handoff), this);
+            gst_object_unref(counter);
+        }
+        GstBus* bus = gst_element_get_bus(pipeline_);
+        bus_watch_ = gst_bus_add_watch(bus, on_bus_message, this);
+        gst_object_unref(bus);
+
+        if (gst_element_set_state(pipeline_, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) {
+            cleanup_pipeline();
+            set_controls(false);
+            set_status("The microphone or system audio source could not start.");
+            return false;
+        }
+
+        recording_clock_.start(std::chrono::steady_clock::now());
+        recording_ = true;
+        stopping_ = false;
+        muted_ = false;
+        audio_only_recording_ = true;
+        active_system_audio_ = settings_.system_audio;
+        active_microphone_ = settings_.microphone;
+        active_camera_ = false;
+        active_pipewire_dmabuf_probe_ = false;
+        active_va_camera_compositor_ = false;
+        active_encoder_.reset();
+        write_diagnostics("START", profile(), EncoderChoice{}, active_system_audio_,
+                          active_microphone_, false);
+        set_status(std::format("Voice archive · Opus 64 kbps · {}",
+            std::filesystem::path(final_path_for(partial_path_)).filename().string()));
+        timer_ = g_timeout_add(250, update_timer, this);
+        disk_check_ = g_timeout_add_seconds(10, check_disk_space, this);
+        return true;
+    }
+
     bool start_pipeline(std::size_t candidate_index = 0, bool reuse_output_path = false) {
+        audio_only_recording_ = false;
         if (!reuse_output_path) {
             // The modifier-aware route is validated on the local Intel GPU.
             // Keep normal PipeWire negotiation as an explicit troubleshooting
@@ -1678,9 +1807,11 @@ private:
         active_encoder_ = encoder;
         active_candidate_index_ = candidate_index;
         active_candidate_count_ = candidates.size();
-        active_audio_ = with_system_audio || with_microphone;
+        active_system_audio_ = with_system_audio;
+        active_microphone_ = with_microphone;
         active_camera_ = with_camera;
-        write_diagnostics("START", active_profile, encoder, with_system_audio || with_microphone, with_camera);
+        write_diagnostics("START", active_profile, encoder, with_system_audio,
+                          with_microphone, with_camera);
         const std::string camera_composition_status = active_va_camera_compositor_
             ? " · GPU camera composition"
             : va_camera_compositor_fell_back_ ? " · software camera composition fallback" : "";
@@ -1694,18 +1825,28 @@ private:
     }
 
     void write_diagnostics(const char* phase, const RecordingProfile& active_profile,
-                           const EncoderChoice& encoder, bool with_audio, bool with_camera) const {
+                           const EncoderChoice& encoder, bool with_system_audio,
+                           bool with_microphone, bool with_camera) const {
         const std::lock_guard lock{pipeline_memory_diagnostics_mutex};
         std::ofstream file(partial_path_ + ".diagnostics.txt", std::ios::app);
         if (!file) return;
         file << phase << '\n'
-             << "encoder=" << encoder.name << (encoder.hardware ? " (hardware)" : " (software)") << '\n'
+             << "mode=" << (audio_only_recording_ ? "audio_only" : "screen") << '\n'
+             << "encoder=" << (audio_only_recording_ ? "opus" : encoder.name)
+             << (audio_only_recording_ ? " (software)" : encoder.hardware ? " (hardware)" : " (software)") << '\n'
              << "power=" << (active_profile.on_ac ? "AC" : "battery") << '\n'
              << "profile=" << (active_profile.high_quality ? "high_quality" : active_profile.battery_saver ? "battery_saver" : "efficiency") << '\n'
              << "battery_saver=" << (active_profile.battery_saver ? "on" : "off") << '\n'
-             << "video=" << active_profile.width << 'x' << active_profile.height << '@' << active_profile.fps
-             << " bitrate_kbps=" << active_profile.bitrate_kbps << '\n'
-             << "system_audio=" << (with_audio ? "on" : "off") << " camera_overlay=" << (with_camera ? "on" : "off") << '\n';
+             << "video=";
+        if (audio_only_recording_) file << "off\n";
+        else file << active_profile.width << 'x' << active_profile.height << '@' << active_profile.fps
+                  << " bitrate_kbps=" << active_profile.bitrate_kbps << '\n';
+        const bool with_audio = with_system_audio || with_microphone;
+        file << "audio_codec=" << (audio_only_recording_ ? "opus_64kbps_voice"
+                                      : with_audio ? "aac_lc_128kbps" : "off") << '\n'
+             << "system_audio=" << (with_system_audio ? "on" : "off")
+             << " microphone=" << (with_microphone ? "on" : "off")
+             << " camera_overlay=" << (with_camera ? "on" : "off") << '\n';
         file << "pipeline_memory_trace=" << (pipeline_memory_trace_enabled() ? "enabled" : "disabled") << '\n';
         file << "pipewire_dmabuf_probe="
              << sr::fedora::pipewire_dmabuf_probe_status(
@@ -1732,7 +1873,7 @@ private:
                      "raw_video_queue", "encoded_video_queue", "camera_source_queue",
                      "camera_record_queue", "camera_record_input_queue", "camera_preview_queue",
                      "screen_gpu_queue", "camera_record_gpu_queue",
-                     "aac_packet_queue", "system_audio_input_queue", "microphone_input_queue"}) {
+                     "aac_packet_queue", "voice_packet_queue", "system_audio_input_queue", "microphone_input_queue"}) {
                 GstElement* queue = gst_bin_get_by_name(GST_BIN(pipeline_), queue_name);
                 if (!queue) continue;
                 guint max_buffers = 0;
@@ -1756,7 +1897,8 @@ private:
         std::ofstream file(partial_path_ + ".diagnostics.txt", std::ios::app);
         if (!file) return;
         const auto snapshot = telemetry_snapshot();
-        file << "STOP\nstatus=" << (completed ? "completed" : "partial") << '\n'
+        file << "STOP\nmode=" << (audio_only_recording_ ? "audio_only" : "screen")
+             << "\nstatus=" << (completed ? "completed" : "partial") << '\n'
              << "captured_frames=" << snapshot.captured_frames << '\n'
              << "encoded_frames=" << snapshot.encoded_frames << '\n'
              << "audio_buffers=" << snapshot.audio_buffers << '\n'
@@ -1768,7 +1910,7 @@ private:
                      "raw_video_queue", "encoded_video_queue", "camera_source_queue",
                      "camera_record_queue", "camera_record_input_queue", "camera_preview_queue",
                      "screen_gpu_queue", "camera_record_gpu_queue",
-                     "aac_packet_queue", "system_audio_input_queue", "microphone_input_queue"}) {
+                     "aac_packet_queue", "voice_packet_queue", "system_audio_input_queue", "microphone_input_queue"}) {
                 GstElement* queue = gst_bin_get_by_name(GST_BIN(pipeline_), queue_name);
                 if (!queue) continue;
                 file << "queue_state " << sr::fedora::format_queue_snapshot(
@@ -1846,9 +1988,13 @@ private:
         }
         self->active_profile_ = updated;
         self->write_diagnostics("POWER_CHANGE", updated,
-                                self->active_encoder_.value_or(EncoderChoice{}), self->active_audio_, self->active_camera_);
-        self->set_status(std::format("Power changed to {}; active encoder bitrate is now {} Mbps.",
-            updated.on_ac ? "AC" : "battery", updated.bitrate_kbps / 1000));
+                                self->active_encoder_.value_or(EncoderChoice{}),
+                                self->active_system_audio_, self->active_microphone_,
+                                self->active_camera_);
+        if (!self->audio_only_recording_) {
+            self->set_status(std::format("Power changed to {}; active encoder bitrate is now {} Mbps.",
+                updated.on_ac ? "AC" : "battery", updated.bitrate_kbps / 1000));
+        }
         return G_SOURCE_CONTINUE;
     }
 
@@ -2027,7 +2173,8 @@ private:
         if (!self->stopping_) return G_SOURCE_REMOVE;
         g_warning("recording finalization timed out after %u seconds; preserving partial output",
                   kFinalizationTimeoutSeconds);
-        self->finish_recording(false, "MP4 finalization timed out.");
+        self->finish_recording(false, self->audio_only_recording_
+            ? "Voice archive finalization timed out." : "MP4 finalization timed out.");
         return G_SOURCE_REMOVE;
     }
 
@@ -2038,10 +2185,11 @@ private:
         gtk_widget_set_sensitive(GTK_WIDGET(self->stop_button_), FALSE);
         gtk_widget_set_sensitive(GTK_WIDGET(self->pause_button_), FALSE);
         gtk_widget_set_sensitive(GTK_WIDGET(self->mute_button_), FALSE);
-        self->set_status("Finalizing MP4…");
+        self->set_status(self->audio_only_recording_ ? "Finalizing voice archive…" : "Finalizing MP4…");
         if (!gst_element_send_event(self->pipeline_, gst_event_new_eos())) {
             g_warning("recording pipeline rejected EOS; preserving partial output");
-            self->finish_recording(false, "MP4 finalization could not start.");
+            self->finish_recording(false, self->audio_only_recording_
+                ? "Voice archive finalization could not start." : "MP4 finalization could not start.");
             return;
         }
         self->finalization_timeout_ = g_timeout_add_seconds(
@@ -2072,6 +2220,7 @@ private:
         } else if (!failure_message.empty()) {
             set_status(std::string{failure_message});
         }
+        audio_only_recording_ = false;
     }
 
     void cleanup_pipeline(bool close_remote_fd = true) {

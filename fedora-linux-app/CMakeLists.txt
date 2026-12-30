@@ -49,6 +49,8 @@ if(BUILD_TESTING)
         tests/camera_composition_policy_test.cpp)
     add_executable(fedora-camera-pipeline-builder-tests
         tests/camera_pipeline_builder_test.cpp)
+    add_executable(fedora-audio-pipeline-builder-tests
+        tests/audio_pipeline_builder_test.cpp)
     add_executable(fedora-pipeline-memory-trace-tests tests/pipeline_memory_trace_test.cpp)
     add_executable(fedora-pipewire-capture-policy-tests tests/pipewire_capture_policy_test.cpp)
     add_executable(fedora-queue-diagnostics-tests tests/queue_diagnostics_test.cpp)
@@ -91,6 +93,7 @@ if(BUILD_TESTING)
     target_include_directories(fedora-disk-space-policy-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_include_directories(fedora-camera-composition-policy-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_include_directories(fedora-camera-pipeline-builder-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_include_directories(fedora-audio-pipeline-builder-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_include_directories(fedora-pipeline-memory-trace-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_include_directories(fedora-gstreamer-queue-backpressure-tests PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -108,6 +111,8 @@ if(BUILD_TESTING)
     target_link_libraries(fedora-disk-space-policy-tests PRIVATE GTest::gtest_main)
     target_link_libraries(fedora-camera-composition-policy-tests PRIVATE GTest::gtest_main)
     target_link_libraries(fedora-camera-pipeline-builder-tests PRIVATE
+        GTest::gtest_main PkgConfig::GSTREAMER)
+    target_link_libraries(fedora-audio-pipeline-builder-tests PRIVATE
         GTest::gtest_main PkgConfig::GSTREAMER)
     target_link_libraries(fedora-pipeline-memory-trace-tests PRIVATE
         GTest::gtest_main PkgConfig::GSTREAMER_VIDEO)
@@ -129,6 +134,7 @@ if(BUILD_TESTING)
     gtest_discover_tests(fedora-disk-space-policy-tests)
     gtest_discover_tests(fedora-camera-composition-policy-tests)
     gtest_discover_tests(fedora-camera-pipeline-builder-tests DISCOVERY_TIMEOUT 30)
+    gtest_discover_tests(fedora-audio-pipeline-builder-tests)
     gtest_discover_tests(fedora-pipeline-memory-trace-tests)
     gtest_discover_tests(fedora-pipewire-capture-policy-tests)
     gtest_discover_tests(fedora-queue-diagnostics-tests)
