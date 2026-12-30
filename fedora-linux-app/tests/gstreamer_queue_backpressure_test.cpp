@@ -55,6 +55,60 @@ struct GstObjectUnref {
 
 }  // namespace
 
+TEST(GStreamerCadence, VideorateRepeatsTheLatestFrameToFillStaticGaps) {
+    gst_init(nullptr, nullptr);
+
+    GError* error = nullptr;
+    GstElement* parsed = gst_parse_launch(
+        "videotestsrc num-buffers=2 ! "
+        "video/x-raw,format=I420,width=64,height=64,framerate=1/1 ! "
+        "videorate name=rate ! video/x-raw,framerate=30/1 ! "
+        "fakesink name=sink sync=false signal-handoffs=true",
+        &error);
+    if (error) {
+        const std::string detail{error->message};
+        g_clear_error(&error);
+        if (parsed) gst_object_unref(parsed);
+        FAIL() << detail;
+    }
+    ASSERT_NE(parsed, nullptr);
+    std::unique_ptr<GstElement, GstObjectUnref> pipeline(parsed);
+    GstElement* rate = gst_bin_get_by_name(GST_BIN(pipeline.get()), "rate");
+    GstElement* sink = gst_bin_get_by_name(GST_BIN(pipeline.get()), "sink");
+    ASSERT_NE(rate, nullptr);
+    ASSERT_NE(sink, nullptr);
+    std::unique_ptr<GstElement, GstObjectUnref> rate_ref(rate);
+    std::unique_ptr<GstElement, GstObjectUnref> sink_ref(sink);
+
+    gboolean drop_only = TRUE;
+    g_object_get(rate, "drop-only", &drop_only, nullptr);
+    EXPECT_FALSE(drop_only);
+    std::atomic_uint64_t delivered_buffers{};
+    g_signal_connect(sink, "handoff", G_CALLBACK(count_buffer_handoff),
+                     &delivered_buffers);
+
+    ASSERT_NE(gst_element_set_state(pipeline.get(), GST_STATE_PLAYING),
+              GST_STATE_CHANGE_FAILURE);
+    GstBus* bus = gst_element_get_bus(pipeline.get());
+    GstMessage* message = gst_bus_timed_pop_filtered(
+        bus, 5 * GST_SECOND,
+        static_cast<GstMessageType>(GST_MESSAGE_EOS | GST_MESSAGE_ERROR));
+    gst_object_unref(bus);
+    ASSERT_NE(message, nullptr) << "static cadence fixture did not finish";
+    const bool reached_eos = GST_MESSAGE_TYPE(message) == GST_MESSAGE_EOS;
+    gst_message_unref(message);
+
+    guint64 duplicates = 0;
+    guint64 output_frames = 0;
+    g_object_get(rate, "duplicate", &duplicates, "out", &output_frames, nullptr);
+    gst_element_set_state(pipeline.get(), GST_STATE_NULL);
+
+    EXPECT_TRUE(reached_eos);
+    EXPECT_GT(duplicates, 0U);
+    EXPECT_GE(output_frames, 30U);
+    EXPECT_EQ(delivered_buffers.load(std::memory_order_relaxed), output_frames);
+}
+
 TEST(GStreamerQueueBackpressure, LeakyQueueStaysBoundedAndKeepsNewestBuffers) {
     gst_init(nullptr, nullptr);
 

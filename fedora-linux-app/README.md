@@ -217,11 +217,13 @@ SCREEN_RECORDER_TRACE_MEMORY=1 ./build/fedora-screen-recorder
 
 After you approve a screen/window in the GNOME portal, the app logs up to one
 CAPS, allocation-query, and buffer-memory observation for each available
-capture, VA post-process, and encoder pad. The trace reports actual allocator names,
-DMA-BUF counts, DRM format/modifier when present in negotiated caps, plane
-offsets/strides when `GstVideoMeta` is attached, and PTS/duration. It never maps
-raw pixels. PipeWire SPA timeline-sync negotiation is not inspected by this
-GStreamer-pad trace.
+capture, VA post-process, and encoder pad. It also appends these observations
+to `<recording>.partial.mp4.diagnostics.txt`, so desktop automation that
+discards application stderr still retains the trace. The trace reports actual
+allocator names, DMA-BUF counts, DRM format/modifier when present in negotiated
+caps, plane offsets/strides when `GstVideoMeta` is attached, and PTS/duration.
+It never maps raw pixels. PipeWire SPA timeline-sync negotiation is not
+inspected by this GStreamer-pad trace.
 
 An additional **experimental** capture negotiation probe can request
 `video/x-raw(memory:DMABuf),format=DMA_DRM` from PipeWire on the no-camera
@@ -241,8 +243,17 @@ An encoder error does not trigger this retry. The diagnostics sidecar records
 request only. The retry restores ordinary caps negotiation; PipeWire may still
 choose DMA-BUF on its own. Treat the probe as successful only when the trace confirms
 `GstDmaBuf` memory at the source and the expected imported memory at the VA
-processing input. This interactive portal run is intentionally left for the
-later manual validation gate.
+processing input. A live experimental DMA-BUF request was attempted; the
+PipeWire source failed during startup, so the app safely retried with ordinary
+negotiation. The resulting trace contains `fd` memory, not DMA-BUF, and does
+not validate an imported DMA-BUF path. The sidecar records
+`pipewire_dmabuf_probe_fallback_reason` for the retry.
+
+The no-camera hardware pipeline uses `videorate` with its default
+`drop-only=false`: it drops excess capture frames and repeats the latest frame
+when PipeWire is idle, so the MP4 follows the selected 30/60 FPS profile. This
+matches the Windows fixed frame pacer and was validated with static-display
+portal recordings. The camera pipeline retains its own cadence policy.
 
 For opt-in queue saturation observations, launch with:
 
