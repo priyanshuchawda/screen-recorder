@@ -9,6 +9,7 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(GTK4 REQUIRED IMPORTED_TARGET gtk4)
 pkg_check_modules(ADWAITA REQUIRED IMPORTED_TARGET libadwaita-1)
 pkg_check_modules(GSTREAMER REQUIRED IMPORTED_TARGET gstreamer-1.0)
+pkg_check_modules(GSTREAMER_AUDIO REQUIRED IMPORTED_TARGET gstreamer-audio-1.0)
 pkg_check_modules(GSTREAMER_VIDEO REQUIRED IMPORTED_TARGET
     gstreamer-video-1.0 gstreamer-allocators-1.0)
 pkg_check_modules(GSTREAMER_APP REQUIRED IMPORTED_TARGET gstreamer-app-1.0)
@@ -22,6 +23,7 @@ target_link_libraries(fedora-screen-recorder PRIVATE
     PkgConfig::GTK4
     PkgConfig::ADWAITA
     PkgConfig::GSTREAMER
+    PkgConfig::GSTREAMER_AUDIO
     PkgConfig::GSTREAMER_VIDEO
     PkgConfig::GSTREAMER_APP
     PkgConfig::PORTAL

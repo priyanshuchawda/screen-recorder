@@ -37,7 +37,8 @@ inline std::vector<EncoderKind> encoder_candidates(const EncoderAvailability& av
     return candidates;
 }
 
-inline std::string encoder_pipeline_fragment(EncoderKind kind, int bitrate_kbps, int fps) {
+inline std::string encoder_pipeline_fragment(EncoderKind kind, int bitrate_kbps, int fps,
+                                             bool local_quality_based_hevc = false) {
     const int keyframe_interval = fps * 2;
     switch (kind) {
     case EncoderKind::VaLowPower:
@@ -53,6 +54,9 @@ inline std::string encoder_pipeline_fragment(EncoderKind kind, int bitrate_kbps,
         return std::format("openh264enc rate-control=bitrate bitrate={} gop-size={} complexity=low",
                            bitrate_kbps * 1000, keyframe_interval);
     case EncoderKind::VaH265LowPower:
+        if (local_quality_based_hevc)
+            return std::format("vah265lpenc rate-control=qvbr bitrate={} qpi=20 key-int-max={}",
+                               bitrate_kbps, keyframe_interval);
         return std::format("vah265lpenc rate-control=cbr bitrate={} key-int-max={}",
                            bitrate_kbps, keyframe_interval);
     }

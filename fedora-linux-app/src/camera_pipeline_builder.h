@@ -28,8 +28,9 @@ inline std::string build_camera_capture_source(std::string_view device,
         return std::format(
             "v4l2src device=\"{}\" io-mode=mmap do-timestamp=true "
             "! image/jpeg,width=1280,height=720,framerate=30/1 "
-            "! jpegparse ! vajpegdec "
+            // Bound/drop stale complete V4L2 JPEG frames before VA decode.
             "! queue name=camera_source_queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream "
+            "! jpegparse ! vajpegdec "
             "! tee name=camera_tee ", device);
     }
     // The integrated webcam's 640x480 YUY2 mode exports DMA-BUFs at 30 fps.
@@ -51,8 +52,7 @@ inline std::string build_va_camera_preview_branch(
         "! videorate name=camera_preview_rate drop-only=true "
         "! video/x-raw,framerate={}/1 "
         "! vapostproc name=camera_preview_vpp video-direction={} "
-        "! video/x-raw(memory:DMABuf),format=DMA_DRM,"
-        "drm-format=NV12:0x0100000000000002,width={},height={},framerate={}/1 "
+        "! video/x-raw(memory:DMABuf),format=DMA_DRM,width={},height={},framerate={}/1 "
         "! gtk4paintablesink name=recording_camera_preview_sink sync=false ",
         queue_buffers, fps, horizontal_flip ? "horiz" : "identity",
         width, height, fps);
@@ -64,8 +64,7 @@ inline std::string build_va_camera_preview_graph(
     const auto source = high_quality
         ? std::format(
             "v4l2src device=\"{}\" io-mode=mmap do-timestamp=true "
-            "! image/jpeg,width=1280,height=720,framerate=30/1 "
-            "! jpegparse ! vajpegdec ", device)
+            "! image/jpeg,width=1280,height=720,framerate=30/1 ", device)
         : std::format(
             "v4l2src device=\"{}\" io-mode=dmabuf do-timestamp=true "
             "! video/x-raw,format=YUY2,width=640,height=480,framerate=30/1 ",
@@ -73,11 +72,12 @@ inline std::string build_va_camera_preview_graph(
     return std::format(
         "{}! queue name=camera_preview_input_queue max-size-buffers={} "
         "max-size-bytes=0 max-size-time=0 leaky=downstream "
+        "{}"
         "! vapostproc name=camera_preview_vpp video-direction={} "
-        "! video/x-raw(memory:DMABuf),format=DMA_DRM,"
-        "drm-format=NV12:0x0100000000000002,width={},height={},framerate={}/1 "
+        "! video/x-raw(memory:DMABuf),format=DMA_DRM,width={},height={},framerate={}/1 "
         "! gtk4paintablesink name=camera_preview_sink sync=false",
-        source, queue_buffers, horizontal_flip ? "horiz" : "identity",
+        source, queue_buffers, high_quality ? "! jpegparse ! vajpegdec " : "",
+        horizontal_flip ? "horiz" : "identity",
         width, height, fps);
 }
 

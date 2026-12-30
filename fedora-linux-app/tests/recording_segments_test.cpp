@@ -223,7 +223,6 @@ TEST_F(RecordingSegmentsTest, SplitMuxSinkCreatesIndependentlyFinalizedMp4Segmen
     const auto description = std::format(
         "splitmuxsink name=mux location=\"{}\" max-size-time=1000000000 "
         "send-keyframe-requests=true async-finalize=true muxer-factory=mp4mux "
-        "muxer-properties=properties,faststart=true "
         "videotestsrc num-buffers=45 ! video/x-raw,format=I420,width=320,height=240,framerate=30/1 "
         "! x264enc key-int-max=10 ! h264parse {}",
         location.string(), sr::fedora::video_output_fragment(true, "mux.video"));

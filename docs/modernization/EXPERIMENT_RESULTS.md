@@ -130,10 +130,9 @@ Source-level follow-ups and their current disposition:
   RTMP timeout is set explicitly where supported; GStreamer error text is
   redacted to prevent credential-bearing URL leakage. This does not prove real
   RTMPS or YouTube ingest.
-- The application still requests `faststart=true` for each segmented MP4.
-  GStreamer documents a temporary faststart data file. Whether removing it
-  reduces actual SSD writes for this segmented pipeline has not been measured;
-  do not change durability or the recording format on assumption alone.
+- V8 later measured the faststart temporary-file behavior and removed the
+  option from local segmented MP4; see the V8 results below. The comparison
+  used tmpfs, so physical SSD write counts remain unmeasured.
 
 ## Current YouTube constraints
 
@@ -437,3 +436,72 @@ measure exact lost PCM samples, and does not test RTMPS or YouTube. The
 independent backup remains a separate audio pipeline and can continue if the
 screen pipeline reports failure, but that failure-isolation behavior still
 needs a deterministic fault-injection run.
+
+### Local recording V8: matched-input HEVC and write-path checks (2026-12-30)
+
+The local-only V8 pass adds a repeatable desktop-like HEVC benchmark at
+`tools/experimental/benchmark_hevc_desktop_quality.py`. It generates 90
+identical 1280x720 frames at 30 FPS (static editor text, scrolling code,
+terminal text, and a moving window), encodes each case with the Intel VA
+low-power HEVC encoder, and measures decoded frame count, VMAF, SSIM, OCR text
+similarity, output bytes, and wall time. Raw reference material is kept in
+`/dev/shm` by default. The run used GStreamer 1.28.10, FFmpeg 9.0.3 with
+libvmaf, Tesseract 5.5.6, Pillow 12.3.0, and the Noto Sans Mono font resolved
+through fontconfig.
+
+| Mode | Bytes | VMAF | SSIM | OCR similarity | Encode wall seconds |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| CBR 4000 kbps | 1,000,661 | 98.1489 | 0.997495 | 0.9952 | 1.180 |
+| VBR 4000 kbps, 80% target | 956,641 | 98.1489 | 0.997495 | 0.9952 | 1.356 |
+| QVBR QP 20 | 622,687 | 98.0667 | 0.996536 | 0.9916 | 1.149 |
+| QVBR QP 24 | 550,485 | 97.9713 | 0.995733 | 0.9153 | 1.068 |
+| QVBR QP 28 | 436,834 | 97.5399 | 0.993652 | 0.9932 | 1.038 |
+| CQP QP 20/24/26 | 546,614 | 98.0223 | 0.995779 | 0.9879 | 1.059 |
+| CQP QP 24/27/29 | 429,517 | 97.5761 | 0.993627 | 0.9908 | 1.058 |
+
+All modes decoded 90 frames. QVBR QP 20 reduced this fixture by 37.8% versus
+CBR with close, but not identical, measured quality. QVBR QP 24's unexpectedly
+lower OCR similarity shows why the bitrate/size result alone is insufficient.
+This is one short synthetic run on one device; it does not establish motion,
+camera-overlay, multi-hour, thermal, or cross-content behavior. The local
+recording UI now offers QVBR QP 20 as a selectable quality-based HEVC policy;
+its setting defaults on for local HEVC and the encoder remains CBR whenever a
+cloud output is requested. H.264 and CBR compatibility paths remain available.
+
+The MP4 muxer experiment used the same 90-frame, 3-second 1280x720 H.264
+fixture with outputs and the faststart temporary file on `/dev/shm`. Both
+outputs fully decoded. `strace` counted 1,667,179 bytes written to the
+faststart temporary file plus final MP4, versus 834,968 bytes to the ordinary
+MP4 output. This is a controlled tmpfs syscall comparison, not a physical SSD
+measurement, but it demonstrates the extra media-sized temporary write. Local
+segmented MP4 recording therefore no longer enables `mp4mux faststart`; the
+segment split/finalization lifecycle remains in place. A splitmuxsink segment
+decode test passes without faststart. No fsync, rename, manifest, or segment
+durability behavior was removed.
+
+The current camera inventory reports 30 FPS for 640x480 YUY2 and 1280x720
+MJPEG; the camera also offers 1280x720 YUY2 at 10 FPS. It does not advertise
+15 FPS in the enumerated modes, so a 15 FPS native-capture preset was not
+added. The production MJPEG graph now bounds and drops old complete compressed
+frames before `jpegparse`/VA JPEG decode. GTK preview requests DMA-BUF without
+pinning a DRM modifier; the tested local negotiation selected a tiled YU16
+modifier for the VA output. This confirms one dynamic preview negotiation,
+not universal modifier compatibility or elimination of internal copies. The
+screen PipeWire modifier-aware route and camera recording path remain separate
+and retain their known working configurations.
+
+PCM continuity telemetry now counts frames in observed PCM buffers at the
+instrumented queue boundary, caches negotiated `GstAudioInfo` on CAPS events,
+and applies a two-sample timestamp tolerance. Timestamp-derived missing
+sample counts are explicitly estimates; they are not an exact count of loss
+before or after the probe. Unit tests cover sample counting, rounding
+tolerance, gaps, and unknown sample metadata. A current-build voice-only run
+was started but could not be cleanly stopped through the UI automation, so its
+partial file is not used as a completed runtime result. Exact-source-loss,
+device hotplug, injected screen failure, audio quality comparison, and
+multi-hour continuity remain open.
+
+After the V8 edits, GCC and Clang Release builds each passed all 124 CTest
+cases. The CMake/RPM metadata now includes the GStreamer audio development
+dependency required by the PCM format-aware telemetry. No 30-minute,
+two-hour, or 12-hour acceptance run was performed in this pass.

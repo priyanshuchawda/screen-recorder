@@ -125,3 +125,17 @@ TEST(AudioContinuityTracker, IgnoresUnknownTimestampsAndReportsOverlaps) {
     EXPECT_EQ(snapshot.timestamp_gaps, 0U);
     EXPECT_EQ(snapshot.timestamp_overlaps, 1U);
 }
+
+TEST(AudioContinuityTracker, CountsObservedPcmSamplesAndToleratesTimestampRounding) {
+    sr::fedora::AudioContinuityTracker tracker;
+    tracker.observe(0, 10'000'000, false, 480, 48'000);
+    tracker.observe(10'020'833, 10'000'000, false, 480, 48'000);
+    tracker.observe(20'500'000, 10'000'000, false, 480, 48'000);
+    const auto snapshot = tracker.snapshot();
+    EXPECT_EQ(snapshot.pcm_buffers_seen, 3U);
+    EXPECT_EQ(snapshot.pcm_buffers_without_sample_info, 0U);
+    EXPECT_EQ(snapshot.pcm_samples_observed, 1'440U);
+    EXPECT_EQ(snapshot.pcm_sample_rate, 48'000U);
+    EXPECT_EQ(snapshot.timestamp_gaps, 1U);
+    EXPECT_EQ(snapshot.estimated_missing_pcm_samples, 23U);
+}

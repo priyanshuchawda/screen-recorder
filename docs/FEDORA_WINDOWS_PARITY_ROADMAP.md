@@ -5,6 +5,37 @@ Baseline: Fedora `main` at `8bd0aad`
 Scope: Fedora GNOME Wayland recording app in `fedora-linux-app/` compared with
 the Windows app and its checked-in implementation/docs.
 
+## V8 local recording update (2026-12-30)
+
+This is the newest local-recording status and supersedes older local HEVC,
+camera preview, audio telemetry, and MP4 faststart statements below. This
+cycle excludes YouTube, OAuth, RTMPS, and cloud-streaming changes.
+
+- Local HEVC has a selectable Intel VA QVBR QP 20 mode. It defaults on for
+  local HEVC; streaming output continues to select CBR. A deterministic
+  90-frame desktop-like matched-input benchmark measured 622,687 bytes for
+  QVBR QP 20 versus 1,000,661 bytes for CBR, with VMAF 98.0667 versus 98.1489,
+  SSIM 0.996536 versus 0.997495, and OCR similarity 0.9916 versus 0.9952.
+  This is a short synthetic result, not a long-duration quality guarantee.
+- Local segmented MP4 no longer requests `faststart`. A same-input 3-second
+  tmpfs/strace comparison measured 1,667,179 output-plus-temporary bytes with
+  faststart versus 834,968 bytes without. The segment-close commit worker,
+  atomic manifest updates, fsync, and durable promotion remain enabled.
+- PCM telemetry now counts frames present in observed raw audio buffers and
+  applies a two-sample timestamp tolerance. Timestamp-derived missing-frame
+  values remain estimates, not exact source-loss counts. Device removal,
+  injected video failure, and multi-hour audio continuity are not yet proven.
+- MJPEG camera frames are bounded and may be dropped before JPEG parsing and
+  VA decoding. GTK preview no longer hardcodes a DRM modifier; one tested
+  negotiation selected a tiled YU16 modifier. The camera advertises 30 FPS for
+  640x480 YUY2 and 1280x720 MJPEG, plus 10 FPS for 1280x720 YUY2; no 15 FPS
+  mode was reported. This is not proof of universal DMA-BUF compatibility or
+  zero-copy operation.
+- GCC and Clang Release builds each pass 124/124 CTest cases after V8 changes.
+  The GStreamer audio development dependency is declared for both CMake and
+  RPM builds. Multi-hour sessions, hardware failure injection, and the full
+  local-RPM runtime installation check remain open.
+
 ## V6 integration update (2026-12-30)
 
 This section supersedes older status statements below when they conflict.
@@ -66,8 +97,10 @@ Direct3D or Media Foundation APIs into Linux. Fedora already offers portal-based
 monitor/window selection and Linux-specific preview/portal behavior; keep those
 strengths.
 
-Keep Fedora hardware-first and split the next cycle into two active tracks:
-capture/GPU performance and YouTube streaming. Share platform-independent
+Keep Fedora hardware-first and split work into capture/GPU performance and
+streaming tracks when streaming is in scope. For the current V8 local-only
+cycle, prioritize GPU efficiency, HEVC quality, audio continuity, and storage
+durability. Share platform-independent
 contracts and proven lifecycle ideas with Windows where that lowers risk, but
 keep GNOME portal, PipeWire, VA-API and Linux secret storage native. Prove
 timing, buffer ownership, memory type, queue bounds, finalization and actual

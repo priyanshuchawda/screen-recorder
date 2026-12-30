@@ -3,6 +3,7 @@
 
 #include <adwaita.h>
 #include <gst/allocators/gstdmabuf.h>
+#include <gst/audio/audio.h>
 #include <gst/gst.h>
 #include <gst/app/gstappsink.h>
 #include <gst/video/gstvideometa.h>
@@ -68,6 +69,7 @@ struct AppSettings {
     bool high_quality{};
     bool battery_saver{};
     bool hevc_local{true};
+    bool hevc_quality_based{true};
     bool camera{};
     bool camera_preview{true};
     bool camera_horizontal_flip{true};
@@ -111,6 +113,11 @@ AppSettings load_settings() {
         const bool hevc_local = g_key_file_get_boolean(key_file, "Video", "hevc_local", &hevc_error);
         if (!hevc_error) settings.hevc_local = hevc_local;
         g_clear_error(&hevc_error);
+        GError* hevc_quality_error = nullptr;
+        const bool hevc_quality_based = g_key_file_get_boolean(
+            key_file, "Video", "hevc_quality_based", &hevc_quality_error);
+        if (!hevc_quality_error) settings.hevc_quality_based = hevc_quality_based;
+        g_clear_error(&hevc_quality_error);
         settings.camera = g_key_file_get_boolean(key_file, "Camera", "enabled", nullptr);
         GError* restore_error = nullptr;
         const bool remember_capture_source = g_key_file_get_boolean(
@@ -159,6 +166,7 @@ void save_settings(const AppSettings& settings) {
     g_key_file_set_boolean(key_file, "Video", "high_quality", settings.high_quality);
     g_key_file_set_boolean(key_file, "Video", "battery_saver", settings.battery_saver);
     g_key_file_set_boolean(key_file, "Video", "hevc_local", settings.hevc_local);
+    g_key_file_set_boolean(key_file, "Video", "hevc_quality_based", settings.hevc_quality_based);
     g_key_file_set_boolean(key_file, "Camera", "enabled", settings.camera);
     g_key_file_set_boolean(key_file, "ScreenCapture", "remember_source", settings.remember_capture_source);
     g_key_file_set_boolean(key_file, "Camera", "preview", settings.camera_preview);
@@ -269,7 +277,8 @@ RecordingProfile selected_profile(bool high_quality, bool battery_saver, int fps
 }
 
 std::vector<EncoderChoice> choose_encoders(const RecordingProfile& profile,
-                                           bool prefer_h265 = true) {
+                                           bool prefer_h265 = true,
+                                           bool quality_based_hevc = false) {
     // Prefer Intel VA low-power H.265 and retain H.264 candidates as startup
     // fallbacks and as an explicit compatibility mode.
     // The no-camera hardware branch uses VA
@@ -285,7 +294,8 @@ std::vector<EncoderChoice> choose_encoders(const RecordingProfile& profile,
             case sr::fedora::EncoderKind::VaH265LowPower:
                 candidates.push_back({kind,
                     sr::fedora::encoder_pipeline_fragment(kind,
-                        profile.bitrate_kbps * 4 / 5, profile.fps),
+                        profile.bitrate_kbps * 4 / 5, profile.fps,
+                        quality_based_hevc),
                     "Intel VA-API low-power H.265", true, true});
                 break;
             case sr::fedora::EncoderKind::VaLowPower:
@@ -352,20 +362,43 @@ void attach_audio_queue_overrun_counters(GstElement* pipeline) {
 
 struct AudioContinuityProbeContext {
     std::shared_ptr<sr::fedora::AudioContinuityTracker> tracker;
+    GstAudioInfo audio_info;
+    bool has_audio_info{};
 };
 
 GstPadProbeReturn trace_audio_continuity(GstPad*, GstPadProbeInfo* info,
                                          gpointer user_data) {
     auto* context = static_cast<AudioContinuityProbeContext*>(user_data);
+    if (!context || !context->tracker) return GST_PAD_PROBE_OK;
+    if (GST_PAD_PROBE_INFO_TYPE(info) & GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM) {
+        GstEvent* event = GST_PAD_PROBE_INFO_EVENT(info);
+        if (event && GST_EVENT_TYPE(event) == GST_EVENT_CAPS) {
+            GstCaps* caps = nullptr;
+            gst_event_parse_caps(event, &caps);
+            gst_audio_info_init(&context->audio_info);
+            context->has_audio_info =
+                caps && gst_audio_info_from_caps(&context->audio_info, caps) &&
+                GST_AUDIO_INFO_BPF(&context->audio_info) > 0;
+        }
+        return GST_PAD_PROBE_OK;
+    }
     GstBuffer* buffer = GST_PAD_PROBE_INFO_BUFFER(info);
-    if (!context || !context->tracker || !buffer) return GST_PAD_PROBE_OK;
+    if (!buffer) return GST_PAD_PROBE_OK;
     constexpr auto unknown = (std::numeric_limits<std::uint64_t>::max)();
     const auto pts = GST_BUFFER_PTS(buffer);
     const auto duration = GST_BUFFER_DURATION(buffer);
+    std::uint64_t pcm_samples = 0;
+    std::uint32_t sample_rate = 0;
+    if (context->has_audio_info) {
+        sample_rate = static_cast<std::uint32_t>(GST_AUDIO_INFO_RATE(&context->audio_info));
+        pcm_samples = gst_buffer_get_size(buffer) /
+            static_cast<std::uint64_t>(GST_AUDIO_INFO_BPF(&context->audio_info));
+    }
     context->tracker->observe(
         GST_CLOCK_TIME_IS_VALID(pts) ? pts : unknown,
         GST_CLOCK_TIME_IS_VALID(duration) ? duration : 0,
-        GST_BUFFER_FLAG_IS_SET(buffer, GST_BUFFER_FLAG_DISCONT));
+        GST_BUFFER_FLAG_IS_SET(buffer, GST_BUFFER_FLAG_DISCONT),
+        pcm_samples, sample_rate);
     return GST_PAD_PROBE_OK;
 }
 
@@ -383,9 +416,13 @@ attach_audio_continuity_probes(GstElement* pipeline) {
         gst_object_unref(queue);
         if (!source) continue;
         auto tracker = std::make_shared<sr::fedora::AudioContinuityTracker>();
-        auto* context = new AudioContinuityProbeContext{tracker};
+        auto* context = new AudioContinuityProbeContext{tracker, {}, false};
+        gst_audio_info_init(&context->audio_info);
         const auto probe = gst_pad_add_probe(
-            source, GST_PAD_PROBE_TYPE_BUFFER, trace_audio_continuity, context,
+            source,
+            static_cast<GstPadProbeType>(GST_PAD_PROBE_TYPE_BUFFER |
+                                         GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM),
+            trace_audio_continuity, context,
             [](gpointer data) { delete static_cast<AudioContinuityProbeContext*>(data); });
         gst_object_unref(source);
         if (probe == 0) {
@@ -789,6 +826,7 @@ private:
     GtkSwitch* high_quality_switch_{};
     GtkSwitch* battery_saver_switch_{};
     GtkSwitch* hevc_local_switch_{};
+    GtkSwitch* hevc_quality_based_switch_{};
     GtkSwitch* camera_switch_{};
     GtkSwitch* camera_preview_switch_{};
     GtkSwitch* camera_horizontal_flip_switch_{};
@@ -1031,6 +1069,12 @@ private:
             "Use Intel hardware H.265 for local and Enhanced RTMP output; fall back to H.264 for compatibility.",
             settings_.hevc_local);
         gtk_widget_set_sensitive(GTK_WIDGET(hevc_local_switch_), has_element("vah265lpenc"));
+        hevc_quality_based_switch_ = add_switch_row(profile_group,
+            "Quality-based local HEVC",
+            "Use Intel VA QVBR at QP 20 for local files; streaming and compatibility paths keep CBR.",
+            settings_.hevc_quality_based);
+        gtk_widget_set_sensitive(GTK_WIDGET(hevc_quality_based_switch_),
+                                 settings_.hevc_local && has_element("vah265lpenc"));
         auto* fps_row = make_action_row("Frame rate", "30 FPS is recommended for battery life; 60 FPS prioritizes motion.");
         const char* fps_options[] = {"30 FPS", "60 FPS", nullptr};
         fps_dropdown_ = GTK_DROP_DOWN(gtk_drop_down_new_from_strings(fps_options));
@@ -1098,6 +1142,8 @@ private:
         g_signal_connect(high_quality_switch_, "notify::active", G_CALLBACK(on_settings_changed), this);
         g_signal_connect(battery_saver_switch_, "notify::active", G_CALLBACK(on_settings_changed), this);
         g_signal_connect(hevc_local_switch_, "notify::active", G_CALLBACK(on_settings_changed), this);
+        g_signal_connect(hevc_quality_based_switch_, "notify::active",
+                         G_CALLBACK(on_settings_changed), this);
         g_signal_connect(camera_switch_, "notify::active", G_CALLBACK(on_settings_changed), this);
         g_signal_connect(remember_capture_source_switch_, "notify::active", G_CALLBACK(on_settings_changed), this);
         g_signal_connect(camera_preview_switch_, "notify::active", G_CALLBACK(on_camera_preview_changed), this);
@@ -1243,6 +1289,8 @@ private:
         gtk_widget_set_sensitive(GTK_WIDGET(high_quality_switch_), available);
         gtk_widget_set_sensitive(GTK_WIDGET(battery_saver_switch_), available);
         gtk_widget_set_sensitive(GTK_WIDGET(hevc_local_switch_), available && has_element("vah265lpenc"));
+        gtk_widget_set_sensitive(GTK_WIDGET(hevc_quality_based_switch_),
+            available && settings_.hevc_local && has_element("vah265lpenc"));
         gtk_widget_set_sensitive(GTK_WIDGET(camera_switch_), available);
         gtk_widget_set_sensitive(GTK_WIDGET(camera_device_dropdown_), available && !camera_devices_.empty());
         gtk_widget_set_sensitive(GTK_WIDGET(camera_preview_switch_), available && !camera_devices_.empty());
@@ -1279,11 +1327,12 @@ private:
         const int displayed_bitrate_kbps = settings_.hevc_local
             ? active.bitrate_kbps * 4 / 5 : active.bitrate_kbps;
         gtk_label_set_text(profile_label_, std::format(
-            "{} · {}×{} · {} FPS · {} Mbps · {} · {}",
+            "{} · {}×{} · {} FPS · {} Mbps · {} · {}{}",
             active.high_quality ? "High quality" : active.battery_saver ? "Battery Saver" : "Efficiency",
             active.width, active.height, active.fps, displayed_bitrate_kbps / 1000,
             active.on_ac ? "AC power" : "Battery saver",
-            settings_.hevc_local ? "H.265 primary" : "H.264 compatibility").c_str());
+            settings_.hevc_local ? "H.265 primary" : "H.264 compatibility",
+            settings_.hevc_local && settings_.hevc_quality_based ? " · QVBR local" : "").c_str());
     }
 
     void sync_settings() {
@@ -1301,6 +1350,10 @@ private:
         settings_.high_quality = gtk_switch_get_active(high_quality_switch_);
         settings_.battery_saver = gtk_switch_get_active(battery_saver_switch_);
         settings_.hevc_local = gtk_switch_get_active(hevc_local_switch_);
+        settings_.hevc_quality_based =
+            gtk_switch_get_active(hevc_quality_based_switch_);
+        gtk_widget_set_sensitive(GTK_WIDGET(hevc_quality_based_switch_),
+                                 settings_.hevc_local && has_element("vah265lpenc"));
         settings_.camera = gtk_switch_get_active(camera_switch_);
         settings_.camera_preview = gtk_switch_get_active(camera_preview_switch_);
         settings_.camera_horizontal_flip = gtk_switch_get_active(camera_horizontal_flip_switch_);
@@ -1963,6 +2016,18 @@ private:
                                 << "audio_continuity_" << stages[index]
                                 << "_missing_duration_ns=" << state.missing_duration_ns << '\n'
                                 << "audio_continuity_" << stages[index]
+                                << "_pcm_buffers_seen=" << state.pcm_buffers_seen << '\n'
+                                << "audio_continuity_" << stages[index]
+                                << "_pcm_buffers_without_sample_info="
+                                << state.pcm_buffers_without_sample_info << '\n'
+                                << "audio_continuity_" << stages[index]
+                                << "_pcm_samples_observed=" << state.pcm_samples_observed << '\n'
+                                << "audio_continuity_" << stages[index]
+                                << "_estimated_missing_pcm_samples="
+                                << state.estimated_missing_pcm_samples << '\n'
+                                << "audio_continuity_" << stages[index]
+                                << "_pcm_sample_rate=" << state.pcm_sample_rate << '\n'
+                                << "audio_continuity_" << stages[index]
                                 << "_discontinuity_markers=" << state.discontinuity_markers << '\n';
                 }
             }
@@ -2085,7 +2150,10 @@ private:
             return false;
         }
         const auto active_profile = profile();
-        const auto candidates = choose_encoders(active_profile, settings_.hevc_local);
+        const bool cloud_requested = !pending_rtmp_url_.empty();
+        const auto candidates = choose_encoders(
+            active_profile, settings_.hevc_local,
+            settings_.hevc_quality_based && !cloud_requested);
         if (candidate_index >= candidates.size()) {
             set_status(settings_.hevc_local
                 ? "No supported H.265 or H.264 encoder is available."
@@ -2096,7 +2164,6 @@ private:
         const bool with_system_audio = gtk_switch_get_active(audio_switch_);
         const bool with_microphone = gtk_switch_get_active(microphone_switch_);
         const bool with_camera = gtk_switch_get_active(camera_switch_);
-        const bool cloud_requested = !pending_rtmp_url_.empty();
         const bool stream_enabled = sr::fedora::stream_output_enabled(cloud_requested, encoder.hevc);
         active_va_camera_compositor_ = sr::fedora::should_use_va_camera_compositor(
             va_camera_compositor_enabled_ && !va_camera_compositor_fell_back_,
@@ -2244,8 +2311,8 @@ private:
         }
         const std::string description = std::format(
             "splitmuxsink name=mux location=\"{}\" max-size-time=600000000000 "
-            "send-keyframe-requests=true async-finalize=true muxer-factory=mp4mux "
-            "muxer-properties=properties,faststart=true {}{}", escaped_path, video, audio);
+            "send-keyframe-requests=true async-finalize=true muxer-factory=mp4mux {}{}",
+            escaped_path, video, audio);
         g_free(escaped_path);
         GError* error = nullptr;
         pipeline_ = gst_parse_launch(description.c_str(), &error);
@@ -2470,6 +2537,7 @@ private:
              << "mode=" << (audio_only_recording_ ? "audio_only" : "screen") << '\n'
              << "encoder=" << (audio_only_recording_ ? "opus" : encoder.name)
              << (audio_only_recording_ ? " (software)" : encoder.hardware ? " (hardware)" : " (software)") << '\n'
+             << "encoder_pipeline=" << encoder.element << '\n'
              << "power=" << (active_profile.on_ac ? "AC" : "battery") << '\n'
              << "profile=" << (active_profile.high_quality ? "high_quality" : active_profile.battery_saver ? "battery_saver" : "efficiency") << '\n'
              << "battery_saver=" << (active_profile.battery_saver ? "on" : "off") << '\n'
@@ -2563,6 +2631,18 @@ private:
                  << continuity.timestamp_gaps << '\n'
                  << "audio_continuity_" << audio_stages[index] << "_missing_duration_ns="
                  << continuity.missing_duration_ns << '\n'
+                 << "audio_continuity_" << audio_stages[index] << "_pcm_buffers_seen="
+                 << continuity.pcm_buffers_seen << '\n'
+                 << "audio_continuity_" << audio_stages[index]
+                 << "_pcm_buffers_without_sample_info="
+                 << continuity.pcm_buffers_without_sample_info << '\n'
+                 << "audio_continuity_" << audio_stages[index] << "_pcm_samples_observed="
+                 << continuity.pcm_samples_observed << '\n'
+                 << "audio_continuity_" << audio_stages[index]
+                 << "_estimated_missing_pcm_samples="
+                 << continuity.estimated_missing_pcm_samples << '\n'
+                 << "audio_continuity_" << audio_stages[index] << "_pcm_sample_rate="
+                 << continuity.pcm_sample_rate << '\n'
                  << "audio_continuity_" << audio_stages[index] << "_timestamp_overlaps="
                  << continuity.timestamp_overlaps << '\n';
         }

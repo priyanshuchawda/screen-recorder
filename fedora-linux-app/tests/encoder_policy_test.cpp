@@ -47,6 +47,15 @@ TEST(EncoderPipelineConfig, UsesHardwareHevcCbrAndTwoSecondGop) {
     EXPECT_EQ(sr::fedora::encoder_codec_name(sr::fedora::EncoderKind::VaH265LowPower), "hevc");
 }
 
+TEST(EncoderPipelineConfig, UsesMeasuredQualityBasedHevcOnlyWhenRequested) {
+    EXPECT_EQ(sr::fedora::encoder_pipeline_fragment(
+                  sr::fedora::EncoderKind::VaH265LowPower, 3200, 30, true),
+              "vah265lpenc rate-control=qvbr bitrate=3200 qpi=20 key-int-max=60");
+    EXPECT_EQ(sr::fedora::encoder_pipeline_fragment(
+                  sr::fedora::EncoderKind::VaH265LowPower, 3200, 30, false),
+              "vah265lpenc rate-control=cbr bitrate=3200 key-int-max=60");
+}
+
 TEST(EncoderPipelineConfig, KeepsHevcHardwareOnlyAndProvidesH264Fallback) {
     EXPECT_EQ(sr::fedora::hevc_encoder_candidates(true),
               (std::vector<sr::fedora::EncoderKind>{sr::fedora::EncoderKind::VaH265LowPower}));
