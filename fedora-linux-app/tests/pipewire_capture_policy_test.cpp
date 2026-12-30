@@ -5,13 +5,19 @@
 
 #include <string>
 
+TEST(PipeWireCapturePolicy, EnablesModifierAwareCaptureByDefaultAndCanBeDisabled) {
+    EXPECT_TRUE(sr::fedora::pipewire_dmabuf_enabled_by_default(""));
+    EXPECT_TRUE(sr::fedora::pipewire_dmabuf_enabled_by_default("0"));
+    EXPECT_FALSE(sr::fedora::pipewire_dmabuf_enabled_by_default("1"));
+}
+
 TEST(PipeWireCapturePolicy, AddsDmaBufCapsOnlyWhenExplicitlyRequested) {
     EXPECT_TRUE(sr::fedora::pipewire_dmabuf_caps_fragment(false).empty());
     EXPECT_EQ(sr::fedora::pipewire_dmabuf_caps_fragment(true),
-              "capsfilter name=pipewire_dmabuf_caps caps=\"video/x-raw(memory:DMABuf),format=DMA_DRM\" ! ");
+              "capsfilter name=pipewire_dmabuf_caps caps=\"video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format=AR24:0x0100000000000002\" ! ");
 }
 
-TEST(PipeWireCapturePolicy, GStreamerParsesTheExperimentalCapsFilter) {
+TEST(PipeWireCapturePolicy, GStreamerParsesTheModifierAwareCapsFilter) {
     gst_init(nullptr, nullptr);
     const auto description = std::string{"fakesrc ! "} +
         std::string{sr::fedora::pipewire_dmabuf_caps_fragment(true)} + "fakesink";

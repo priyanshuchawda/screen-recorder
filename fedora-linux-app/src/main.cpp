@@ -277,6 +277,17 @@ struct PipelineTraceProbe {
 
 std::mutex pipeline_memory_diagnostics_mutex;
 
+std::string diagnostic_single_line(std::string_view value) {
+    std::string result;
+    result.reserve(std::min<std::size_t>(value.size(), 512));
+    for (const char character : value) {
+        if (result.size() == 512) break;
+        result.push_back(character == '\n' || character == '\r' || character == '\t'
+                             ? ' ' : character);
+    }
+    return result;
+}
+
 void append_pipeline_memory_diagnostic(std::string_view diagnostics_path,
                                        std::string_view kind,
                                        std::string_view detail) {
@@ -463,6 +474,7 @@ private:
     bool active_pipewire_dmabuf_probe_{};
     bool pipewire_dmabuf_probe_fell_back_{};
     std::string pipewire_dmabuf_probe_fallback_reason_;
+    std::string pipewire_dmabuf_probe_fallback_detail_;
     bool va_camera_compositor_requested_{};
     bool active_va_camera_compositor_{};
     bool va_camera_compositor_fell_back_{};
@@ -1325,10 +1337,15 @@ private:
 
     bool start_pipeline(std::size_t candidate_index = 0, bool reuse_output_path = false) {
         if (!reuse_output_path) {
+            // The modifier-aware route is validated on the local Intel GPU.
+            // Keep normal PipeWire negotiation as an explicit troubleshooting
+            // override and as the automatic fallback for unsupported devices.
+            const char* disable_dmabuf = g_getenv("SCREEN_RECORDER_DISABLE_PIPEWIRE_DMABUF");
             pipewire_dmabuf_probe_enabled_ =
-                g_strcmp0(g_getenv("SCREEN_RECORDER_EXPERIMENTAL_PIPEWIRE_DMABUF"), "1") == 0;
+                sr::fedora::pipewire_dmabuf_enabled_by_default(disable_dmabuf ? disable_dmabuf : "");
             pipewire_dmabuf_probe_fell_back_ = false;
             pipewire_dmabuf_probe_fallback_reason_.clear();
+            pipewire_dmabuf_probe_fallback_detail_.clear();
             va_camera_compositor_requested_ =
                 g_strcmp0(g_getenv("SCREEN_RECORDER_EXPERIMENTAL_VA_CAMERA_COMPOSITOR"), "1") == 0;
             va_camera_compositor_fell_back_ = false;
@@ -1381,7 +1398,7 @@ private:
             "! queue name=raw_video_queue max-size-buffers=3 max-size-time=2000000000 leaky=downstream ",
             remote_fd_, node_id, capture_memory_caps);
         if (active_pipewire_dmabuf_probe_) {
-            g_message("experimental PipeWire DMA-BUF caps requested; verify negotiated caps and GstDmaBuf memories before treating the path as active");
+            g_message("modifier-aware PipeWire DMA-BUF caps requested; memory trace records the negotiated route");
         }
         const auto encoder_element = named_encoder_element(encoder);
         std::string video;
@@ -1390,12 +1407,27 @@ private:
             // the recording cadence fixed by repeating the latest frame when
             // needed, matching the Windows fixed-frame-pacer behavior.
             // VA post-processing feeds Intel's low-power encoder on the GPU.
-            video = std::format(
-                "{}! videorate name=video_rate ! video/x-raw,framerate={}/1 "
-                "! vapostproc name=video_vpp ! video/x-raw(memory:VAMemory),format=NV12,width={},height={},framerate={}/1 "
-                "! {} ! identity name=encoded_counter signal-handoffs=true ! h264parse config-interval=-1 ! {} ! mux. ",
-                source, active_profile.fps, active_profile.width, active_profile.height,
-                active_profile.fps, encoder_element, sr::fedora::kEncodedVideoQueueFragment);
+            if (active_pipewire_dmabuf_probe_) {
+                // videorate cannot link to the imported DMA_DRM source on this
+                // PipeWire build. Import and convert first, then repeat the
+                // VA-backed NV12 surface without a CPU pixel conversion.
+                video = std::format(
+                    "{}! vapostproc name=video_vpp ! "
+                    "video/x-raw(memory:VAMemory),format=NV12,width={},height={} "
+                    "! videorate name=video_rate ! "
+                    "video/x-raw(memory:VAMemory),format=NV12,width={},height={},framerate={}/1 "
+                    "! {} ! identity name=encoded_counter signal-handoffs=true ! h264parse config-interval=-1 ! {} ! mux. ",
+                    source, active_profile.width, active_profile.height,
+                    active_profile.width, active_profile.height, active_profile.fps,
+                    encoder_element, sr::fedora::kEncodedVideoQueueFragment);
+            } else {
+                video = std::format(
+                    "{}! videorate name=video_rate ! video/x-raw,framerate={}/1 "
+                    "! vapostproc name=video_vpp ! video/x-raw(memory:VAMemory),format=NV12,width={},height={},framerate={}/1 "
+                    "! {} ! identity name=encoded_counter signal-handoffs=true ! h264parse config-interval=-1 ! {} ! mux. ",
+                    source, active_profile.fps, active_profile.width, active_profile.height,
+                    active_profile.fps, encoder_element, sr::fedora::kEncodedVideoQueueFragment);
+            }
         } else if (with_camera && active_va_camera_compositor_) {
             const int camera_width = active_profile.high_quality ? 1280 : active_profile.battery_saver ? 160 : 320;
             const int camera_height = active_profile.high_quality ? 720 : active_profile.battery_saver ? 90 : 180;
@@ -1491,6 +1523,7 @@ private:
                 pipewire_dmabuf_probe_enabled_ = false;
                 pipewire_dmabuf_probe_fell_back_ = true;
                 pipewire_dmabuf_probe_fallback_reason_ = "pipeline-parse-error";
+                pipewire_dmabuf_probe_fallback_detail_ = diagnostic_single_line(detail);
                 set_status("DMA-BUF pipeline setup failed; retrying normal PipeWire negotiation.");
                 return start_pipeline(candidate_index, true);
             }
@@ -1550,12 +1583,15 @@ private:
             GstBus* failed_bus = gst_element_get_bus(pipeline_);
             GstMessage* failed_message = gst_bus_pop_filtered(failed_bus, GST_MESSAGE_ERROR);
             std::string failed_source_name{"unknown"};
+            std::string failed_detail{"state-change-failure-without-bus-error"};
             if (failed_message) {
                 GError* failure = nullptr;
                 gchar* debug = nullptr;
                 gst_message_parse_error(failed_message, &failure, &debug);
                 const auto* failed_source = GST_OBJECT_NAME(GST_MESSAGE_SRC(failed_message));
                 failed_source_name = failed_source ? failed_source : "unknown";
+                failed_detail = failure ? failure->message : "unknown";
+                if (debug) failed_detail += std::format(" | {}", debug);
                 g_warning("recording pipeline startup failed encoder=%s source=%s error=%s debug=%s",
                           failed_encoder.c_str(), failed_source ? failed_source : "unknown",
                           failure ? failure->message : "unknown",
@@ -1592,6 +1628,7 @@ private:
                 pipewire_dmabuf_probe_fell_back_ = true;
                 pipewire_dmabuf_probe_fallback_reason_ =
                     std::format("startup-fault-source-{}", failed_source_name);
+                pipewire_dmabuf_probe_fallback_detail_ = diagnostic_single_line(failed_detail);
                 set_status("DMA-BUF capture setup failed; retrying normal PipeWire memory negotiation.");
                 return start_pipeline(candidate_index, true);
             }
@@ -1647,6 +1684,10 @@ private:
         file << "pipewire_dmabuf_probe_fallback_reason="
              << (pipewire_dmabuf_probe_fallback_reason_.empty()
                      ? "none" : pipewire_dmabuf_probe_fallback_reason_)
+             << '\n';
+        file << "pipewire_dmabuf_probe_fallback_detail="
+             << (pipewire_dmabuf_probe_fallback_detail_.empty()
+                     ? "none" : pipewire_dmabuf_probe_fallback_detail_)
              << '\n';
         file << "camera_compositor="
              << (!with_camera ? "not-applicable" : active_va_camera_compositor_
@@ -1823,7 +1864,9 @@ private:
                         source_name);
                 if (retry_without_dmabuf) {
                     self->write_fault_diagnostics(fault, source_name, detail);
-                    g_warning("experimental PipeWire DMA-BUF path failed before encoded output; retrying normal capture caps error=%s debug=%s",
+                    auto probe_detail = detail;
+                    if (debug) probe_detail += std::format(" | {}", debug);
+                    g_warning("PipeWire DMA-BUF path failed before encoded output; retrying normal capture caps error=%s debug=%s",
                               detail.c_str(), debug ? debug : "unavailable");
                     g_clear_error(&error);
                     g_free(debug);
@@ -1835,6 +1878,8 @@ private:
                     self->pipewire_dmabuf_probe_fell_back_ = true;
                     self->pipewire_dmabuf_probe_fallback_reason_ =
                         std::format("runtime-fault-source-{}", source_name);
+                    self->pipewire_dmabuf_probe_fallback_detail_ =
+                        diagnostic_single_line(probe_detail);
                     self->set_status("DMA-BUF capture failed before encoding; retrying normal PipeWire memory negotiation.");
                     if (!self->start_pipeline(self->active_candidate_index_, true)) {
                         self->close_session();
