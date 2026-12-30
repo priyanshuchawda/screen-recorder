@@ -9,8 +9,10 @@
 namespace sr {
 
 enum class EncodedTrackKind : uint8_t { Video, Audio };
-enum class EncodedCodec : uint8_t { H264, AacLc };
-enum class EncodedFraming : uint8_t { H264AnnexB, H264Avcc, AacRaw, AacAdts };
+enum class EncodedCodec : uint8_t { H264, H265, AacLc };
+enum class EncodedFraming : uint8_t {
+    H264AnnexB, H264Avcc, H265Hvc1, AacRaw, AacAdts
+};
 
 // Codec configuration belongs to the stream, not an individual packet. The
 // payload framing is explicit because MF encoders and FLV muxers may expect
@@ -30,12 +32,14 @@ struct EncodedTrackFormat {
     bool is_valid() const noexcept {
         const bool has_codec_data = codec_data && !codec_data->empty();
         if (kind == EncodedTrackKind::Video) {
-            return codec == EncodedCodec::H264 &&
+            const bool h264 = codec == EncodedCodec::H264 &&
                    (framing == EncodedFraming::H264AnnexB ||
                     framing == EncodedFraming::H264Avcc) &&
-                   width != 0 && height != 0 && frame_rate_num != 0 &&
-                   frame_rate_den != 0 &&
                    (framing != EncodedFraming::H264Avcc || has_codec_data);
+            const bool h265 = codec == EncodedCodec::H265 &&
+                   framing == EncodedFraming::H265Hvc1 && has_codec_data;
+            return (h264 || h265) && width != 0 && height != 0 &&
+                   frame_rate_num != 0 && frame_rate_den != 0;
         }
         return codec == EncodedCodec::AacLc &&
                (framing == EncodedFraming::AacRaw ||

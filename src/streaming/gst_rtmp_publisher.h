@@ -40,6 +40,8 @@ struct GstRtmpPublisherSnapshot {
     std::uint64_t sink_reconnect_successes{};
 };
 
+class GstEnhancedRtmpSink;
+
 // Converts compressed appsink samples and hands them to the portable RTMPS
 // sink on an owned worker. GStreamer streaming callbacks only copy/queue data;
 // network startup and I/O never run on encoder or audio-mixer threads.
@@ -100,6 +102,7 @@ private:
     bool keyframe_request_pending_{};
     std::unique_ptr<EncodedPacketSink> sink_;
     FfmpegFlvSink* ffmpeg_sink_{};
+    GstEnhancedRtmpSink* enhanced_rtmp_sink_{};
     std::jthread worker_;
 };
 

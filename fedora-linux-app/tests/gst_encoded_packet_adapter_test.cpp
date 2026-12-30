@@ -30,6 +30,17 @@ protected:
         return caps;
     }
 
+    static GstCaps* h265_caps() {
+        GstBuffer* codec_data = codec_buffer();
+        GstCaps* caps = gst_caps_new_simple(
+            "video/x-h265", "stream-format", G_TYPE_STRING, "hvc1",
+            "alignment", G_TYPE_STRING, "au", "width", G_TYPE_INT, 1280,
+            "height", G_TYPE_INT, 720, "framerate", GST_TYPE_FRACTION, 30, 1,
+            "codec_data", GST_TYPE_BUFFER, codec_data, nullptr);
+        gst_buffer_unref(codec_data);
+        return caps;
+    }
+
     static GstCaps* audio_caps() {
         GstBuffer* codec_data = codec_buffer();
         GstCaps* caps = gst_caps_new_simple(
@@ -71,6 +82,20 @@ TEST_F(GstEncodedPacketAdapterTest, ExtractsAvccVideoTrackAndCodecData) {
     EXPECT_EQ(format->frame_rate_num, 30U);
     EXPECT_EQ(format->frame_rate_den, 1U);
     ASSERT_TRUE(format->codec_data);
+    EXPECT_EQ(format->codec_data->size(), 4U);
+    gst_caps_unref(caps);
+}
+
+TEST_F(GstEncodedPacketAdapterTest, ExtractsHvc1HevcTrackAndCodecData) {
+    GstCaps* caps = h265_caps();
+    std::string error;
+    const auto format = sr::fedora::encoded_track_format_from_caps(
+        caps, sr::EncodedTrackKind::Video, &error);
+    ASSERT_TRUE(format) << error;
+    EXPECT_EQ(format->codec, sr::EncodedCodec::H265);
+    EXPECT_EQ(format->framing, sr::EncodedFraming::H265Hvc1);
+    EXPECT_EQ(format->width, 1280U);
+    EXPECT_EQ(format->height, 720U);
     EXPECT_EQ(format->codec_data->size(), 4U);
     gst_caps_unref(caps);
 }

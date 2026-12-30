@@ -32,6 +32,7 @@
 #include "recording_segments.h"
 #ifdef SR_HAVE_FFMPEG_STREAMING
 #include "streaming/gst_rtmp_publisher.h"
+#include "streaming/gst_enhanced_rtmp_sink.h"
 #endif
 
 #include <chrono>
@@ -59,7 +60,7 @@ struct AppSettings {
     bool microphone{};
     bool high_quality{};
     bool battery_saver{};
-    bool hevc_local{};
+    bool hevc_local{true};
     bool camera{};
     bool camera_preview{true};
     bool camera_horizontal_flip{true};
@@ -247,26 +248,25 @@ RecordingProfile selected_profile(bool high_quality, bool battery_saver, int fps
 }
 
 std::vector<EncoderChoice> choose_encoders(const RecordingProfile& profile,
-                                           bool hevc_local = false) {
-    if (hevc_local) {
-        const auto available = sr::fedora::hevc_encoder_candidates(has_element("vah265lpenc"));
-        std::vector<EncoderChoice> candidates;
-        for (const auto kind : available) {
-            candidates.push_back({kind,
-                sr::fedora::encoder_pipeline_fragment(kind, profile.bitrate_kbps, profile.fps),
-                "Intel VA-API low-power HEVC", true, true});
-        }
-        return candidates;
-    }
-    // Prefer Intel VA low-power H.264. The no-camera hardware branch uses VA
+                                           bool prefer_h265 = true) {
+    // Prefer Intel VA low-power H.265 and retain H.264 candidates as startup
+    // fallbacks and as an explicit compatibility mode.
+    // The no-camera hardware branch uses VA
     // post-processing and requests VA-backed NV12 encoder input. The portal's
     // source-FD import/copy behavior is measured separately by the opt-in trace.
     // OpenH264 is a portable fallback only.
     std::vector<EncoderChoice> candidates;
     const auto available = sr::fedora::encoder_candidates({
-        has_element("vah264lpenc"), has_element("qsvh264enc"), has_element("vah264enc"), has_element("openh264enc")});
+        has_element("vah264lpenc"), has_element("qsvh264enc"), has_element("vah264enc"),
+        has_element("openh264enc"), has_element("vah265lpenc")}, prefer_h265);
     for (const auto kind : available) {
         switch (kind) {
+            case sr::fedora::EncoderKind::VaH265LowPower:
+                candidates.push_back({kind,
+                    sr::fedora::encoder_pipeline_fragment(kind,
+                        profile.bitrate_kbps * 4 / 5, profile.fps),
+                    "Intel VA-API low-power H.265", true, true});
+                break;
             case sr::fedora::EncoderKind::VaLowPower:
                 candidates.push_back({kind, sr::fedora::encoder_pipeline_fragment(kind, profile.bitrate_kbps, profile.fps), "Intel VA-API low-power H.264", true, false});
                 break;
@@ -278,8 +278,6 @@ std::vector<EncoderChoice> choose_encoders(const RecordingProfile& profile,
                 break;
             case sr::fedora::EncoderKind::OpenH264:
                 candidates.push_back({kind, sr::fedora::encoder_pipeline_fragment(kind, profile.bitrate_kbps, profile.fps), "OpenH264 software fallback", false, false});
-                break;
-            case sr::fedora::EncoderKind::VaH265LowPower:
                 break;
         }
     }
@@ -813,8 +811,9 @@ private:
         auto* profile_group = make_preferences_group("Recording profile", "Hardware-first profiles preserve battery life by default.");
         high_quality_switch_ = add_switch_row(profile_group, "High quality mode", "1080p profile; remains opt-in on battery.", settings_.high_quality);
         battery_saver_switch_ = add_switch_row(profile_group, "Battery Saver", "640×360, 15 FPS, 1 Mbps. High Quality takes precedence.", settings_.battery_saver);
-        hevc_local_switch_ = add_switch_row(profile_group, "HEVC local archive (experimental)",
-            "Intel hardware HEVC for local MP4. Cloud streaming currently uses H.264.", settings_.hevc_local);
+        hevc_local_switch_ = add_switch_row(profile_group, "Prefer H.265 (HEVC)",
+            "Use Intel hardware H.265 for local and Enhanced RTMP output; fall back to H.264 for compatibility.",
+            settings_.hevc_local);
         gtk_widget_set_sensitive(GTK_WIDGET(hevc_local_switch_), has_element("vah265lpenc"));
         auto* fps_row = make_action_row("Frame rate", "30 FPS is recommended for battery life; 60 FPS prioritizes motion.");
         const char* fps_options[] = {"30 FPS", "60 FPS", nullptr};
@@ -1065,7 +1064,7 @@ private:
             active.high_quality ? "High quality" : active.battery_saver ? "Battery Saver" : "Efficiency",
             active.width, active.height, active.fps, displayed_bitrate_kbps / 1000,
             active.on_ac ? "AC power" : "Battery saver",
-            settings_.hevc_local ? "HEVC local" : "H.264").c_str());
+            settings_.hevc_local ? "H.265 primary" : "H.264 compatibility").c_str());
     }
 
     void sync_settings() {
@@ -1438,9 +1437,7 @@ private:
             return;
         }
         if (choose_encoders(self->profile(), self->settings_.hevc_local).empty()) {
-            self->set_status(self->settings_.hevc_local
-                ? "No hardware HEVC encoder found. Turn off HEVC local archive to use H.264."
-                : "No H.264 encoder found. Install gstreamer1-plugin-openh264.");
+            self->set_status("No supported H.265 or H.264 encoder was found.");
             return;
         }
         // If the recording includes a camera PiP, replace the standalone
@@ -1638,7 +1635,7 @@ private:
         const auto candidates = choose_encoders(active_profile, settings_.hevc_local);
         if (candidate_index >= candidates.size()) {
             set_status(settings_.hevc_local
-                ? "No hardware HEVC encoder is available."
+                ? "No supported H.265 or H.264 encoder is available."
                 : "No supported H.264 encoder is available.");
             return false;
         }
@@ -1647,7 +1644,6 @@ private:
         const bool with_microphone = gtk_switch_get_active(microphone_switch_);
         const bool with_camera = gtk_switch_get_active(camera_switch_);
         const bool cloud_requested = !pending_rtmp_url_.empty();
-        const bool cloud_skipped_for_hevc = cloud_requested && encoder.hevc;
         const bool stream_enabled = sr::fedora::stream_output_enabled(cloud_requested, encoder.hevc);
         active_va_camera_compositor_ = sr::fedora::should_use_va_camera_compositor(
             va_camera_compositor_enabled_ && !va_camera_compositor_fell_back_,
@@ -1842,7 +1838,12 @@ private:
         if (stream_enabled) {
             try {
                 keyframe_request_count_.store(0, std::memory_order_relaxed);
-                stream_publisher_ = std::make_unique<sr::fedora::GstRtmpPublisher>(pending_rtmp_url_);
+                if (encoder.hevc) {
+                    stream_publisher_ = std::make_unique<sr::fedora::GstRtmpPublisher>(
+                        std::make_unique<sr::fedora::GstEnhancedRtmpSink>(pending_rtmp_url_));
+                } else {
+                    stream_publisher_ = std::make_unique<sr::fedora::GstRtmpPublisher>(pending_rtmp_url_);
+                }
             } catch (const std::exception& exception) {
                 g_warning("Could not initialize RTMPS publisher: %s", exception.what());
                 pending_rtmp_url_.clear();
@@ -1984,11 +1985,9 @@ private:
             ? " · GPU camera composition"
             : va_camera_compositor_fell_back_ ? " · software camera composition fallback" : "";
 #ifdef SR_HAVE_FFMPEG_STREAMING
-        const std::string cloud_output_status = stream_publisher_ ? " · RTMPS cloud output"
-            : cloud_skipped_for_hevc ? " · cloud skipped (HEVC is local-only)" : "";
+        const std::string cloud_output_status = stream_publisher_ ? " · RTMP(S) cloud output" : "";
 #else
-        const std::string cloud_output_status = cloud_skipped_for_hevc
-            ? " · cloud skipped (HEVC is local-only)" : "";
+        const std::string cloud_output_status;
 #endif
         set_status(std::format("Recording to {} ({}){}{}",
             sr::fedora::recording_display_name(partial_path_),
@@ -2328,7 +2327,7 @@ private:
                     self->bus_watch_ = 0;
                     self->recording_ = false;
                     self->cleanup_pipeline(false);
-                    self->set_status(std::format("{} failed before the first frame; trying the next H.264 encoder…", failed_encoder));
+                    self->set_status(std::format("{} failed before the first frame; trying the next compatible encoder…", failed_encoder));
                     if (!self->start_pipeline(next_index, true)) {
                         self->close_session();
                         self->set_controls(false);

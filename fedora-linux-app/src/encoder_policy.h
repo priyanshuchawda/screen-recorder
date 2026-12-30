@@ -22,10 +22,14 @@ struct EncoderAvailability {
     bool quick_sync{};
     bool va_api{};
     bool openh264{};
+    bool va_h265_low_power{};
 };
 
-inline std::vector<EncoderKind> encoder_candidates(const EncoderAvailability& availability) {
+inline std::vector<EncoderKind> encoder_candidates(const EncoderAvailability& availability,
+                                                    bool prefer_h265 = true) {
     std::vector<EncoderKind> candidates;
+    if (prefer_h265 && availability.va_h265_low_power)
+        candidates.push_back(EncoderKind::VaH265LowPower);
     if (availability.va_low_power) candidates.push_back(EncoderKind::VaLowPower);
     if (availability.quick_sync) candidates.push_back(EncoderKind::QuickSync);
     if (availability.va_api) candidates.push_back(EncoderKind::VaApi);
@@ -63,7 +67,7 @@ inline std::vector<EncoderKind> hevc_encoder_candidates(bool va_low_power_availa
 
 inline constexpr std::string_view encoder_parser_fragment(EncoderKind kind) {
     return kind == EncoderKind::VaH265LowPower
-        ? "h265parse config-interval=-1"
+        ? "h265parse config-interval=-1 ! video/x-h265,stream-format=hvc1,alignment=au"
         : "h264parse config-interval=-1";
 }
 

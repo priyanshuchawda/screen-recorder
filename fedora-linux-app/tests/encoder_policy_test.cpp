@@ -3,12 +3,22 @@
 #include <gtest/gtest.h>
 
 TEST(EncoderPolicy, PrefersHardwareAndKeepsSoftwareAsTheFinalFallback) {
-    const auto candidates = sr::fedora::encoder_candidates({true, true, true, true});
-    ASSERT_EQ(candidates.size(), 4U);
+    const auto candidates = sr::fedora::encoder_candidates({true, true, true, true, true});
+    ASSERT_EQ(candidates.size(), 5U);
+    EXPECT_EQ(candidates[0], sr::fedora::EncoderKind::VaH265LowPower);
+    EXPECT_EQ(candidates[1], sr::fedora::EncoderKind::VaLowPower);
+    EXPECT_EQ(candidates[2], sr::fedora::EncoderKind::QuickSync);
+    EXPECT_EQ(candidates[3], sr::fedora::EncoderKind::VaApi);
+    EXPECT_EQ(candidates[4], sr::fedora::EncoderKind::OpenH264);
+}
+
+TEST(EncoderPolicy, H264CompatibilityModeSkipsTheH265Encoder) {
+    const auto candidates = sr::fedora::encoder_candidates(
+        {true, true, true, false, true}, false);
+    ASSERT_EQ(candidates.size(), 3U);
     EXPECT_EQ(candidates[0], sr::fedora::EncoderKind::VaLowPower);
     EXPECT_EQ(candidates[1], sr::fedora::EncoderKind::QuickSync);
     EXPECT_EQ(candidates[2], sr::fedora::EncoderKind::VaApi);
-    EXPECT_EQ(candidates[3], sr::fedora::EncoderKind::OpenH264);
 }
 
 TEST(EncoderPolicy, UsesSoftwareWhenItIsTheOnlyAvailableEncoder) {
@@ -33,11 +43,11 @@ TEST(EncoderPipelineConfig, UsesHardwareHevcCbrAndTwoSecondGop) {
                   sr::fedora::EncoderKind::VaH265LowPower, 3200, 30),
               "vah265lpenc rate-control=cbr bitrate=3200 key-int-max=60");
     EXPECT_EQ(sr::fedora::encoder_parser_fragment(sr::fedora::EncoderKind::VaH265LowPower),
-              "h265parse config-interval=-1");
+              "h265parse config-interval=-1 ! video/x-h265,stream-format=hvc1,alignment=au");
     EXPECT_EQ(sr::fedora::encoder_codec_name(sr::fedora::EncoderKind::VaH265LowPower), "hevc");
 }
 
-TEST(EncoderPipelineConfig, KeepsHevcHardwareOnlyAndOptIn) {
+TEST(EncoderPipelineConfig, KeepsHevcHardwareOnlyAndProvidesH264Fallback) {
     EXPECT_EQ(sr::fedora::hevc_encoder_candidates(true),
               (std::vector<sr::fedora::EncoderKind>{sr::fedora::EncoderKind::VaH265LowPower}));
     EXPECT_TRUE(sr::fedora::hevc_encoder_candidates(false).empty());

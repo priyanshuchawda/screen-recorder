@@ -1,14 +1,18 @@
 # Fedora YouTube Streaming and Hybrid Recording Plan
 
 Updated: 2026-12-30
-Status: experimental Fedora app wiring now fans encoded H.264/AAC into the
-portable FFmpeg RTMPS worker. Packet timestamp discontinuities and caps changes
-now trigger explicit cloud recovery/failure behavior, and closed local segments
-are committed independently with an atomic session manifest. OAuth and an
-authorized YouTube broadcast are still absent. The portable FFmpeg sink has
-now completed a paced H.264/AAC roundtrip through a loopback MediaMTX RTMP
-receiver; the GTK/portal capture-to-network graph and remote RTMPS remain
-unvalidated.
+Status: Fedora now prefers Intel low-power H.265 for local MP4 recording and
+routes H.265/AAC cloud output through GStreamer 1.28 Enhanced RTMP V2
+(`eflvmux` + `rtmp2sink`). H.264 remains the startup compatibility fallback
+and uses the portable FFmpeg FLV worker. Packet timestamp discontinuities and
+caps changes trigger explicit cloud recovery/failure behavior, and closed
+local segments are committed independently with an atomic session manifest.
+Both transport paths have passing loopback MediaMTX roundtrips. The H.265
+`GstEnhancedRtmpSink` test submitted 90 HEVC frames and 142 AAC packets; the
+receiver recorded 89 HEVC frames and 141 AAC packets in 2.986 seconds, and
+FFmpeg decoded the result. It uses synthetic encoded input, so the complete
+GTK/portal capture-to-encoder-to-network graph is still unverified. OAuth and
+an authorized YouTube broadcast are not implemented.
 
 ## Goal
 
@@ -19,8 +23,9 @@ VA processing, GNOME credential storage, and Fedora UI integration native.
 
 ## Existing evidence and project assets
 
-- Fedora uses GStreamer 1.28.10. The installed `rtmp2sink` advertises both
-  `rtmp` and `rtmps`; `flvmux` is installed.
+- Fedora uses GStreamer 1.28.10, the current stable release on 2026-12-30.
+  Installed `eflvmux`, `rtmp2sink`, and Intel `vah265lpenc` support the selected
+  H.265 Enhanced RTMP route. No stack upgrade was needed for this feature.
 - Fedora's active low-power VA encoder and standard VA encoder expose CBR on
   this iHD device. Quick Sync exposes CBR but defaults to VBR. The current
   GStreamer documentation describes CQP as the generic `vah264lpenc`
@@ -63,11 +68,12 @@ VA processing, GNOME credential storage, and Fedora UI integration native.
   2.967-2.987 seconds. Both outputs passed a full FFmpeg decode. This covers
   initial RTMP connect, packet delivery and clean finalization, not RTMPS/TLS
   or the GTK/portal app graph.
-- The screen recorder now offers an optional session-only RTMPS URL field.
-  Supplying a URL adds bounded encoded tee branches for H.264 and AAC while
-  preserving the local MP4 branch. The URL is cleared from the UI on Record
-  and is not persisted. This is a manual-key prototype; OAuth, broadcast
-  creation, cloud-only mode, and validated reconnect behavior remain open.
+- The screen recorder offers an optional session-only RTMP(S) URL field.
+  Supplying a URL adds bounded encoded tee branches while preserving the local
+  MP4 branch. H.265 selects `eflvmux` Enhanced RTMP V2; H.264 selects the
+  portable FFmpeg FLV sink. The URL is cleared from the UI on Record and is not
+  persisted. This is a manual-key prototype; OAuth, broadcast creation,
+  cloud-only mode, and validated reconnect behavior remain open.
 - The app and publisher build, and all 97 registered Fedora tests pass with
   both GCC and Clang. Regression coverage includes caps-change abort,
   timestamp-gap/keyframe recovery, local RTMP startup deadlines, and
@@ -79,11 +85,16 @@ VA processing, GNOME credential storage, and Fedora UI integration native.
   tracing is disabled. This reports saturation events, not an exact dropped
   sample count or missing audio duration; actual microphone continuity and
   device recovery still require live-device testing.
-- An experimental hardware-only HEVC local MP4 preference has been added.
-  H.264 remains the default and cloud output is explicitly omitted in HEVC
-  mode. The installed VA HEVC encoder produced and fully decoded a synthetic
-  300-frame 1080p30 MP4, but matched-quality screen-text comparison and an
-  app-driven recording have not yet been performed.
+- H.265 is now the default hardware codec preference. The candidate order is
+  Intel VA low-power H.265, VA low-power H.264, Quick Sync H.264, VA H.264,
+  then OpenH264. H.265 uses HVC1 access units for MP4 and Enhanced RTMP; H.264
+  remains selectable and is also retried automatically if H.265 startup fails.
+  The existing synthetic HEVC MP4 decode passed, and the direct GStreamer
+  Enhanced RTMP path was separately exercised against local MediaMTX. A fresh
+  `tests/integration/run_enhanced_rtmp_roundtrip.sh` exercises the new sink
+  class against loopback MediaMTX and decodes the receiver output. The
+  application’s portal graph, remote RTMPS and matched-quality text fidelity
+  still need validation; bitrate savings have not been benchmarked.
 - Local video now uses ten-minute MP4 segments and voice archives use
   fifteen-minute Matroska segments through `splitmuxsink` asynchronous
   finalization. The app handles each `splitmuxsink-fragment-closed` message,

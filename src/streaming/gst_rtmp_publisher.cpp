@@ -4,6 +4,7 @@
 #include <stdexcept>
 
 #include "streaming/ffmpeg_flv_sink.h"
+#include "streaming/gst_enhanced_rtmp_sink.h"
 #include "streaming/gst_encoded_packet_adapter.h"
 
 namespace sr::fedora {
@@ -37,7 +38,8 @@ GstRtmpPublisher::GstRtmpPublisher(std::unique_ptr<EncodedPacketSink> sink,
       max_pending_bytes_(max_pending_bytes),
       max_pending_packets_(max_pending_packets),
       sink_(std::move(sink)),
-      ffmpeg_sink_(dynamic_cast<FfmpegFlvSink*>(sink_.get())) {
+      ffmpeg_sink_(dynamic_cast<FfmpegFlvSink*>(sink_.get())),
+      enhanced_rtmp_sink_(dynamic_cast<GstEnhancedRtmpSink*>(sink_.get())) {
     if (!sink_) throw std::invalid_argument("GstRtmpPublisher requires an encoded packet sink");
     worker_ = std::jthread([this](std::stop_token token) { worker_main(token); });
 }
@@ -88,8 +90,8 @@ bool GstRtmpPublisher::submit_sample(GstSample* sample, EncodedTrackKind kind,
             ++dropped_packets_;
             if (last_error_.empty()) {
                 last_error_ = kind == EncodedTrackKind::Video
-                    ? "RTMPS H.264 track format changed after stream configuration"
-                    : "RTMPS AAC track format changed after stream configuration";
+                    ? "RTMP(S) video track format changed after stream configuration"
+                    : "RTMP(S) AAC track format changed after stream configuration";
             }
             failed_ = true;
             dropped_packets_ += pending_.size();
@@ -264,7 +266,7 @@ void GstRtmpPublisher::worker_main(std::stop_token stop_token) {
                 should_finalize = true;
             } else if (finishing_ && !configured_) {
                 lock.unlock();
-                set_failure("stream ended before both H.264 and AAC track formats were available");
+                set_failure("stream ended before both supported video and AAC track formats were available");
                 return;
             }
         }
@@ -278,8 +280,9 @@ void GstRtmpPublisher::worker_main(std::stop_token stop_token) {
         if (should_configure) {
             const bool configured = sink_->configure(*video, *audio);
             if (!configured) {
-                const auto error = ffmpeg_sink_ ? ffmpeg_sink_->last_error() : std::string{};
-                set_failure(error.empty() ? "RTMPS output could not be configured" : error);
+                const auto error = ffmpeg_sink_ ? ffmpeg_sink_->last_error() :
+                    enhanced_rtmp_sink_ ? enhanced_rtmp_sink_->last_error() : std::string{};
+                set_failure(error.empty() ? "RTMP(S) output could not be configured" : error);
                 return;
             }
             std::lock_guard lock{mutex_};
@@ -318,8 +321,9 @@ void GstRtmpPublisher::worker_main(std::stop_token stop_token) {
                             resume_after_video_sequence_ = packet->sequence;
                     }
                 } else {
-                    last_error_ = ffmpeg_sink_ ? ffmpeg_sink_->last_error() : std::string{};
-                    if (last_error_.empty()) last_error_ = "RTMPS output failed while submitting a packet";
+                    last_error_ = ffmpeg_sink_ ? ffmpeg_sink_->last_error() :
+                        enhanced_rtmp_sink_ ? enhanced_rtmp_sink_->last_error() : std::string{};
+                    if (last_error_.empty()) last_error_ = "RTMP(S) output failed while submitting a packet";
                     failed_ = true;
                     dropped_packets_ += pending_.size();
                     pending_.clear();
@@ -338,8 +342,9 @@ void GstRtmpPublisher::worker_main(std::stop_token stop_token) {
         if (should_finalize) {
             const bool finalized = sink_->finalize();
             if (!finalized) {
-                const auto error = ffmpeg_sink_ ? ffmpeg_sink_->last_error() : std::string{};
-                set_failure(error.empty() ? "RTMPS output did not finalize cleanly" : error);
+                const auto error = ffmpeg_sink_ ? ffmpeg_sink_->last_error() :
+                    enhanced_rtmp_sink_ ? enhanced_rtmp_sink_->last_error() : std::string{};
+                set_failure(error.empty() ? "RTMP(S) output did not finalize cleanly" : error);
                 return;
             }
             std::lock_guard lock{mutex_};
