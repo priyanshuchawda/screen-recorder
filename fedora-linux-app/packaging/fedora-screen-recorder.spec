@@ -1,6 +1,6 @@
 Name:           fedora-screen-recorder
 Version:        0.1.5
-Release:        4%{?dist}
+Release:        5%{?dist}
 Summary:        Power-aware GNOME screen recorder for Fedora
 License:        MIT
 URL:            https://github.com/priyanshuchawda/screen-recorder
@@ -59,6 +59,10 @@ cd fedora-linux-app
 %{_metainfodir}/io.github.screenrecorder.Fedora.metainfo.xml
 
 %changelog
+* Wed Dec 30 2026 ScreenRecorder contributors <contributors@screenrecorder.invalid> - 0.1.5-5
+- Recover Enhanced RTMP publishing from local transport interruptions at a fresh HEVC keyframe.
+- Default camera preview and recorded PiP to the natural, unmirrored view.
+
 * Wed Dec 30 2026 ScreenRecorder contributors <contributors@screenrecorder.invalid> - 0.1.5-3
 - Preserve the repository layout and shared streaming sources in RPM builds.
 

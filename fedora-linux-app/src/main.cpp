@@ -64,6 +64,7 @@ struct AppSettings {
     bool system_audio{true};
     bool microphone{};
     bool preserve_original_microphone{true};
+    bool independent_voice_backup{true};
     bool high_quality{};
     bool battery_saver{};
     bool hevc_local{true};
@@ -99,6 +100,11 @@ AppSettings load_settings() {
             key_file, "Recording", "preserve_original_microphone", &original_mic_error);
         if (!original_mic_error) settings.preserve_original_microphone = preserve_original_microphone;
         g_clear_error(&original_mic_error);
+        GError* voice_backup_error = nullptr;
+        const bool independent_voice_backup = g_key_file_get_boolean(
+            key_file, "Recording", "independent_voice_backup", &voice_backup_error);
+        if (!voice_backup_error) settings.independent_voice_backup = independent_voice_backup;
+        g_clear_error(&voice_backup_error);
         settings.high_quality = g_key_file_get_boolean(key_file, "Video", "high_quality", nullptr);
         settings.battery_saver = g_key_file_get_boolean(key_file, "Video", "battery_saver", nullptr);
         GError* hevc_error = nullptr;
@@ -147,6 +153,8 @@ void save_settings(const AppSettings& settings) {
     g_key_file_set_boolean(key_file, "Recording", "microphone", settings.microphone);
     g_key_file_set_boolean(key_file, "Recording", "preserve_original_microphone",
                            settings.preserve_original_microphone);
+    g_key_file_set_boolean(key_file, "Recording", "independent_voice_backup",
+                           settings.independent_voice_backup);
     g_key_file_set_boolean(key_file, "Recording", "audio_only_mode", settings.audio_only_mode);
     g_key_file_set_boolean(key_file, "Video", "high_quality", settings.high_quality);
     g_key_file_set_boolean(key_file, "Video", "battery_saver", settings.battery_saver);
@@ -556,10 +564,18 @@ public:
             g_source_remove(recording_commit_poll_timer_);
             recording_commit_poll_timer_ = 0;
         }
-        recording_commit_worker_.stop();
         stop_device_monitor();
         stop_camera_preview();
         cleanup_pipeline();
+        if (voice_backup_active_ && !voice_backup_partial_path_.empty()) {
+            cleanup_voice_backup_pipeline();
+            recording_commit_worker_.enqueue_session_finish(
+                voice_backup_session_id_, voice_backup_partial_path_, false);
+            voice_backup_active_ = false;
+        } else {
+            cleanup_voice_backup_pipeline();
+        }
+        recording_commit_worker_.stop();
 #ifdef SR_HAVE_FFMPEG_STREAMING
         if (stream_reaper_timer_) {
             g_source_remove(stream_reaper_timer_);
@@ -681,16 +697,21 @@ private:
     XdpPortal* portal_{};
     XdpSession* session_{};
     GstElement* pipeline_{};
+    GstElement* voice_backup_pipeline_{};
     GstElement* camera_preview_pipeline_{};
     GstDeviceMonitor* device_monitor_{};
     GtkWindow* camera_preview_window_{};
     guint bus_watch_{};
+    guint voice_backup_bus_watch_{};
     guint camera_preview_bus_watch_{};
+    int camera_preview_route_{-1};
     guint device_monitor_bus_watch_{};
     guint timer_{};
     guint disk_check_{};
     guint power_check_{};
     guint finalization_timeout_{};
+    guint voice_backup_finalize_timeout_{};
+    guint voice_backup_timer_{};
     guint recording_commit_poll_timer_{};
 #ifdef SR_HAVE_FFMPEG_STREAMING
     guint stream_reaper_timer_{};
@@ -703,11 +724,19 @@ private:
     std::vector<std::unique_ptr<sr::fedora::GstRtmpPublisher>> retiring_publishers_;
 #endif
     sr::fedora::RecordingClock recording_clock_;
+    sr::fedora::RecordingClock voice_backup_clock_;
     sr::fedora::RecordingCommitWorker recording_commit_worker_;
     std::array<std::shared_ptr<sr::fedora::AudioContinuityTracker>, 6>
         audio_continuity_trackers_{};
+    std::array<std::shared_ptr<sr::fedora::AudioContinuityTracker>, 6>
+        voice_backup_audio_trackers_{};
     std::uint64_t recording_commit_session_id_{};
+    std::uint64_t voice_backup_session_id_{};
+    std::string voice_backup_partial_path_;
     bool storage_finalize_pending_{};
+    bool voice_backup_active_{};
+    bool voice_backup_stop_requested_{};
+    bool voice_backup_commit_pending_{};
     std::string pending_recording_failure_message_;
     bool recording_{};
     bool stopping_{};
@@ -755,6 +784,7 @@ private:
     GtkSwitch* audio_switch_{};
     GtkSwitch* microphone_switch_{};
     GtkSwitch* original_microphone_switch_{};
+    GtkSwitch* independent_voice_backup_switch_{};
     GtkEntry* rtmp_url_entry_{};
     GtkSwitch* high_quality_switch_{};
     GtkSwitch* battery_saver_switch_{};
@@ -973,6 +1003,12 @@ private:
             settings_.preserve_original_microphone);
         gtk_widget_set_sensitive(GTK_WIDGET(original_microphone_switch_),
                                  settings_.audio_only_mode && settings_.microphone);
+        independent_voice_backup_switch_ = add_switch_row(
+            audio_group, "Separate microphone backup",
+            "During screen recording, keep a separate segmented Opus microphone archive if video or network recording fails.",
+            settings_.independent_voice_backup);
+        gtk_widget_set_sensitive(GTK_WIDGET(independent_voice_backup_switch_),
+                                 !settings_.audio_only_mode && settings_.microphone);
         auto* stream_row = make_action_row(
             "YouTube RTMPS URL", "Optional experimental cloud output. Paste the complete RTMPS URL and stream key; it stays in memory only.");
         rtmp_url_entry_ = GTK_ENTRY(gtk_entry_new());
@@ -1255,9 +1291,13 @@ private:
         settings_.microphone = gtk_switch_get_active(microphone_switch_);
         settings_.preserve_original_microphone =
             gtk_switch_get_active(original_microphone_switch_);
+        settings_.independent_voice_backup =
+            gtk_switch_get_active(independent_voice_backup_switch_);
         settings_.audio_only_mode = gtk_drop_down_get_selected(recording_mode_dropdown_) == 1;
         gtk_widget_set_sensitive(GTK_WIDGET(original_microphone_switch_),
                                  settings_.audio_only_mode && settings_.microphone);
+        gtk_widget_set_sensitive(GTK_WIDGET(independent_voice_backup_switch_),
+                                 !settings_.audio_only_mode && settings_.microphone);
         settings_.high_quality = gtk_switch_get_active(high_quality_switch_);
         settings_.battery_saver = gtk_switch_get_active(battery_saver_switch_);
         settings_.hevc_local = gtk_switch_get_active(hevc_local_switch_);
@@ -1336,7 +1376,7 @@ private:
         if (!camera_preview_pipeline_) start_camera_preview();
     }
 
-    void start_camera_preview() {
+    void start_camera_preview(int route = 0) {
         stop_camera_preview();
         const auto device = selected_camera_device();
         if (device.empty() || !std::filesystem::exists(device)) {
@@ -1349,20 +1389,35 @@ private:
         }
         const auto preview = sr::fedora::camera_preview_for(profile());
         gchar* escaped_device = g_strescape(device.c_str(), nullptr);
-        const auto description = std::format(
-            "v4l2src device=\"{}\" do-timestamp=true ! queue max-size-buffers={} max-size-bytes=0 max-size-time=0 leaky=downstream "
-            "! videoconvert name=camera_preview_convert ! videoscale ! videorate drop-only=true ! video/x-raw,format=BGRA,width={},height={},framerate={}/1 {}"
-            "! gtk4paintablesink name=camera_preview_sink sync=false", escaped_device, sr::fedora::kCameraPreviewQueueBuffers,
-            preview.width, preview.height, preview.fps,
-            settings_.camera_horizontal_flip ? "! videoflip method=horizontal-flip " : "");
+        if (route == 0 && !has_element("vajpegdec")) route = 1;
+        if (route < 2 && !has_element("vapostproc")) route = 2;
+        const bool use_software = route >= 2;
+        const auto description = use_software
+            ? sr::fedora::build_software_camera_preview_graph(
+                escaped_device, preview.width, preview.height, preview.fps,
+                settings_.camera_horizontal_flip,
+                sr::fedora::kCameraPreviewQueueBuffers)
+            : sr::fedora::build_va_camera_preview_graph(
+                escaped_device, route == 0, preview.width, preview.height, preview.fps,
+                settings_.camera_horizontal_flip,
+                sr::fedora::kCameraPreviewQueueBuffers);
         g_free(escaped_device);
         GError* error = nullptr;
         camera_preview_pipeline_ = gst_parse_launch(description.c_str(), &error);
         if (!camera_preview_pipeline_) {
-            set_status(std::format("Could not start camera preview: {}", error ? error->message : "unknown error"));
+            const std::string detail = error ? error->message : "unknown error";
             g_clear_error(&error);
+            if (route < 2) {
+                g_warning("Camera preview route %d did not parse; trying the next compatible route: %s",
+                          route,
+                          detail.c_str());
+                start_camera_preview(route + 1);
+                return;
+            }
+            set_status(std::format("Could not start camera preview: {}", detail));
             return;
         }
+        camera_preview_route_ = route;
         GstBus* preview_bus = gst_element_get_bus(camera_preview_pipeline_);
         camera_preview_bus_watch_ = gst_bus_add_watch(preview_bus, on_camera_preview_bus_message, this);
         gst_object_unref(preview_bus);
@@ -1370,16 +1425,27 @@ private:
         const bool preview_opened = sink && open_camera_preview_window(sink, false);
         if (sink) gst_object_unref(sink);
         if (!preview_opened) {
-            set_status("GStreamer could not create the GTK4 camera preview.");
             stop_camera_preview();
+            if (route < 2) {
+                start_camera_preview(route + 1);
+                return;
+            }
+            set_status("GStreamer could not create the GTK4 camera preview.");
             return;
         }
         if (gst_element_set_state(camera_preview_pipeline_, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) {
-            set_status("Camera preview could not acquire the selected device.");
             stop_camera_preview();
+            if (route < 2) {
+                start_camera_preview(route + 1);
+                return;
+            }
+            set_status("Camera preview could not acquire the selected device.");
             return;
         }
-        set_status(std::format("Camera preview: {}×{} at {} FPS", preview.width, preview.height, preview.fps));
+        const char* backend = route == 0 ? "VA MJPEG/DMA-BUF GPU" :
+            route == 1 ? "VA YUY2/DMA-BUF GPU" : "Compatibility";
+        set_status(std::format("{} camera preview: {}×{} at {} FPS", backend,
+            preview.width, preview.height, preview.fps));
     }
 
     bool open_camera_preview_window(GstElement* sink, bool from_recording) {
@@ -1470,7 +1536,15 @@ private:
         const auto detail = std::string{error ? error->message : "unknown error"};
         g_clear_error(&error);
         g_free(debug);
+        const int failed_route = self->camera_preview_route_;
         self->stop_camera_preview();
+        if (failed_route >= 0 && failed_route < 2) {
+            g_warning("Camera preview route %d failed at runtime; trying the next compatible route: %s",
+                      failed_route,
+                      detail.c_str());
+            self->start_camera_preview(failed_route + 1);
+            return G_SOURCE_REMOVE;
+        }
         gtk_switch_set_active(self->camera_preview_switch_, FALSE);
         self->set_status(std::format("Camera preview stopped: {} ({})", fault.user_message, detail));
         return G_SOURCE_REMOVE;
@@ -1537,6 +1611,7 @@ private:
             gtk_window_destroy(preview_window);
         }
         camera_preview_from_recording_ = false;
+        camera_preview_route_ = -1;
     }
 
     void close_recording_camera_preview() {
@@ -1712,7 +1787,7 @@ private:
     }
 
     bool start_audio_only_recording() {
-        ++recording_commit_session_id_;
+        recording_commit_session_id_ += 2;
         partial_path_ = output_path(output_directory(), true);
         if (partial_path_.empty()) {
             set_controls(false);
@@ -1722,7 +1797,7 @@ private:
 
         const auto audio_graph = sr::fedora::build_voice_archive_audio_graph(
             settings_.system_audio, settings_.microphone,
-            settings_.preserve_original_microphone);
+            settings_.preserve_original_microphone, true);
         gchar* escaped_path = g_strescape(partial_path_.c_str(), nullptr);
         const auto description = std::format(
             "splitmuxsink name=mux location=\"{}\" max-size-time=900000000000 "
@@ -1784,6 +1859,191 @@ private:
         return true;
     }
 
+    bool start_independent_voice_backup() {
+        if (!settings_.independent_voice_backup || !settings_.microphone) return false;
+        voice_backup_partial_path_ = output_path(output_directory(), true);
+        if (voice_backup_partial_path_.empty()) {
+            g_warning("Could not create a path for the independent microphone archive");
+            return false;
+        }
+        voice_backup_session_id_ = recording_commit_session_id_ + 1;
+        voice_backup_stop_requested_ = false;
+        voice_backup_commit_pending_ = false;
+        const auto graph = sr::fedora::build_voice_archive_audio_graph(
+            false, true, settings_.preserve_original_microphone, true);
+        gchar* escaped_path = g_strescape(voice_backup_partial_path_.c_str(), nullptr);
+        const auto description = std::format(
+            "splitmuxsink name=mux location=\"{}\" "
+            "max-size-time=900000000000 async-finalize=true "
+            "muxer-factory=matroskamux {}", escaped_path, graph);
+        g_free(escaped_path);
+        GError* error = nullptr;
+        voice_backup_pipeline_ = gst_parse_launch(description.c_str(), &error);
+        if (!voice_backup_pipeline_) {
+            g_warning("Could not create independent microphone archive: %s",
+                      error ? error->message : "unknown GStreamer error");
+            g_clear_error(&error);
+            return false;
+        }
+        if (error) {
+            g_warning("Independent microphone archive parser warning: %s", error->message);
+            g_clear_error(&error);
+        }
+        attach_audio_queue_overrun_counters(voice_backup_pipeline_);
+        voice_backup_audio_trackers_ = attach_audio_continuity_probes(voice_backup_pipeline_);
+        {
+            const std::lock_guard lock{pipeline_memory_diagnostics_mutex};
+            std::ofstream diagnostics(
+                sr::fedora::recording_diagnostics_path(voice_backup_partial_path_),
+                std::ios::app);
+            if (diagnostics)
+                diagnostics << "START\nmode=independent_microphone_backup\n"
+                            << "audio_codec=opus_64kbps_voice\n"
+                            << "input_queue_policy=bounded_nonleaky\n"
+                            << "screen_pipeline_independent=true\n";
+        }
+        GstBus* bus = gst_element_get_bus(voice_backup_pipeline_);
+        voice_backup_bus_watch_ = gst_bus_add_watch(
+            bus, on_voice_backup_bus_message, this);
+        gst_object_unref(bus);
+        if (gst_element_set_state(voice_backup_pipeline_, GST_STATE_PLAYING) ==
+            GST_STATE_CHANGE_FAILURE) {
+            cleanup_voice_backup_pipeline();
+            g_warning("Independent microphone archive could not start; screen recording continues");
+            return false;
+        }
+        voice_backup_active_ = true;
+        voice_backup_clock_.start(std::chrono::steady_clock::now());
+        if (!recording_commit_worker_.enqueue_session_begin(
+                voice_backup_session_id_, voice_backup_partial_path_)) {
+            request_voice_backup_stop();
+            g_warning("Independent microphone archive could not queue its manifest; screen recording continues");
+            return false;
+        }
+        ensure_recording_commit_poll();
+        g_message("Independent microphone archive started at %s",
+                  voice_backup_partial_path_.c_str());
+        return true;
+    }
+
+    void cleanup_voice_backup_pipeline() {
+        if (voice_backup_bus_watch_) {
+            g_source_remove(voice_backup_bus_watch_);
+            voice_backup_bus_watch_ = 0;
+        }
+        if (voice_backup_pipeline_) {
+            gst_element_set_state(voice_backup_pipeline_, GST_STATE_NULL);
+            gst_object_unref(voice_backup_pipeline_);
+            voice_backup_pipeline_ = nullptr;
+        }
+        if (voice_backup_finalize_timeout_) {
+            g_source_remove(voice_backup_finalize_timeout_);
+            voice_backup_finalize_timeout_ = 0;
+        }
+    }
+
+    void finish_voice_backup(bool completed) {
+        {
+            const std::lock_guard lock{pipeline_memory_diagnostics_mutex};
+            std::ofstream diagnostics(
+                sr::fedora::recording_diagnostics_path(voice_backup_partial_path_),
+                std::ios::app);
+            if (diagnostics) {
+                diagnostics << "STOP\nstatus=" << (completed ? "completed" : "partial") << '\n';
+                constexpr std::array<const char*, 6> stages{
+                    "microphone_input", "system_audio_input", "voice_packets", "aac_packets",
+                    "microphone_original", "microphone_original_packets"};
+                for (std::size_t index = 0; index < stages.size(); ++index) {
+                    if (!voice_backup_audio_trackers_[index]) continue;
+                    const auto state = voice_backup_audio_trackers_[index]->snapshot();
+                    diagnostics << "audio_continuity_" << stages[index]
+                                << "_buffers_seen=" << state.buffers_seen << '\n'
+                                << "audio_continuity_" << stages[index]
+                                << "_timestamp_gaps=" << state.timestamp_gaps << '\n'
+                                << "audio_continuity_" << stages[index]
+                                << "_missing_duration_ns=" << state.missing_duration_ns << '\n'
+                                << "audio_continuity_" << stages[index]
+                                << "_discontinuity_markers=" << state.discontinuity_markers << '\n';
+                }
+            }
+        }
+        cleanup_voice_backup_pipeline();
+        voice_backup_active_ = false;
+        voice_backup_stop_requested_ = false;
+        voice_backup_commit_pending_ = true;
+        if (!recording_) stopping_ = false;
+        if (voice_backup_timer_) {
+            g_source_remove(voice_backup_timer_);
+            voice_backup_timer_ = 0;
+        }
+        if (!recording_commit_worker_.enqueue_session_finish(
+                voice_backup_session_id_, voice_backup_partial_path_, completed)) {
+            voice_backup_commit_pending_ = false;
+            g_warning("Could not queue independent microphone archive finalization; partial files remain recoverable");
+        }
+        ensure_recording_commit_poll();
+    }
+
+    static gboolean on_voice_backup_finalize_timeout(gpointer data) {
+        auto* self = static_cast<RecorderWindow*>(data);
+        self->voice_backup_finalize_timeout_ = 0;
+        if (!self->voice_backup_active_) return G_SOURCE_REMOVE;
+        g_warning("Independent microphone archive finalization timed out; preserving partial output");
+        self->finish_voice_backup(false);
+        return G_SOURCE_REMOVE;
+    }
+
+    void request_voice_backup_stop() {
+        if (!voice_backup_pipeline_ || voice_backup_stop_requested_) return;
+        voice_backup_stop_requested_ = true;
+        if (!gst_element_send_event(voice_backup_pipeline_, gst_event_new_eos())) {
+            g_warning("Independent microphone archive rejected EOS; preserving its partial output");
+            finish_voice_backup(false);
+            return;
+        }
+        voice_backup_finalize_timeout_ = g_timeout_add_seconds(
+            kFinalizationTimeoutSeconds, on_voice_backup_finalize_timeout, this);
+    }
+
+    static gboolean on_voice_backup_bus_message(GstBus*, GstMessage* message, gpointer data) {
+        auto* self = static_cast<RecorderWindow*>(data);
+        if (GST_MESSAGE_TYPE(message) == GST_MESSAGE_ELEMENT) {
+            const auto* structure = gst_message_get_structure(message);
+            if (structure && gst_structure_has_name(structure, "splitmuxsink-fragment-closed")) {
+                const gchar* location = gst_structure_get_string(structure, "location");
+                if (location) {
+                    const std::filesystem::path fragment{location};
+                    if (sr::fedora::is_recording_segment_path(
+                            self->voice_backup_partial_path_, fragment) &&
+                        !self->recording_commit_worker_.enqueue_fragment(
+                            self->voice_backup_session_id_, self->voice_backup_partial_path_, fragment))
+                        g_warning("Could not queue a closed microphone archive segment; recovery will inspect it later");
+                    self->ensure_recording_commit_poll();
+                }
+            }
+            return G_SOURCE_CONTINUE;
+        }
+        if (GST_MESSAGE_TYPE(message) == GST_MESSAGE_EOS) {
+            self->voice_backup_bus_watch_ = 0;
+            self->finish_voice_backup(true);
+            return G_SOURCE_REMOVE;
+        }
+        if (GST_MESSAGE_TYPE(message) == GST_MESSAGE_ERROR) {
+            GError* error = nullptr;
+            gchar* debug = nullptr;
+            gst_message_parse_error(message, &error, &debug);
+            const std::string detail{error ? error->message : "unknown microphone archive error"};
+            g_clear_error(&error);
+            g_free(debug);
+            self->voice_backup_bus_watch_ = 0;
+            g_warning("Independent microphone archive stopped; screen recording continues: %s",
+                      detail.c_str());
+            self->finish_voice_backup(false);
+            return G_SOURCE_REMOVE;
+        }
+        return G_SOURCE_CONTINUE;
+    }
+
     bool start_pipeline(std::size_t candidate_index = 0, bool reuse_output_path = false) {
         audio_only_recording_ = false;
         if (!reuse_output_path) {
@@ -1817,7 +2077,7 @@ private:
             return false;
         }
         if (!reuse_output_path) {
-            ++recording_commit_session_id_;
+            recording_commit_session_id_ += 2;
             partial_path_ = output_path(output_directory());
         }
         if (partial_path_.empty()) {
@@ -2173,6 +2433,8 @@ private:
         active_microphone_ = with_microphone;
         active_camera_ = with_camera;
         enqueue_session_manifest_start();
+        const bool independent_voice_started =
+            with_microphone && start_independent_voice_backup();
         write_diagnostics("START", active_profile, encoder, with_system_audio,
                           with_microphone, with_camera);
         const std::string camera_composition_status = active_va_camera_compositor_
@@ -2183,9 +2445,15 @@ private:
 #else
         const std::string cloud_output_status;
 #endif
-        set_status(std::format("Recording to {} ({}){}{}",
+        const std::string voice_backup_status = with_microphone &&
+            settings_.independent_voice_backup
+                ? independent_voice_started ? " · separate microphone archive"
+                                            : " · microphone archive unavailable"
+                : "";
+        set_status(std::format("Recording to {} ({}){}{}{}",
             sr::fedora::recording_display_name(partial_path_),
-            encoder.name, camera_composition_status, cloud_output_status));
+            encoder.name, camera_composition_status, voice_backup_status,
+            cloud_output_status));
         timer_ = g_timeout_add(250, update_timer, this);
         disk_check_ = g_timeout_add_seconds(10, check_disk_space, this);
         power_check_ = g_timeout_add_seconds(10, check_power_state, this);
@@ -2404,6 +2672,19 @@ private:
     static gboolean poll_recording_commit_results(gpointer data) {
         auto* self = static_cast<RecorderWindow*>(data);
         for (const auto& result : self->recording_commit_worker_.take_results()) {
+            if (result.kind == sr::fedora::RecordingCommitResult::Kind::Session &&
+                result.session_id == self->voice_backup_session_id_) {
+                self->voice_backup_commit_pending_ = false;
+                if (!result.success)
+                    g_warning("Independent microphone archive finalization failed: %s",
+                              result.error.c_str());
+                else
+                    g_message("Independent microphone archive finalized%s",
+                              result.completed_requested ? "" : " as a partial recording");
+                if (!self->recording_ && !self->storage_finalize_pending_)
+                    self->set_controls(false);
+                continue;
+            }
             if (result.kind != sr::fedora::RecordingCommitResult::Kind::Session) {
                 if (!result.success)
                     g_warning("Recording commit worker could not update session data: %s",
@@ -2412,13 +2693,16 @@ private:
             }
             if (result.session_id != self->recording_commit_session_id_) continue;
             self->storage_finalize_pending_ = false;
-            self->set_controls(false);
+            if (!self->voice_backup_active_ && !self->voice_backup_commit_pending_)
+                self->set_controls(false);
             const auto name = result.has_finalized_segments
                 ? sr::fedora::recording_display_name(result.location_pattern)
                 : sr::fedora::recording_partial_display_name(result.location_pattern);
             if (result.completed_requested && result.success) {
                 self->set_status(result.has_finalized_segments
-                    ? std::format("Saved recording segments: {}", name)
+                    ? std::format("Saved recording segments: {}{}", name,
+                        self->voice_backup_active_ || self->voice_backup_commit_pending_
+                            ? " · microphone archive is finalizing" : "")
                     : "The recording stopped before any segment was written.");
             } else if (result.success) {
                 const auto detail = self->pending_recording_failure_message_.empty()
@@ -2648,6 +2932,20 @@ private:
         return G_SOURCE_CONTINUE;
     }
 
+    static gboolean update_voice_backup_timer(gpointer data) {
+        auto* self = static_cast<RecorderWindow*>(data);
+        if (!self->voice_backup_active_) {
+            self->voice_backup_timer_ = 0;
+            return G_SOURCE_REMOVE;
+        }
+        const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(
+            self->voice_backup_clock_.elapsed(std::chrono::steady_clock::now()));
+        gtk_label_set_text(self->time_label_, std::format(
+            "{:02}:{:02}:{:02}", seconds.count() / 3600,
+            (seconds.count() / 60) % 60, seconds.count() % 60).c_str());
+        return G_SOURCE_CONTINUE;
+    }
+
     sr::fedora::TelemetrySnapshot telemetry_snapshot() const {
         sr::fedora::TelemetrySnapshot snapshot{
             captured_frames_.load(std::memory_order_relaxed),
@@ -2776,15 +3074,21 @@ private:
 
     static void on_pause(GtkButton*, gpointer data) {
         auto* self = static_cast<RecorderWindow*>(data);
-        if (!self->pipeline_) return;
+        if (!self->pipeline_ && !self->voice_backup_pipeline_) return;
         if (!self->recording_clock_.paused()) {
-            gst_element_set_state(self->pipeline_, GST_STATE_PAUSED);
+            if (self->pipeline_) gst_element_set_state(self->pipeline_, GST_STATE_PAUSED);
+            if (self->voice_backup_pipeline_)
+                gst_element_set_state(self->voice_backup_pipeline_, GST_STATE_PAUSED);
             self->recording_clock_.pause(std::chrono::steady_clock::now());
+            self->voice_backup_clock_.pause(std::chrono::steady_clock::now());
             gtk_button_set_label(self->pause_button_, "Resume");
             self->set_status("Recording paused");
         } else {
             self->recording_clock_.resume(std::chrono::steady_clock::now());
-            gst_element_set_state(self->pipeline_, GST_STATE_PLAYING);
+            if (self->pipeline_) gst_element_set_state(self->pipeline_, GST_STATE_PLAYING);
+            if (self->voice_backup_pipeline_)
+                gst_element_set_state(self->voice_backup_pipeline_, GST_STATE_PLAYING);
+            self->voice_backup_clock_.resume(std::chrono::steady_clock::now());
             gtk_button_set_label(self->pause_button_, "Pause");
             self->set_status("Recording resumed");
         }
@@ -2795,6 +3099,13 @@ private:
         self->muted_ = !self->muted_;
         if (self->pipeline_) {
             if (GstElement* volume = gst_bin_get_by_name(GST_BIN(self->pipeline_), "audio_volume")) {
+                g_object_set(volume, "volume", self->muted_ ? 0.0 : 1.0, nullptr);
+                gst_object_unref(volume);
+            }
+        }
+        if (self->voice_backup_pipeline_) {
+            if (GstElement* volume = gst_bin_get_by_name(
+                    GST_BIN(self->voice_backup_pipeline_), "audio_volume")) {
                 g_object_set(volume, "volume", self->muted_ ? 0.0 : 1.0, nullptr);
                 gst_object_unref(volume);
             }
@@ -2815,12 +3126,15 @@ private:
 
     static void on_stop(GtkButton*, gpointer data) {
         auto* self = static_cast<RecorderWindow*>(data);
-        if (!self->pipeline_ || self->stopping_) return;
+        if ((!self->pipeline_ && !self->voice_backup_pipeline_) || self->stopping_) return;
         self->stopping_ = true;
         gtk_widget_set_sensitive(GTK_WIDGET(self->stop_button_), FALSE);
         gtk_widget_set_sensitive(GTK_WIDGET(self->pause_button_), FALSE);
         gtk_widget_set_sensitive(GTK_WIDGET(self->mute_button_), FALSE);
-        self->set_status(self->audio_only_recording_ ? "Finalizing voice archive…" : "Finalizing MP4…");
+        self->set_status(self->audio_only_recording_ || !self->pipeline_
+            ? "Finalizing voice archive…" : "Finalizing recording segments and voice backup…");
+        if (self->voice_backup_pipeline_) self->request_voice_backup_stop();
+        if (!self->pipeline_) return;
         if (!gst_element_send_event(self->pipeline_, gst_event_new_eos())) {
             g_warning("recording pipeline rejected EOS; preserving partial output");
             self->finish_recording(false, self->audio_only_recording_
@@ -2834,6 +3148,8 @@ private:
     void finish_recording(bool completed, std::string_view failure_message = {}) {
         const auto partial = partial_path_;
         const auto session_id = recording_commit_session_id_;
+        if (voice_backup_active_ && (completed || stopping_))
+            request_voice_backup_stop();
         write_stop_diagnostics(completed);
         // Set the GStreamer pipeline to NULL before touching the publisher so
         // all appsink callbacks have returned and cannot race its ownership.
@@ -2857,7 +3173,9 @@ private:
         gtk_label_set_text(time_label_, "00:00:00");
         pending_recording_failure_message_ = std::string{failure_message};
         storage_finalize_pending_ = true;
-        set_controls(false);
+        set_controls(voice_backup_active_);
+        if (voice_backup_active_ && !voice_backup_timer_)
+            voice_backup_timer_ = g_timeout_add(250, update_voice_backup_timer, this);
         if (!recording_commit_worker_.enqueue_session_finish(
                 session_id, partial, completed)) {
             storage_finalize_pending_ = false;

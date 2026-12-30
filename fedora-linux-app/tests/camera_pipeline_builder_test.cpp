@@ -135,3 +135,29 @@ TEST(CameraPipelineBuilder, KeepsThirtyFpsScreenAndTenFpsCameraInVaMemory) {
     EXPECT_NE(negotiated_caps.find("NV12"), std::string::npos);
     gst_element_set_state(pipeline.get(), GST_STATE_NULL);
 }
+
+TEST(CameraPipelineBuilder, IdlePreviewPrefersVaDmaBufAndKeepsSoftwareFallback) {
+    const auto gpu_preview = sr::fedora::build_va_camera_preview_graph(
+        "/dev/video0", true, 1280, 720, 30, false);
+    EXPECT_NE(gpu_preview.find("io-mode=mmap"), std::string::npos);
+    EXPECT_NE(gpu_preview.find("jpegparse ! vajpegdec"), std::string::npos);
+    EXPECT_NE(gpu_preview.find("vapostproc name=camera_preview_vpp video-direction=identity"),
+              std::string::npos);
+    EXPECT_NE(gpu_preview.find("video/x-raw(memory:DMABuf),format=DMA_DRM"),
+              std::string::npos);
+    EXPECT_NE(gpu_preview.find("gtk4paintablesink"), std::string::npos);
+    EXPECT_EQ(gpu_preview.find("videoconvert"), std::string::npos);
+    EXPECT_EQ(gpu_preview.find("videoscale"), std::string::npos);
+
+    const auto efficient_gpu_preview = sr::fedora::build_va_camera_preview_graph(
+        "/dev/video0", false, 640, 480, 30, false);
+    EXPECT_NE(efficient_gpu_preview.find("io-mode=dmabuf"), std::string::npos);
+    EXPECT_NE(efficient_gpu_preview.find("format=YUY2,width=640,height=480"),
+              std::string::npos);
+
+    const auto fallback = sr::fedora::build_software_camera_preview_graph(
+        "/dev/video0", 1280, 720, 30, false);
+    EXPECT_NE(fallback.find("videoconvert"), std::string::npos);
+    EXPECT_NE(fallback.find("videoscale"), std::string::npos);
+    EXPECT_NE(fallback.find("gtk4paintablesink"), std::string::npos);
+}

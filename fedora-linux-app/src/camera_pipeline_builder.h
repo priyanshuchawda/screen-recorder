@@ -58,6 +58,44 @@ inline std::string build_va_camera_preview_branch(
         width, height, fps);
 }
 
+inline std::string build_va_camera_preview_graph(
+    std::string_view device, bool high_quality, int width, int height, int fps,
+    bool horizontal_flip, std::size_t queue_buffers = 1) {
+    const auto source = high_quality
+        ? std::format(
+            "v4l2src device=\"{}\" io-mode=mmap do-timestamp=true "
+            "! image/jpeg,width=1280,height=720,framerate=30/1 "
+            "! jpegparse ! vajpegdec ", device)
+        : std::format(
+            "v4l2src device=\"{}\" io-mode=dmabuf do-timestamp=true "
+            "! video/x-raw,format=YUY2,width=640,height=480,framerate=30/1 ",
+            device);
+    return std::format(
+        "{}! queue name=camera_preview_input_queue max-size-buffers={} "
+        "max-size-bytes=0 max-size-time=0 leaky=downstream "
+        "! vapostproc name=camera_preview_vpp video-direction={} "
+        "! video/x-raw(memory:DMABuf),format=DMA_DRM,"
+        "drm-format=NV12:0x0100000000000002,width={},height={},framerate={}/1 "
+        "! gtk4paintablesink name=camera_preview_sink sync=false",
+        source, queue_buffers, horizontal_flip ? "horiz" : "identity",
+        width, height, fps);
+}
+
+inline std::string build_software_camera_preview_graph(
+    std::string_view device, int width, int height, int fps,
+    bool horizontal_flip, std::size_t queue_buffers = 1) {
+    return std::format(
+        "v4l2src device=\"{}\" do-timestamp=true "
+        "! queue name=camera_preview_input_queue max-size-buffers={} "
+        "max-size-bytes=0 max-size-time=0 leaky=downstream "
+        "! videoconvert name=camera_preview_convert ! videoscale "
+        "! videorate drop-only=true "
+        "! video/x-raw,format=BGRA,width={},height={},framerate={}/1 {} "
+        "! gtk4paintablesink name=camera_preview_sink sync=false",
+        device, queue_buffers, width, height, fps,
+        horizontal_flip ? "! videoflip method=horizontal-flip" : "");
+}
+
 inline std::string build_va_camera_composition_graph(
     const VaCameraCompositionConfig& config) {
     const auto screen_processing = config.screen_dmabuf

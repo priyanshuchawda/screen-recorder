@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstddef>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <mutex>
 #include <optional>
@@ -30,6 +32,9 @@ struct GstRtmpTransportStats {
   bool available{};
   std::uint64_t bytes_total{};
   std::uint64_t bytes_acked{};
+  bool connected{};
+  std::uint64_t reconnect_attempts{};
+  std::uint64_t reconnect_successes{};
 };
 
 // H.265/AAC Enhanced RTMP output using GStreamer's eflvmux and rtmp2sink.
@@ -51,6 +56,7 @@ public:
                  const EncodedTrackFormat &audio) override;
   EncodedSinkResult submit(const EncodedPacket &packet) override;
   EncodedSinkQueueUsage queue_usage() const override;
+  bool reconnect() override;
   bool finalize() override;
   void abort() noexcept override;
 
@@ -65,6 +71,7 @@ private:
   void cleanup_locked() noexcept;
   bool set_caps(GstAppSrc *source, const EncodedTrackFormat &format);
   GstRtmpQueueUsage queue_usage_locked() const;
+  GstRtmpTransportStats transport_stats_locked() const;
 
   const std::string output_url_;
   const std::size_t max_queued_bytes_;
@@ -77,6 +84,15 @@ private:
   GstBus *bus_{};
   GstElement *transport_sink_{}; // owned by pipeline_
   std::string error_;
+  std::optional<EncodedTrackFormat> video_format_;
+  std::optional<EncodedTrackFormat> audio_format_;
+  std::chrono::steady_clock::time_point connection_started_{};
+  std::condition_variable reconnect_changed_;
+  std::uint64_t reconnect_attempts_{};
+  std::uint64_t reconnect_successes_{};
+  std::uint64_t reconnect_attempts_since_connection_{};
+  std::chrono::milliseconds reconnect_backoff_{200};
+  bool connected_{};
   bool configured_{};
   bool finalizing_{};
   bool aborted_{};

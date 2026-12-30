@@ -86,8 +86,11 @@ bool GstEnhancedRtmpSink::configure(const EncodedTrackFormat &video,
   std::lock_guard lock{mutex_};
   cleanup_locked();
   error_.clear();
-  aborted_ = false;
   finalizing_ = false;
+  if (aborted_) {
+    error_ = "Enhanced RTMP configuration was cancelled";
+    return false;
+  }
   if (!supports(video, audio) || output_url_.empty() ||
       max_queued_bytes_ == 0 || max_queued_buffers_ == 0 ||
       max_queued_time_ns_ == 0 ||
@@ -97,6 +100,10 @@ bool GstEnhancedRtmpSink::configure(const EncodedTrackFormat &video,
              "RTMP(S) URL";
     return false;
   }
+  video_format_ = video;
+  audio_format_ = audio;
+  connected_ = false;
+  connection_started_ = std::chrono::steady_clock::now();
 
   pipeline_ = gst_pipeline_new("enhanced-rtmp-pipeline");
   GstElement *mux = gst_element_factory_make("eflvmux", "enhanced_flv_mux");
@@ -290,6 +297,7 @@ void GstEnhancedRtmpSink::request_cancel() noexcept {
   aborted_ = true;
   if (bus_)
     gst_bus_set_flushing(bus_, TRUE);
+  reconnect_changed_.notify_all();
 }
 
 std::string GstEnhancedRtmpSink::last_error() const {
@@ -303,7 +311,22 @@ std::optional<std::string> GstEnhancedRtmpSink::poll_transport_error() {
     return std::nullopt;
   GstMessage *message = gst_bus_pop_filtered(bus_, GST_MESSAGE_ERROR);
   if (!message)
+  {
+    const auto stats = transport_stats_locked();
+    if (stats.available && (stats.bytes_total != 0 || stats.bytes_acked != 0)) {
+      if (!connected_ && reconnect_attempts_since_connection_ != 0)
+        ++reconnect_successes_;
+      connected_ = true;
+      reconnect_attempts_since_connection_ = 0;
+      reconnect_backoff_ = std::chrono::milliseconds{200};
+    }
+    if (!connected_ && connection_started_ != std::chrono::steady_clock::time_point{} &&
+        std::chrono::steady_clock::now() - connection_started_ >= std::chrono::seconds{5}) {
+      error_ = "Enhanced RTMP connection timed out before outbound transport activity";
+      return error_;
+    }
     return std::nullopt;
+  }
   GError *error = nullptr;
   gchar *debug = nullptr;
   gst_message_parse_error(message, &error, &debug);
@@ -322,7 +345,14 @@ std::optional<std::string> GstEnhancedRtmpSink::poll_transport_error() {
 
 GstRtmpTransportStats GstEnhancedRtmpSink::transport_stats() const {
   std::lock_guard lock{mutex_};
+  return transport_stats_locked();
+}
+
+GstRtmpTransportStats GstEnhancedRtmpSink::transport_stats_locked() const {
   GstRtmpTransportStats result;
+  result.connected = connected_;
+  result.reconnect_attempts = reconnect_attempts_;
+  result.reconnect_successes = reconnect_successes_;
   if (!transport_sink_ ||
       !g_object_class_find_property(G_OBJECT_GET_CLASS(transport_sink_), "stats"))
     return result;
@@ -337,6 +367,48 @@ GstRtmpTransportStats GstEnhancedRtmpSink::transport_stats() const {
   result.available = total || acked;
   gst_structure_free(stats);
   return result;
+}
+
+bool GstEnhancedRtmpSink::reconnect() {
+  EncodedTrackFormat video;
+  EncodedTrackFormat audio;
+  {
+    std::lock_guard lock{mutex_};
+    if (aborted_ || !video_format_ || !audio_format_)
+      return false;
+    if (reconnect_attempts_since_connection_ >= 8)
+      return false;
+    video = *video_format_;
+    audio = *audio_format_;
+    cleanup_locked();
+    error_.clear();
+  }
+
+  constexpr std::uint64_t max_attempts = 8;
+  for (std::uint64_t attempt = 0; attempt < max_attempts; ++attempt) {
+    std::chrono::milliseconds delay;
+    {
+      std::unique_lock lock{mutex_};
+      if (aborted_)
+        return false;
+      if (reconnect_attempts_since_connection_ >= max_attempts)
+        return false;
+      ++reconnect_attempts_;
+      ++reconnect_attempts_since_connection_;
+      delay = reconnect_backoff_;
+      reconnect_backoff_ = (std::min)(reconnect_backoff_ * 2,
+                                      std::chrono::milliseconds{1'600});
+      if (reconnect_changed_.wait_for(lock, delay, [this] { return aborted_; }))
+        return false;
+    }
+    if (configure(video, audio)) {
+      return true;
+    }
+    std::lock_guard lock{mutex_};
+    if (aborted_)
+      return false;
+  }
+  return false;
 }
 
 GstRtmpQueueUsage GstEnhancedRtmpSink::queue_usage_locked() const {
@@ -375,6 +447,7 @@ void GstEnhancedRtmpSink::cleanup_locked() noexcept {
   bus_ = nullptr;
   configured_ = false;
   finalizing_ = false;
+  connected_ = false;
 }
 
 } // namespace sr::fedora

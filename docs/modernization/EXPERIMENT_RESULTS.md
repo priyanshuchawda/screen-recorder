@@ -348,3 +348,92 @@ ceiling. GCC and Clang Release builds completed and each CTest suite passed
 into independent checks. The local Fedora quality gate also passed, including
 UI runtime smoke and RPM packaging. RPM release 0.1.5-4 was built after the
 package spec revision.
+
+### Enhanced RTMP restart recovery (2026-12-30)
+
+The V7 reconnect test initially exposed a real failure: after MediaMTX was
+restarted, the rebuilt `rtmp2sink` opened a TCP socket but did not resume the
+publish before the fixture ended. The new pipeline had a fresh live clock while
+the packets retained the old recording timeline. Recovery now discards stale
+cloud packets, waits for a fresh video keyframe, and rebases both tracks to a
+common timestamp epoch at that keyframe. A reconnect counts as successful only
+after outbound transport activity is observed; rebuilding the pipeline alone
+is not success.
+
+Test conditions:
+
+- GStreamer 1.28.10, MediaMTX 1.23.0, local RTMP at `127.0.0.1:1935`.
+- Input: `/tmp/sr-enhanced-hevc-loop.flv`, a 32.73-second paced H.265/AAC fixture.
+- MediaMTX was stopped after 3 seconds of publishing, kept down for 2 seconds,
+  then restarted.
+- Probe summary: 900 video and 1,410 audio packets read; 2,125 accepted,
+  2,096 submitted, 214 dropped, zero sink-queue packets reported discarded,
+  four reconnect attempts and one reconnect confirmed by outbound activity.
+- MediaMTX recorded the initial 2.933-second file and a resumed 28.383-second
+  file. Both contained HEVC video and AAC audio and passed full FFmpeg decode.
+- GCC and Clang application builds completed; all 120 CTest cases passed with
+  each compiler.
+
+This verifies local RTMP server-restart recovery with a paced prerecorded
+fixture. It does not validate live portal capture during a network outage,
+RTMPS/TLS, YouTube ingestion, long-duration retries, or local recording branch
+isolation. Those remain separate acceptance gates.
+
+### Camera preview production route (2026-12-30)
+
+The idle GTK camera preview now tries the tested VA-backed MJPEG route first,
+then a YUY2 DMA-BUF route, and finally the software compatibility graph. A
+runtime GStreamer error advances to the next route. The preview preference now
+defaults to enabled and horizontal mirroring defaults on, matching the user's
+explicit choice that their raised right hand appear on the right side of the
+preview. The user's settings file was updated and read back with preview and
+horizontal flip enabled.
+
+The exact VA MJPEG -> `vapostproc` -> `gtk4paintablesink` graph was run against
+the attached camera for 30 buffers and reached EOS successfully in about 1.32
+seconds. The application was also launched with preview explicitly enabled for
+a six-second startup smoke; it remained alive and produced no camera
+negotiation error. The project UI smoke test intentionally disables preview to
+avoid taking the user's camera. These checks establish graph and startup
+operation, but no screenshot was captured in this session, so visual hand-side
+appearance was not independently inspected. The VA path requests a
+modifier-bearing NV12 preview caps feature; dynamic modifier negotiation and
+all-camera-mode behavior remain open.
+
+After the camera-route edits, GCC and Clang Release builds each passed all 120
+CTest cases. `fedora-linux-app/verify-local.sh` passed its Debug build, 120
+tests, UI startup smoke, desktop/AppStream validation and rebuilt RPM
+`0.1.5-5.fc45`.
+
+### Full application screen, camera, preview, and independent voice run (2026-12-30)
+
+The production GTK application was exercised on the local Wayland desktop with
+the following settings: HEVC local recording, 30 FPS, camera enabled at
+`/dev/video0`, live preview enabled, horizontal flip enabled, microphone
+enabled, original microphone preservation enabled, and independent voice
+backup enabled. The ScreenCast portal was approved for the built-in display.
+The run lasted about 32.6 seconds and used the Intel VA-API low-power H.265
+encoder and GPU camera-composition status path.
+
+Outputs were written under `/tmp/sr-v7-app-integration`:
+
+- Screen segment: 3,685,816 bytes; FFprobe reports HEVC video and AAC audio,
+  32.60 seconds. Full FFmpeg decode completed successfully.
+- Separate voice segment: 588,992 bytes; Matroska with processed and original
+  Opus microphone tracks, about 32.17 seconds. Full FFmpeg decode completed.
+- Voice sidecar recorded a bounded non-leaky input queue, 3,216 observed
+  buffers, zero timestamp gaps, and one `DISCONT` marker. These counters do
+  not prove exact sample preservation.
+- A camera frame was visible in the recorded PiP. The GTK camera preview
+  window was captured and showed a live camera image. No raised-hand gesture
+  was present, so visual left/right hand orientation was not verified; the
+  saved setting and production VA path both request horizontal flip.
+- GCC and Clang Release CTest suites each passed 122/122 after this run.
+
+This is a short integrated functionality check, not a multi-hour reliability,
+device-removal recovery, or network-failure test. It does not establish that
+the microphone backup survives an injected screen-pipeline failure, does not
+measure exact lost PCM samples, and does not test RTMPS or YouTube. The
+independent backup remains a separate audio pipeline and can continue if the
+screen pipeline reports failure, but that failure-isolation behavior still
+needs a deterministic fault-injection run.

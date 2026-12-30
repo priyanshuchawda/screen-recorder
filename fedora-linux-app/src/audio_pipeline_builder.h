@@ -6,10 +6,12 @@
 namespace sr::fedora {
 
 inline std::string build_voice_archive_audio_graph(
-    bool system_audio, bool microphone, bool preserve_original_microphone = true) {
+    bool system_audio, bool microphone, bool preserve_original_microphone = true,
+    bool protect_input_audio = false) {
     if (!system_audio && !microphone) return {};
 
     const int channels = system_audio ? 2 : 1;
+    const char* input_overflow_policy = protect_input_audio ? "" : "leaky=downstream";
     std::string graph = std::format(
         "audiomixer name=audio_mix ! audioconvert ! audioresample "
         "! audio/x-raw,format=F32LE,rate=48000,channels={} "
@@ -23,21 +25,21 @@ inline std::string build_voice_archive_audio_graph(
         "! mux.audio_0 ", channels, channels);
 
     if (system_audio) {
-        graph +=
+        graph += std::format(
             "pulsesrc device=@DEFAULT_MONITOR@ do-timestamp=true "
-            "! queue name=system_audio_input_queue max-size-buffers=12 max-size-time=2000000000 leaky=downstream "
-            "! audioconvert ! audioresample ! audio_mix. ";
+            "! queue name=system_audio_input_queue max-size-buffers=12 max-size-time=2000000000 {} "
+            "! audioconvert ! audioresample ! audio_mix. ", input_overflow_policy);
     }
     if (microphone) {
-        graph +=
+        graph += std::format(
             "pulsesrc do-timestamp=true ! tee name=microphone_tee "
             "microphone_tee. ! "
-            "queue name=microphone_input_queue max-size-buffers=12 max-size-time=2000000000 leaky=downstream "
+            "queue name=microphone_input_queue max-size-buffers=12 max-size-time=2000000000 {} "
             "! audioconvert ! audioresample ! audio/x-raw,format=S16LE,rate=48000,layout=interleaved "
             "! webrtcdsp name=microphone_dsp echo-cancel=false noise-suppression=true "
             "noise-suppression-level=low gain-control=true gain-control-mode=adaptive-digital "
             "limiter=true target-level-dbfs=6 compression-gain-db=6 "
-            "! audio_mix. ";
+            "! audio_mix. ", input_overflow_policy);
         if (preserve_original_microphone) {
             graph +=
                 "microphone_tee. ! queue name=original_microphone_queue "

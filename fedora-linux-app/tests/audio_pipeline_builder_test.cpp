@@ -28,6 +28,18 @@ TEST(AudioPipelineBuilder, RejectsAnEmptyVoiceArchive) {
     EXPECT_TRUE(sr::fedora::build_voice_archive_audio_graph(false, false).empty());
 }
 
+TEST(AudioPipelineBuilder, ProtectedVoiceGraphUsesBoundedNonLeakyInputQueues) {
+    const auto graph = sr::fedora::build_voice_archive_audio_graph(true, true, true, true);
+    EXPECT_NE(graph.find("system_audio_input_queue max-size-buffers=12 max-size-time=2000000000 "),
+              std::string::npos);
+    EXPECT_NE(graph.find("microphone_input_queue max-size-buffers=12 max-size-time=2000000000 "),
+              std::string::npos);
+    EXPECT_EQ(graph.find("system_audio_input_queue max-size-buffers=12 max-size-time=2000000000 leaky"),
+              std::string::npos);
+    EXPECT_EQ(graph.find("microphone_input_queue max-size-buffers=12 max-size-time=2000000000 leaky"),
+              std::string::npos);
+}
+
 TEST(AudioPipelineBuilder, BuildsOpusVoiceArchiveWithoutVideoOrPortalElements) {
     const auto graph = sr::fedora::build_voice_archive_audio_graph(false, true);
     EXPECT_NE(graph.find("rate=48000,channels=1"), std::string::npos);
@@ -42,6 +54,27 @@ TEST(AudioPipelineBuilder, BuildsOpusVoiceArchiveWithoutVideoOrPortalElements) {
     EXPECT_NE(graph.find("limiter=true target-level-dbfs=6"), std::string::npos);
     EXPECT_EQ(graph.find("pipewiresrc"), std::string::npos);
     EXPECT_EQ(graph.find("vah264"), std::string::npos);
+}
+
+TEST(AudioPipelineBuilder, BuildsSeparateSegmentedMicrophoneBackupPipeline) {
+    gst_init(nullptr, nullptr);
+    const auto graph = sr::fedora::build_voice_archive_audio_graph(false, true, true);
+    const auto description =
+        "splitmuxsink name=mux location=/tmp/microphone-backup-parse-test.mka "
+        "max-size-time=900000000000 async-finalize=true muxer-factory=matroskamux " + graph;
+    GError* error = nullptr;
+    GstElement* pipeline = gst_parse_launch(description.c_str(), &error);
+    ASSERT_NE(pipeline, nullptr) << (error ? error->message : "no parser detail");
+    ASSERT_EQ(error, nullptr) << (error ? error->message : "");
+    EXPECT_NE(graph.find("pulsesrc do-timestamp=true"), std::string::npos);
+    EXPECT_NE(graph.find("opusenc name=voice_encoder bitrate=64000"), std::string::npos);
+    EXPECT_NE(graph.find("opusenc name=original_microphone_encoder bitrate=64000"), std::string::npos);
+    EXPECT_NE(graph.find("mux.audio_0"), std::string::npos);
+    EXPECT_NE(graph.find("mux.audio_1"), std::string::npos);
+    EXPECT_EQ(graph.find("pipewiresrc"), std::string::npos);
+    gst_element_set_state(pipeline, GST_STATE_NULL);
+    gst_object_unref(pipeline);
+    g_clear_error(&error);
 }
 
 TEST(AudioPipelineBuilder, IncludesOnlyRequestedSources) {

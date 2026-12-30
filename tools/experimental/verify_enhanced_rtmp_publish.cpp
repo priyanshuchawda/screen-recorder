@@ -159,6 +159,8 @@ int main(int argc, char **argv) {
 
   std::uint64_t submitted_video = 0;
   std::uint64_t submitted_audio = 0;
+  std::uint64_t input_video = 0;
+  std::uint64_t input_audio = 0;
   std::optional<std::int64_t> first_media_dts;
   const auto wall_start = std::chrono::steady_clock::now();
   AVPacket *packet = av_packet_alloc();
@@ -169,6 +171,10 @@ int main(int argc, char **argv) {
     if (index == video_index || index == audio_index) {
       const auto kind = index == video_index ? sr::EncodedTrackKind::Video
                                              : sr::EncodedTrackKind::Audio;
+      if (kind == sr::EncodedTrackKind::Video)
+        ++input_video;
+      else
+        ++input_audio;
       const auto time_base = input->streams[index]->time_base;
       auto pts = to_100ns(packet->pts, time_base);
       auto dts = to_100ns(packet->dts, time_base);
@@ -198,16 +204,16 @@ int main(int argc, char **argv) {
         gst_sample_unref(sample);
       if (!accepted) {
         const auto snapshot = publisher.snapshot();
-        std::cerr << "publisher rejected packet after video=" << submitted_video
-                  << " audio=" << submitted_audio << " keyframe_request="
-                  << request_keyframe << " aggregate_bytes="
-                  << snapshot.aggregate_queued_bytes << " aggregate_buffers="
-                  << snapshot.aggregate_queued_packets << " aggregate_time_ns="
-                  << snapshot.aggregate_queued_time_ns << " error="
-                  << publisher.last_error() << '\n';
-        failed = true;
+        if (snapshot.failed) {
+          std::cerr << "publisher failed after video=" << submitted_video
+                    << " audio=" << submitted_audio << " keyframe_request="
+                    << request_keyframe << " error=" << publisher.last_error() << '\n';
+          failed = true;
+        }
         av_packet_unref(packet);
-        break;
+        if (failed)
+          break;
+        continue;
       }
       if (kind == sr::EncodedTrackKind::Video)
         ++submitted_video;
@@ -234,13 +240,22 @@ int main(int argc, char **argv) {
   while (!publisher.finished() && std::chrono::steady_clock::now() < deadline)
     std::this_thread::sleep_for(std::chrono::milliseconds{10});
   const auto snapshot = publisher.snapshot();
-  const bool finalized = snapshot.finished && !snapshot.failed &&
-                         snapshot.submitted_packets == submitted_video + submitted_audio;
+  const bool finalized = snapshot.finished && !snapshot.failed;
   std::cout << "submitted_video=" << submitted_video
             << " submitted_audio=" << submitted_audio
+            << " input_video=" << input_video
+            << " input_audio=" << input_audio
             << " publisher_accepted=" << snapshot.accepted_packets
             << " publisher_submitted=" << snapshot.submitted_packets
             << " publisher_dropped=" << snapshot.dropped_packets
+            << " transport_discarded_queue_packets="
+            << snapshot.transport_discarded_packets
+            << " publisher_finished=" << snapshot.finished
+            << " publisher_failed=" << snapshot.failed
+            << " publisher_pending=" << snapshot.pending_packets
+            << " reconnect_attempts=" << snapshot.sink_reconnect_attempts
+            << " reconnect_successes=" << snapshot.sink_reconnect_successes
+            << " transport_connected=" << snapshot.transport_connected
             << " finalized=" << finalized
             << " aggregate_bytes_high_watermark="
             << snapshot.aggregate_bytes_high_watermark << '\n';

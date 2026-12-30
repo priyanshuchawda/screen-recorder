@@ -167,6 +167,30 @@ bool GstRtmpPublisher::submit_sample(GstSample* sample, EncodedTrackKind kind,
             }
         }
         next_dts = packet->dts_100ns + packet->duration_100ns;
+        if (rebase_timestamps_on_keyframe_) {
+            if (packet->kind == EncodedTrackKind::Audio) {
+                ++dropped_packets_;
+                return false;
+            }
+            if (packet->keyframe) {
+                timestamp_offset_100ns_ = (std::min)(packet->pts_100ns,
+                                                     packet->dts_100ns);
+                rebase_timestamps_on_keyframe_ = false;
+            }
+        }
+        if (timestamp_offset_100ns_) {
+            if (packet->pts_100ns < *timestamp_offset_100ns_ ||
+                packet->dts_100ns < *timestamp_offset_100ns_) {
+                ++dropped_packets_;
+                if (packet->kind == EncodedTrackKind::Video) {
+                    waiting_for_video_keyframe_ = true;
+                    keyframe_request_pending_ = true;
+                }
+                return false;
+            }
+            packet->pts_100ns -= *timestamp_offset_100ns_;
+            packet->dts_100ns -= *timestamp_offset_100ns_;
+        }
         if (packet->kind == EncodedTrackKind::Video && waiting_for_video_keyframe_ &&
             !packet->keyframe && packet->sequence >= resume_after_video_sequence_) {
             if (request_keyframe && keyframe_request_pending_) *request_keyframe = true;
@@ -254,6 +278,7 @@ GstRtmpPublisherSnapshot GstRtmpPublisher::snapshot() const {
     result.accepted_packets = accepted_packets_;
     result.submitted_packets = submitted_packets_;
     result.dropped_packets = dropped_packets_;
+    result.transport_discarded_packets = transport_discarded_packets_;
     result.pending_packets = pending_.size();
     result.pending_bytes = pending_bytes_;
     result.configured = configured_;
@@ -290,8 +315,11 @@ GstRtmpPublisherSnapshot GstRtmpPublisher::snapshot() const {
     if (enhanced_rtmp_sink_) {
         const auto sink = enhanced_rtmp_sink_->transport_stats();
         result.transport_stats_available = sink.available;
+        result.transport_connected = sink.connected;
         result.transport_bytes_total = sink.bytes_total;
         result.transport_bytes_acked = sink.bytes_acked;
+        result.sink_reconnect_attempts = sink.reconnect_attempts;
+        result.sink_reconnect_successes = sink.reconnect_successes;
         const auto queue = enhanced_rtmp_sink_->queue_usage();
         result.sink_pending_bytes = queue.bytes;
         result.sink_pending_buffers = queue.buffers;
@@ -370,8 +398,37 @@ void GstRtmpPublisher::worker_main(std::stop_token stop_token) {
         }
         if (should_poll_transport) {
             if (const auto transport_error = sink_->poll_transport_error()) {
-                set_failure(*transport_error);
+                const auto sink_queue = sink_->queue_usage();
+                {
+                    std::lock_guard lock{mutex_};
+                    dropped_packets_ += pending_.size();
+                    pending_.clear();
+                    pending_bytes_ = 0;
+                    pending_time_ns_ = 0;
+                    transport_discarded_packets_ = saturated_add(
+                        transport_discarded_packets_, sink_queue.buffers);
+                    waiting_for_video_keyframe_ = true;
+                    keyframe_request_pending_ = true;
+                    resume_after_video_sequence_ = next_video_sequence_;
+                    rebase_timestamps_on_keyframe_ = true;
+                    transport_recovery_pending_ = true;
+                    timestamp_offset_100ns_.reset();
+                }
+                if (sink_->reconnect())
+                    continue;
+                bool cancelled = false;
+                {
+                    std::lock_guard lock{mutex_};
+                    cancelled = aborted_ || stop_token.stop_requested();
+                }
                 sink_->abort();
+                if (cancelled) {
+                    std::lock_guard lock{mutex_};
+                    finished_ = true;
+                    return;
+                }
+                set_failure(*transport_error +
+                    "; bounded RTMP reconnect attempts were exhausted");
                 return;
             }
             continue;
@@ -395,8 +452,11 @@ void GstRtmpPublisher::worker_main(std::stop_token stop_token) {
             {
                 std::unique_lock lock{mutex_};
                 skip_until_keyframe = waiting_for_video_keyframe_ &&
-                    packet->kind == EncodedTrackKind::Video &&
-                    packet->sequence >= resume_after_video_sequence_ && !packet->keyframe;
+                    ((transport_recovery_pending_ &&
+                      packet->kind == EncodedTrackKind::Audio) ||
+                     (packet->kind == EncodedTrackKind::Video &&
+                      packet->sequence >= resume_after_video_sequence_ &&
+                      !packet->keyframe));
                 if (skip_until_keyframe) ++dropped_packets_;
                 if (skip_until_keyframe) {
                     in_flight_ = false;
@@ -418,6 +478,7 @@ void GstRtmpPublisher::worker_main(std::stop_token stop_token) {
                         packet->sequence >= resume_after_video_sequence_) {
                         waiting_for_video_keyframe_ = false;
                         keyframe_request_pending_ = false;
+                        transport_recovery_pending_ = false;
                     }
                 } else if (result == EncodedSinkResult::Backpressure) {
                     ++dropped_packets_;

@@ -682,3 +682,56 @@ The installed VA low-power HEVC encoder accepted QVBR and produced a decodable
 was much smaller than a separate CBR run, but these were not matched frames and
 no legibility or quality metric was collected. This is capability smoke
 coverage only; no production rate-control change is justified by it.
+
+### V7 Enhanced RTMP reconnection gate (2026-12-30)
+
+The publisher now clears stale cloud packets on a transport error, asks the
+application for a fresh video keyframe, and rebases the resumed audio/video
+timestamps to that keyframe for the new RTMP muxer clock. Retry attempts use
+bounded exponential backoff and cancellation. Reconnect success telemetry is
+counted only after outbound transport activity, not when a GStreamer pipeline
+merely rebuilds.
+
+A paced 32.73-second H.265/AAC fixture was sent through the full
+`GstRtmpPublisher -> GstEnhancedRtmpSink -> MediaMTX` path. The local server was
+stopped after 3 seconds and restarted after 2 seconds. MediaMTX created a
+2.933-second pre-interruption recording and a 28.383-second resumed recording;
+both contained HEVC/AAC and passed complete FFmpeg decode. GCC and Clang builds
+and all 120 CTest cases passed.
+
+**Still not established:** real-time PipeWire/portal capture through an outage,
+RTMPS/TLS certificate verification, YouTube ingestion, local recording
+continuity during live network failure, or multi-hour reconnect behavior. The
+next streaming gate must use live application capture and explicitly verify
+that local recording and independent microphone archive continue throughout
+cloud recovery. No YouTube broadcast was started.
+
+### V7 camera preview route (2026-12-30)
+
+Idle preview now uses the VA-backed MJPEG/DMA-BUF route first, then the YUY2
+DMA-BUF route, with the software path retained as a fallback. The saved camera
+defaults are preview enabled and horizontal flip enabled so the user's raised
+right hand appears on the right side as requested. A real-camera 30-buffer GTK sink pipeline completed, and a
+preview-enabled application startup smoke stayed alive without camera
+negotiation errors. GCC and Clang each pass 120/120 tests and the full local
+verification rebuilt RPM 0.1.5-5. A screenshot-based visual check was not
+available, and full session capture/recording plus dynamic modifier negotiation
+remain unverified.
+
+### V7 integrated production-graph run (2026-12-30)
+
+The actual GTK application then recorded the built-in display with the
+camera-enabled VA composition path, live GTK preview, HEVC video, AAC session
+audio, and a separately managed microphone archive. The saved camera
+preference is preview enabled and horizontal flip enabled, matching the
+requested right-hand-right presentation. A live camera preview screenshot and
+a recorded PiP frame were captured; no person/raised-hand gesture was in view,
+so the exact mirror behavior was not visually checked.
+
+The 32.60-second HEVC/AAC screen segment and roughly 32.17-second two-track
+Opus voice segment both passed complete FFmpeg decoding. The voice diagnostic
+sidecar counted 3,216 buffers, zero timestamp gaps, and one `DISCONT` marker.
+This is a successful short integrated path check only. It does not prove
+sample-perfect audio, survival during injected screen failure, long-duration
+stability, or 12-hour operation. After the independent voice backup changes,
+GCC and Clang Release builds each passed all 122 CTest cases.

@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -24,12 +25,18 @@ struct FakeSinkState {
     bool block_finalize{};
     bool finalize_entered{};
     bool cancel_requested{};
+    bool reconnect_entered{};
+    bool reconnected{};
+    bool block_reconnect{};
+    bool reconnect_ok{true};
+    std::optional<std::string> transport_error;
     std::uint32_t reject_video_submissions{};
     std::chrono::milliseconds submit_delay{};
     sr::EncodedSinkQueueUsage queued_usage{};
     std::uint64_t transport_polls{};
     std::vector<sr::EncodedTrackKind> packets;
     std::vector<std::uint64_t> sequences;
+    std::vector<std::pair<std::int64_t, std::int64_t>> timestamps;
 };
 
 class FakePacketSink final : public sr::EncodedPacketSink {
@@ -59,6 +66,7 @@ public:
         }
         state_->packets.push_back(packet.kind);
         state_->sequences.push_back(packet.sequence);
+        state_->timestamps.emplace_back(packet.pts_100ns, packet.dts_100ns);
         state_->changed.notify_all();
         return sr::EncodedSinkResult::Accepted;
     }
@@ -67,7 +75,20 @@ public:
         std::lock_guard lock{state_->mutex};
         ++state_->transport_polls;
         state_->changed.notify_all();
-        return std::nullopt;
+        auto error = std::move(state_->transport_error);
+        state_->transport_error.reset();
+        return error;
+    }
+
+    bool reconnect() override {
+        std::unique_lock lock{state_->mutex};
+        state_->reconnect_entered = true;
+        state_->changed.notify_all();
+        if (state_->block_reconnect)
+            state_->changed.wait(lock, [&] { return state_->cancel_requested; });
+        state_->reconnected = state_->reconnect_ok && !state_->cancel_requested;
+        state_->changed.notify_all();
+        return state_->reconnected;
     }
 
     sr::EncodedSinkQueueUsage queue_usage() const override {
@@ -289,6 +310,72 @@ TEST_F(GstRtmpPublisherTest, TransportPollingDoesNotConsumeQueuedPackets) {
             EXPECT_EQ(state->sequences[static_cast<std::size_t>(i)], i);
     }
     for (auto* item : video_samples) gst_sample_unref(item);
+    gst_sample_unref(audio);
+    gst_caps_unref(video_caps);
+    gst_caps_unref(audio_caps);
+}
+
+TEST_F(GstRtmpPublisherTest, TransportErrorReconnectsAndRequestsFreshKeyframe) {
+    auto state = std::make_shared<FakeSinkState>();
+    state->transport_error = "simulated transport interruption";
+    sr::fedora::GstRtmpPublisher publisher(std::make_unique<FakePacketSink>(state));
+    GstCaps* video_caps = caps(sr::EncodedTrackKind::Video);
+    GstCaps* audio_caps = caps(sr::EncodedTrackKind::Audio);
+    GstSample* first_video = sample(video_caps);
+    GstSample* audio = sample(audio_caps);
+    ASSERT_TRUE(publisher.submit_sample(first_video, sr::EncodedTrackKind::Video));
+    ASSERT_TRUE(publisher.submit_sample(audio, sr::EncodedTrackKind::Audio));
+    ASSERT_TRUE(wait_for(*state, [&] { return state->configured; }));
+    ASSERT_TRUE(wait_for(*state, [&] { return state->reconnected; }));
+
+    GstSample* delta = sample(video_caps, false, 1'283'333'333);
+    bool request_keyframe = false;
+    EXPECT_FALSE(publisher.submit_sample(delta, sr::EncodedTrackKind::Video,
+                                         &request_keyframe));
+    EXPECT_TRUE(request_keyframe);
+    GstSample* keyframe = sample(video_caps, true, 1'316'666'666);
+    ASSERT_TRUE(publisher.submit_sample(keyframe, sr::EncodedTrackKind::Video));
+    publisher.finalize_async();
+    ASSERT_TRUE(wait_for(*state, [&] { return state->finalized; }));
+
+    const auto snapshot = publisher.snapshot();
+    EXPECT_FALSE(snapshot.failed);
+    EXPECT_EQ(snapshot.accepted_packets, 3U);
+    EXPECT_EQ(snapshot.submitted_packets, 3U);
+    EXPECT_EQ(snapshot.dropped_packets, 1U);
+    {
+        std::lock_guard lock{state->mutex};
+        ASSERT_EQ(state->timestamps.size(), 3U);
+        EXPECT_EQ(state->packets.back(), sr::EncodedTrackKind::Video);
+        EXPECT_EQ(state->timestamps.back().first, 500'000);
+        EXPECT_EQ(state->timestamps.back().second, 0);
+    }
+    gst_sample_unref(first_video);
+    gst_sample_unref(audio);
+    gst_sample_unref(delta);
+    gst_sample_unref(keyframe);
+    gst_caps_unref(video_caps);
+    gst_caps_unref(audio_caps);
+}
+
+TEST_F(GstRtmpPublisherTest, CancellationInterruptsReconnectWithoutFailure) {
+    auto state = std::make_shared<FakeSinkState>();
+    state->transport_error = "simulated transport interruption";
+    state->block_reconnect = true;
+    sr::fedora::GstRtmpPublisher publisher(std::make_unique<FakePacketSink>(state));
+    GstCaps* video_caps = caps(sr::EncodedTrackKind::Video);
+    GstCaps* audio_caps = caps(sr::EncodedTrackKind::Audio);
+    GstSample* video = sample(video_caps);
+    GstSample* audio = sample(audio_caps);
+    ASSERT_TRUE(publisher.submit_sample(video, sr::EncodedTrackKind::Video));
+    ASSERT_TRUE(publisher.submit_sample(audio, sr::EncodedTrackKind::Audio));
+    ASSERT_TRUE(wait_for(*state, [&] { return state->reconnect_entered; }));
+
+    publisher.abort();
+    ASSERT_TRUE(wait_for(*state, [&] { return state->aborted; }));
+    EXPECT_TRUE(publisher.snapshot().finished);
+    EXPECT_FALSE(publisher.snapshot().failed);
+    gst_sample_unref(video);
     gst_sample_unref(audio);
     gst_caps_unref(video_caps);
     gst_caps_unref(audio_caps);

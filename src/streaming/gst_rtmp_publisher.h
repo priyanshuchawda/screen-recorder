@@ -33,10 +33,12 @@ struct GstRtmpPublisherSnapshot {
     std::uint64_t aggregate_bytes_high_watermark{};
     std::uint64_t aggregate_packets_high_watermark{};
     std::uint64_t aggregate_time_high_watermark_ns{};
+    std::uint64_t transport_discarded_packets{};
     bool configured{};
     bool finishing{};
     bool finished{};
     bool failed{};
+    bool transport_connected{};
     std::uint64_t video_discontinuities{};
     std::uint64_t audio_discontinuities{};
     std::uint64_t video_missing_duration_100ns{};
@@ -111,6 +113,7 @@ private:
     std::uint64_t accepted_packets_{};
     std::uint64_t submitted_packets_{};
     std::uint64_t dropped_packets_{};
+    std::uint64_t transport_discarded_packets_{};
     std::uint64_t video_discontinuities_{};
     std::uint64_t audio_discontinuities_{};
     std::uint64_t video_missing_duration_100ns_{};
@@ -124,6 +127,9 @@ private:
     bool finished_{};
     bool waiting_for_video_keyframe_{};
     bool keyframe_request_pending_{};
+    bool rebase_timestamps_on_keyframe_{};
+    bool transport_recovery_pending_{};
+    std::optional<std::int64_t> timestamp_offset_100ns_;
     std::unique_ptr<EncodedPacketSink> sink_;
     FfmpegFlvSink* ffmpeg_sink_{};
     GstEnhancedRtmpSink* enhanced_rtmp_sink_{};

@@ -109,6 +109,9 @@ public:
     // Queued and currently in-flight media owned by the sink. This excludes
     // opaque muxer/transport buffers and is used with publisher-side budgets.
     virtual EncodedSinkQueueUsage queue_usage() const { return {}; }
+    // Rebuild a failed transport with the previously configured formats.
+    // Implementations must bound retry time and honor request_cancel().
+    virtual bool reconnect() { return false; }
     virtual bool finalize() = 0;
     // Must interrupt an in-flight finalize/connection attempt without joining
     // the sink's worker. The publisher's worker performs abort() afterwards.
